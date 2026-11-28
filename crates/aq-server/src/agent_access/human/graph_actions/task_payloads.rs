@@ -211,6 +211,7 @@ impl GraphPayload for TaskRouteSet {
     }
     fn route_change(&self) -> Option<RouteChange> {
         Some(RouteChange::Set(Box::new(aq_routing::Route {
+            balancing: None,
             class: self.class.parse().ok()?,
             harnesses: self.harnesses.clone().unwrap_or_default(),
             providers: self.providers.clone().unwrap_or_default(),

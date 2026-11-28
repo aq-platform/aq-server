@@ -20,7 +20,58 @@ pub(super) async fn collect(
     )
     .await?;
     let accounting = budget::accounting(state, &request).await?;
+    let inventory = crate::provider_accounts::project(state.config.intelligence.as_deref(), time);
+    let (usage, _) = aq_provider_quota::shared()
+        .collect(inventory.accounts, &state.config.provider_quota, time)
+        .await;
+    let providers = evidence
+        .credentials
+        .iter()
+        .map(|credential| {
+            let usage = usage
+                .iter()
+                .find(|u| {
+                    u.provider_id == credential.provider
+                        && u.account_ref == credential.account_reference
+                })
+                .and_then(|u| {
+                    u.windows
+                        .iter()
+                        .find(|w| Some(&w.id) == u.preferred_window_id.as_ref())
+                })
+                .and_then(|w| {
+                    Some(UsageMeasurement {
+                        window_id: w.id.clone(),
+                        used_percent: w.used_percent?,
+                        observed_at_ms: chrono::DateTime::parse_from_rfc3339(
+                            &w.observation.observed_at.0,
+                        )
+                        .ok()?
+                        .timestamp_millis()
+                        .try_into()
+                        .ok()?,
+                        resets_at_ms: chrono::DateTime::parse_from_rfc3339(
+                            &w.resets_at.as_ref()?.0,
+                        )
+                        .ok()?
+                        .timestamp_millis()
+                        .try_into()
+                        .ok()?,
+                    })
+                });
+            ProviderMeasurement {
+                provider: credential.provider.clone(),
+                account_reference: credential.account_reference.clone(),
+                usage,
+                ..Default::default()
+            }
+        })
+        .collect();
     let input = SelectionInputs {
+        balancing: Some(BalancingSnapshot {
+            policy: Default::default(),
+            providers,
+        }),
         project: request
             .project_snapshot(role_digest, &evidence.node.target)
             .map_err(|error| match error {

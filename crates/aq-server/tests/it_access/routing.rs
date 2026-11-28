@@ -138,6 +138,7 @@ fn class(s: &str) -> Class {
 
 fn route(source: Source) -> Route {
     Route {
+        balancing: None,
         class: class("standard-high"),
         harnesses: vec!["codex".into()],
         providers: vec![],

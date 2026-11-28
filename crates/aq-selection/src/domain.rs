@@ -264,6 +264,8 @@ pub struct PreparedLaunch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectionInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<crate::BalancingSnapshot>,
     pub project: ProjectSnapshot,
     pub node: CapabilitySnapshot,
     pub credentials: Vec<AuthorizedCredential>,
@@ -296,6 +298,8 @@ pub enum CandidateState {
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateTrace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<crate::ScoreTrace>,
     pub candidate_id: String,
     pub profile_candidate_id: String,
     pub provider: String,
