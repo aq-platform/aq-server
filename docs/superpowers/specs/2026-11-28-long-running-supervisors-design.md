@@ -551,12 +551,12 @@ It changes nothing. Its size bounds are Settings.
 
 ### 8.1 Swarm cells and budgets
 
-A running session counts as one occupant of its provider and intelligence
-class cell, as supervisor generations do today
-(`crates/aq-swarm-settings/src/admission.rs:87-90`). A long-running session
-holds that cell permanently, so 8 supervisors permanently hold 8 cells. The
-owner sizes the matrix for that, or supervisors get their own row
-(open question Q2).
+Supervisors have their own capacity (owner decision Q2, 2026-11-28). A
+running session holds a supervisor cell, never a worker cell: swarm settings
+get a separate supervisor row with its own provider limits, and worker
+admission (`crates/aq-swarm-settings/src/admission.rs`) no longer counts
+supervisor sessions. Eight running supervisors leave every worker slot and
+worker provider cell for tickets.
 
 An idle interactive CLI makes no model calls, so a session costs model use
 only while it works. Usage is recorded per session through the existing
@@ -611,15 +611,16 @@ merges nothing. Playbooks keep their decisions. Running attempts continue.
 The supervisor document (`role_settings.supervisor_markdown`) is owner-only
 because it is the supervisor's own goal. A supervisor must not rewrite it.
 
+The global supervisor is a super user (owner decision Q3, 2026-11-28): its
+bridge is not narrowed, and it can run every AQ command. Project supervisors
+stay scoped to their own project.
+
 | Action | Owner | Global supervisor | Project supervisor |
 |---|---|---|---|
-| Deploying, restarting aq-server or Postgres, changing images | yes | no | no |
-| Credentials and logins (`provider.accounts`, `/claude-login`, login import) | yes | no | no |
-| Supervisor Settings and the supervisor document | yes | no | no |
+| Any AQ command: projects, workers, swarm, routing, playbooks and policy activation, settings, credentials and login commands, review gates | yes | yes | only inside its own project |
+| The supervisor document and supervisor Settings | yes | yes | no |
+| Actions outside AQ's commands: deploying or restarting aq-server or Postgres, changing images, editing host files | yes | no (it files tickets and tells the owner) | no |
 | Merging by hand; all merges go through delivery playbooks | yes | no | no |
-| Activating a playbook that changes merge or review policy | yes | proposes in owner chat (Q3) | no |
-| Worker admin, swarm, routing, other projects, binding replacement | yes | yes | no |
-| Human review gates | yes | only when the owner delegates them | only when the owner delegates them |
 
 Code changes go through AQ tickets for every supervisor. Repository access
 stays read-only (`repo.rs`). The session shell can write only inside
@@ -852,16 +853,27 @@ green.**
 
 ## 12. Open questions for the owner
 
-- **Q1. Where the session runs.** This design keeps one supervisor
-  container per supervisor and runs tmux directly in it. The alternative is
-  to run supervisors as manual sessions on worker slots. Which do you want?
-- **Q2. Swarm cells.** A long-running supervisor permanently holds one cell
-  of its provider and class. Should supervisors keep sharing the worker
-  matrix, or get their own row in swarm settings?
-- **Q3. Policy changes.** May the global supervisor activate a playbook that
-  changes merge or review policy? Or does it only draft the change and ask in
-  the owner chat? Today its instructions let it activate (`plan.rs`, the
-  "Playbooks:" line).
+Decided by the owner on 2026-11-28:
+
+- **Q1. Where the session runs: hybrid.** "In general I'd expect supervisors
+  to run on the server and not workers." Each supervisor runs in its own
+  server-side container (§4.1), never on a worker slot. The session
+  controller reuses the worker's manual-session code instead of a second
+  copy: the tmux launch, login lease, idle detection and terminal relay move
+  into a crate that both the worker and `aq-supervisor-host` use. P3 carries
+  that extraction.
+- **Q2. Capacity: their own.** "They don't impact worker capacity."
+  Supervisors get their own budget in swarm settings, separate from the
+  worker matrix (§8.1). A running supervisor never holds a worker cell.
+- **Q3. Global authority: super user.** "Global supervisor is a super user,
+  it should control everything and have access to all aq commands." The
+  global supervisor's bridge is not narrowed: it can run every AQ command,
+  activate playbooks and change policy without asking first (§8.3 lists
+  what stays owner-only for project supervisors only). Project supervisors
+  stay scoped to their own project.
+
+Still open:
+
 - **Q4. Default digest interval and thresholds.** This design proposes
   10 minutes and the defaults in §7.2. Are these right?
 - **Q5. Context renewal.** The default is 150 000 tokens with harness
