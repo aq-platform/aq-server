@@ -268,7 +268,7 @@ class Fleet:
         cmd = ['docker', 'create', '--name', name, '--label', SCOPE_LABEL + '=' + scope,
                '--network', self.cfg['network'], '--read-only', '--tmpfs', '/tmp:rw,mode=1777',
                '--tmpfs', '/native-homes:rw,mode=0711', '--cpus', '0.5', '--memory', '2g', '--memory-swap', '2g',
-               '--pids-limit', '512', '--stop-timeout', '30', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
+               '--pids-limit', '512', '--stop-timeout', '30', '--restart', 'unless-stopped', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
                '--mount', 'type=volume,src=' + volume + ',dst=/state',
                '--mount', 'type=volume,src=' + name + '-workspace,dst=/workspace',
                '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
