@@ -51,6 +51,7 @@ class FleetTest(unittest.TestCase):
                       patch.object(fleet, 'seed_login') as seed):
                     fleet.create(PREFIX + SCOPE, SCOPE)
                 cmd = next(args for args, _ in self.calls if args[:2] == ['docker', 'create'])
+                self.assertIn(['--restart', 'unless-stopped'], [cmd[i:i + 2] for i in range(len(cmd))])
                 self.assertEqual(any('dst=/login' in arg for arg in cmd), codex)
                 self.assertEqual(any(arg.endswith('dst=/claude-login,readonly') for arg in cmd), claude)
                 self.assertEqual(seed.called, codex)
