@@ -382,3 +382,82 @@ async fn intent_row(pool: &sqlx::PgPool, id: Uuid) -> serde_json::Value {
         .await
         .unwrap()
 }
+
+#[tokio::test]
+async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
+    let (f, _report, _revision, owner, root, _actor) = setup().await;
+    let pool = f.db.pool().await;
+    let before: (Uuid, String, i64) = sqlx::query_as(
+        "SELECT storage_id,root_fingerprint,created_at_ms FROM result_media_storage",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    drop(owner);
+    for device in [2112, 2128] {
+        let owner = Owner::open_with_test_device(f.state.clone(), root.path(), before.0, device)
+            .await
+            .unwrap();
+        let after: (Uuid, String, i64) = sqlx::query_as(
+            "SELECT storage_id,root_fingerprint,created_at_ms FROM result_media_storage",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after, before);
+        drop(owner);
+    }
+    let runtime = aq_server::result_media::runtime::Runtime::start(
+        f.state.clone(),
+        &media::config::MediaConfig {
+            root: root.path().into(),
+            storage_id: before.0,
+            uploads_enabled: false,
+        },
+    )
+    .await
+    .unwrap();
+    runtime.shutdown().await.unwrap();
+    drop(runtime);
+    assert!(
+        Owner::open(f.state.clone(), root.path(), Uuid::new_v4())
+            .await
+            .is_err()
+    );
+    let other = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    std::fs::copy(
+        root.path().join("owner.lock"),
+        other.path().join("owner.lock"),
+    )
+    .unwrap();
+    assert!(matches!(
+        Owner::open(f.state.clone(), other.path(), before.0).await,
+        Err(Error::Storage)
+    ));
+    let marker = root.path().join("owner.lock");
+    let original = root.path().join("original.lock");
+    std::fs::rename(&marker, &original).unwrap();
+    std::fs::copy(&original, &marker).unwrap();
+    assert!(matches!(
+        Owner::open(f.state.clone(), root.path(), before.0).await,
+        Err(Error::Storage)
+    ));
+    let changed_id = Uuid::new_v4();
+    std::fs::write(
+        &marker,
+        format!("aq.result-media.private.v1\n{changed_id}\n"),
+    )
+    .unwrap();
+    assert!(
+        Owner::open(f.state.clone(), root.path(), before.0)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        Owner::open(f.state.clone(), root.path(), changed_id).await,
+        Err(Error::Storage)
+    ));
+}

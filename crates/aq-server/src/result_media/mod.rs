@@ -87,11 +87,31 @@ impl Owner {
         let root = tokio::task::spawn_blocking(move || files::Root::open(&path, storage_id))
             .await
             .map_err(|_| Error::Storage)??;
+        Self::bind_root(state, root).await
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_with_test_device(
+        state: AppState,
+        path: &Path,
+        storage_id: Uuid,
+        device: u64,
+    ) -> Result<Self> {
+        let path = path.to_owned();
+        let root = tokio::task::spawn_blocking(move || {
+            files::Root::open_with_test_device(&path, storage_id, device)
+        })
+        .await
+        .map_err(|_| Error::Storage)??;
+        Self::bind_root(state, root).await
+    }
+    async fn bind_root(state: AppState, root: Arc<files::Root>) -> Result<Self> {
         let mut tx = db::transaction(&state).await?;
         sqlx::query("INSERT INTO result_media_storage(storage_id,root_fingerprint,created_at_ms) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(root.id).bind(&root.fingerprint).bind(now(&state)? as i64).execute(&mut *tx).await.map_err(sql)?;
         let binding:(Uuid,String)=sqlx::query_as("SELECT storage_id,root_fingerprint FROM result_media_storage WHERE singleton FOR SHARE").fetch_one(&mut *tx).await.map_err(sql)?;
-        if binding != (root.id, root.fingerprint.clone()) {
+        if binding.0 != root.id
+            || (binding.1 != root.fingerprint && binding.1 != root.legacy_fingerprint)
+        {
             return Err(Error::Storage);
         }
         tx.commit().await.map_err(sql)?;
