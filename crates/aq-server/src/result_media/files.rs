@@ -161,6 +161,7 @@ pub(super) struct Root {
     objects: File,
     pub id: Uuid,
     pub fingerprint: String,
+    pub legacy_fingerprint: String,
     activity: Mutex<BTreeMap<Uuid, Activity>>,
     #[cfg(any(test, feature = "test-support"))]
     pub hook: Mutex<Option<super::TestHook>>,
@@ -190,20 +191,25 @@ impl Root {
             read(&lock, marker.len(), &Digest::of(&marker))?;
         }
         let m = private(&dir, true)?;
-        let fingerprint = Digest::of(
-            format!(
-                "aq.result-media.root.v1\n{id}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-                m.dev(),
-                m.ino(),
-                m.uid(),
-                meta.dev(),
-                meta.ino(),
-                meta.uid()
-            )
-            .as_bytes(),
-        )
-        .as_str()[7..]
-            .to_owned();
+        let digest = |text: String| Digest::of(text.as_bytes()).as_str()[7..].to_owned();
+        // No st_dev: a host restart can reattach the same disk as another device.
+        let fingerprint = digest(format!(
+            "aq.result-media.root.v2\n{id}\n{}\n{}\n{}\n{}\n",
+            m.ino(),
+            m.uid(),
+            meta.ino(),
+            meta.uid()
+        ));
+        // shortcut: v1 rows are rebound to v2 at startup; delete once every installation runs v2.
+        let legacy_fingerprint = digest(format!(
+            "aq.result-media.root.v1\n{id}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            m.dev(),
+            m.ino(),
+            m.uid(),
+            meta.dev(),
+            meta.ino(),
+            meta.uid()
+        ));
         let staging = child(&dir, "staging")?;
         let objects = child(&dir, "objects")?;
         let root = Arc::new(Self {
@@ -215,6 +221,7 @@ impl Root {
             objects,
             id,
             fingerprint,
+            legacy_fingerprint,
             activity: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             hook: Mutex::new(None),

@@ -13,11 +13,14 @@ pub(super) async fn media36_storage_guard(
 fn function_body(name: &str, version: u32) -> Result<&'static str> {
     let migration = include_str!("../../migrations/0036_result_media_owner.sql");
     let clips = include_str!("../../migrations/0075_result_media_clips.sql");
-    // 0075 replaces the intent guard to admit video clips.
-    let (source, marker) = if version >= 75 && name == "guard_result_media_intent" {
-        (clips, format!("CREATE OR REPLACE FUNCTION {name}()"))
-    } else {
-        (migration, format!("CREATE FUNCTION {name}()"))
+    let rebind = include_str!("../../migrations/0193_result_media_root_fingerprint_v2.sql");
+    let replaced = format!("CREATE OR REPLACE FUNCTION {name}()");
+    // 0075 replaces the intent guard to admit video clips; 0193 the storage
+    // guard to admit a root fingerprint rebind.
+    let (source, marker) = match name {
+        "guard_result_media_intent" if version >= 75 => (clips, replaced),
+        "guard_result_media_storage" if version >= 193 => (rebind, replaced),
+        _ => (migration, format!("CREATE FUNCTION {name}()")),
     };
     source
         .split_once(&marker)
