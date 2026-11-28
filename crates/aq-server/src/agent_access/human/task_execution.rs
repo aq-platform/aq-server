@@ -225,6 +225,18 @@ impl ActionKind for TaskRetry {
         .lookup(scope, operation, "task")
         .await
     }
+    /// A lookup or the uncertain-operation sweep ([`actions::settle`]) never
+    /// fails for want of this observation; it then stays unresolved.
+    async fn reconcile(
+        &self,
+        state: &AppState,
+        user: &User,
+        operation: &actions::Operation,
+    ) -> std::result::Result<Option<Outcome>, ApiError> {
+        let observed = settle(state, &self.0, user, operation);
+        let observed = tokio::time::timeout(std::time::Duration::from_millis(1500), observed);
+        Ok(observed.await.ok().and_then(Result::ok).flatten())
+    }
     async fn execute(
         &self,
         state: &AppState,
@@ -234,6 +246,57 @@ impl ActionKind for TaskRetry {
     ) -> Outcome {
         execute(state, &self.0, user, request, p).await
     }
+}
+
+/// An uncertain retry whose task moved past the version it expected can no
+/// longer apply: its execution compares that version before any effect. It is
+/// confirmed when its own receipt shows the release or the limit override it
+/// made, and a conflict otherwise. A retry admitted without an intent row
+/// keeps no receipt under its operation ID, so it stays uncertain.
+async fn settle(
+    state: &AppState,
+    runtime: &ReadRuntime,
+    user: &User,
+    op: &actions::Operation,
+) -> Result<Option<Outcome>> {
+    let (Some(subject), Scope::Project { project_id }) = (op.subject_refs.first(), &op.scope)
+    else {
+        return Ok(None);
+    };
+    let expected = subject.revision.as_deref().and_then(graph_actions::version);
+    let (Ok(task), Some(expected), "task") = (
+        subject.id.parse::<Uuid>(),
+        expected,
+        subject.entity_type.as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let a = access(state, runtime, user.clone(), *project_id).await?;
+    let graph = super::runtime(state)?;
+    let raw = current(graph, a.record.binding.graph_workspace_id, task, "task").await?;
+    let live = raw["version"].as_u64().ok_or_else(unavailable)?;
+    if live <= expected {
+        return Ok(None);
+    }
+    // Read after the version: an effect made before the version moved is visible here.
+    let receipt: Option<(bool, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT i.released_at IS NOT NULL,i.predecessor,EXISTS(SELECT 1 FROM task_limit_overrides o
+           WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id)
+         FROM owner_task_retry_intents i WHERE i.operation_id=$1 AND i.task_id=$2",
+    )
+    .bind(op.operation_id)
+    .bind(task)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    Ok(match receipt {
+        None => None,
+        Some((true, Some(predecessor), _)) => Some(released(predecessor)),
+        Some((_, _, true)) => Some(override_confirmed(task)),
+        Some(_) => Some(Outcome::conflict(
+            [("task".to_string(), live.to_string())].into(),
+        )),
+    })
 }
 
 /// `task.dependency.add` with `resume_held`: the subject's limit hold is checked before `edge`

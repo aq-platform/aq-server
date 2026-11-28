@@ -5,6 +5,7 @@ pub mod journal;
 pub(crate) mod json;
 mod registry;
 mod scoped;
+pub mod settle;
 use super::{DashboardUser, contract::Scope, errors::ApiError};
 use crate::{AppState, store::User};
 use aq_agent_grants::store::DraftReservation;
@@ -83,6 +84,10 @@ pub fn routes(registry: Arc<Registry>) -> Router<AppState> {
     Router::new()
         .route("/api/v1/actions", post(post_action))
         .route("/api/v1/operations/{id}", get(get_operation))
+        .route(
+            "/api/v1/operations/{id}/acknowledge",
+            post(settle::acknowledge),
+        )
         .layer(DefaultBodyLimit::max(65536))
         .layer(Extension(registry))
 }
@@ -267,7 +272,7 @@ async fn reconcile(
     Ok(completed)
 }
 
-fn canonical_digest(request: &ActionRequest, scope: &Scope) -> Result<String, ApiError> {
+pub(crate) fn canonical_digest(request: &ActionRequest, scope: &Scope) -> Result<String, ApiError> {
     use sha2::{Digest, Sha256};
     let mut canonical = serde_json::json!({"request":request,"scope":scope});
     canonical.sort_all_objects();
