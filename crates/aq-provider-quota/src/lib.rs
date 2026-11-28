@@ -392,6 +392,11 @@ fn unique_source(account: &Account, sources: &[CodexSource]) -> Option<CodexSour
         None
     }
 }
+/// Shared cache for scheduling and the owner's usage read.
+pub fn shared() -> &'static Collector {
+    static COLLECTOR: std::sync::OnceLock<Collector> = std::sync::OnceLock::new();
+    COLLECTOR.get_or_init(Collector::new)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

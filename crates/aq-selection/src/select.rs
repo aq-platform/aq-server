@@ -110,6 +110,7 @@ fn finish(
             allowed_environments: &input.project.allowed_environments,
             placement: input.placement.as_ref(),
             route: input.route.as_ref(),
+            balancing: input.balancing.as_ref(),
             now_ms: input.now_ms,
             global: global_budget(input, policy),
             environment_denied: "project_environment_denied",
@@ -128,9 +129,20 @@ fn seal_outcome(
     policy: &SelectionPolicy,
 ) -> Result<SelectionOutcome> {
     let traces = core.traces;
-    let resolved = if let Some((choice, credential_revision, index)) = core.selected {
+    let resolved = if let Some((choice, credential_revision, _index)) = core.selected {
         let expires = binding_expiry(input, &choice, credential_revision);
-        let expires = influencing_expiry(input, policy, &traces[..=index], expires);
+        let expires = influencing_expiry(input, policy, &traces, expires);
+        let expires = traces
+            .iter()
+            .filter_map(|t| t.balancing.as_ref())
+            .filter(|t| t.usage_fresh)
+            .filter_map(|t| {
+                t.measurement.usage.as_ref().map(|u| {
+                    u.resets_at_ms
+                        .min(u.observed_at_ms.saturating_add(t.stale_after_ms))
+                })
+            })
+            .fold(expires, u64::min);
         Some(ResolvedSelection {
             schema_version: 1,
             lineage: input.project.lineage.clone(),

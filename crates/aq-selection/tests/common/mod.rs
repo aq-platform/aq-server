@@ -258,6 +258,7 @@ pub fn fixture() -> (Fx, SelectionInputs) {
     let node = installation(target.clone(), &credentials);
     let observations = observations(&credentials);
     let input = SelectionInputs {
+        balancing: None,
         project: ProjectSnapshot {
             lineage: lineage.clone(),
             revision: 1,
