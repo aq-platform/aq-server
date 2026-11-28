@@ -430,3 +430,18 @@ fn a_task_left_unrouted_reports_the_wait() {
     assert_eq!(cause, "unrouted@4");
     assert!(words.contains("more than 10 minutes"));
 }
+
+#[test]
+fn routing_playbook_balancing_policy_survives_compaction() {
+    let mut asked = input("standard-high", &[], &[]);
+    asked["balancing"] = json!({"availability_weight":2,"usage_weight":3,"hard_ceiling_percent":90,"stale_after_ms":60000,"required_harnesses":["codex"]});
+    let route = route_from_input(&asked, &options(), provenance()).unwrap();
+    let limits = route.compact(1).unwrap().limits();
+    let policy = limits.balancing.unwrap();
+    assert_eq!(policy.usage_weight, 3);
+    assert_eq!(policy.required_harnesses, ["codex"]);
+    assert_eq!(policy.hard_ceiling_percent, 90);
+    assert_eq!(policy.stale_after_ms, 60000);
+    asked["balancing"]["hard_ceiling_percent"] = json!(101);
+    assert!(route_from_input(&asked, &options(), provenance()).is_none());
+}

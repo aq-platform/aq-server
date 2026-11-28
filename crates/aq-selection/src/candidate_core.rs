@@ -57,7 +57,7 @@ impl<'a> CoreProfile<'a> {
         }
     }
 }
-/// The candidates in preference order and where they may run.
+/// The candidates in deterministic profile order and where they may run.
 pub(crate) struct CoreProfile<'a> {
     pub candidates: Vec<CoreCandidate<'a>>,
     pub harnesses: &'a [String],
@@ -90,6 +90,7 @@ pub(crate) struct CoreInputs<'a> {
     pub ceilings: &'a ResourceCeilings,
     pub allowed_environments: &'a [String],
     pub placement: Option<&'a Placement>,
+    pub balancing: Option<&'a BalancingSnapshot>,
     pub route: Option<&'a RouteLimits>,
     pub now_ms: u64,
     pub global: Option<&'static str>,
@@ -147,7 +148,7 @@ pub(crate) fn evaluate(
             row.trace.reason_codes = vec![(*reason).into()];
         }
     }
-    Ok(rank(rows, input.route))
+    rank(rows, input.route, input.balancing, input.now_ms)
 }
 
 impl Evaluation<'_> {
@@ -226,6 +227,7 @@ impl Evaluation<'_> {
 impl CoreCandidate<'_> {
     fn trace(&self, id: String, harness: &str, environment: String) -> CandidateTrace {
         CandidateTrace {
+            balancing: None,
             candidate_id: id,
             profile_candidate_id: self.id.clone(),
             provider: self.provider.into(),

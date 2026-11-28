@@ -193,7 +193,14 @@ pub fn assemble(input: SwarmInput) -> Result<Swarm, TimeError> {
             .map(history_reason),
     );
     reasons.extend(task_hold_reasons(&input.task_holds));
+    let mut provider_split = BTreeMap::new();
+    for agent in out.iter().flat_map(|m| &m.nodes).flat_map(|n| &n.agents) {
+        *provider_split
+            .entry(agent.provider.clone().unwrap_or_else(|| "unknown".into()))
+            .or_insert(0) += 1;
+    }
     Ok(Swarm {
+        provider_split,
         server: input.server,
         machines: out,
         waiting: SwarmWaiting {

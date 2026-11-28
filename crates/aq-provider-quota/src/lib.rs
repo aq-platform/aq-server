@@ -553,3 +553,9 @@ mod tests {
         assert_eq!(value[1].used_percent, Some(0.0));
     }
 }
+
+/// Shared cache for scheduling and the owner's usage read.
+pub fn shared() -> &'static Collector {
+    static COLLECTOR: std::sync::OnceLock<Collector> = std::sync::OnceLock::new();
+    COLLECTOR.get_or_init(Collector::new)
+}

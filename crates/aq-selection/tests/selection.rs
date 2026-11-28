@@ -5,6 +5,8 @@ use aq_selection::*;
 use common::*;
 use uuid::Uuid;
 
+#[path = "selection/balancing.rs"]
+mod balancing;
 #[path = "selection/budget.rs"]
 mod budget;
 #[path = "selection/credentials.rs"]
@@ -70,6 +72,7 @@ fn a_missing_queued_credential_does_not_block_an_authorized_provider() {
         .retain(|r| *r != aq_profiles::FallbackReason::MissingCredentials);
     let narrowed = change_policy(&catalog, policy, &mut input);
     input.route = Some(RouteLimits {
+        balancing: None,
         providers: vec!["fixture-a".into()],
         harnesses: vec!["codex".into()],
         pinned: true,

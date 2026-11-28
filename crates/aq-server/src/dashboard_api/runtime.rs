@@ -114,7 +114,7 @@ impl Runtime {
                 .connect_lazy_with(options),
             gate: Semaphore::new(4),
             reviews: None,
-            quota: super::quota::Collector::new(),
+            quota: super::quota::shared().clone(),
             codec: CursorCodec::default(),
             snapshots: Mutex::new(BTreeMap::new()),
         }
@@ -200,7 +200,7 @@ mod tests {
                 .unwrap(),
             gate: Semaphore::new(4),
             reviews: None,
-            quota: super::super::quota::Collector::new(),
+            quota: super::super::quota::shared().clone(),
             codec: CursorCodec::default(),
             snapshots: Mutex::new(BTreeMap::new()),
         }

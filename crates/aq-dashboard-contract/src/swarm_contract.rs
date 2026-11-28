@@ -8,6 +8,9 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Swarm {
+    /// Current slot-holding agents by provider, including offered reservations.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_split: std::collections::BTreeMap<String, u32>,
     pub server: SwarmServer,
     pub machines: Vec<SwarmMachine>,
     pub waiting: SwarmWaiting,
