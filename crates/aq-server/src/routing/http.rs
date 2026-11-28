@@ -91,9 +91,14 @@ fn history_route(route: &Route) -> Value {
 }
 
 fn compact(route: &CompactRoute) -> Value {
-    json!({"class":route.c,"harnesses":route.h,"providers":route.p,"prefer":route.pf,
+    let mut view = json!({"class":route.c,"harnesses":route.h,"providers":route.p,"prefer":route.pf,
         "prefer_providers":route.p,"prefer_harnesses":route.preferred_harnesses(),
-        "balancing":route.balancing,"lane":route.l,"provider_intent":ProviderIntent::Any,"source":route.s,"policy_digest":route.d})
+        "lane":route.l,"provider_intent":ProviderIntent::Any,"source":route.s,"policy_digest":route.d});
+    // The human-graph schema lists `balancing` as optional: only a route that carries a policy shows it.
+    if let Some(balancing) = &route.balancing {
+        view["balancing"] = json!(balancing);
+    }
+    view
 }
 
 /// The `routing` object of the work read for `node` (a task of `record`'s project whose

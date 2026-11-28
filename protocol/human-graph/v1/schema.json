@@ -1843,6 +1843,47 @@
                       "maxLength": 128
                     }
                   },
+                  "balancing": {
+                    "type": "object",
+                    "properties": {
+                      "availability_weight": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      },
+                      "usage_weight": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      },
+                      "hard_ceiling_percent": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      },
+                      "stale_after_ms": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "required_harnesses": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 128
+                        }
+                      },
+                      "required_providers": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 128
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
                   "lane": {
                     "type": [
                       "string",
