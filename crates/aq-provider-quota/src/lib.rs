@@ -392,6 +392,11 @@ fn unique_source(account: &Account, sources: &[CodexSource]) -> Option<CodexSour
         None
     }
 }
+/// Shared cache for scheduling and the owner's usage read.
+pub fn shared() -> &'static Collector {
+    static COLLECTOR: std::sync::OnceLock<Collector> = std::sync::OnceLock::new();
+    COLLECTOR.get_or_init(Collector::new)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,10 +557,4 @@ mod tests {
         assert!(matches!(value[0].state, QuotaState::Unknown));
         assert_eq!(value[1].used_percent, Some(0.0));
     }
-}
-
-/// Shared cache for scheduling and the owner's usage read.
-pub fn shared() -> &'static Collector {
-    static COLLECTOR: std::sync::OnceLock<Collector> = std::sync::OnceLock::new();
-    COLLECTOR.get_or_init(Collector::new)
 }
