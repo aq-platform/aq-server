@@ -270,6 +270,9 @@ pub struct DueOperations<'a> {
     pub commands: &'a [&'a str],
     pub limit: u32,
     pub now_ms: i64,
+    /// Settings `delivery-limits.github_poll_interval_ms`: the least time
+    /// between two looks at one running check wait or merge.
+    pub github_poll_interval_ms: u64,
 }
 #[derive(Clone, Copy)]
 pub struct DeliveryRuntime<'a> {
@@ -384,7 +387,10 @@ async fn record_refresh(
 
 /// Marks at most `limit` running operations of `commands` in one namespace
 /// generation as looked at now, the least recently looked at first, and
-/// returns them: the driver's bounded pass.
+/// returns them: the driver's bounded pass. A check wait or merge that was
+/// looked at less than `github_poll_interval_ms` ago is not due: each look
+/// costs several GitHub requests, and a look every pass spends the GitHub
+/// App's hourly budget, after which every read fails until it resets.
 pub async fn due_operations(
     conn: &mut PgConnection,
     pass: DueOperations<'_>,
@@ -395,14 +401,18 @@ pub async fn due_operations(
         commands,
         limit,
         now_ms,
+        github_poll_interval_ms,
     } = pass;
+    let polled_before =
+        now_ms.saturating_sub(i64::try_from(github_poll_interval_ms).unwrap_or(i64::MAX));
     let commands: Vec<String> = commands.iter().map(|c| c.to_string()).collect();
-    sqlx::query_scalar("UPDATE playbook_host_operations SET observed_at_ms=$4 WHERE operation_id IN (SELECT operation_id FROM playbook_host_operations WHERE namespace_id=$1 AND generation=$2 AND command_name=ANY($5) AND status='running' ORDER BY COALESCE(observed_at_ms,created_at_ms),operation_id LIMIT $3) RETURNING operation_id")
+    sqlx::query_scalar("UPDATE playbook_host_operations SET observed_at_ms=$4 WHERE operation_id IN (SELECT operation_id FROM playbook_host_operations WHERE namespace_id=$1 AND generation=$2 AND command_name=ANY($5) AND status='running' AND (command_name NOT IN ('pull_request.await_checks','pull_request.merge') OR observed_at_ms IS NULL OR observed_at_ms<=$6) ORDER BY COALESCE(observed_at_ms,created_at_ms),operation_id LIMIT $3) RETURNING operation_id")
         .bind(namespace)
         .bind(generation)
         .bind(i64::from(limit))
         .bind(now_ms)
         .bind(&commands)
+        .bind(polled_before)
         .fetch_all(conn)
         .await
 }
