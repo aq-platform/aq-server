@@ -1,7 +1,10 @@
 //! Fair multi-project scheduling (worker spec §8.2): configured priority plus
 //! aging, with a hard starvation bound. Pure ordering; the durable last-service
 //! record stays with its store owner in aq-server (`producer::fairness`).
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 use uuid::Uuid;
 
 /// A project waiting longer than this is served before any priority order.
@@ -81,9 +84,58 @@ pub async fn record(pool: &sqlx::PgPool, project: Uuid, now: u64) -> Result<(), 
     Ok(())
 }
 
+/// Projects among `ids` whose current binding is disabled (`project.disable`):
+/// one primary-key predicate, so a disabled project costs no per-task work.
+pub async fn disabled(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT project_id FROM project_execution_bindings WHERE project_id=ANY($1) AND binding->>'enabled'='false'")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Disabled projects already reported by this process.
+static REPORTED: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+
+/// Logs each disabled project once, when this process first sees it disabled; a
+/// project enabled again is forgotten, so disabling it later is reported again.
+pub fn report_disabled(considered: &[Uuid], disabled: &[Uuid]) {
+    if let Ok(mut reported) = REPORTED.lock() {
+        for id in newly_disabled(&mut reported, considered, disabled) {
+            tracing::info!(project_id = %id, "project disabled: its ready tasks are not offered");
+        }
+    }
+}
+
+fn newly_disabled(
+    reported: &mut BTreeSet<Uuid>,
+    considered: &[Uuid],
+    disabled: &[Uuid],
+) -> Vec<Uuid> {
+    reported.retain(|id| !considered.contains(id) || disabled.contains(id));
+    disabled
+        .iter()
+        .copied()
+        .filter(|id| reported.insert(*id))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_project_is_reported_once_until_it_is_enabled_again() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut reported = BTreeSet::new();
+        assert_eq!(newly_disabled(&mut reported, &[a, b], &[a]), [a]);
+        assert!(newly_disabled(&mut reported, &[a, b], &[a]).is_empty());
+        assert_eq!(newly_disabled(&mut reported, &[a, b], &[a, b]), [b]);
+        assert!(newly_disabled(&mut reported, &[a, b], &[]).is_empty());
+        assert_eq!(newly_disabled(&mut reported, &[a, b], &[a]), [a]);
+        // A project not considered this pass keeps its report.
+        assert!(newly_disabled(&mut reported, &[b], &[]).is_empty());
+        assert!(newly_disabled(&mut reported, &[a], &[a]).is_empty());
+    }
 
     #[test]
     fn two_projects_share_capacity_fairly() {
