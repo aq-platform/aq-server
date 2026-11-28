@@ -11,4 +11,4 @@ ALTER TABLE role_settings
     ADD COLUMN global_supervisor_markdown TEXT,
     ADD COLUMN global_supervisor_revision BIGINT NOT NULL DEFAULT 0;
 
-UPDATE meta SET value='193' WHERE key='state_format_version';
+UPDATE meta SET value='194' WHERE key='state_format_version';
