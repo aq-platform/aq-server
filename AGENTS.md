@@ -162,6 +162,8 @@ crate's lib lines may not be higher than on main.
 | Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
+**Pull requests run the fast gate; the merge queue runs everything** (owner, 2026-11-29). On `pull_request` the heavy jobs (test archive and shards, feature-on runs, doctests, the smoke, execution, recovery and update-lifecycle suites) are skipped, which GitHub and AQ delivery count as passed; `fmt and clippy` (with migration numbering and the build budget), agent-contract conformance, musl and postgres-only still run. The full suite runs once on the `merge_group` run, which is what guards `main`, and on pushes to `main`. A green pull request therefore proves only the fast gate: run the tests you touched before handing off.
+
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):
 
