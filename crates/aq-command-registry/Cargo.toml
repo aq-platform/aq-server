@@ -8,6 +8,8 @@ description = "The AQ command registry (spec 0006 §4): command specs, per-princ
 [features]
 # Supervisors get full access (owner scope and registry); off by default.
 supervisor_full_access = []
+# Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
+long_running_supervisors = []
 # Spec 0017: the agent's `environment.try` commands. Off by default.
 project_environments = ["aq-agent-grants/project_environments"]
 

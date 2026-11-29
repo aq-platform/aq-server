@@ -38,6 +38,8 @@ chrono.workspace = true
 test-support = []
 supervisor_full_access = ["aq-server/supervisor_full_access"]
 project_environments = ["aq-server/project_environments"]
+# Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
+long_running_supervisors = ["aq-server/long_running_supervisors"]
 
 [dev-dependencies]
 aq-supervisor-host = { path = ".", features = ["test-support"] }
