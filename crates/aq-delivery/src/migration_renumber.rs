@@ -35,8 +35,6 @@ pub const CATALOG_SCRIPT: &str = "scripts/migration_catalog.py";
 pub const OPERATION_TRAILER: &str = "AQ-Operation";
 const AUTHOR_NAME: &str = "AQ delivery";
 const AUTHOR_EMAIL: &str = "delivery@agent-q.invalid";
-/// The most a failed command's standard error that is kept for the log.
-const STDERR_BYTES: usize = 2048;
 
 /// Where the forge repository is fetched from and pushed to. `header` is an
 /// HTTP header for git (`Authorization: ...`): a secret, never printed.
@@ -70,6 +68,8 @@ pub struct RenumberJob<'a> {
     pub scratch: &'a Path,
     /// The whole job's time, fetch and push included.
     pub timeout: Duration,
+    /// The most bytes of a failed command's output kept in a failure.
+    pub output_bytes: usize,
 }
 
 /// What a renumbering came to.
@@ -87,9 +87,15 @@ pub enum Renumbered {
     Current { main: String },
     /// Main does not merge into the branch: a content conflict. Nothing was pushed.
     Conflict { main: String },
-    /// The repository has no renumbering tool on main, the tool failed, or
-    /// the catalog fails after it. Nothing was pushed.
-    Failed(&'static str),
+    /// Main does not merge in for another reason than a conflict
+    /// (`merge_failed`), the repository has no renumbering tool on main
+    /// (`no_tool`), the tool failed (`renumber_failed`), or the catalog fails
+    /// after it (`catalog_failed`). `output` is the end of what the failing
+    /// command printed, at most [`RenumberJob::output_bytes`]. Nothing was pushed.
+    Failed {
+        reason: &'static str,
+        output: String,
+    },
     /// The forge branch is at none of the accepted heads (nor at a push of
     /// this operation), or it moved under the push.
     Moved,
@@ -256,16 +262,25 @@ impl Scratch<'_> {
                     main: main.to_owned(),
                 }
             } else {
-                Renumbered::Failed("merge_failed")
+                self.fail("merge_failed", &merge)
             });
         }
-        if !self.tools(main).await? {
-            return Ok(Renumbered::Failed("no_tool"));
+        if let Some(missing) = self.tools(main).await? {
+            return Ok(self.fail("no_tool", &missing));
         }
-        // The scripts diff the tree against main: fetch the blobs they read
-        // now, while the credential is in the environment, not theirs.
-        self.git(&self.work, true, &["diff", "--quiet", main, "HEAD"])
+        // The scripts diff the tree against main (their merge base now): fetch
+        // both sides' blobs while the credential is in the environment, not
+        // theirs. `--numstat` reads the contents; `--quiet` compared only ids.
+        let prefetch = self
+            .git(
+                &self.work,
+                true,
+                &["diff", "--numstat", "--no-renames", main, "HEAD"],
+            )
             .await?;
+        if !prefetch.ok {
+            return Err(self.failed("diff", &prefetch));
+        }
         let check = self
             .script(RENUMBER_SCRIPT, &["--base", main, "--check"])
             .await?;
@@ -276,36 +291,36 @@ impl Scratch<'_> {
                 });
             }
             Some(1) => {}
-            _ => return Ok(self.tool_failed("renumber_failed", &check)),
+            _ => return Ok(self.fail("renumber_failed", &check)),
         }
         let renumber = self.script(RENUMBER_SCRIPT, &["--base", main]).await?;
         if !renumber.ok {
-            return Ok(self.tool_failed("renumber_failed", &renumber));
+            return Ok(self.fail("renumber_failed", &renumber));
         }
         let catalog = self.script(CATALOG_SCRIPT, &[]).await?;
         if !catalog.ok {
-            return Ok(self.tool_failed("catalog_failed", &catalog));
+            return Ok(self.fail("catalog_failed", &catalog));
         }
         let head = self.commit(main).await?;
         self.push(from, main, head).await
     }
 
-    /// Main's copies of the two scripts, outside the work tree; `false` when
-    /// main has either one not.
-    async fn tools(&self, main: &str) -> Result<bool> {
+    /// Main's copies of the two scripts, outside the work tree; the failed
+    /// `git show` when main lacks either one.
+    async fn tools(&self, main: &str) -> Result<Option<Ran>> {
         std::fs::create_dir_all(&self.tools).map_err(|e| RenumberError(format!("tools: {e}")))?;
         for script in [RENUMBER_SCRIPT, CATALOG_SCRIPT] {
             let shown = self
                 .git(&self.work, true, &["show", &format!("{main}:{script}")])
                 .await?;
             if !shown.ok {
-                return Ok(false);
+                return Ok(Some(shown));
             }
             let name = Path::new(script).file_name().unwrap_or_default();
             std::fs::write(self.tools.join(name), shown.stdout)
                 .map_err(|e| RenumberError(format!("tools: {e}")))?;
         }
-        Ok(true)
+        Ok(None)
     }
 
     async fn commit(&self, main: &str) -> Result<String> {
@@ -460,17 +475,25 @@ impl Scratch<'_> {
     }
 
     fn failed(&self, step: &str, ran: &Ran) -> RenumberError {
-        RenumberError(format!("git {step}: {}", tail(&ran.stderr)))
+        RenumberError(format!(
+            "git {step}: {}",
+            tail(&ran.stderr, self.job.output_bytes)
+        ))
     }
 
-    fn tool_failed(&self, reason: &'static str, ran: &Ran) -> Renumbered {
+    fn fail(&self, reason: &'static str, ran: &Ran) -> Renumbered {
+        let output = tail(
+            &format!("{}{}", ran.stdout, ran.stderr),
+            self.job.output_bytes,
+        )
+        .to_owned();
         tracing::warn!(
             operation = %self.job.operation,
             reason,
-            output = tail(&format!("{}{}", ran.stdout, ran.stderr)),
+            output,
             "migration renumbering failed"
         );
-        Renumbered::Failed(reason)
+        Renumbered::Failed { reason, output }
     }
 }
 
@@ -478,9 +501,9 @@ fn short(reference: &str) -> &str {
     reference.strip_prefix("refs/heads/").unwrap_or(reference)
 }
 
-/// The end of `text`, at most [`STDERR_BYTES`], at a character boundary.
-fn tail(text: &str) -> &str {
-    let mut start = text.len().saturating_sub(STDERR_BYTES);
+/// The end of `text`, at most `bytes`, at a character boundary.
+fn tail(text: &str, bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(bytes);
     while !text.is_char_boundary(start) {
         start += 1;
     }

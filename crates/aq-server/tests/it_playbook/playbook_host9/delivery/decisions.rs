@@ -354,6 +354,10 @@ async fn a_catalog_2_10_0_renumber_effect_reaches_the_host() {
     assert_eq!(sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM playbook_host_operations WHERE operation_id=$1 AND command_name=$2",
     ).bind(admitted[0].0).bind(RENUMBER).fetch_one(&pool).await.unwrap(), 1);
+    // A failure's output is bounded by Settings `delivery-limits.check_log_bytes`.
+    assert_eq!(sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT (request->>'check_log_bytes')::bigint FROM playbook_host_operations WHERE operation_id=$1",
+    ).bind(admitted[0].0).fetch_one(&pool).await.unwrap(), Some(16_384));
     let runs = driver
         .inspect_runs(h.f.actor, Default::default())
         .await
