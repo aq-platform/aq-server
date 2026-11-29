@@ -1010,3 +1010,173 @@ async fn project_supervisor_cannot_attest_or_publish_a_sibling_workspace() {
         .unwrap();
     assert_eq!(actions, 0);
 }
+
+#[cfg(feature = "long_running_supervisors")]
+mod platform_diagnostics {
+    use super::*;
+    use aq_role_settings::supervisor::SupervisorLimits;
+    use aq_server::platform_diagnostics::{LogLine, LogRing, bounded, collect, scrub};
+    use chrono::{TimeZone, Utc};
+
+    // Credential-shaped values are assembled here so no literal in the source
+    // looks like one.
+    fn provider_key() -> String {
+        format!("{}{}", "sk-", "A1b2C3d4E5f6G7h8I9j0K1l2")
+    }
+
+    #[test]
+    fn credentials_and_connection_strings_are_scrubbed_and_text_is_cut() {
+        let (key, password) = (provider_key(), "hunter2-hunter2");
+        let text = format!(
+            "call with {key} failed; postgres://aq:{password}@db:5432/aq password={password} Bearer 9f8e7d6c5b4a3210"
+        );
+        let scrubbed = scrub(&text);
+        for secret in [key.as_str(), password, "9f8e7d6c5b4a3210"] {
+            assert!(!scrubbed.contains(secret), "{secret} in {scrubbed}");
+        }
+        assert!(scrubbed.contains("db:5432/aq"), "{scrubbed}");
+        assert_eq!(bounded("abcdef", 6), "abcdef");
+        assert_eq!(bounded("abcdefg", 6), "abcdef…");
+        assert_eq!(bounded("ééééééé", 3), "ééé…");
+    }
+
+    #[test]
+    fn the_ring_keeps_the_newest_lines_and_counts_levels() {
+        let ring = LogRing::default();
+        for n in 0..5 {
+            ring.push(LogLine {
+                at_ms: n,
+                level: if n == 4 { "ERROR" } else { "WARN" },
+                target: "fixture".into(),
+                text: format!("line {n}"),
+            });
+        }
+        let (lines, warnings, errors) = ring.recent(2);
+        let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!((texts, warnings, errors), (vec!["line 4", "line 3"], 4, 1));
+    }
+
+    #[tokio::test]
+    async fn global_supervisor_and_owner_read_diagnostics_and_a_project_supervisor_is_refused() {
+        let path = owner_path("platform.diagnostics");
+        assert_eq!(path, "/api/platform/diagnostics");
+        let command = aq_server::commands::registry()
+            .get("platform.diagnostics")
+            .unwrap();
+        let route = command.supervisor.as_ref().expect("a supervisor route");
+        assert_eq!(route.path, format!("{PREFIX}{path}"));
+        let (key, password) = (provider_key(), "hunter2-hunter2");
+        LogRing::global().push(LogLine {
+            at_ms: 1,
+            level: "ERROR",
+            target: "fixture".into(),
+            text: format!("failed with {key} on postgres://aq:{password}@db/aq"),
+        });
+        let o = owner().await;
+        let (status, out) = o.supervisor("GET", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        assert_eq!(out["bounds"], json!({"rows": 200, "query_chars": 200}));
+        for part in ["server_log", "postgres", "owner_loop", "event_rate"] {
+            assert!(out[part].is_object(), "{part} in {out}");
+        }
+        let text = out.to_string();
+        assert!(text.contains("fixture"), "the fixture line is returned");
+        assert!(!text.contains(&key) && !text.contains(password), "{text}");
+        let (status, human) = call(&o.owner, "GET", path, As::Owner { csrf: false }, None).await;
+        assert_eq!(status, StatusCode::OK, "{human}");
+        let scoped = project_owner().await;
+        let (status, out) = scoped.supervisor("GET", path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_stay_inside_the_settings_bounds_and_change_nothing() {
+        let o = owner().await;
+        let pool = &o.f.pool;
+        let ring = LogRing::default();
+        for n in 0..5 {
+            ring.push(LogLine {
+                at_ms: n,
+                level: "WARN",
+                target: "fixture".into(),
+                text: format!("line {n}"),
+            });
+        }
+        // One session holds an advisory lock and another waits for it, with a
+        // statement longer than the query bound.
+        let lock = 7_410_001_i64;
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(lock)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let mut waiter = pool.acquire().await.unwrap();
+        let blocked = tokio::spawn(async move {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock($1), 'a statement longer than the bound'::text",
+            )
+            .bind(lock)
+            .execute(&mut *waiter)
+            .await
+            .unwrap();
+        });
+        let limits = SupervisorLimits {
+            diagnostics_log_lines: 2,
+            diagnostics_query_chars: 10,
+            ..SupervisorLimits::default()
+        };
+        let now = Utc.timestamp_millis_opt(1_000_000).unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        // Wait for the condition itself: the waiter is blocked on the holder.
+        let out = loop {
+            let out = collect(pool, &ring, &limits, now).await.unwrap();
+            let waits = out["postgres"]["lock_waits"].as_array().unwrap();
+            if waits.iter().any(|w| w["blocked_by"] == json!([holder_pid])) {
+                break out;
+            }
+            tokio::task::yield_now().await;
+        };
+        let lines = out["server_log"]["lines"].as_array().unwrap();
+        let texts: Vec<_> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
+        assert_eq!(
+            texts,
+            ["line 4", "line 3"],
+            "newest first, within the bound"
+        );
+        let waits = out["postgres"]["lock_waits"].as_array().unwrap();
+        let statements = out["postgres"]["statements"].as_array().unwrap();
+        assert!(waits.len() <= 2 && statements.len() <= 2, "{out}");
+        let wait = waits
+            .iter()
+            .find(|w| w["blocked_by"] == json!([holder_pid]))
+            .unwrap();
+        assert_eq!(wait["lock_type"], "advisory");
+        for row in waits.iter().chain(statements) {
+            let query = row["query"].as_str().unwrap();
+            assert!(query.chars().count() <= 11, "{query}");
+        }
+        assert_eq!(wait["query"].as_str().unwrap().chars().last(), Some('…'));
+        assert_eq!(out["owner_loop"]["unprocessed_events"], 0);
+        assert_eq!(out["owner_loop"]["lag_ms"], Value::Null);
+        assert_eq!(out["event_rate"]["recent"]["events"], 0);
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "it reads and changes nothing");
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(lock)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        blocked.await.unwrap();
+    }
+}

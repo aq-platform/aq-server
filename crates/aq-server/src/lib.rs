@@ -26,6 +26,8 @@ mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
 pub mod observations;
+#[cfg(feature = "long_running_supervisors")]
+pub mod platform_diagnostics;
 pub mod playbooks;
 pub mod profiled_execution;
 pub mod project_bindings;
