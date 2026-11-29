@@ -384,9 +384,17 @@ async fn workspace_targets_refuses_foreign_scope_and_task_selectors() {
         json!([{"operation":"task.workspace.request","scope":other}]),
     ))
     .await;
-    let (status, body) = structured(&e, "/v1/agent/workspace/targets", &json!({})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_denied");
+    for (path, request) in [
+        ("/v1/agent/workspace/targets", json!({})),
+        (
+            WORKSPACE_ROUTE,
+            json!({"target_project_id":Uuid::new_v4(),"access":"read"}),
+        ),
+    ] {
+        let (status, body) = structured(&e, path, &request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}");
+        assert_eq!(body["code"], "scope_denied", "{path} {body}");
+    }
     let (status, _) = send(&e.app, "/v1/agent/workspace/targets", None, Some(json!({}))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // The route has no task selector that could read another task's targets.
