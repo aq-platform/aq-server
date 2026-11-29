@@ -7,7 +7,7 @@ use super::merge::MergeTarget;
 use super::*;
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
 const DEQUEUE: &str =
     "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{state}}}";
@@ -41,12 +41,20 @@ struct QueueEvent {
     #[serde(default)]
     reason: Option<String>,
     created_at: DateTime<Utc>,
+    /// On a removal for failed checks, the merge group commit the queue tested.
+    #[serde(default)]
+    before_commit: Option<Commit>,
+}
+#[derive(Deserialize)]
+struct Commit {
+    oid: String,
 }
 /// The pull request's last queue event, when it happened at or after `since_ms`.
 enum Since<'a> {
     Nothing,
     Added,
-    Removed(&'a str),
+    /// The removal's reason and the merge group commit it names.
+    Removed(&'a str, Option<&'a str>),
 }
 impl QueuedPull {
     // shortcut: compares GitHub's clock with the host's; a removal within the
@@ -55,9 +63,11 @@ impl QueuedPull {
     fn since(&self, since_ms: i64) -> Since<'_> {
         match self.timeline_items.nodes.last() {
             Some(event) if event.created_at.timestamp_millis() >= since_ms => {
+                let group = event.before_commit.as_ref().map(|c| c.oid.as_str());
                 match (event.kind.as_str(), event.reason.as_deref()) {
-                    ("RemovedFromMergeQueueEvent", Some(reason)) => Since::Removed(reason),
-                    ("RemovedFromMergeQueueEvent", None) => Since::Removed(""),
+                    ("RemovedFromMergeQueueEvent", reason) => {
+                        Since::Removed(reason.unwrap_or(""), group)
+                    }
                     _ => Since::Added,
                 }
             }
@@ -73,25 +83,14 @@ impl Session<'_> {
             .graphql(query, variables, Auth::Installation(&self.token))
             .await
     }
-    /// The failed required checks of the newest merge group GitHub built for
-    /// this pull request at its head, and that group's commit.
+    /// The failed required checks of the merge group commit `group` that the
+    /// queue tested and took the pull request out for, and that commit.
     async fn merge_group_failures(
         &self,
         base: &str,
-        pull: &WirePull,
+        group: Option<&str>,
     ) -> GitHubResult<(Vec<String>, Option<String>)> {
-        let branch = format!(
-            "gh-readonly-queue/{base}/pr-{}-{}",
-            pull.number, pull.head.sha
-        );
-        let runs: Value = self
-            .call(ApiRequest::new(Method::GET, "/actions/runs").query(&[
-                ("event", "merge_group"),
-                ("branch", &branch),
-                ("per_page", "1"),
-            ]))
-            .await?;
-        let Some(group) = runs["workflow_runs"][0]["head_sha"].as_str() else {
+        let Some(group) = group else {
             return Ok((vec![], None));
         };
         let group = commit_sha(group)
@@ -127,7 +126,7 @@ impl MergeTarget<'_> {
         ) {
             (true, _) if self.queue.give_up => self.dequeue(s, &queued.id).await?,
             (true, _) | (false, Since::Added) => MergeOutcome::Queued,
-            (false, Since::Removed(reason)) => self.removed(s, pull, reason).await?,
+            (false, Since::Removed(reason, group)) => self.removed(s, reason, group).await?,
             (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
                 message: "the merge queue wait ended before it was enqueued".into(),
             },
@@ -158,15 +157,15 @@ impl MergeTarget<'_> {
     async fn removed(
         &self,
         s: &Session<'_>,
-        pull: &WirePull,
         reason: &str,
+        group: Option<&str>,
     ) -> GitHubResult<MergeOutcome> {
         Ok(match reason {
             // The queue records the merge before the pull request reads merged.
             "merged" => MergeOutcome::Queued,
             "merge_conflict" => MergeOutcome::Conflict,
             "failed_checks" => {
-                let (names, merge_group) = s.merge_group_failures(self.base, pull).await?;
+                let (names, merge_group) = s.merge_group_failures(self.base, group).await?;
                 MergeOutcome::ChecksFailed { names, merge_group }
             }
             other => MergeOutcome::NotMergeable {
