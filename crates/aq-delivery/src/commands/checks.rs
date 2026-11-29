@@ -169,6 +169,11 @@ impl<'a> CheckRequest<'a> {
         }
     }
 }
+/// A failed read decides nothing, so it is logged: a GitHub rate limit that
+/// fails every look otherwise only shows as a wait reaching its deadline.
+fn unread(number: u64, error: &GitHubApiError) {
+    tracing::warn!(pull_request = number, %error, "check wait could not read GitHub");
+}
 impl PullRequestObserved {
     pub(super) fn from_pull(pr: &PullRequest) -> Self {
         Self {
@@ -251,6 +256,7 @@ impl Delivery {
             .github
             .pull_request(&target.github, request.number)
             .await
+            .inspect_err(|error| unread(request.number, error))
             .ok();
         let mut seen = initial.as_ref().map(PullRequestObserved::from_pull);
         let decided = match (initial.as_ref(), seen.as_mut()) {
@@ -370,6 +376,7 @@ impl Delivery {
             .github
             .checks(&target.github, request.number, request.required)
             .await
+            .inspect_err(|error| unread(request.number, error))
             .ok()?;
         if let Break(result) = request.checked(&checks, &target.default_branch, (initial, seen)) {
             return result;

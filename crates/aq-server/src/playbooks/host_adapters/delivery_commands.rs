@@ -226,6 +226,9 @@ impl Service {
         self.runtime(&ns, owner)?;
         let (namespace, generation) = (self.namespace.namespace_id, self.namespace.generation);
         let now = self.now()?;
+        let (limits, _) = aq_role_settings::delivery_limits(&self.pool)
+            .await
+            .map_err(|_| Error::Unknown)?;
         #[allow(unused_mut)]
         let mut commands = DELIVERY_COMMANDS.to_vec();
         #[cfg(feature = "project_environments")]
@@ -238,6 +241,7 @@ impl Service {
                 commands: &commands,
                 limit,
                 now_ms: now,
+                github_poll_interval_ms: limits.github_poll_interval_ms,
             },
         )
         .await?;

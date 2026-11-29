@@ -2838,8 +2838,13 @@ mod delivery {
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
+<<<<<<< HEAD
             /// The git remote `branch.renumber_migrations` fetches and pushes.
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
+=======
+            /// How many times the checks were read.
+            check_reads: Mutex<u32>,
+>>>>>>> refs/remotes/central/main
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -2945,6 +2950,7 @@ mod delivery {
                 pr: u64,
                 _: Option<&[String]>,
             ) -> GitHubResult<Checks> {
+                *self.check_reads.lock().unwrap() += 1;
                 let (state, failed) = self.checks.lock().unwrap().clone();
                 Ok(Checks {
                     state,
@@ -3066,7 +3072,11 @@ mod delivery {
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
+<<<<<<< HEAD
                 remote: Mutex::new(None),
+=======
+                check_reads: Mutex::default(),
+>>>>>>> refs/remotes/central/main
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
@@ -3451,6 +3461,8 @@ mod delivery {
             );
             // They pass: exactly one completion, however many passes follow.
             *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            // The next look is one GitHub poll interval later.
+            h.later(DeliveryLimits::default().github_poll_interval_ms as i64);
             assert_eq!(h.pass().await, 1);
             assert_eq!(h.pass().await, 0);
             let done = h.completions().await;
@@ -4095,7 +4107,8 @@ mod delivery {
             assert_eq!(saved["merge_sha"], oid('d'));
 
             *fake.delete_unavailable.lock().unwrap() = false;
-            h.later(1);
+            // A merge retries one GitHub poll interval later.
+            h.later(DeliveryLimits::default().github_poll_interval_ms as i64);
             assert_eq!(h.pass().await, 1);
             assert_eq!(h.pass().await, 0);
             assert_eq!(
@@ -4205,12 +4218,48 @@ mod delivery {
             );
         }
 
+        /// Each look costs several GitHub requests. Looking every pass spent
+        /// the GitHub App's hourly budget on 2026-11-28, and every read after
+        /// that failed until the hour reset, so waits with green checks timed out.
+        #[tokio::test]
+        async fn a_check_wait_looks_at_github_once_per_poll_interval() {
+            let (h, fake) = harness().await;
+            h.limits(DeliveryLimits {
+                github_poll_interval_ms: 30_000,
+                ..Default::default()
+            })
+            .await;
+            let (task, _) = h.stopped(h.scope.project_id, "success");
+            h.pull_request(task, "pending", json!([])).await;
+            let wait = json!({"task": task.to_string(), "deadline_ms": 3_600_000});
+            let wait = h.accepted("pull_request.await_checks", wait).await;
+            for _ in 0..5 {
+                assert_eq!(h.pass().await, 0);
+            }
+            assert_eq!(
+                *fake.check_reads.lock().unwrap(),
+                1,
+                "one look per interval"
+            );
+            *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(29_999);
+            assert_eq!(h.pass().await, 0);
+            h.later(1);
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(*fake.check_reads.lock().unwrap(), 2);
+            assert_eq!(
+                h.completions().await,
+                [(wait, json!({"outcome": "passed", "output": {}}))]
+            );
+        }
+
         #[tokio::test]
         async fn failed_checks_and_the_deadline_each_complete_the_wait_once() {
             let (h, fake) = harness().await;
             // The wait is bounded by Settings, not by what the playbook asked for.
             h.limits(DeliveryLimits {
                 longest_check_wait_ms: 60_000,
+                github_poll_interval_ms: 1_000,
                 ..Default::default()
             })
             .await;
@@ -4242,9 +4291,9 @@ mod delivery {
             assert_eq!(recorded, ("failed".into(), Some(head)));
             let timed_out = h.accepted("pull_request.await_checks", wait(slow)).await;
             *fake.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
-            h.later(59_999);
+            h.later(59_000);
             assert_eq!(h.pass().await, 0);
-            h.later(1);
+            h.later(1_000);
             assert_eq!(h.pass().await, 1);
             assert_eq!(h.pass().await, 0);
             let done = h.completions().await;
