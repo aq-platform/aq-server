@@ -973,6 +973,21 @@ async fn offers(
             }
             None => None,
         };
+        // A replacement whose retained base is out of date observes the moving ref, as a new
+        // offer does (`replacement::fresh_base`); its work is on the task branch it starts from.
+        let fresh_base = match replacement
+            .as_ref()
+            .filter(|_| enrolled && retained.is_some())
+        {
+            Some(r) => {
+                let fresh = || {
+                    replacement::fresh_base(state, task.task_id, r.predecessor, &context.context)
+                };
+                on_heap(fresh).await?
+            }
+            None => false,
+        };
+        let retained = retained.filter(|_| !fresh_base);
         // Past the fence, a newer revision differs only in placement: export it again.
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
@@ -1114,7 +1129,7 @@ async fn offers(
             holds::cleared(&state.store.pool, task.task_id).await;
         }
         let observed = async {
-            let source = if replacement.is_some() {
+            let source = if replacement.is_some() && !fresh_base {
                 on_heap(|| {
                     source::observe_retained(
                         state,

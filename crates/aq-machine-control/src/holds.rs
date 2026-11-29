@@ -60,7 +60,6 @@ pub fn phrase(code: &str) -> String {
         }
         "replacement_predecessor_not_failed" => "its last attempt has not failed",
         "task_already_settled_accepted" => "its result is already accepted",
-        "task_terminally_disposed" => "an owner terminally disposed of it",
         "stall_quarantined" => "the stall ladder quarantined it",
         "lost_attempt_release_not_admitted" => "the retry of its lost attempt was not admitted",
         "handoff_successor_stuck" => {
@@ -865,7 +864,6 @@ mod tests {
             "replacement_source_retention_unknown",
             "replacement_predecessor_not_failed",
             "task_already_settled_accepted",
-            "task_terminally_disposed",
             "stall_quarantined",
             "lost_attempt_release_not_admitted",
             "handoff_successor_stuck",
@@ -879,10 +877,6 @@ mod tests {
             assert!(!p.starts_with("held by the retry policy"), "{code}: {p}");
             assert!(!p.contains("after lost attempts"), "{code}: {p}");
         }
-        assert_eq!(
-            phrase("task_terminally_disposed"),
-            "an owner terminally disposed of it"
-        );
         assert_eq!(
             phrase("stall_quarantined"),
             "the stall ladder quarantined it"
@@ -924,7 +918,6 @@ mod tests {
         // What happened to the task is never overridden.
         for code in [
             "stall_quarantined",
-            "task_terminally_disposed",
             "task_already_settled_accepted",
             "replacement_prior_execution_uncertain",
             "replacement_effects_unreconciled",
@@ -996,16 +989,14 @@ mod tests {
         use aq_protocol::LostReason::{LostAfterCrash, LostAfterReboot};
         let a = Uuid::from_u128(7);
         let body = |r, code| crate::lost::hold_comment_body(a, r, code);
-        let disposed = body(LostAfterCrash, "task_terminally_disposed");
-        assert!(
-            disposed.contains(
-                "lost after a crash, and an owner terminally disposed of it (hold reason: task_terminally_disposed)"
-            ),
-            "{disposed}"
-        );
-        assert!(!disposed.contains("retry budget"), "{disposed}");
         let quarantined = body(LostAfterCrash, "stall_quarantined");
-        assert!(quarantined.contains("and the stall ladder quarantined it"));
+        assert!(
+            quarantined.contains(
+                "lost after a crash, and the stall ladder quarantined it (hold reason: stall_quarantined)"
+            ),
+            "{quarantined}"
+        );
+        assert!(!quarantined.contains("retry budget"), "{quarantined}");
         let budget = body(LostAfterReboot, "lineage_retry_budget_exhausted");
         assert!(budget.contains("lost after a reboot, and its retry budget is exhausted"));
         let unknown = body(LostAfterCrash, "x_y");

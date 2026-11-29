@@ -23,7 +23,7 @@ mod tests;
 use crate::commands::{
     GitFailure, GitTarget, SocketGit, TASK_BRANCH_PREFIX, object_id, task_branch,
 };
-use aq_admission::SourceAdmission;
+use aq_admission::{SourceAdmission, SourceSelection};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, header};
 use http_body::{Body, Frame};
@@ -122,7 +122,8 @@ pub enum Refusal {
 /// The grant of a new attempt's offer: the task ref of `task` on the
 /// source's repository from the source's commit. The lease is the task ref's
 /// head in central aq-git now, or absent when it has none. `update_from_main`
-/// follows the return decision. An authorized retry after the return limit
+/// follows the return decision, and is set for a branch an offer on the moving ref
+/// does not start from. An authorized retry after the return limit
 /// also refreshes a retained head with a recorded PR conflict or a confirmed
 /// branch publication rejection on that result.
 pub async fn offer(
@@ -167,13 +168,20 @@ pub async fn offer(
     } else {
         refresh
     };
+    // A task branch from an earlier lineage or base: an offer on the moving ref (a new
+    // lineage, or a replacement on a fresh base) merges main into it, or it would not start
+    // from the offered base at all.
+    let moved = matches!(source.selection, SourceSelection::NamedRef { .. })
+        && lease
+            .as_deref()
+            .is_some_and(|head| head != source.resolved_object.hex);
     Ok(GitGrant {
         endpoint: endpoint(repository),
         repository_id: repository,
         base: source.resolved_object.hex.clone(),
         task_ref,
         lease,
-        update_from_main,
+        update_from_main: update_from_main || moved,
     })
 }
 
