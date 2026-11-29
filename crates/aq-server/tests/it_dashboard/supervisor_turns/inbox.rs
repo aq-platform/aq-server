@@ -379,7 +379,7 @@ async fn owner_mail_is_read_and_acknowledged_through_the_same_scoped_api() {
     assert_eq!(disposition, "read");
 }
 
-/// The cutover migration (0207) turns each per-turn supervisor reply into a
+/// The cutover migration (0208) turns each per-turn supervisor reply into a
 /// post, so the owner chat keeps it in order with its attachments.
 #[tokio::test]
 async fn per_turn_replies_stay_in_the_owner_chat_after_the_cutover() {
