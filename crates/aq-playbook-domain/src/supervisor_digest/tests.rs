@@ -699,3 +699,77 @@ fn incident_6_a_crashlooping_supervisor_is_named_in_the_global_digest() {
     )), "{body}");
     assert_eq!(of(&findings, Signal::Supervisor)[0].count, 3);
 }
+
+fn branch_check(
+    head: &str,
+    state: &str,
+    observed: i64,
+    task: Option<Uuid>,
+) -> aq_delivery::default_branch_checks::Observation {
+    aq_delivery::default_branch_checks::Observation {
+        project_id: P,
+        head: head.repeat(40),
+        observed_at_ms: observed,
+        state: state.into(),
+        failing: sqlx::types::Json(if state == "red" {
+            vec!["smoke".into()]
+        } else {
+            vec![]
+        }),
+        merged_by_task: task,
+        red_since_ms: (state == "red").then_some(observed),
+    }
+}
+
+#[test]
+fn museum_default_branch_red_names_the_merge_and_last_green_in_one_digest() {
+    let mut s = sources();
+    let task = id(0xabc);
+    s.default_branch_checks = vec![
+        branch_check("b", "red", NOW - 25 * MINUTE_MS, Some(task)),
+        branch_check("a", "green", NOW - 30 * MINUTE_MS, None),
+        branch_check("c", "red", NOW, Some(id(0xdef))),
+    ];
+    let findings = project(&s);
+    let red = of(&findings, Signal::DefaultBranchRed);
+    assert_eq!(red.len(), 1);
+    assert_eq!(red[0].since_ms, NOW - 25 * MINUTE_MS);
+    let body = render(Scope::Project(P), NOW, &findings);
+    for fact in [
+        "default branch red since".to_owned(),
+        format!("since merge {} (task {task})", "b".repeat(40)),
+        "failing checks: smoke".to_owned(),
+        format!("last green head {}", "a".repeat(40)),
+        format!("head {}", "c".repeat(40)),
+    ] {
+        assert!(body.contains(&fact), "missing {fact}: {body}");
+    }
+    assert!(
+        of(
+            &compose(Scope::Project(Q), NOW, &settings(), &s),
+            Signal::DefaultBranchRed
+        )
+        .is_empty()
+    );
+    assert!(
+        global(&s)
+            .iter()
+            .any(|f| f.signal == Signal::Project && f.detail.contains("default branch red"))
+    );
+    s.default_branch_checks
+        .push(branch_check("d", "pending", NOW + 1, None));
+    assert!(of(&project(&s), Signal::DefaultBranchRed).is_empty());
+    s.default_branch_checks
+        .push(branch_check("e", "green", NOW + 2, None));
+    assert!(of(&project(&s), Signal::DefaultBranchRed).is_empty());
+    s.default_branch_checks
+        .push(branch_check("f", "red", NOW + 3, Some(task)));
+    let findings = project(&s);
+    let red = of(&findings, Signal::DefaultBranchRed);
+    assert_eq!(red[0].since_ms, NOW + 3);
+    assert!(
+        red[0]
+            .detail
+            .contains(&format!("last green head {}", "e".repeat(40)))
+    );
+}
