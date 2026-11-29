@@ -848,6 +848,12 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
 #[test]
 fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
     let registry = Registry::new(&actions()).unwrap();
+    let targets = registry.get("task.workspace.targets").unwrap();
+    assert_eq!(targets.kind, Kind::Read);
+    assert_eq!(targets.grant, Some(aq_agent_grants::op::WORKSPACE_REQUEST));
+    assert_eq!(targets.target, TargetRule::Own);
+    assert!(targets.owner.is_none() && targets.supervisor.is_none());
+    assert_eq!(targets.agent.unwrap().path, "/v1/agent/workspace/targets");
     let request = registry.get("task.workspace.request").unwrap();
     assert!(request.supervisor.is_none());
     assert_eq!(request.agent.unwrap().path, "/v1/agent/workspace/request");
