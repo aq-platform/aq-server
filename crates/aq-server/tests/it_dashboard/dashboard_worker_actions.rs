@@ -53,7 +53,7 @@ impl MachineAction {
     }
 }
 
-async fn act(app: &Router, email: &str, body: &Value) -> (StatusCode, Value) {
+pub(crate) async fn act(app: &Router, email: &str, body: &Value) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
@@ -443,7 +443,7 @@ async fn bootstrap_lists_worker_capabilities() {
 }
 
 /// Spec 0007 Q2: a `swarm.availability.set` body with a fresh operation id.
-fn availability(available: bool, generation: &str) -> Value {
+pub(crate) fn availability(available: bool, generation: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(FIXTURES)
         .join("request-swarm-availability-set.json");
@@ -457,7 +457,7 @@ fn availability(available: bool, generation: &str) -> Value {
 }
 
 /// A fixture with an intelligence registry of two enabled credentials and one disabled.
-async fn with_registry() -> (Fixture, PgPool, Router) {
+pub(crate) async fn with_registry() -> (Fixture, PgPool, Router) {
     use aq_server::intelligence::config::{CredentialConfig, IntelligenceConfig};
     let mut f = common::profiled::fixture().await;
     let pool = f.db.pool().await;

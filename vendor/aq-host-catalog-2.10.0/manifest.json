@@ -1,0 +1,37 @@
+{
+  "commands_added": [
+    "branch.renumber_migrations"
+  ],
+  "context_views": [
+    "work",
+    "project",
+    "execution_options",
+    "evidence",
+    "health_observations"
+  ],
+  "fingerprint": "sha256:219dcb01fe2f92fcef96209b1e9a5b6e70f10be88381bfdde6b705267091ddc6",
+  "supersedes": {
+    "fingerprint": "sha256:8edc4f5ec52ffe5350f1b69d6ec848546b15f70a79bcd0b082bc1353d77f217a",
+    "version": "2.9.0"
+  },
+  "version": "2.10.0",
+  "work_change_variants": [
+    "requirements",
+    "priority",
+    "dependencies",
+    "execution_constraints",
+    "hold",
+    "release_hold"
+  ],
+  "work_kinds": [
+    "implementation",
+    "investigation",
+    "planning",
+    "review",
+    "repair",
+    "supervisor_authoring",
+    "spec_ingestion",
+    "fidelity_review",
+    "onboarding"
+  ]
+}

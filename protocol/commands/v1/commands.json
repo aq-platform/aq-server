@@ -2365,6 +2365,44 @@
     {
       "cli": [
         "operation",
+        "acknowledge"
+      ],
+      "grant": "operation.acknowledge",
+      "kind": "mutation",
+      "name": "operation.acknowledge",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:54f66b0ace4e59813f1d3cdea9c1e22abdae0dfd222aa0021bd307077b4e1fe9",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "description": "The operation ID, as operation.show shows it",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/operations/{id}/acknowledge"
+          }
+        }
+      },
+      "summary": "Acknowledge an operation whose outcome stays unknown after looking it up: it leaves Needs your attention, and its disposition stays unknown with who acknowledged it and when",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "operation",
         "recover"
       ],
       "grant": "operation.recover",

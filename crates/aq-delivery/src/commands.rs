@@ -17,6 +17,8 @@ pub use checks::{CheckRequest, Refreshed};
 pub use run::FrozenCommand;
 mod git;
 mod host;
+mod renumber;
+pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 
 pub use git::{
     GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
@@ -213,6 +215,9 @@ pub struct MergeGuard<'a> {
 pub struct Delivery {
     git: Arc<dyn GitPort>,
     github: Arc<dyn GitHubAdapter>,
+    /// Where `branch.renumber_migrations` makes its scratch clone (`None`:
+    /// the system's temporary directory).
+    scratch: Option<std::path::PathBuf>,
 }
 
 /// The bounded, static reason aq-git did not publish, kept with the refused operation.
@@ -304,7 +309,19 @@ impl Delivery {
     }
 
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
-        Self { git, github }
+        Self {
+            git,
+            github,
+            scratch: None,
+        }
+    }
+
+    /// The same commands, making scratch clones under `dir`.
+    pub fn with_scratch(self, dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            scratch: Some(dir.into()),
+            ..self
+        }
     }
 
     /// `main.sync`: syncs the default branch from the forge into central

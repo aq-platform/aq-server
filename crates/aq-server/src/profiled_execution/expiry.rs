@@ -111,6 +111,8 @@ impl ClosureSweep {
     }
 }
 const REWORK_SWEEP_EVERY: u32 = 15;
+/// Ticks (seconds) between batches of the uncertain dashboard operation sweep.
+const UNCERTAIN_SWEEP_EVERY: u32 = 20;
 
 enum SweepOutcome {
     Stopped,
@@ -158,7 +160,7 @@ pub async fn check_graph_completion(
 pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     let profiled = state.config.profiled_execution.is_some();
     let retry_checks = state.agent_access.is_some();
-    if !profiled && !retry_checks {
+    if !profiled && !retry_checks && state.config.intelligence.is_none() {
         return;
     }
     let mut sweep = Sweep::default();
@@ -167,6 +169,7 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     let mut graph_completion = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
     let retry_reads = crate::agent_access::human::ReadRuntime::new(&state);
+    let mut uncertain = crate::dashboard_api::actions::settle::Sweep::default();
     let mut tick_count: u32 = 0;
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -183,6 +186,12 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 crate::agent_access::human::task_execution::check_retry(&state, &retry_reads);
             if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(8), retry).await {
                 tracing::debug!(?error, "owner task retry check deferred");
+            }
+        }
+        if tick_count.is_multiple_of(UNCERTAIN_SWEEP_EVERY) {
+            let settle = tokio::time::timeout(Duration::from_secs(8), uncertain.tick(&state));
+            if let Ok(Err(error)) = settle.await {
+                tracing::debug!(?error, "uncertain operation sweep deferred");
             }
         }
         if !profiled {

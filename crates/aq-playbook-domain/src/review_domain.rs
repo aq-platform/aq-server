@@ -170,7 +170,7 @@ pub const HOST10_CAPABILITIES: [&str; 16] = HOST9_CAPABILITIES;
 /// grant may name them, so that the built-in `delivery` source (spec 0016 §8)
 /// can hold a grant for the playbook its document is authored into; whether a
 /// command is served is the business of the task that implements it.
-pub const HOST10_DELIVERY_CAPABILITIES: [&str; 10] = [
+pub const HOST10_DELIVERY_CAPABILITIES: [&str; 11] = [
     "work.complete",
     "work.return",
     "work.hold",
@@ -181,6 +181,8 @@ pub const HOST10_DELIVERY_CAPABILITIES: [&str; 10] = [
     "pull_request.await_checks",
     "pull_request.merge",
     "pull_request.close",
+    // Catalog 2.10.0 (task e8fd200b).
+    aq_playbook_host::RENUMBER_MIGRATIONS,
 ];
 /// The delivery commands a Host10 namespace serves so far (Epic 0 S8).
 pub const HOST10_DELIVERY_COMMANDS: [&str; 4] = [
@@ -190,7 +192,7 @@ pub const HOST10_DELIVERY_COMMANDS: [&str; 4] = [
     "supervisor.notify",
 ];
 /// The commands a Host10 namespace serves (see [`HOST10_CAPABILITIES`]).
-pub const HOST10_COMMANDS: [&str; 26] = [
+pub const HOST10_COMMANDS: [&str; 27] = [
     "context.read",
     "work.ensure",
     "work.change",
@@ -217,6 +219,7 @@ pub const HOST10_COMMANDS: [&str; 26] = [
     "pull_request.await_checks",
     "pull_request.merge",
     "pull_request.close",
+    aq_playbook_host::RENUMBER_MIGRATIONS,
 ];
 /// The asynchronous delivery commands: each completes by `aq.delivery.completed`.
 pub use aq_playbook_host::ASYNC_DELIVERY_COMMANDS as DELIVERY_COMMANDS;

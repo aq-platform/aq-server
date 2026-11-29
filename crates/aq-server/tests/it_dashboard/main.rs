@@ -19,6 +19,7 @@ mod dashboard_read;
 mod dashboard_search;
 mod dashboard_swarm;
 mod dashboard_task_knowledge;
+mod dashboard_uncertain_operations;
 mod dashboard_usage;
 mod dashboard_worker_actions;
 mod human_graph;

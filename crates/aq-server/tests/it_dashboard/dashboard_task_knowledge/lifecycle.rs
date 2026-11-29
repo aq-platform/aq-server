@@ -536,6 +536,77 @@ fn activation_fixture(x: &Fixture) -> ActivationFixture {
     }
 }
 
+/// An admitted retry left `unknown`, with its subject pinned at task version 1.
+async fn unknown_retry(x: &Fixture, pool: &sqlx::PgPool) -> Uuid {
+    let task = x.f.selection.lineage.task_id;
+    x.put(node(task, x.workspace(), "task", 1));
+    seed_offered_predecessor(x, pool, x.f.profiled.offer.binding.attempt_id).await;
+    let operation = Uuid::new_v4();
+    let (status, body) = x
+        .act(&action(
+            "task.retry",
+            Subject::Task(task, "1"),
+            json!({"operation_id":operation,"project_id":x.project(),"expected_version":"1"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    sqlx::query("UPDATE dashboard_operations SET disposition='unknown',response=jsonb_set(response,'{disposition}','\"unknown\"') WHERE operation_id=$1")
+        .bind(operation).execute(pool).await.unwrap();
+    operation
+}
+async fn settle_uncertain(x: &Fixture) -> usize {
+    aq_server::dashboard_api::actions::settle::Sweep::default()
+        .tick(&x.f.state)
+        .await
+        .unwrap()
+}
+async fn receipt(pool: &sqlx::PgPool, operation: Uuid) -> Value {
+    sqlx::query_scalar("SELECT response FROM dashboard_operations WHERE operation_id=$1")
+        .bind(operation)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unknown_retry_settles_to_conflict_once_its_task_moved_past_the_expected_version() {
+    let x = setup().await;
+    let pool = x.f.db.pool().await;
+    let operation = unknown_retry(&x, &pool).await;
+    // At the expected version the retry may still apply: nothing settles it.
+    assert_eq!(settle_uncertain(&x).await, 0);
+    assert_eq!(receipt(&pool, operation).await["disposition"], "unknown");
+    let task = x.f.selection.lineage.task_id;
+    x.put(node(task, x.workspace(), "task", 2));
+    assert_eq!(settle_uncertain(&x).await, 1);
+    let settled = receipt(&pool, operation).await;
+    assert_eq!(settled["disposition"], "conflict", "{settled}");
+    assert_eq!(settled["current_versions"], json!({"task":"2"}));
+    assert_eq!(x.lookup(operation).await["data"], settled);
+}
+
+#[tokio::test]
+async fn unknown_retry_with_its_release_receipt_settles_to_confirmed() {
+    let x = setup().await;
+    let pool = x.f.db.pool().await;
+    let operation = unknown_retry(&x, &pool).await;
+    // The release committed under the operation, then its confirmation was lost.
+    sqlx::query("UPDATE owner_task_retry_intents SET released_at=now() WHERE operation_id=$1")
+        .bind(operation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task = x.f.selection.lineage.task_id;
+    x.put(node(task, x.workspace(), "task", 3));
+    assert_eq!(settle_uncertain(&x).await, 1);
+    let settled = receipt(&pool, operation).await;
+    assert_eq!(settled["disposition"], "confirmed", "{settled}");
+    assert_eq!(
+        settled["receipt_refs"],
+        json!([{"type":"replacement_release","id":x.f.profiled.offer.binding.attempt_id}])
+    );
+}
+
 async fn seed_offered_predecessor(
     x: &Fixture,
     pool: &sqlx::PgPool,

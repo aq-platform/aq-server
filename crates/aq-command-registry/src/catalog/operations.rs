@@ -163,6 +163,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "operation.acknowledge",
+        "operation.acknowledge",
+        "Acknowledge an operation whose outcome stays unknown after looking it up: it leaves Needs your attention, and its disposition stays unknown with who acknowledged it and when",
+        post_route(
+            "/api/v1/operations/{id}/acknowledge",
+            &[("id", "operation")],
+            r#"{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","format":"uuid","description":"The operation ID, as operation.show shows it"}}}"#,
+        ),
+    ),
+    owner_write(
         "worker.enroll",
         "worker.admin",
         "Create a one-time enrollment code for a new worker (each call makes a new code)",

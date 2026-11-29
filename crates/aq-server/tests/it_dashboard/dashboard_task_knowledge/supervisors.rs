@@ -371,6 +371,11 @@ async fn enqueue_principal_migration_preserves_retired_tombstones() {
         .as_object_mut()
         .unwrap()
         .remove("supervisor_session_id");
+    // Migration 196: a retired tombstone is never acknowledged.
+    for column in ["acknowledged_by", "acknowledged_at"] {
+        assert!(after[column].is_null(), "{column}");
+        after.as_object_mut().unwrap().remove(column);
+    }
     assert_eq!(
         before, after,
         "immutable tombstone identity must survive exactly"

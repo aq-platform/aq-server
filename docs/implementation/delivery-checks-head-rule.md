@@ -178,7 +178,7 @@ the one sent when returns are exhausted.
   `pull_request`: `builtin::tests::the_failed_checks_head_rule_checks_on_catalog_2_9_0`
   in `aq-playbook-authoring`.
 - Catalog 2.9.0 vendored and pinned, accepted by Host10, the delivery record
-  authored on it: `playbook_host9::delivery::host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_9_0`,
+  authored on it: `playbook_host9::delivery::host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_10_0`,
   `host10::tests::catalog_2_9_0_fixtures_agree_with_its_registry`,
   `builtin::tests` in `aq-playbook-authoring`, `playbook_environments`,
   `playbook_delivery_document`.

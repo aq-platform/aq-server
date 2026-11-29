@@ -211,7 +211,10 @@ impl DeliveryRuns<'_> {
                 .map(|l| l.longest_merge_queue_wait_ms),
             target: if matches!(
                 name,
-                "branch.publish" | "pull_request.merge" | "pull_request.await_checks"
+                "branch.publish"
+                    | "pull_request.merge"
+                    | "pull_request.await_checks"
+                    | aq_playbook_host::RENUMBER_MIGRATIONS
             ) {
                 self.operations.target(subject.project).await?
             } else {
