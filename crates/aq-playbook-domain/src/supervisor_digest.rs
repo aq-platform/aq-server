@@ -154,6 +154,7 @@ pub struct SupervisorRetries {
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
+    pub default_branch_checks: Vec<aq_delivery::default_branch_checks::Observation>,
     pub active: Vec<ActiveAttempt>,
     pub failures: Vec<StepFailures>,
     pub running: Vec<RunningOperation>,
@@ -172,6 +173,7 @@ pub struct Sources {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Signal {
+    DefaultBranchRed,
     Supervisor,
     RepeatedFailure,
     OperationRunning,
@@ -188,6 +190,7 @@ pub enum Signal {
 impl Signal {
     fn title(self) -> &'static str {
         match self {
+            Self::DefaultBranchRed => "Default branch red",
             Self::Supervisor => "Supervisors failed or silent",
             Self::RepeatedFailure => "Steps failing repeatedly",
             Self::OperationRunning => "Operations stuck running",
@@ -205,6 +208,7 @@ impl Signal {
     fn noun(self, count: usize) -> &'static str {
         let one = count == 1;
         match self {
+            Self::DefaultBranchRed => "default branch red",
             Self::Supervisor if one => "supervisor failed or silent",
             Self::Supervisor => "supervisors failed or silent",
             Self::RepeatedFailure if one => "step failing repeatedly",
@@ -318,6 +322,7 @@ fn project_findings(
     sources: &Sources,
     mine: &impl Fn(Uuid) -> bool,
 ) {
+    default_branch_findings(out, &sources.default_branch_checks, mine);
     let limits = &settings.limits;
     for f in sources.failures.iter().filter(|f| mine(f.project)) {
         if f.count >= limits.digest_repeat_failures {
@@ -457,6 +462,45 @@ fn project_findings(
     }
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
+    }
+}
+
+/// Current heads only. Pending does not raise a red finding; a green head
+/// ends the previous red streak. History is bounded by mail retention.
+fn default_branch_findings(
+    out: &mut Vec<Finding>,
+    rows: &[aq_delivery::default_branch_checks::Observation],
+    mine: &impl Fn(Uuid) -> bool,
+) {
+    let mut projects: BTreeMap<Uuid, Vec<_>> = BTreeMap::new();
+    for row in rows.iter().filter(|r| mine(r.project_id)) {
+        projects.entry(row.project_id).or_default().push(row);
+    }
+    for (project, mut rows) in projects {
+        rows.sort_by_key(|r| (r.observed_at_ms, &r.head));
+        let current = rows.last().expect("project has observations");
+        if current.state != "red" {
+            continue;
+        }
+        let green = rows.iter().rposition(|r| r.state == "green");
+        let streak = &rows[green.map_or(0, |i| i + 1)..];
+        let first = streak
+            .iter()
+            .filter(|r| r.state == "red")
+            .min_by_key(|r| r.red_since_ms.unwrap_or(r.observed_at_ms))
+            .expect("current head is red");
+        let since = first.red_since_ms.unwrap_or(first.observed_at_ms);
+        let task = first
+            .merged_by_task
+            .map_or_else(|| "unknown task".to_owned(), |task| format!("task {task}"));
+        let last_green = green.map_or("unknown", |i| rows[i].head.as_str());
+        let failing: Vec<_> = current.failing.iter().map(|name| clean(name)).collect();
+        out.push(finding(
+            Signal::DefaultBranchRed, "default branch red", Some(project), &current.head,
+            (failing.len() as u64, since),
+            format!("default branch red since {since}, since merge {} ({task}); head {}; failing checks: {}; last green head {last_green}",
+                first.head, current.head, failing.join(", ")),
+        ));
     }
 }
 

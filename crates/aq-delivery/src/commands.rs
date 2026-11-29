@@ -11,6 +11,8 @@
 //! it again with the same operation id, which aq-git and GitHub both treat as
 //! the same operation. Time is a parameter (`now_ms`), never read here.
 mod checks;
+#[cfg(feature = "long_running_supervisors")]
+pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
 pub use checks::{CheckRequest, Refreshed};

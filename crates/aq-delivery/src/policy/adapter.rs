@@ -158,6 +158,15 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<PullRequest>;
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// Every reported check and commit status on the default branch head.
+    #[cfg(feature = "long_running_supervisors")]
+    async fn default_branch_checks(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Check the PR head against base branch protection, rulesets, and any
     /// additional names supplied by the project.
     async fn checks(

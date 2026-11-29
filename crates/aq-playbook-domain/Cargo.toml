@@ -7,7 +7,7 @@ description = "Playbook fixed host contracts, typed grant scope and the HTTP err
 
 [features]
 # Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = ["aq-role-settings/long_running_supervisors", "dep:aq-stall-ladder"]
+long_running_supervisors = ["aq-delivery/long_running_supervisors", "aq-role-settings/long_running_supervisors", "dep:aq-stall-ladder"]
 # Spec 0017: host catalog 2.5.0 (profile 12).
 project_environments = ["aq-playbook-host/project_environments"]
 
