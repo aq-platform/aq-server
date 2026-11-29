@@ -644,6 +644,7 @@ dependencies = [
  "aq-playbooks-compiler",
  "aq-playbooks-model",
  "aq-playbooks-simulation",
+ "aq-role-settings",
  "axum",
  "serde",
  "serde_json",

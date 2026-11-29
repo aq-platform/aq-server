@@ -32,9 +32,13 @@ model has authored a playbook.
   of the commands and events it may use, facts) is given to an internal-work
   agent run (purpose `playbook_compilation`) in a workspace with the guide, the
   language reference, the rendered catalog, the examples and, when one exists,
-  the playbook in effect with its cases. `[playbook_authoring]` holds the
-  deadline, turns, outcome size, case budget and the number of finished runs
-  kept.
+  the playbook in effect with its cases. The Settings value
+  `authoring-limits` (`/api/settings/authoring-limits`, owner only, read at
+  every run, no restart) holds the agent deadline, turns, outcome size, case
+  budgets, the deadline of the server's own check of a save (default 600000 ms;
+  the check re-runs every sealed case) and the number of finished runs kept.
+  The `[playbook_authoring]` section of the server file is no longer read, and
+  a file that still has it is refused at start.
 - **Save-time re-seal and case re-run.** Only the draft and the cases are
   taken from the agent. The server seals the draft again from its own record,
   catalog, facts and document, verifies the artifact, holds its contracts to
