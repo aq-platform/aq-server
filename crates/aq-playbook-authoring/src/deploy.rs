@@ -1,6 +1,6 @@
 //! What the authoring runs need from the server that hosts them: the engine
 //! to install and activate on, the grant it holds for a source, internal
-//! work to submit to, and its configuration.
+//! work to submit to, and its limits.
 use crate::{Config, Host, Result};
 use aq_internal_work::Request;
 use aq_playbooks_model::Artifact;
@@ -34,7 +34,9 @@ pub trait Deployer: Send + Sync {
 
 /// Everything the runs need, on one value: the server's state.
 pub trait Server: Host + Deployer {
-    fn config(&self) -> Config;
+    /// The authoring limits in force now: read when a run starts or is
+    /// checked, so a change applies to the next one.
+    fn config(&self) -> impl Future<Output = Result<Config>> + Send;
     /// The catalog this server uses for this source.
     fn catalog(&self, source: &crate::SourceRecord) -> Result<aq_playbooks_model::Registry> {
         if source.id == crate::builtin::ROUTING && self.routing_host10().is_some() {

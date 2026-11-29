@@ -177,8 +177,10 @@ impl authoring::Deployer for AppState {
 }
 
 impl authoring::Server for AppState {
-    fn config(&self) -> authoring::Config {
-        self.config.playbook_authoring.clone()
+    async fn config(&self) -> Result<authoring::Config> {
+        let mut conn = self.store.pool.acquire().await?;
+        let limits = aq_role_settings::authoring_limits(&mut conn).await?;
+        Ok(limits.0)
     }
     fn routing_host10(&self) -> Option<authoring::continuity::Target> {
         let driver = self.internal_work.authoring().driver().ok()?;

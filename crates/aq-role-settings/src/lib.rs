@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod attempts;
+pub mod authoring;
 pub mod delivery;
 pub mod driver;
 #[cfg(feature = "project_environments")]
@@ -25,11 +26,11 @@ pub mod suggestions;
 pub mod supervisor;
 pub mod tasks;
 pub use store::{
-    activate_stored, active_snapshot, apply, apply_referenced, check_binding, delete, document_of,
-    driver_limits, get, install_defaults, list, node_limits, observation_limits, pin,
-    release_finished_pins, routing_document, save, save_limits, save_routing_document,
-    save_selection_defaults, save_supervisor_document, selection_defaults, settings, snapshot,
-    startup, supervisor_document, unpin,
+    activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
+    delete, document_of, driver_limits, get, install_defaults, list, node_limits,
+    observation_limits, pin, release_finished_pins, routing_document, save, save_limits,
+    save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
+    settings, snapshot, startup, supervisor_document, unpin,
 };
 pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
 #[cfg(feature = "project_environments")]
@@ -181,6 +182,8 @@ pub enum Change {
     ObservationLimits(observation::ObservationLimits),
     /// The node limits. They are not part of a snapshot.
     NodeLimits(node::NodeLimits),
+    /// The playbook authoring limits. They are not part of a snapshot.
+    AuthoringLimits(authoring::AuthoringLimits),
     /// The project supervisor's role text. It is not part of a snapshot.
     SupervisorDocument(String),
     /// The delivery document. It is not part of a snapshot.
