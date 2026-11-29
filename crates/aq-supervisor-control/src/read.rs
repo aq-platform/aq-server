@@ -42,6 +42,12 @@ pub fn delegated(extensions: &axum::http::Extensions) -> Option<ReadOwner> {
     }
 }
 pub async fn owner(tx: &mut Transaction<'_, Postgres>, actor: Uuid) -> Result<ReadOwner, Error> {
+    #[cfg(feature = "long_running_supervisors")]
+    if let Some(row) = sqlx::query("SELECT u.id,u.email,u.issuer,u.subject FROM supervisor_controls c JOIN users u ON u.id=c.approved_by WHERE c.actor_id=$1 AND c.enabled AND u.role='owner' FOR SHARE OF c,u")
+        .bind(actor).fetch_optional(&mut **tx).await? {
+        return Ok(ReadOwner { id: row.get("id"), email: row.get("email"), issuer: row.get("issuer"), subject: row.get("subject") });
+    }
+
     let row=sqlx::query("SELECT u.id,u.email,u.issuer,u.subject,a.approved_identity FROM central_supervisor_actors a JOIN users u ON u.id=a.approved_by WHERE a.actor_id=$1 AND u.role='owner' FOR SHARE OF u").bind(actor).fetch_optional(&mut **tx).await?.ok_or(Error(StatusCode::FORBIDDEN,"Supervisor owner authorization is unavailable"))?;
     let owner = ReadOwner {
         id: row.get("id"),

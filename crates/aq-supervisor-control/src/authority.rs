@@ -212,6 +212,10 @@ pub async fn authenticate_in_transaction(
     if !well_formed(bearer) {
         return Err(rejected());
     }
+    #[cfg(feature = "long_running_supervisors")]
+    if let Some(principal) = crate::session::authenticate(tx, bearer, scope, at_ms).await? {
+        return Ok(principal);
+    }
     let actor: Uuid = sqlx::query_scalar(
         "SELECT actor_id FROM central_supervisor_credentials WHERE token_digest=$1",
     )

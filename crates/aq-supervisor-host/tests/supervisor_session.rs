@@ -198,9 +198,11 @@ fn fixture_host(central: &CentralPlan, startup: &[u8]) -> HostPlan {
 
 #[path = "supervisor_session/authority.rs"]
 mod authority;
+#[cfg(not(feature = "long_running_supervisors"))]
 #[path = "supervisor_session/capacity.rs"]
 mod capacity;
 #[path = "supervisor_session/conversation.rs"]
+#[cfg(not(feature = "long_running_supervisors"))]
 mod conversation;
 #[path = "supervisor_session/lifecycle.rs"]
 mod lifecycle;
@@ -208,3 +210,7 @@ mod lifecycle;
 mod renewal;
 #[path = "supervisor_session/upgrade.rs"]
 mod upgrade;
+
+#[cfg(feature = "long_running_supervisors")]
+#[path = "supervisor_session/controller.rs"]
+mod controller;

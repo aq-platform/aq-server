@@ -175,8 +175,18 @@ pub(crate) async fn swarm_wait(
     if !aq_swarm_settings::admission::available(&mut tx).await? {
         return Ok(None);
     }
-    let selected = cell(profile);
-    let reason = aq_swarm_settings::admission::check(&mut tx, selected.as_ref()).await?;
+    #[cfg(not(feature = "long_running_supervisors"))]
+    let reason = {
+        let selected = cell(profile);
+        aq_swarm_settings::admission::check(&mut tx, selected.as_ref()).await?
+    };
+    #[cfg(feature = "long_running_supervisors")]
+    let reason = {
+        let provider = profile
+            .and_then(|p| p["provider"].as_str())
+            .unwrap_or("unknown");
+        aq_swarm_settings::admission::supervisor_check(&mut tx, provider).await?
+    };
     tx.rollback().await?;
     Ok(reason)
 }
