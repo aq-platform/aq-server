@@ -239,6 +239,9 @@
     {"path": "/v1/worker/host-terminals/{id}/terminal-stream", "class": "node", "note": "Node poll and stream for worker host terminal sessions under the node credential (aq-manual-sessions host.rs); node guard."},
     {"path": "/api/attempt-terminals/{id}/terminal/connect", "class": "owner_admin", "note": "Owner-only live terminal of a running queued attempt (aq-manual-sessions attempt.rs, spec 0009 section 10); owner guard, live stream also checks origin."},
     {"path": "/api/attempt-terminals/{id}/terminal/live", "class": "owner_admin", "note": "Owner-only live terminal of a running queued attempt (aq-manual-sessions attempt.rs, spec 0009 section 10); owner guard, live stream also checks origin."},
-    {"path": "/v1/worker/attempt-terminals/{id}/terminal-stream", "class": "node", "note": "Stream for a queued attempt's live terminal under the node credential, only for the node that runs the attempt (aq-manual-sessions attempt.rs); node guard."}
+    {"path": "/v1/worker/attempt-terminals/{id}/terminal-stream", "class": "node", "note": "Stream for a queued attempt's live terminal under the node credential, only for the node that runs the attempt (aq-manual-sessions attempt.rs); node guard."},
+    {"path": "/api/supervisors/{id}/terminal/connect", "class": "owner_admin", "note": "P11, long_running_supervisors only: owner-only viewer lease for the read-only supervisor terminal. Delegated supervisors are refused."},
+    {"path": "/api/supervisors/{id}/terminal/live", "class": "owner_admin", "note": "P11, long_running_supervisors only: owner and browser origin checks; read_only=true required. Input, escape and resize are refused (owner decision Q7). Reuses the manual-session byte stream."},
+    {"path": "/v1/supervisor/{id}/terminal-stream", "class": "supervisor", "note": "P11, long_running_supervisors only, machine listener: active session credential producer, bound to its own conversation. Other supervisors and enrolled worker credentials are refused; no terminal input accepted."}
   ]
 }

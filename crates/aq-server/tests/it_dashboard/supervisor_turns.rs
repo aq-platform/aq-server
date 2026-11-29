@@ -36,6 +36,8 @@ mod inbox;
 #[cfg(feature = "long_running_supervisors")]
 mod login;
 mod owner;
+#[cfg(feature = "long_running_supervisors")]
+mod stream;
 
 #[derive(Clone)]
 struct Evidence;

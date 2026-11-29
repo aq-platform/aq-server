@@ -137,7 +137,9 @@ fn every_kind_has_a_stable_wire_name_and_label() {
             "worker.offline",
             "storage.pressure",
             "sandbox.preserved",
-            "session.stalled"
+            "session.stalled",
+            #[cfg(feature = "long_running_supervisors")]
+            "supervisor.global_unavailable",
         ]
     );
     assert_eq!(

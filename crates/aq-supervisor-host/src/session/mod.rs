@@ -8,6 +8,7 @@ pub mod launch;
 mod login;
 mod notes;
 mod proof;
+mod stream;
 mod tmux;
 use crate::{service::ServiceConfig, service_config::clean_homes};
 use anyhow::{Context, Result, ensure};
@@ -113,6 +114,7 @@ pub struct Controller {
     launcher: PathBuf,
     identity: crate::subscription::Identity,
     delivery: Option<deliver::Delivery>,
+    stream: Option<stream::Relay>,
 }
 impl Controller {
     pub fn new(config: ServiceConfig, pool: PgPool) -> Result<Self> {
@@ -137,6 +139,7 @@ impl Controller {
             launcher: std::env::current_exe()?,
             identity: crate::subscription::Identity::NATIVE,
             delivery: None,
+            stream: None,
         })
     }
     /// Integration fixtures point at the built host binary, never a different runtime.
@@ -449,6 +452,7 @@ impl Controller {
         }
         self.record(&state, now).await?;
         self.publish_terminal(&state, &limits, now).await?;
+        self.stream(&state)?;
         self.acknowledge_restart(&state).await
     }
     async fn begin_admitted(
@@ -570,6 +574,7 @@ impl Controller {
         mode: RestartMode,
     ) -> Result<()> {
         let crashed = matches!(mode, RestartMode::Crash);
+        self.stream = None;
         self.kill_native()?;
         ensure!(self.stop_proven().await?, "native stop proof pending");
         if crashed {
@@ -647,6 +652,7 @@ impl Controller {
     }
     /// Request a graceful exit; a later pass proves termination before cleanup.
     pub async fn stop(&mut self, now: u64) -> Result<bool> {
+        self.stream = None;
         let Some(mut state) = self.state.clone() else {
             ensure!(
                 !self.exists().await?,

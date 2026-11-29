@@ -63,7 +63,7 @@ async fn call(
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
-async fn project(f: &Fixture, label: &str) -> Uuid {
+pub(super) async fn project(f: &Fixture, label: &str) -> Uuid {
     let project = Uuid::new_v4();
     sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
         .bind(project).bind(json!({"name":label})).execute(&f.pool).await.unwrap();
@@ -76,7 +76,7 @@ async fn project(f: &Fixture, label: &str) -> Uuid {
     .unwrap()
 }
 
-async fn session_token(f: &Fixture, conversation: Uuid) -> String {
+pub(super) async fn session_token(f: &Fixture, conversation: Uuid) -> String {
     sqlx::query("UPDATE supervisor_controls SET enabled=true,approved_by=$2,profile='{}' WHERE conversation_id=$1")
         .bind(conversation).bind(f.user.id).execute(&f.pool).await.unwrap();
     let instance = Uuid::new_v4();
