@@ -389,6 +389,78 @@ pub(super) async fn post(
     Ok(Json(response))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewRequest {
+    operation_id: Uuid,
+}
+
+/// `supervisor.renew`: the caller asks for its own fresh start at its next idle
+/// point. The request names no supervisor; the credential names the caller.
+/// The controller reads the control row's request as it does `supervisor.restart`.
+pub(super) async fn renew(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<Service>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    let request: RenewRequest = parse(&bytes)?;
+    if request.operation_id.is_nil() {
+        return Err(invalid());
+    }
+    let at = i64::try_from(stamp(&state)?).map_err(|_| unavailable())?;
+    let mut tx = service.tx().await?;
+    let (principal, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let sender = author(&principal);
+    let actor = sender_key(&sender).map_err(|_| unavailable())?;
+    let payload = digest(&json!({"kind":"supervisor_renew","conversation_id":conversation,"request":&request,"sender":&sender}))
+        .map_err(|_| unavailable())?;
+    if let Some(old) = replay(&mut tx, &actor, request.operation_id, &payload)
+        .await
+        .map_err(|e| {
+            if e.0 == "id_conflict" {
+                conflict()
+            } else {
+                unavailable()
+            }
+        })?
+    {
+        tx.commit().await.map_err(db)?;
+        return Ok(Json(old));
+    }
+    let (enabled, pending): (bool, Option<Value>) = sqlx::query_as(
+        "SELECT enabled,restart_request FROM supervisor_controls WHERE conversation_id=$1 FOR UPDATE",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(missing)?;
+    // One restart or renewal at a time, as for supervisor.restart.
+    if !enabled || pending.is_some() {
+        return Err(conflict());
+    }
+    let restart = aq_supervisor_control::global_tools::RestartRequest {
+        operation_id: request.operation_id,
+        fresh: true,
+        renew: true,
+        requested_by: principal.actor_id,
+        requested_at_ms: at,
+    };
+    sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+        .bind(conversation)
+        .bind(json!(restart))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let response = json!({"api_version":1,"operation_id":request.operation_id,"conversation_id":conversation,"restart_request":restart});
+    receipt(&mut tx, &actor, request.operation_id, &payload, &response)
+        .await
+        .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(response))
+}
+
 /// Supervisor coordination stays in the target's inbox. A global supervisor
 /// delegates across projects; a project supervisor replies to global or itself.
 pub(super) async fn send(

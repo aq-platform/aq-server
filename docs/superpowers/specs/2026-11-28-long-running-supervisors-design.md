@@ -425,8 +425,10 @@ A renewal is a fresh CLI process with an empty model context. These survive:
   - open escalations the supervisor sent;
   - tickets it filed, which carry its actor in `command_audit`;
   - the latest digest.
-- **The renewal input:** "Renewed (reason). Read notes.md, run
-  `aq message inbox`, read the latest digest."
+- **The renewal input:** "Renewed (reason). Read notes.md and the latest
+  digest; list your inbox. Run: `echo '{"params":{…}}' |
+  /usr/local/bin/aq-supervisor-host tool message.inbox`". The container has
+  no `aq` binary; every typed line names that entry point (`session/goal.rs`).
 
 A crash restart uses `--resume`, so the model context also survives.
 

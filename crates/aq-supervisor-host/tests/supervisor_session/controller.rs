@@ -147,21 +147,30 @@ impl Fixture {
             .await
             .unwrap();
     }
+    /// The fixture records a typed command the real container could not run
+    /// before it records the input or its Stop, so every wait below fails on it.
+    fn assert_runnable(&self) {
+        if let Ok(refused) = std::fs::read_to_string(self.home().join("refused.log")) {
+            panic!("typed a command the supervisor container cannot run: {refused}");
+        }
+    }
     async fn wait_input(&self, text: &str) {
         loop {
             if std::fs::read_to_string(self.home().join("inputs.log"))
                 .is_ok_and(|s| s.lines().any(|s| s == text))
             {
-                return;
+                return self.assert_runnable();
             }
+            self.assert_runnable();
             tokio::task::yield_now().await;
         }
     }
     async fn wait_idle(&self) {
         loop {
             if self.home().join("stop.json").exists() {
-                return;
+                return self.assert_runnable();
             }
+            self.assert_runnable();
             tokio::task::yield_now().await;
         }
     }
@@ -197,6 +206,36 @@ impl Fixture {
         assert_eq!(self.phase().await, "stopped");
     }
 }
+/// A command line as the real supervisor container runs it, spelled out here
+/// rather than shared with the controller.
+fn tool(name: &str, params: Value) -> String {
+    format!(
+        "echo '{}' | /usr/local/bin/aq-supervisor-host tool {name}",
+        json!({ "params": params })
+    )
+}
+impl Fixture {
+    fn inbox(&self, after: u128) -> String {
+        let recipient =
+            json!({"kind":"global_supervisor","conversation_id":self.config.conversation_id});
+        tool(
+            "message.inbox",
+            json!({"recipient":recipient,"after":after.to_string(),"limit":32}),
+        )
+    }
+    fn start_line(&self) -> String {
+        format!(
+            "Start: read your notes file, then list your inbox. Run: {}",
+            self.inbox(0)
+        )
+    }
+    fn renewed_line(&self, reason: &str) -> String {
+        format!(
+            "Renewed ({reason}). Read notes.md and the latest digest; list your inbox. Run: {}",
+            self.inbox(0)
+        )
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::process::Command::new(&self.config.tmux)
@@ -214,8 +253,7 @@ async fn starts_adopts_many_inputs_and_resumes_a_crashed_cli() {
     let f = Fixture::new("claude").await;
     let mut c = f.controller();
     c.step(1000).await.unwrap();
-    f.wait_input("Start: read your notes file, then run aq message inbox.")
-        .await;
+    f.wait_input(&f.start_line()).await;
     f.wait_idle().await;
     c.step(1001).await.unwrap();
     let phases: Vec<String> = sqlx::query_scalar("SELECT phase FROM phase_log")
@@ -280,8 +318,7 @@ async fn crashloop_guard_is_cleared_by_owner_control_revision() {
     let mut c = f.controller();
     c.step(1000).await.unwrap();
     for now in 1001..=1003 {
-        f.wait_input("Start: read your notes file, then run aq message inbox.")
-            .await;
+        f.wait_input(&f.start_line()).await;
         f.input("CRASH").await;
         f.wait_dead().await;
         c.step(now).await.unwrap();
@@ -561,14 +598,12 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
     assert!(args.lines().last().unwrap().contains("--session-id"));
     assert!(!args.lines().last().unwrap().contains("--resume"));
-    f.wait_input(RENEWED_AFTER_FAILED_RESUME).await;
+    f.wait_input(&f.renewed_line("resume failed")).await;
     f.stop(&mut c, 1004).await;
 }
 
 #[path = "deliver.rs"]
 mod deliver;
-const RENEWED_AFTER_FAILED_RESUME: &str =
-    "Renewed (resume failed). Read notes.md, run aq message inbox, read the latest digest.";
 
 impl Fixture {
     async fn limits(
@@ -641,10 +676,7 @@ async fn context_over_the_threshold_warns_then_renews_fresh() {
     assert!(f.last_launch().contains(&format!("--session-id {cli}")));
     f.wait_idle().await;
     c.step(1002).await.unwrap();
-    f.wait_input(
-        "Renewed (context 150011 tokens). Read notes.md, run aq message inbox, read the latest digest.",
-    )
-    .await;
+    f.wait_input(&f.renewed_line("context 150011 tokens")).await;
     let launch = f.last_launch();
     let fresh = f.state()["cli_id"].as_str().unwrap().to_owned();
     assert_ne!(fresh, cli);
@@ -728,7 +760,7 @@ async fn notes_are_copied_and_over_the_bound_only_asked_to_be_shortened() {
 }
 
 #[tokio::test]
-async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
+async fn a_supervisor_renew_starts_fresh_at_the_next_idle_point() {
     let f = Fixture::new("claude").await;
     f.limits(|l| l.context_renew_tokens = 0).await;
     let mut c = f.controller();
@@ -736,16 +768,40 @@ async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
     f.wait_idle().await;
     c.step(1001).await.unwrap();
     let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
-    c.request_renewal("requested by owner").unwrap();
+    // The control row supervisor.renew writes for the calling supervisor.
+    let request = aq_supervisor_control::global_tools::RestartRequest {
+        operation_id: Uuid::new_v4(),
+        fresh: true,
+        renew: true,
+        requested_by: Uuid::new_v4(),
+        requested_at_ms: 1001,
+    };
+    let pending = || {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT restart_request FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+    };
+    sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+        .bind(f.config.conversation_id)
+        .bind(json!(request))
+        .execute(&f.pool)
+        .await
+        .unwrap();
     c.step(1002).await.unwrap();
-    f.wait_input(
-        "Renewed (requested by owner). Read notes.md, run aq message inbox, read the latest digest.",
-    )
-    .await;
-    assert_ne!(f.state()["cli_id"], cli);
+    f.wait_input(&f.renewed_line("requested by the supervisor"))
+        .await;
+    let renewed = f.state()["cli_id"].clone();
+    assert_ne!(renewed, cli);
     assert!(!f.last_launch().contains("--resume"));
     assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 0);
-    f.stop(&mut c, 1003).await;
+    // The request is handled once: the next step clears it and keeps the CLI.
+    f.wait_idle().await;
+    c.step(1003).await.unwrap();
+    assert!(pending().await.unwrap().is_none());
+    assert_eq!(f.state()["cli_id"], renewed);
+    f.stop(&mut c, 1004).await;
 }
 
 /// Long-running supervisors P5: the server's versioned login store as the
@@ -978,10 +1034,7 @@ async fn requested_restarts_prove_stop_resume_or_start_fresh_and_replay_once() {
                 !transcript.exists(),
                 "fresh restart archives the old context"
             );
-            f.wait_input(
-                "Renewed (Requested restart). Read notes.md, run aq message inbox, read the latest digest.",
-            )
-            .await;
+            f.wait_input(&f.renewed_line("Requested restart")).await;
         } else {
             assert_eq!(f.state()["cli_id"], original);
             assert!(transcript.exists(), "resume keeps its context");

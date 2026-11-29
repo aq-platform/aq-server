@@ -119,6 +119,9 @@ struct Restart {
 pub struct RestartRequest {
     pub operation_id: Uuid,
     pub fresh: bool,
+    /// `supervisor.renew`: a fresh start at the next idle point, not a stop now.
+    #[serde(default)]
+    pub renew: bool,
     pub requested_by: Uuid,
     pub requested_at_ms: i64,
 }
@@ -191,6 +194,7 @@ async fn mutate(
         let restart = RestartRequest {
             operation_id: op,
             fresh: request["fresh"].as_bool().unwrap_or(false),
+            renew: false,
             requested_by: actor,
             requested_at_ms: at,
         };

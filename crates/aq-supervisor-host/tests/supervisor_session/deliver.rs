@@ -60,8 +60,9 @@ impl Fixture {
     async fn wait_lines(&self, count: usize) {
         loop {
             if self.input_lines().len() >= count {
-                return;
+                return self.assert_runnable();
             }
+            self.assert_runnable();
             tokio::task::yield_now().await;
         }
     }
@@ -76,8 +77,16 @@ impl Fixture {
         std::fs::rename(temporary, marker).unwrap();
     }
 }
-fn owner_pointer(id: Uuid) -> String {
-    format!("Mail {id} from owner. Read it: aq message body {id}")
+impl Fixture {
+    fn owner_pointer(&self, id: Uuid) -> String {
+        let recipient =
+            json!({"kind":"global_supervisor","conversation_id":self.config.conversation_id});
+        let read = tool(
+            "message.body",
+            json!({"recipient":recipient,"message_id":id,"offset":"0","max_bytes":16384}),
+        );
+        format!("Mail {id} from owner. Read it: {read}")
+    }
 }
 
 #[tokio::test]
@@ -89,7 +98,7 @@ async fn owner_mail_is_one_pointer_without_a_new_process() {
     let pid = c.pane_pid().await.unwrap();
     let id = f.mail(true).await;
     c.step(1001).await.unwrap();
-    f.wait_input(&owner_pointer(id)).await;
+    f.wait_input(&f.owner_pointer(id)).await;
     f.wait_idle().await;
     drop(c);
     let mut c = f.controller();
@@ -125,7 +134,7 @@ async fn busy_mail_coalesces_and_names_owner_mail_first() {
     let pid = c.pane_pid().await.unwrap();
     f.idle_point();
     c.step(1002).await.unwrap();
-    f.wait_input("3 new messages (1 owner). Run aq message inbox.")
+    f.wait_input(&format!("3 new messages (1 owner). Run: {}", f.inbox(0)))
         .await;
     assert_eq!(f.input_lines().len(), 3);
     assert_eq!(c.pane_pid().await.unwrap(), pid);
@@ -152,8 +161,8 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
         assert!(f.config.root.join(format!("session/input-{id}")).exists());
         if pasted {
             // The same journal is also safe if the controller died after Enter.
-            f.input(&owner_pointer(id)).await;
-            f.wait_input(&owner_pointer(id)).await;
+            f.input(&f.owner_pointer(id)).await;
+            f.wait_input(&f.owner_pointer(id)).await;
             f.wait_idle().await;
         }
         drop(c);
@@ -168,7 +177,7 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
         assert_eq!(
             f.input_lines()
                 .iter()
-                .filter(|l| **l == owner_pointer(id))
+                .filter(|l| **l == f.owner_pointer(id))
                 .count(),
             usize::from(pasted)
         );
@@ -193,7 +202,7 @@ async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
     f.wait_idle().await;
     let id = f.mail(true).await;
     c.step(1001).await.unwrap();
-    f.wait_input(&owner_pointer(id)).await;
+    f.wait_input(&f.owner_pointer(id)).await;
     f.wait_idle().await;
     for now in 1002..1008 {
         c.step(now).await.unwrap();
@@ -207,7 +216,7 @@ async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
     c.step(1008).await.unwrap();
     f.wait_lines(3).await;
     f.wait_idle().await;
-    assert_eq!(f.input_lines()[2], owner_pointer(id));
+    assert_eq!(f.input_lines()[2], f.owner_pointer(id));
     sqlx::query("INSERT INTO supervisor_inbox_receipts VALUES($1,'received',1009)")
         .bind(id)
         .execute(&f.pool)
@@ -235,7 +244,7 @@ async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
     f.wait_idle().await;
     let first = f.mail(true).await;
     c.step(2000).await.unwrap();
-    f.wait_input(&owner_pointer(first)).await;
+    f.wait_input(&f.owner_pointer(first)).await;
     f.wait_idle().await;
     f.mail(false).await;
     c.step(2001).await.unwrap();
@@ -247,14 +256,18 @@ async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
     c.step(2099).await.unwrap();
     assert_eq!(f.input_lines().len(), 2);
     c.step(2100).await.unwrap();
-    f.wait_input("2 new messages (1 owner). Run aq message inbox.")
-        .await;
+    // Owner mail after the first delivered message; all internal mail.
+    f.wait_input(&format!(
+        "2 new messages (1 owner). Run: {}",
+        f.inbox(1 << 64)
+    ))
+    .await;
     f.wait_idle().await;
     assert_eq!(f.input_lines().len(), 3);
     f.limits(|l| l.digest_interval_ms = 7_200_000).await;
     let next = f.mail(true).await;
     c.step(3_602_100).await.unwrap();
-    f.wait_input(&owner_pointer(next)).await;
+    f.wait_input(&f.owner_pointer(next)).await;
     assert_eq!(
         f.input_lines().len(),
         4,
@@ -299,11 +312,6 @@ async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
     )
     .unwrap();
     std::fs::write(f.config.workspace.join("respond-to-mail"), "").unwrap();
-    std::fs::write(
-        f.config.workspace.join("mailbox.json"),
-        aq_supervisor_control::wire::recipient(f.config.conversation_id).to_string(),
-    )
-    .unwrap();
     let mut c = f.controller();
     c.step(1000).await.unwrap();
     f.wait_idle().await;
@@ -321,12 +329,18 @@ async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
     let body = response.text().await.unwrap();
     assert!(status.is_success(), "{status}: {body}");
     c.step(1001).await.unwrap();
-    f.wait_input(&owner_pointer(id)).await;
+    f.wait_input(&f.owner_pointer(id)).await;
     // The fixture writes Stop only after both broker commands have finished.
     f.wait_idle().await;
+    // The fixture ran the typed pointers themselves against the live server.
     let read: Value =
-        serde_json::from_slice(&std::fs::read(f.home().join("read.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(f.home().join("message.body.json")).unwrap())
+            .unwrap();
     assert_eq!(read["body"], "Please reply.", "{read}");
+    let inbox: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
+            .unwrap();
+    assert_eq!(inbox["api_version"], 1, "{inbox}");
     let history: Value = client
         .get(&path)
         .send()

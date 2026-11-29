@@ -84,7 +84,26 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
         });
         out.push((cell, status == "pending"));
     }
+<<<<<<< HEAD
 
+=======
+    // Under the flag supervisors use their own capacity, not workers' (design §8.1, owner decision Q2).
+    #[cfg(not(feature = "long_running_supervisors"))]
+    {
+        // Central supervisor generations reserve before dispatch and retain the
+        // pinned admission class even if the owner's supervisor profile changes.
+        let supervisors:Vec<(Option<String>,Option<String>)>=sqlx::query_as("SELECT s.provider,s.intelligence_class FROM central_session_generations g LEFT JOIN swarm_supervisor_admissions s USING(actor_id,generation) WHERE g.state_bytes::jsonb#>>'{data,phase}' NOT IN ('stopped_reported','cancelled_before_start')").fetch_all(&mut *conn).await?;
+        for (provider, class) in supervisors {
+            out.push((
+                Cell {
+                    provider: provider.unwrap_or_else(|| "unknown".into()),
+                    intelligence_class: class.unwrap_or_else(|| "__unclassified".into()),
+                },
+                false,
+            ));
+        }
+    }
+>>>>>>> refs/remotes/central/main
     Ok(out)
 }
 fn attempt_cell(row: &sqlx::postgres::PgRow) -> Cell {

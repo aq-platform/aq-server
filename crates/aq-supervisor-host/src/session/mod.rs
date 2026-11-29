@@ -99,6 +99,15 @@ struct Renewal {
     stage: Stage,
 }
 const RENEW_WARNING: &str = "Update notes.md now; you will be renewed";
+/// A fresh start at the next idle point, unless one is already stopping.
+fn renew_at_idle(state: &mut State, reason: String) {
+    if state.renewal.as_ref().is_none_or(|r| r.stage != Stage::Due) {
+        state.renewal = Some(Renewal {
+            reason,
+            stage: Stage::Wait,
+        });
+    }
+}
 /// Typed input derived from its cause, so a retried step replays nothing.
 fn operation(state: &State, purpose: &str, key: &str) -> Uuid {
     use sha2::Digest as _;
@@ -320,7 +329,12 @@ impl Controller {
         if let Some(request) = &control.restart_request
             && state.last_restart_request != Some(request.operation_id)
         {
-            return self.requested_restart(state, request, &limits, now).await;
+            if !request.renew {
+                return self.requested_restart(state, request, &limits, now).await;
+            }
+            // supervisor.renew: handled once, then the idle-point renewal below.
+            state.last_restart_request = Some(request.operation_id);
+            renew_at_idle(&mut state, "requested by the supervisor".into());
         }
         self.record(&state, now).await?;
         if state.phase == "crashlooping" {
@@ -507,11 +521,12 @@ impl Controller {
         Ok(())
     }
     async fn initial_input(&self, session: &Session, state: &State) -> Result<()> {
+        let inbox = deliver::inbox(state.conversation, 0);
         let line = match &state.renewed {
             Some(reason) => format!(
-                "Renewed ({reason}). Read notes.md, run aq message inbox, read the latest digest."
+                "Renewed ({reason}). Read notes.md and the latest digest; list your inbox. Run: {inbox}"
             ),
-            None => "Start: read your notes file, then run aq message inbox.".into(),
+            None => format!("Start: read your notes file, then list your inbox. Run: {inbox}"),
         };
         session
             .type_line(state.first_input, &self.config.root, &line)
@@ -545,8 +560,8 @@ impl Controller {
         }
         Ok(false)
     }
-    /// A fresh start at the next idle point, for `supervisor.renew` and
-    /// `supervisor.restart` with `fresh`. The reason is shown to the new CLI.
+    /// A fresh start at the next idle point, as `supervisor.renew` asks through
+    /// the control row. The reason is shown to the new CLI.
     pub fn request_renewal(&mut self, reason: &str) -> Result<()> {
         let mut state = self
             .state
@@ -559,10 +574,7 @@ impl Controller {
             .take(200)
             .collect::<String>();
         ensure!(!reason.trim().is_empty(), "renewal reason required");
-        state.renewal = Some(Renewal {
-            reason,
-            stage: Stage::Wait,
-        });
+        renew_at_idle(&mut state, reason);
         self.retain(&state)
     }
     async fn restart(

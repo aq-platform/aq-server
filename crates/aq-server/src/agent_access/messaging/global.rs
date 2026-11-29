@@ -165,7 +165,8 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         .route("/v1/supervisor/inbox", post(inbox::list))
         .route("/v1/supervisor/inbox/body", post(inbox::body))
         .route("/v1/supervisor/inbox/ack", post(inbox::ack))
-        .route("/v1/supervisor/post", post(inbox::post));
+        .route("/v1/supervisor/post", post(inbox::post))
+        .route("/v1/supervisor/renew", post(inbox::renew));
     router
         .layer(DefaultBodyLimit::max(131072))
         .layer(Extension(service.clone()))

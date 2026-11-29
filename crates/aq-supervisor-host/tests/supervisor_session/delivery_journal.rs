@@ -74,21 +74,48 @@ fn pointers_name_mail_without_pasting_its_body_or_sender_text() {
     };
     let system = SessionMail {
         id: Uuid::new_v4(),
-        cursor: 1,
+        cursor: 8,
         owner: false,
         sender: serde_json::json!({"kind":"untrusted\ntext"}),
         acknowledged: false,
     };
-    assert_eq!(
-        pointer(&[&owner]),
+    let conversation = Uuid::new_v4();
+    let delivery = Delivery {
+        delivered_cursor: 4,
+        inbox_cursor: 7,
+        ..Default::default()
+    };
+    let recipient = serde_json::json!({"kind":"global_supervisor","conversation_id":conversation});
+    // The real container's entry point, spelled out rather than shared.
+    let run = |name: &str, params: serde_json::Value| {
         format!(
-            "Mail {} from owner. Read it: aq message body {}",
-            owner.id, owner.id
+            "echo '{}' | /usr/local/bin/aq-supervisor-host tool {name}",
+            serde_json::json!({ "params": params })
+        )
+    };
+    assert_eq!(
+        pointer(conversation, &[&owner], &delivery),
+        format!(
+            "Mail {} from owner. Read it: {}",
+            owner.id,
+            run(
+                "message.body",
+                serde_json::json!({"recipient":recipient,"message_id":owner.id,"offset":"0","max_bytes":16384})
+            )
         )
     );
+    // Each stream starts before its oldest named mail, even one redelivered.
+    // Owner half 0 (cursor 1 redelivered), internal half 7 (cursor 8).
+    let after = "7";
     assert_eq!(
-        pointer(&[&owner, &system]),
-        "2 new messages (1 owner). Run aq message inbox."
+        pointer(conversation, &[&owner, &system], &delivery),
+        format!(
+            "2 new messages (1 owner). Run: {}",
+            run(
+                "message.inbox",
+                serde_json::json!({"recipient":recipient,"after":after,"limit":32})
+            )
+        )
     );
-    assert!(!pointer(&[&system]).contains('\n'));
+    assert!(!pointer(conversation, &[&system], &delivery).contains('\n'));
 }
