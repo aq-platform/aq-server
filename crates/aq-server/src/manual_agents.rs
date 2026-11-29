@@ -56,6 +56,66 @@ pub(super) fn supervisor_controls(state: &AppState) -> axum::Router<AppState> {
     aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner).routes()
 }
 
+#[cfg(feature = "long_running_supervisors")]
+pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Router<AppState>) {
+    let pool = state.store.pool.clone();
+    let clock = state.clock.clone();
+    let producer: Auth = Arc::new(move |headers| {
+        let (pool, clock) = (pool.clone(), clock.clone());
+        Box::pin(async move {
+            let rejected = || {
+                Error(
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "Session credential required",
+                )
+            };
+            let token = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .ok_or_else(rejected)?;
+            let principal = aq_supervisor_control::authority::authenticate(
+                &pool,
+                token,
+                "owner",
+                clock().timestamp_millis() as u64,
+            )
+            .await?;
+            if principal.generation != 0 {
+                return Err(rejected());
+            }
+            Ok(sqlx::query_scalar(
+                "SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1",
+            )
+            .bind(principal.actor_id)
+            .fetch_one(&pool)
+            .await?)
+        })
+    });
+    let mut service = service(state);
+    let owner = service.owner.clone();
+    service.owner = Arc::new(move |headers| {
+        let owner = owner.clone();
+        Box::pin(async move {
+            if aq_supervisor_control::owner::DELEGATED_OWNER
+                .try_with(|_| ())
+                .is_ok()
+                || headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("Bearer aqsv1_"))
+            {
+                return Err(Error(
+                    axum::http::StatusCode::FORBIDDEN,
+                    "Owner terminal viewer required",
+                ));
+            }
+            owner(headers).await
+        })
+    });
+    service.supervisor_routes(producer)
+}
+
 pub(super) fn supervisor_nests(state: &AppState, owner: Option<Router>) -> Router<AppState> {
     let settings = crate::routing::settings_routes()
         .merge(crate::role_settings::admin_routes())

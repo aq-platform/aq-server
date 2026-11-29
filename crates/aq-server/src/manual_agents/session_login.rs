@@ -8,6 +8,10 @@
 //! `POST /v1/worker/manual-agents/{id}/login/refresh?base_version=N` stores the
 //! body as version N+1 while N is current (origin `refresh`) and otherwise
 //! answers `409` with the current version, exactly like an attempt's write-back.
+//!
+//! With `long_running_supervisors`, `POST /v1/supervisor/login` and
+//! `POST /v1/supervisor/login/refresh?base_version=N` serve a Codex
+//! supervisor's login the same way, authenticated by its session credential.
 use crate::{
     AppState,
     error::{AppError, db},
@@ -41,9 +45,14 @@ fn refused() -> AppError {
 }
 
 pub(crate) fn routes(state: AppState) -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/v1/worker/manual-agents/{id}/login", post(lease))
-        .route("/v1/worker/manual-agents/{id}/login/refresh", post(refresh))
+        .route("/v1/worker/manual-agents/{id}/login/refresh", post(refresh));
+    #[cfg(feature = "long_running_supervisors")]
+    let router = router
+        .route("/v1/supervisor/login", post(supervisor::lease))
+        .route("/v1/supervisor/login/refresh", post(supervisor::refresh));
+    router
         .layer(DefaultBodyLimit::max(MAX_BYTES))
         .with_state(state)
 }
@@ -91,14 +100,29 @@ async fn held(
     if !live(&status, desired) {
         return Err(refused());
     }
+    let node = auth.id();
+    locked(state, tx, registry, provider, |r, p| {
+        r.subscription_for(node, p)
+    })
+    .await
+}
+
+/// Fences the registry, picks the login with `select` and locks its lineage
+/// in `tx`, which already holds the caller's authorization.
+async fn locked(
+    state: &AppState,
+    mut tx: Transaction<'static, Postgres>,
+    registry: Arc<LoadedRegistry>,
+    provider: String,
+    select: impl for<'r> Fn(
+        &'r LoadedRegistry,
+        &str,
+    ) -> Option<(usize, &'r aq_selection::AuthorizedCredential)>,
+) -> Result<Held, AppError> {
     crate::intelligence::fence_current_registry(state, &mut tx).await?;
-    let (index, credential) = registry
-        .subscription_for(auth.id(), &provider)
-        .ok_or_else(|| {
-            AppError::Conflict(
-                "No permitted server subscription is available for this provider".into(),
-            )
-        })?;
+    let (index, credential) = select(&registry, &provider).ok_or_else(|| {
+        AppError::Conflict("No permitted server subscription is available for this provider".into())
+    })?;
     let base = registry.fingerprints[index].clone().ok_or_else(refused)?;
     let lineage = lineage_locked(
         &mut tx,
@@ -121,10 +145,15 @@ async fn lease(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, AppError> {
-    let mut held = held(&state, &headers, id, |status, desired| {
+    let held = held(&state, &headers, id, |status, desired| {
         desired && status != "pending"
     })
     .await?;
+    lease_held(&state, held).await
+}
+
+/// The newest stored login of `held`'s lineage, with its version.
+async fn lease_held(state: &AppState, mut held: Held) -> Result<Response, AppError> {
     let source = match (head(&held.lineage), &held.registry.config.material_store) {
         (Some(entry), Some(dir)) => Some(HeadSource::of(entry, dir)),
         (Some(_), None) => return Err(refused()),
@@ -175,10 +204,22 @@ async fn refresh(
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(refused());
     }
-    let mut held = held(&state, &headers, id, |status, _| {
+    let held = held(&state, &headers, id, |status, _| {
         matches!(status, "running" | "stopping")
     })
     .await?;
+    refresh_held(&state, held, base_version, bytes).await
+}
+
+/// Stores `bytes` as the next version of `held`'s lineage while
+/// `base_version` is current (compare-and-swap); otherwise `409` with the
+/// current version.
+async fn refresh_held(
+    state: &AppState,
+    mut held: Held,
+    base_version: i64,
+    bytes: Arc<Zeroizing<Vec<u8>>>,
+) -> Result<Response, AppError> {
     // Only a Codex login rotates; a Claude token is never written back.
     let dir = held.registry.config.material_store.clone();
     let Some(dir) = dir.filter(|_| held.provider == codex::PROVIDER) else {
@@ -228,4 +269,71 @@ async fn refresh(
         StatusCode::CONFLICT
     };
     Ok((status, Json(outcome)).into_response())
+}
+
+/// A long-running Codex supervisor's login: the same lease and write-back,
+/// authorized by the session credential of its current instance instead of a
+/// node, and the provider's login open to every enrolled node.
+#[cfg(feature = "long_running_supervisors")]
+mod supervisor {
+    use super::*;
+
+    async fn held(
+        state: &AppState,
+        headers: &HeaderMap,
+        write_back: bool,
+    ) -> Result<Held, AppError> {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| {
+                AppError::Unauthenticated("Supervisor session credential required".into())
+            })?;
+        let registry = state.config.intelligence.clone().ok_or_else(refused)?;
+        let mut tx = state.store.pool.begin().await.map_err(db)?;
+        sqlx::query("SET LOCAL lock_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let now =
+            u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
+        let holder = aq_supervisor_control::login::authenticate(&mut tx, token, write_back, now)
+            .await
+            .map_err(|aq_manual_sessions::Error(status, message)| match status {
+                StatusCode::UNAUTHORIZED => AppError::Unauthenticated(message.into()),
+                _ => AppError::Busy,
+            })?;
+        // Only a Codex supervisor leases; a Claude one keeps its token file.
+        if holder.harness != "codex" || holder.provider != codex::PROVIDER {
+            return Err(refused());
+        }
+        locked(state, tx, registry, holder.provider, |r, p| {
+            r.supervisor_subscription(p)
+        })
+        .await
+    }
+
+    pub(super) async fn lease(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+    ) -> Result<Response, AppError> {
+        let held = held(&state, &headers, false).await?;
+        lease_held(&state, held).await
+    }
+
+    pub(super) async fn refresh(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+        Query(Based { base_version }): Query<Based>,
+        body: Bytes,
+    ) -> Result<Response, AppError> {
+        let bytes = Arc::new(Zeroizing::new(body.to_vec()));
+        drop(body);
+        if bytes.is_empty() || bytes.len() > MAX_BYTES {
+            return Err(refused());
+        }
+        let held = held(&state, &headers, true).await?;
+        refresh_held(&state, held, base_version, bytes).await
+    }
 }

@@ -221,6 +221,24 @@ impl LoadedRegistry {
         node: Uuid,
         provider: &str,
     ) -> Option<(usize, &aq_selection::AuthorizedCredential)> {
+        self.subscription_where(provider, |cfg| cfg.allows(node))
+    }
+    /// The server login a long-running supervisor of `provider` leases. A
+    /// supervisor container is no node, so only a login open to every
+    /// enrolled node qualifies; otherwise the same choice as
+    /// [`Self::subscription_for`], so a supervisor and the provider's task
+    /// attempts share one login lineage.
+    pub fn supervisor_subscription(
+        &self,
+        provider: &str,
+    ) -> Option<(usize, &aq_selection::AuthorizedCredential)> {
+        self.subscription_where(provider, |cfg| cfg.allow_enrolled_nodes)
+    }
+    fn subscription_where(
+        &self,
+        provider: &str,
+        placement: impl Fn(&crate::CredentialConfig) -> bool,
+    ) -> Option<(usize, &aq_selection::AuthorizedCredential)> {
         self.credentials.iter().enumerate().find(|(i, c)| {
             let cfg = &self.config.credentials[*i];
             c.enabled
@@ -228,7 +246,7 @@ impl LoadedRegistry {
                 && c.provider == provider
                 && c.material_owner.is_some()
                 && cfg.kind == aq_selection::CredentialKind::SubscriptionLogin
-                && cfg.allows(node)
+                && placement(cfg)
                 && aq_selection::credential_backend_policy(
                     &cfg.allowed_backends,
                     Some(aq_selection::BackendKind::DockerLocal),

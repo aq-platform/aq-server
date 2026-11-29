@@ -546,7 +546,7 @@ pub(crate) fn redact_login(mut text: String, documents: &[&[u8]]) -> Result<Stri
     Ok(text)
 }
 
-fn protected_read_native(path: &Path, owner: u32) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn protected_read_native(path: &Path, owner: u32) -> Result<Zeroizing<Vec<u8>>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

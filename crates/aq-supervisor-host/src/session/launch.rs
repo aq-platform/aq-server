@@ -23,7 +23,8 @@ struct Launch {
     workspace: PathBuf,
     native: PathBuf,
     digest: Digest,
-    secret: PathBuf,
+    /// The login file; none for a Codex login the controller leased.
+    secret: Option<PathBuf>,
     profile: Value,
     origin: String,
     cli_id: String,
@@ -34,21 +35,25 @@ struct Launch {
 fn installation<'a>(
     config: &'a ServiceConfig,
     profile: &Value,
-) -> Result<(&'a Path, &'a Digest, &'a Path)> {
+) -> Result<(&'a Path, &'a Digest, Option<&'a Path>)> {
     if profile["harness"] == "claude" {
         let c = config
             .claude
             .as_ref()
             .context("Claude installation unavailable")?;
-        Ok((&c.native, &c.native_digest, &c.secret_file))
+        Ok((&c.native, &c.native_digest, Some(&c.secret_file)))
     } else {
         config.codex()?.context("Codex installation unavailable")
     }
 }
 impl Controller {
+    /// The login file's digest; a leased Codex login has no file (empty digest).
     pub(super) fn login_digest(&self, profile: &Value) -> Result<Digest> {
         let (_, _, secret) = installation(&self.config, profile)?;
-        Ok(Digest::of(&protected_read(secret, 65536)?))
+        Ok(match secret {
+            Some(secret) => Digest::of(&protected_read(secret, 65536)?),
+            None => Digest::of(b""),
+        })
     }
     pub(super) fn prepare_launch(&self, state: &State) -> Result<PathBuf> {
         let (native, digest, secret) = installation(&self.config, &state.profile)?;
@@ -57,7 +62,7 @@ impl Controller {
             workspace: self.config.workspace.clone(),
             native: native.into(),
             digest: digest.clone(),
-            secret: secret.into(),
+            secret: secret.map(Into::into),
             profile: state.profile.clone(),
             origin: self.config.server_origin.clone(),
             cli_id: state.cli_id.clone(),
@@ -109,8 +114,12 @@ pub fn native(path: &Path) -> Result<()> {
     let token;
     let claude = launch.profile["harness"] == "claude";
     if claude {
+        let secret = launch
+            .secret
+            .as_deref()
+            .context("Claude login file missing")?;
         token = aq_intelligence_config::material::normalize_claude_token(Zeroizing::new(
-            protected_read(&launch.secret, 65536)?,
+            protected_read(secret, 65536)?,
         ))?;
         let broker = subscription::claude::broker_config(
             &launch.home,
@@ -158,7 +167,12 @@ pub fn native(path: &Path) -> Result<()> {
         )?;
     } else {
         if !launch.home.join("auth.json").exists() {
-            subscription::stage_login(&launch.secret, &launch.home, identity)?;
+            // A leased login is written into the home by the controller.
+            let secret = launch
+                .secret
+                .as_deref()
+                .context("Codex login lease missing")?;
+            subscription::stage_login(secret, &launch.home, identity)?;
         }
         token = Zeroizing::new(Vec::new());
         args = vec![

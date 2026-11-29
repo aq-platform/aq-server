@@ -5,8 +5,10 @@ mod deliver;
 mod global_tools;
 mod goal;
 pub mod launch;
+mod login;
 mod notes;
 mod proof;
+mod stream;
 mod tmux;
 use crate::{service::ServiceConfig, service_config::clean_homes};
 use anyhow::{Context, Result, ensure};
@@ -70,6 +72,15 @@ struct State {
     /// The Stop marker of the last idle point; a new marker is a new idle point.
     #[serde(default)]
     idle_marker: Option<String>,
+    /// A leased Codex login's store version (P5); the write-back's base.
+    #[serde(default)]
+    login_version: Option<i64>,
+    /// The `auth.json` last leased or posted; another file is a change.
+    #[serde(default)]
+    login_seen: Option<Digest>,
+    /// The store holds a newer login: restart with resume at the next idle point.
+    #[serde(default)]
+    login_stale: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +123,7 @@ pub struct Controller {
     launcher: PathBuf,
     identity: crate::subscription::Identity,
     delivery: Option<deliver::Delivery>,
+    stream: Option<stream::Relay>,
 }
 impl Controller {
     pub fn new(config: ServiceConfig, pool: PgPool) -> Result<Self> {
@@ -136,6 +148,7 @@ impl Controller {
             launcher: std::env::current_exe()?,
             identity: crate::subscription::Identity::NATIVE,
             delivery: None,
+            stream: None,
         })
     }
     /// Integration fixtures point at the built host binary, never a different runtime.
@@ -270,6 +283,9 @@ impl Controller {
             notes_copied: None,
             notes_warned: None,
             idle_marker: None,
+            login_version: None,
+            login_seen: None,
+            login_stale: false,
         };
         let home = self.home(&state);
         std::fs::create_dir_all(&home)?;
@@ -367,6 +383,14 @@ impl Controller {
                 // ends the idle point, so the CLI's answer is the next one.
                 let mut typed =
                     point && self.idle_point(&session, &mut state, &limits, now).await?;
+                if point
+                    && !typed
+                    && !state.login_stale
+                    && self.leased(&state)
+                    && self.login_superseded(&state).await
+                {
+                    state.login_stale = true;
+                }
                 if !typed && let Some(renewal) = state.renewal.clone() {
                     if let Stage::Warn(operation) = renewal.stage {
                         session
@@ -392,6 +416,17 @@ impl Controller {
                 }
                 if typed {
                     state.idle_since = None;
+                } else if state.login_stale {
+                    session.stop().await?;
+                    return self
+                        .restart(
+                            state,
+                            &limits,
+                            now,
+                            "Codex login superseded",
+                            RestartMode::Resume,
+                        )
+                        .await;
                 } else if state.profile["harness"] == "claude"
                     && self.login_digest(&state.profile)? != state.login
                 {
@@ -412,6 +447,9 @@ impl Controller {
             self.renew(&mut state, &limits, now).await?;
             self.initial_input(&session, &state).await?;
             self.deliver(&session, &state, &limits, now).await?;
+            if self.leased(&state) {
+                self.write_back_login(&mut state).await?;
+            }
             state.phase = "running".into();
         } else if state.phase == "running" {
             return self
@@ -428,6 +466,7 @@ impl Controller {
         }
         self.record(&state, now).await?;
         self.publish_terminal(&state, &limits, now).await?;
+        self.stream(&state)?;
         self.acknowledge_restart(&state).await
     }
     async fn begin_admitted(
@@ -472,6 +511,9 @@ impl Controller {
             Some(self.identity.run_as),
         )?;
         self.renew(state, limits, now).await?;
+        if self.leased(state) {
+            self.lease_login(state).await?;
+        }
         let script = self.prepare_launch(state)?;
         let session = self.start_tmux(state, &script).await?;
         self.initial_input(&session, state).await?;
@@ -544,6 +586,7 @@ impl Controller {
         mode: RestartMode,
     ) -> Result<()> {
         let crashed = matches!(mode, RestartMode::Crash);
+        self.stream = None;
         self.kill_native()?;
         ensure!(self.stop_proven().await?, "native stop proof pending");
         if crashed {
@@ -555,6 +598,11 @@ impl Controller {
             && limits.crashloop_restarts != 0
             && state.consecutive >= limits.crashloop_restarts
         {
+            if self.leased(&state) {
+                // Best effort while this instance's credential is valid; stop
+                // offers the file again.
+                let _ = self.write_back_login(&mut state).await;
+            }
             state.phase = "crashlooping".into();
             return self.record(&state, now).await;
         }
@@ -616,6 +664,7 @@ impl Controller {
     }
     /// Request a graceful exit; a later pass proves termination before cleanup.
     pub async fn stop(&mut self, now: u64) -> Result<bool> {
+        self.stream = None;
         let Some(mut state) = self.state.clone() else {
             ensure!(
                 !self.exists().await?,
@@ -657,6 +706,14 @@ impl Controller {
         self.kill_native()?;
         if !self.stop_proven().await? {
             return Ok(false);
+        }
+        // The CLI's last refresh, before its login copy is removed. Retried
+        // while the session credential is valid; after that it cannot be kept.
+        if self.leased(&state)
+            && let Err(error) = self.write_back_login(&mut state).await
+            && now < state.expires
+        {
+            return Err(error);
         }
         aq_supervisor_control::session::revoke(&self.pool, state.conversation, now)
             .await

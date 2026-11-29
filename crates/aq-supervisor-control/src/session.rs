@@ -12,7 +12,7 @@ fn rejected() -> Error {
         "supervisor session credential rejected",
     )
 }
-fn digest(token: &str) -> String {
+pub(crate) fn digest(token: &str) -> String {
     hex::encode(sha2::Sha256::digest(token.as_bytes()))
 }
 

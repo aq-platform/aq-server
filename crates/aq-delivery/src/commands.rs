@@ -542,7 +542,9 @@ impl Delivery {
                 MergeAttempt::Unconfirmed(Step::Retry("in the merge queue".into()))
             }
             // The pull request is fine alone but not on the base the queue
-            // built: the playbook's conflict path sends it back to update.
+            // built. 2.10.0's merge has no failed outcome, so it answers
+            // conflict and records the failed checks; the delivery playbook
+            // reads them (`failed_checks_head`) and returns `checks_failed`.
             Ok(MergeOutcome::ChecksFailed { names, merge_group }) => {
                 let log = match merge_group {
                     Some(group) if check_log_bytes > 0 && !names.is_empty() => self

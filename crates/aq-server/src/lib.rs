@@ -278,7 +278,12 @@ pub fn build_admin_router_with_optional_owners(
     let media_routes = media
         .map(result_media::api::routes)
         .unwrap_or_else(|| result_media::api::unavailable_routes(false));
+    #[cfg(feature = "long_running_supervisors")]
+    let supervisor_terminals = manual_agents::supervisor_terminals(&state).0;
+    #[cfg(not(feature = "long_running_supervisors"))]
+    let supervisor_terminals = Router::new();
     let app = Router::new()
+        .merge(supervisor_terminals)
         .merge(
             dashboard
                 .as_ref()
@@ -413,7 +418,12 @@ fn build_worker_router_inner(
         .merge(task_workspace_delivery::worker_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes(&state.config.projects));
+    #[cfg(feature = "long_running_supervisors")]
+    let supervisor_terminals = manual_agents::supervisor_terminals(&state).1;
+    #[cfg(not(feature = "long_running_supervisors"))]
+    let supervisor_terminals = Router::new();
     let router = Router::new()
+        .merge(supervisor_terminals)
         .merge(closure)
         .merge(worker_api::worker_routes(state.clone()))
         .merge(delegated_permits::incarnation::routes(state.clone()))
