@@ -23,13 +23,12 @@ pub fn cell(input: &SelectionInputs, choice: &ConcreteChoice) -> Cell {
     }
 }
 
-/// The ordinary ranker owns route preferences and candidate eligibility. On a
-/// capacity refusal it ranks the same launch against one snapshot of all limits.
+/// Score eligible candidates against one snapshot of occupancy and all limits.
 /// The offer transaction independently fences the winner before claiming the task.
 pub async fn select(
     pool: &PgPool,
     launch: &Launch<'_>,
-    input: &SelectionInputs,
+    input: &mut SelectionInputs,
 ) -> Result<SelectionOutcome, PlacementError> {
     select_with_capacity(pool, launch, input, false).await
 }
@@ -39,7 +38,7 @@ pub async fn select(
 pub async fn select_for_workspace(
     pool: &PgPool,
     launch: &Launch<'_>,
-    input: &SelectionInputs,
+    input: &mut SelectionInputs,
 ) -> Result<SelectionOutcome, PlacementError> {
     select_with_capacity(pool, launch, input, true).await
 }
@@ -47,7 +46,7 @@ pub async fn select_for_workspace(
 async fn select_with_capacity(
     pool: &PgPool,
     launch: &Launch<'_>,
-    input: &SelectionInputs,
+    input: &mut SelectionInputs,
     workspace_alternative: bool,
 ) -> Result<SelectionOutcome, PlacementError> {
     let rank = if workspace_alternative {
@@ -55,40 +54,59 @@ async fn select_with_capacity(
     } else {
         select_for_offer_with_capacity
     };
-    let mut outcome = rank(launch, input, &BTreeMap::new())?;
-    let Some(preferred) = &outcome.resolved else {
-        return Ok(outcome);
-    };
-    let first = cell(input, &preferred.choice);
     let mut tx = pool.begin().await?;
-    let Some(capacity) = admission::Capacity::load(&mut tx).await? else {
+    let Some(capacity) = admission::Capacity::for_selection(&mut tx).await? else {
         tx.commit().await?;
-        return Ok(outcome);
+        return Ok(rank(launch, input, &BTreeMap::new())?);
     };
-    let mut wait = capacity.reason(Some(&first));
-    if let Some(first_reason) = wait {
-        let mut unavailable = BTreeMap::new();
-        for candidate in &launch.candidates {
-            let cell = Cell {
-                provider: candidate.provider.clone(),
-                intelligence_class: first.intelligence_class.clone(),
-            };
-            if let Some(reason) = capacity.reason(Some(&cell)) {
-                unavailable.insert(cell.provider, reason);
+    // Capacity and usage enter the same retained snapshot before scoring.
+    // A caller without quota data still gets headroom balancing.
+    let snapshot = input.balancing.get_or_insert_with(Default::default);
+    for candidate in &launch.candidates {
+        for credential in input
+            .credentials
+            .iter()
+            .filter(|c| c.provider == candidate.provider)
+        {
+            if !snapshot.providers.iter().any(|m| {
+                m.provider == candidate.provider
+                    && m.account_reference == credential.account_reference
+            }) {
+                snapshot.providers.push(aq_selection::ProviderMeasurement {
+                    provider: candidate.provider.clone(),
+                    account_reference: credential.account_reference.clone(),
+                    ..Default::default()
+                });
             }
         }
-        outcome = rank(launch, input, &unavailable)?;
-        if outcome.resolved.is_some() {
-            wait = None;
-        } else {
-            // Keep the preferred cell's actionable wait and all per-candidate traces.
-            outcome.reason_codes = vec![first_reason.into()];
+    }
+    capacity.measure(input);
+    let mut unavailable = BTreeMap::new();
+    let mut first = None;
+    let mut wait = None;
+    for candidate in &launch.candidates {
+        let cell = Cell {
+            provider: candidate.provider.clone(),
+            intelligence_class: input.project.intelligence_profile.clone(),
+        };
+        if let Some(reason) = capacity.reason(Some(&cell)) {
+            unavailable.insert(cell.provider.clone(), reason);
+            if first.is_none() {
+                first = Some(cell);
+                wait = Some(reason);
+            }
         }
+    }
+    let mut outcome = rank(launch, input, &unavailable)?;
+    if outcome.resolved.is_some() {
+        wait = None;
+    } else if let Some(reason) = wait {
+        outcome.reason_codes = vec![reason.into()];
     }
     admission::record_wait(
         &mut tx,
         input.project.lineage.task_id,
-        Some(&first),
+        first.as_ref(),
         input.now_ms as i64,
         wait,
     )

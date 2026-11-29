@@ -1,6 +1,8 @@
 //! Route types for the routing policy (spec 0011, section 3). Pure: no I/O.
 
+mod balancing;
 pub mod classify;
+pub use balancing::BalancingPolicy;
 
 use std::fmt;
 use std::str::FromStr;
@@ -134,6 +136,8 @@ pub struct RouteReason {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Route {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<BalancingPolicy>,
     pub class: Class,
     pub harnesses: Vec<String>,
     pub providers: Vec<String>,
@@ -172,6 +176,8 @@ fn is_zero(n: &u64) -> bool {
 /// What is stored under `aq:route`. No reasons, no classification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompactRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<Box<BalancingPolicy>>,
     pub c: Class,
     #[serde(default)]
     pub h: Vec<String>,
@@ -193,12 +199,13 @@ pub struct CompactRoute {
     pub e: Option<String>,
 }
 
-/// Restrictions a route places on selection. An empty `harnesses` or
-/// `providers` means no restriction.
+/// Retained route lists and the explicit balancing policy for selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteLimits {
-    // Retained decision format. Queued routes treat these lists as preferences,
-    // including when a historical decision's pinned flag was true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<BalancingPolicy>,
+    // Retained decision format. These historical lists no longer order selection;
+    // explicit requirements live in the balancing policy.
     pub harnesses: Vec<String>,
     pub providers: Vec<String>,
     pub prefer: Vec<String>,
@@ -210,6 +217,7 @@ impl Route {
     /// 16 hex characters of the policy digest.
     pub fn compact(&self, sequence: u64) -> Result<CompactRoute, Error> {
         let compact = CompactRoute {
+            balancing: self.balancing.clone().map(Box::new),
             c: self.class,
             h: self.harnesses.clone(),
             p: self.providers.clone(),
@@ -277,6 +285,7 @@ impl CompactRoute {
 
     pub fn limits(&self) -> RouteLimits {
         RouteLimits {
+            balancing: self.balancing.as_deref().cloned(),
             harnesses: self.h.clone(),
             providers: self.p.clone(),
             prefer: self.pf.clone(),
@@ -388,6 +397,7 @@ mod tests {
 
     fn route() -> Route {
         Route {
+            balancing: None,
             class: class("standard-high"),
             harnesses: vec!["codex".into()],
             providers: vec!["openai".into()],

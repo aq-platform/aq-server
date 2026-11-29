@@ -199,8 +199,14 @@ pub async fn set_limits(
     if settings.revision != request.expected_revision {
         return Err(conflict("Swarm settings changed; reload before saving"));
     }
-    if request.provider.is_none() && request.cell.is_none() {
+    if request.provider.is_none() && request.cell.is_none() && request.balancing.is_none() {
         return Err(invalid("Select a provider or intelligence class limit"));
+    }
+    if let Some(policy) = request.balancing {
+        if !policy.valid() {
+            return Err(invalid("Invalid routing balancing policy"));
+        }
+        settings.limits.balancing = policy;
     }
     if let Some(provider) = request.provider {
         settings.limits.set_provider(provider, &levels)?;

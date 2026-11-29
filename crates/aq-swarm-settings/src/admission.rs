@@ -179,6 +179,17 @@ pub(crate) struct Capacity {
 
 impl Capacity {
     pub(crate) async fn load(conn: &mut PgConnection) -> Result<Option<Self>, sqlx::Error> {
+        Self::load_inner(conn, false).await
+    }
+    pub(crate) async fn for_selection(
+        conn: &mut PgConnection,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        Self::load_inner(conn, true).await
+    }
+    async fn load_inner(
+        conn: &mut PgConnection,
+        measure: bool,
+    ) -> Result<Option<Self>, sqlx::Error> {
         if !available(conn).await? {
             return Ok(None);
         }
@@ -193,6 +204,8 @@ impl Capacity {
                 .execute(&mut *conn)
                 .await?;
             Some(occupancy(conn).await?)
+        } else if measure {
+            Some(occupancy(conn).await?)
         } else {
             None
         };
@@ -201,6 +214,28 @@ impl Capacity {
             providers,
             active,
         }))
+    }
+
+    pub(crate) fn measure(&self, input: &mut aq_selection::SelectionInputs) {
+        let snapshot = input.balancing.get_or_insert_with(Default::default);
+        snapshot.policy = self.settings.limits.balancing.clone();
+        let active = self.active.as_deref().unwrap_or_default();
+        for measurement in &mut snapshot.providers {
+            let cell = Cell {
+                provider: measurement.provider.clone(),
+                intelligence_class: input.project.intelligence_profile.clone(),
+            };
+            if let Some((provider, class)) = configured_limits(&self.settings, &cell) {
+                measurement.provider_limit = provider;
+                measurement.cell_limit = class;
+            }
+            measurement.provider_running = active
+                .iter()
+                .filter(|(c, w)| !w && (c.provider == cell.provider || c.provider == "unknown"))
+                .count() as u32;
+            measurement.cell_running =
+                active.iter().filter(|(c, w)| !w && c == &cell).count() as u32;
+        }
     }
 
     pub(crate) fn reason(&self, cell: Option<&Cell>) -> Option<&'static str> {
@@ -213,6 +248,9 @@ impl Capacity {
             } else {
                 UNCLASSIFIED
             });
+        }
+        if !has_limits(&self.settings) {
+            return None;
         }
         let active = self.active.as_ref()?;
         let Some(cell) = cell else {

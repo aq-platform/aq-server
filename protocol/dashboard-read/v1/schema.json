@@ -3724,6 +3724,15 @@
           },
           "type": "array"
         },
+        "provider_split": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Current slot-holding agents by provider, including offered reservations.",
+          "type": "object"
+        },
         "server": {
           "$ref": "#/$defs/SwarmServer"
         },
