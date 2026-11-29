@@ -607,6 +607,18 @@ fn request_uuid(request: &Value, field: &str) -> Option<Uuid> {
         .and_then(|id| Uuid::parse_str(id).ok())
 }
 
+/// Whether `project` is paused (`project.pause`): a mechanism of the project's
+/// binding row, read where the merge is decided.
+#[cfg(feature = "long_running_supervisors")]
+async fn project_paused(pool: &PgPool, project: Uuid) -> Result<bool, DeliveryError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_execution_bindings WHERE project_id=$1 AND paused IS NOT NULL)",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?)
+}
+
 struct MergeStep<'a> {
     frozen: FrozenCommand<'a>,
     project: Uuid,
@@ -654,6 +666,13 @@ impl MergeStep<'_> {
             std::ops::ControlFlow::Continue(pair) => pair,
             std::ops::ControlFlow::Break(step) => return Ok(step),
         };
+        // A paused project runs no merge: the step waits, and the merge is
+        // sent only after the project is resumed. A merge already recorded
+        // finishes its cleanup.
+        #[cfg(feature = "long_running_supervisors")]
+        if retained.is_none() && project_paused(pool, self.project).await? {
+            return Ok(Some(Step::Retry("project paused".into())));
+        }
         if retained.is_none()
             && let std::ops::ControlFlow::Break(step) = self
                 .confirm(pool, (delivery, target), (pr, &current))

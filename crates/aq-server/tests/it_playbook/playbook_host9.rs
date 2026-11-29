@@ -4193,6 +4193,44 @@ mod delivery {
             assert_eq!((updates(&fake), refreshes), (4, 4));
         }
 
+        /// `project.pause` stops the merge where it is decided: the step waits, no
+        /// merge reaches the forge, and `project.resume` lets the same step through.
+        #[cfg(feature = "long_running_supervisors")]
+        #[tokio::test]
+        async fn a_paused_project_runs_no_merge_until_it_is_resumed() {
+            let (h, fake) = harness().await;
+            h.activated().await;
+            let steps = Steps::new(&h, &fake).await;
+            let (task, _) = h.stopped(h.scope.project_id, "success");
+            h.pull_request(task, "passed", json!([])).await;
+            assert_eq!(steps.wait(task).await, None);
+            *fake.pr_head.lock().unwrap() = oid('e');
+            *fake.mergeability.lock().unwrap() = Mergeability::Clean;
+            assert_eq!(steps.wait(task).await.as_deref(), Some("passed"));
+            let merges = |fake: &Fake| {
+                let log = fake.log.lock().unwrap();
+                log.iter().filter(|l| l.starts_with("merge")).count()
+            };
+            sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation,paused) VALUES($1,1,'{}',1,'{}',$2)")
+                .bind(h.scope.project_id)
+                .bind(json!({"by":"owner","reason":"main is red","at_ms":1}))
+                .execute(&steps.pool)
+                .await
+                .unwrap();
+            assert_eq!(steps.run(task, "pull_request.merge", 0).await, None);
+            assert_eq!(merges(&fake), 0);
+            sqlx::query("UPDATE project_execution_bindings SET paused=NULL WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&steps.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                steps.run(task, "pull_request.merge", 0).await.as_deref(),
+                Some("merged")
+            );
+            assert_eq!(merges(&fake), 1);
+        }
+
         #[tokio::test]
         async fn a_replay_after_a_refreshed_merge_publishes_nothing_and_completes() {
             let (h, fake) = harness().await;
