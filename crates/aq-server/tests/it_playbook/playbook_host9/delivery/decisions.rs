@@ -839,6 +839,25 @@ async fn supervisor_notify_tells_the_projects_supervisor_once_per_identity() {
     );
     assert_eq!(next.await, empty("sent"));
     assert_eq!(h.messages(&text).await, 2);
+    // Long-running supervisors: the notices are in the supervisors' inboxes,
+    // and none is in a conversation the owner reads.
+    #[cfg(feature = "long_running_supervisors")]
+    {
+        let pool = h.pool().await;
+        let placed = |column: &str| {
+            let sql = format!(
+                "SELECT count(*) FROM mailbox_messages m JOIN supervisor_conversation_ids i ON i.{column}=m.thread_id WHERE m.body=$1"
+            );
+            let pool = pool.clone();
+            let text = text.clone();
+            async move {
+                let query = sqlx::query_scalar::<_, i64>(&sql).bind(text);
+                query.fetch_one(&pool).await.unwrap()
+            }
+        };
+        assert_eq!(placed("inbox_id").await, 2);
+        assert_eq!(placed("conversation_id").await, 0);
+    }
     // Another project is not this namespace's to address.
     let foreign = notice(h.other_project, "result-1", &text);
     let intent = h.intent("notify-4", "supervisor.notify", foreign);

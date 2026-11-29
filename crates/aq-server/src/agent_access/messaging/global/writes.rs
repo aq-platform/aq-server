@@ -399,21 +399,38 @@ pub(crate) async fn system_message_in(
     let (operation, message) = (Uuid::new_v4(), Uuid::new_v4());
     let payload = digest(&json!({"kind":"internal_work_supervisor_notice","conversation_id":conversation,"operation_id":operation,"body":body}))
         .map_err(|_| unavailable())?;
-    let reserved = i64::try_from(body.len() + 4096).map_err(|_| invalid())?;
-    if !aq_supervisor_control::charge(tx, conversation, reserved, MAX_OPERATIONS, MAX_BYTES)
-        .await
-        .map_err(db)?
-    {
-        return Err(AppError::Maintenance(
-            "supervisor mailbox retention capacity exhausted".into(),
-        ));
-    }
-    let mail = Mail {
-        message_id: message,
-        thread_id: conversation,
-        recipient: recipient(conversation),
-        mailbox_key: key(conversation)?,
-        body,
+    // The notice goes to the supervisor's inbox, not the conversation the
+    // owner reads. Retention is rolling, so nothing is charged or refused.
+    #[cfg(feature = "long_running_supervisors")]
+    let (conversation, mail) = {
+        let (thread, to, mailbox_key) = super::inbox_of(tx, conversation).await?;
+        let mail = Mail {
+            message_id: message,
+            thread_id: thread,
+            recipient: to,
+            mailbox_key,
+            body,
+        };
+        (thread, mail)
+    };
+    #[cfg(not(feature = "long_running_supervisors"))]
+    let mail = {
+        let reserved = i64::try_from(body.len() + 4096).map_err(|_| invalid())?;
+        if !aq_supervisor_control::charge(tx, conversation, reserved, MAX_OPERATIONS, MAX_BYTES)
+            .await
+            .map_err(db)?
+        {
+            return Err(AppError::Maintenance(
+                "supervisor mailbox retention capacity exhausted".into(),
+            ));
+        }
+        Mail {
+            message_id: message,
+            thread_id: conversation,
+            recipient: recipient(conversation),
+            mailbox_key: key(conversation)?,
+            body,
+        }
     };
     let cursor = append(tx, mail, &sender, &payload, at_ms)
         .await

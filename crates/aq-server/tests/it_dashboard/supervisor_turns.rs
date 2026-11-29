@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 #[cfg(not(feature = "supervisor_full_access"))]
 mod admin;
+mod inbox;
 mod owner;
 
 #[derive(Clone)]

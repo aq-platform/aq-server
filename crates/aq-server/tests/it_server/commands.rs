@@ -19,6 +19,8 @@ fn actions() -> serde_json::Value {
 #[cfg(not(feature = "project_environments"))]
 // commands.json documents the default build.
 #[cfg(not(feature = "supervisor_full_access"))]
+// and so does not add the inbox commands of `long_running_supervisors`.
+#[cfg(not(feature = "long_running_supervisors"))]
 #[test]
 fn commands_json_is_generated_from_the_registry() {
     let path =

@@ -481,6 +481,8 @@ async fn conversation_waits_on_lock(pool: &PgPool) -> bool {
     false
 }
 
+// Rolling retention never refuses (`supervisor_turns::inbox`).
+#[cfg(not(feature = "long_running_supervisors"))]
 #[tokio::test]
 async fn finite_retention_preserves_original_replay_and_lookup_at_capacity() {
     let f = fixture().await;

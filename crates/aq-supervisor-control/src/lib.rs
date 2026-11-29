@@ -92,6 +92,9 @@ pub async fn definition(
         label: row.get("label"),
     })
 }
+/// Counts one retained operation against the conversation. Without the
+/// flag, a full conversation refuses (`false`).
+#[cfg(not(feature = "long_running_supervisors"))]
 pub async fn charge(
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,
@@ -119,6 +122,48 @@ pub async fn charge(
         .await?
         .rows_affected()
         == 1)
+}
+/// Counts one retained operation against the conversation, and never
+/// refuses: retention is rolling (the newest `mail_retained_messages` of a
+/// thread are kept), so mail is not refused for want of room. The counters
+/// are statistics only. `false` means the conversation does not exist.
+#[cfg(feature = "long_running_supervisors")]
+pub async fn charge(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    bytes: i64,
+    _max_ops: i64,
+    _max_bytes: i64,
+) -> Result<bool, sqlx::Error> {
+    let global: Uuid = sqlx::query_scalar(
+        "SELECT conversation_id FROM global_supervisor_conversation WHERE singleton",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let sql = if global == conversation {
+        "UPDATE global_supervisor_conversation SET retained_operations=retained_operations+1,retained_bytes=retained_bytes+$2 WHERE conversation_id=$1"
+    } else {
+        "UPDATE project_supervisor_conversations SET retained_operations=retained_operations+1,retained_bytes=retained_bytes+$2 WHERE conversation_id=$1"
+    };
+    Ok(sqlx::query(sql)
+        .bind(conversation)
+        .bind(bytes)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+        == 1)
+}
+/// The mailbox thread of a supervisor's inbox: digests, notices, escalations
+/// and mail from workers, apart from the conversation the owner reads.
+#[cfg(feature = "long_running_supervisors")]
+pub async fn inbox_id(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar("SELECT inbox_id FROM supervisor_conversation_ids WHERE conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(&mut **tx)
+        .await
 }
 pub async fn project(
     tx: &mut Transaction<'_, Postgres>,

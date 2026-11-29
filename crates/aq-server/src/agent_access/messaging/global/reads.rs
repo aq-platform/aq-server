@@ -102,11 +102,31 @@ struct Reply {
     host_delivery: &'static str,
     agent_receipt: Option<Value>,
 }
+/// `supervisor.post`: a message the supervisor posted on its own, with no
+/// dispatch behind it. Its cursor is `"anchor.r"` like a reply's.
+#[cfg(feature = "long_running_supervisors")]
+#[derive(Serialize)]
+struct Post {
+    message_id: Uuid,
+    thread_id: Uuid,
+    conversation_id: Uuid,
+    cursor: String,
+    author: SupervisorAuthor,
+    body: String,
+    body_digest: String,
+    created_at_ms: u64,
+    attachments: Vec<Value>,
+    logical_admission: &'static str,
+    host_delivery: &'static str,
+    agent_receipt: Option<Value>,
+}
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Item {
     Human(Message),
     Supervisor(Reply),
+    #[cfg(feature = "long_running_supervisors")]
+    Posted(Post),
 }
 #[derive(Serialize)]
 pub(super) struct History {
@@ -274,10 +294,24 @@ async fn history_items(
         .into_iter()
         .map(|(p, m)| (p, Item::Human(m)))
         .peekable();
-    let mut replies = replies
+    let replies = replies
         .into_iter()
         .map(|(p, r)| (p, Item::Supervisor(r)))
-        .peekable();
+        .collect::<Vec<_>>();
+    // Posts share the reply mailbox's cursors, so their positions never
+    // collide with a reply's.
+    #[cfg(feature = "long_running_supervisors")]
+    let replies = {
+        let mut both = replies;
+        both.extend(posts(tx, id, bound, through, fetch, forward).await?);
+        both.sort_by_key(|(position, _)| *position);
+        if !forward {
+            both.reverse();
+        }
+        both.truncate(fetch as usize);
+        both
+    };
+    let mut replies = replies.into_iter().peekable();
     let mut merged = Vec::new();
     while merged.len() <= usize::from(limit) {
         let next = match (humans.peek(), replies.peek()) {
@@ -290,6 +324,93 @@ async fn history_items(
         merged.push(next.ok_or_else(unavailable)?);
     }
     Ok(merged)
+}
+/// The supervisor's own posts in the same exclusive bound as the other
+/// streams, in page order.
+#[cfg(feature = "long_running_supervisors")]
+async fn posts(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    bound: Position,
+    through: i64,
+    fetch: i64,
+    forward: bool,
+) -> Result<Vec<(Position, Item)>> {
+    let (anchor, at) = bound;
+    let sql = if forward {
+        "SELECT m.*,p.anchor FROM supervisor_posts p JOIN mailbox_messages m ON m.message_id=p.message_id WHERE p.conversation_id=$1 AND (p.anchor,m.cursor)>($2,$3) AND p.anchor<=$4 ORDER BY p.anchor,m.cursor LIMIT $5"
+    } else {
+        "SELECT m.*,p.anchor FROM supervisor_posts p JOIN mailbox_messages m ON m.message_id=p.message_id WHERE p.conversation_id=$1 AND (p.anchor,m.cursor)<($2,$3) AND p.anchor<=$4 ORDER BY p.anchor DESC,m.cursor DESC LIMIT $5"
+    };
+    sqlx::query(sql)
+        .bind(id)
+        .bind(anchor)
+        .bind(at)
+        .bind(through)
+        .bind(fetch)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(|row| post(row, id).map(|(position, post)| (position, Item::Posted(post))))
+        .collect()
+}
+#[cfg(feature = "long_running_supervisors")]
+fn post(row: sqlx::postgres::PgRow, id: Uuid) -> Result<(Position, Post)> {
+    let sender: Value = row.get("sender");
+    let author = |field: &str| {
+        sender
+            .get(field)
+            .and_then(Value::as_str)?
+            .parse::<Uuid>()
+            .ok()
+    };
+    let (actor_id, session_id) = (author("actor_id"), author("session_id"));
+    let generation = sender.get("generation").and_then(Value::as_u64);
+    let (Some(actor_id), Some(session_id), Some(generation)) = (actor_id, session_id, generation)
+    else {
+        return Err(unavailable());
+    };
+    let body: String = row.get("body");
+    let (cursor, at, anchor): (i64, i64, i64) = (
+        row.get("cursor"),
+        row.get("created_at_ms"),
+        row.get("anchor"),
+    );
+    let message_id: Uuid = row.get("message_id");
+    if sender["kind"] != "central_supervisor"
+        || row.get::<Value, _>("recipient") != reply::reply_recipient(id)
+        || row.get::<Uuid, _>("thread_id") != id
+        || body.trim().is_empty()
+        || body.len() > 16384
+        || cursor <= 0
+        || at <= 0
+        || anchor <= 0
+    {
+        return Err(unavailable());
+    }
+    Ok((
+        (anchor, cursor),
+        Post {
+            message_id,
+            thread_id: id,
+            conversation_id: id,
+            cursor: render((anchor, cursor)),
+            author: SupervisorAuthor {
+                kind: "supervisor",
+                actor_id,
+                generation,
+                session_id,
+            },
+            body_digest: hash(body.as_bytes()),
+            body,
+            created_at_ms: at as u64,
+            attachments: Vec::new(),
+            logical_admission: "queued",
+            host_delivery: "not_attempted",
+            agent_receipt: None,
+        },
+    ))
 }
 impl History {
     fn page(
@@ -345,6 +466,17 @@ pub(super) async fn history(
         .checked_sub(1)
         .filter(|v| *v >= 0)
         .ok_or_else(unavailable)?;
+    // A post made before any owner message is anchored at 1.
+    #[cfg(feature = "long_running_supervisors")]
+    let through = {
+        let anchored: Option<i64> =
+            sqlx::query_scalar("SELECT max(anchor) FROM supervisor_posts WHERE conversation_id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+        through.max(anchored.unwrap_or(0))
+    };
     let merged = history_items(&mut tx, id, bound, through, limit, forward).await?;
     let mut result = History {
         contract: CONTRACT,
@@ -362,6 +494,8 @@ pub(super) async fn history(
         .filter_map(|(_, item)| match item {
             Item::Human(m) => Some(m.message_id),
             Item::Supervisor(_) => None,
+            #[cfg(feature = "long_running_supervisors")]
+            Item::Posted(_) => None,
         })
         .collect();
     let carriers: Vec<(Uuid, Uuid, i64)> = sqlx::query("SELECT b.message_id,d.actor_id,d.generation FROM central_supervisor_mail_members b JOIN central_supervisor_dispatches d ON d.actor_id=b.actor_id AND d.reservation_id=b.reservation_id WHERE b.message_id=ANY($1) LIMIT 64")

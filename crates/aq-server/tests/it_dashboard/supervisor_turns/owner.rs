@@ -622,13 +622,19 @@ async fn project_supervisor_escalates_to_the_global_supervisor_for_its_own_proje
             .fetch_one(&o.f.pool)
             .await
             .unwrap();
-    let global: Uuid = sqlx::query_scalar(
-        "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NULL",
-    )
+    // Long-running supervisors: the escalation is mail in the global
+    // supervisor's inbox, not a line the owner reads in its conversation.
+    #[cfg(feature = "long_running_supervisors")]
+    let column = "inbox_id";
+    #[cfg(not(feature = "long_running_supervisors"))]
+    let column = "conversation_id";
+    let global: Uuid = sqlx::query_scalar(&format!(
+        "SELECT {column} FROM supervisor_conversation_ids WHERE project_id IS NULL"
+    ))
     .fetch_one(&o.f.pool)
     .await
     .unwrap();
-    assert_eq!(thread, global, "the global supervisor's conversation");
+    assert_eq!(thread, global, "the global supervisor's mailbox");
     for want in [o.project.to_string(), task.to_string(), decision.into()] {
         assert!(body.contains(&want), "{want} in {body}");
     }
@@ -646,6 +652,20 @@ async fn project_supervisor_escalates_to_the_global_supervisor_for_its_own_proje
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     assert_eq!(out["message"], REFUSAL, "{out}");
     assert_eq!(posted().await, before);
+    // The project supervisor cannot read the global inbox it escalated to.
+    #[cfg(feature = "long_running_supervisors")]
+    {
+        let global_conversation: Uuid = sqlx::query_scalar(
+            "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NULL",
+        )
+        .fetch_one(&o.f.pool)
+        .await
+        .unwrap();
+        let list = json!({"recipient":{"kind":"global_supervisor","conversation_id":global_conversation},"after":"0","limit":10});
+        let who = As::Supervisor(&o.token);
+        let (status, _) = call(&o.machine, "POST", "/v1/supervisor/inbox", who, Some(list)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
 
 #[tokio::test]

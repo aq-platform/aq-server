@@ -1,0 +1,367 @@
+//! Long-running supervisors P2: a supervisor reads and acknowledges its own
+//! inbox (`message.inbox`, `message.body`, `message.ack`) and posts to the
+//! conversation the owner reads (`supervisor.post`). The credential names the
+//! supervisor, so it can reach its own inbox and no other.
+use super::super::Recipient;
+use super::reply::{
+    SupervisorPrincipal, authenticate_in_transaction, author, bearer, reply_recipient,
+};
+use super::*;
+use axum::http::HeaderMap;
+
+const POST_CONTRACT: &str = "supervisor-post-1";
+/// A page of inbox mail stays under the history page bound.
+const PAGE_LIMIT: u32 = 32;
+
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    if bytes.is_empty() || bytes.len() > 131072 {
+        return Err(invalid());
+    }
+    let raw = aq_agent_api::parse(bytes).map_err(|_| invalid())?;
+    serde_json::from_value(raw).map_err(|_| invalid())
+}
+
+/// The supervisor of this request and its conversation, authenticated in `tx`.
+async fn caller(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    service: &Service,
+    headers: &HeaderMap,
+) -> Result<(SupervisorPrincipal, Uuid)> {
+    let at = stamp(state)?;
+    let principal =
+        authenticate_in_transaction(&service.pool, tx, bearer(headers)?, "messaging", at).await?;
+    let conversation: Uuid = sqlx::query_scalar(
+        "SELECT conversation_id FROM central_supervisor_actors WHERE actor_id=$1",
+    )
+    .bind(principal.actor_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok((principal, conversation))
+}
+
+/// The inbox mailbox key of `recipient`, when it names the caller's own inbox.
+async fn own_key(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    recipient: &Recipient,
+) -> Result<String> {
+    match recipient {
+        Recipient::GlobalSupervisor { conversation_id } if *conversation_id == conversation => {
+            Ok(super::inbox_of(tx, conversation).await?.2)
+        }
+        _ => Err(missing()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListRequest {
+    recipient: Recipient,
+    /// Exclusive mailbox cursor.
+    after: String,
+    thread_id: Option<Uuid>,
+    limit: u32,
+}
+
+/// `message.inbox`: a page of the caller's inbox, oldest first.
+pub(super) async fn list(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<Service>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    let request: ListRequest = parse(&bytes)?;
+    let after = cursor(&request.after)?;
+    if request.after != after.to_string()
+        || !(1..=PAGE_LIMIT).contains(&request.limit)
+        || request.thread_id.is_some_and(|t| t.is_nil())
+    {
+        return Err(invalid());
+    }
+    let mut tx = service.tx().await?;
+    let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let mailbox = own_key(&mut tx, conversation, &request.recipient).await?;
+    let rows = sqlx::query("SELECT m.*,r.disposition AS receipt FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts r ON r.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.cursor>$2 AND ($3::uuid IS NULL OR m.thread_id=$3) ORDER BY m.cursor LIMIT $4")
+        .bind(&mailbox)
+        .bind(after)
+        .bind(request.thread_id)
+        .bind(i64::from(request.limit) + 1)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    let mut has_more = rows.len() > request.limit as usize;
+    let mut last = after;
+    let mut messages = Vec::new();
+    let mut bytes = 1024;
+    for row in rows.into_iter().take(request.limit as usize) {
+        let item = json!({"message_id":row.get::<Uuid,_>("message_id"),"thread_id":row.get::<Uuid,_>("thread_id"),"cursor":row.get::<i64,_>("cursor").to_string(),"sender":row.get::<Value,_>("sender"),"recipient":row.get::<Value,_>("recipient"),"body":row.get::<String,_>("body"),"payload_digest":row.get::<String,_>("payload_digest"),"created_at_ms":row.get::<i64,_>("created_at_ms"),"disposition":row.get::<Option<String>,_>("receipt").unwrap_or_else(||"queued".into()),"delivery":Value::Null});
+        bytes += item.to_string().len();
+        if !messages.is_empty() && bytes > PAGE_BYTES {
+            has_more = true;
+            break;
+        }
+        last = row.get("cursor");
+        messages.push(item);
+    }
+    Ok(Json(
+        json!({"api_version":1,"recipient":request.recipient,"after":request.after,"next_cursor":last.to_string(),"has_more":has_more,"messages":messages}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BodyRequest {
+    recipient: Recipient,
+    message_id: Uuid,
+    offset: String,
+    max_bytes: u32,
+}
+
+/// `message.body`: one message of the caller's inbox, in bounded chunks.
+pub(super) async fn body(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<Service>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    let request: BodyRequest = parse(&bytes)?;
+    let offset: usize = request.offset.parse().map_err(|_| invalid())?;
+    if offset.to_string() != request.offset || !(1..=16384).contains(&request.max_bytes) {
+        return Err(invalid());
+    }
+    let mut tx = service.tx().await?;
+    let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let mailbox = own_key(&mut tx, conversation, &request.recipient).await?;
+    let row = sqlx::query(
+        "SELECT body,payload_digest,cursor FROM mailbox_messages WHERE message_id=$1 AND mailbox_key=$2",
+    )
+    .bind(request.message_id)
+    .bind(&mailbox)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(missing)?;
+    tx.commit().await.map_err(db)?;
+    let text: String = row.get("body");
+    if offset > text.len() || !text.is_char_boundary(offset) {
+        return Err(invalid());
+    }
+    let mut end = offset
+        .saturating_add(request.max_bytes as usize)
+        .min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == offset && offset < text.len() {
+        return Err(invalid());
+    }
+    Ok(Json(
+        json!({"api_version":1,"message_id":request.message_id,"cursor":row.get::<i64,_>("cursor").to_string(),"payload_digest":row.get::<String,_>("payload_digest"),"offset":request.offset,"next_offset":end.to_string(),"complete":end==text.len(),"body":&text[offset..end]}),
+    ))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Disposition {
+    Received,
+    Read,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AckRequest {
+    operation_id: Uuid,
+    recipient: Recipient,
+    message_id: Uuid,
+    disposition: Disposition,
+}
+
+/// `message.ack`: the caller acknowledges one message of its inbox.
+pub(super) async fn ack(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<Service>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    let request: AckRequest = parse(&bytes)?;
+    if request.operation_id.is_nil() || request.message_id.is_nil() {
+        return Err(invalid());
+    }
+    let at = i64::try_from(stamp(&state)?).map_err(|_| unavailable())?;
+    let mut tx = service.tx().await?;
+    let (principal, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let mailbox = own_key(&mut tx, conversation, &request.recipient).await?;
+    let sender = author(&principal);
+    let actor = sender_key(&sender).map_err(|_| unavailable())?;
+    let payload =
+        digest(&json!({"kind":"supervisor_inbox_ack","request":&request,"sender":&sender}))
+            .map_err(|_| unavailable())?;
+    if let Some(old) = replay(&mut tx, &actor, request.operation_id, &payload)
+        .await
+        .map_err(|e| {
+            if e.0 == "id_conflict" {
+                conflict()
+            } else {
+                unavailable()
+            }
+        })?
+    {
+        tx.commit().await.map_err(db)?;
+        return Ok(Json(old));
+    }
+    let cursor: i64 = sqlx::query_scalar(
+        "SELECT cursor FROM mailbox_messages WHERE message_id=$1 AND mailbox_key=$2",
+    )
+    .bind(request.message_id)
+    .bind(&mailbox)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(missing)?;
+    let disposition = match request.disposition {
+        Disposition::Received => "received",
+        Disposition::Read => "read",
+    };
+    // A message read stays read: a later `received` does not lower it.
+    let kept: String = sqlx::query_scalar("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,$2,$3) ON CONFLICT(message_id) DO UPDATE SET disposition=CASE WHEN supervisor_inbox_receipts.disposition='read' THEN 'read' ELSE EXCLUDED.disposition END,acknowledged_at_ms=EXCLUDED.acknowledged_at_ms RETURNING disposition")
+        .bind(request.message_id)
+        .bind(disposition)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+    let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"recipient":request.recipient,"cursor":cursor.to_string(),"disposition":kept});
+    receipt(&mut tx, &actor, request.operation_id, &payload, &response)
+        .await
+        .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(response))
+}
+
+/// What a caller states. A post without an operation ID is not idempotent; a
+/// post without a message ID takes one derived from its operation ID.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stated {
+    operation_id: Option<Uuid>,
+    message_id: Option<Uuid>,
+    body: String,
+}
+#[derive(Serialize)]
+struct PostRequest {
+    operation_id: Uuid,
+    message_id: Uuid,
+    body: String,
+}
+impl From<Stated> for PostRequest {
+    fn from(stated: Stated) -> Self {
+        let operation_id = stated.operation_id.unwrap_or_else(Uuid::new_v4);
+        let message_id = stated.message_id.unwrap_or_else(|| {
+            let digest = sha2::Sha256::digest(operation_id.as_bytes());
+            Uuid::from_slice(&digest[..16]).unwrap_or_else(|_| Uuid::new_v4())
+        });
+        Self {
+            operation_id,
+            message_id,
+            body: stated.body,
+        }
+    }
+}
+
+/// `supervisor.post`: the caller appends a message to its own conversation,
+/// where the owner reads it. Nothing else a supervisor does reaches the owner
+/// chat: there is no automatic final answer.
+pub(super) async fn post(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<Service>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    let request = PostRequest::from(parse::<Stated>(&bytes)?);
+    if request.operation_id == request.message_id
+        || request.operation_id.is_nil()
+        || request.message_id.is_nil()
+        || request.body.trim().is_empty()
+        || request.body.len() > 16384
+        || request.body.contains('\0')
+    {
+        return Err(invalid());
+    }
+    let at = stamp(&state)?;
+    let mut tx = service.tx().await?;
+    let (principal, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    definition(&mut tx, Some(conversation), true).await?;
+    let sender = author(&principal);
+    let sender_key = sender_key(&sender).map_err(|_| unavailable())?;
+    let payload = digest(&json!({"kind":"supervisor_post","conversation_id":conversation,"request":&request,"sender":&sender}))
+        .map_err(|_| unavailable())?;
+    if let Some(old) = replay(&mut tx, &sender_key, request.operation_id, &payload)
+        .await
+        .map_err(|e| {
+            if e.0 == "id_conflict" {
+                conflict()
+            } else {
+                unavailable()
+            }
+        })?
+    {
+        if old["contract"] != POST_CONTRACT {
+            return Err(conflict());
+        }
+        tx.commit().await.map_err(db)?;
+        return Ok(Json(old));
+    }
+    // Where the post sits among the owner messages: after the newest.
+    let anchor: i64 = sqlx::query_scalar(
+        "SELECT GREATEST(COALESCE((SELECT next_cursor-1 FROM mailbox_heads WHERE mailbox_key=$1),0),1)",
+    )
+    .bind(key(conversation)?)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    let to = reply_recipient(conversation);
+    let mailbox_key = digest(&to).map_err(|_| unavailable())?;
+    let cursor = append(
+        &mut tx,
+        Mail {
+            message_id: request.message_id,
+            thread_id: conversation,
+            recipient: to,
+            mailbox_key,
+            body: &request.body,
+        },
+        &sender,
+        &payload,
+        at,
+    )
+    .await
+    .map_err(|e| {
+        if e.0 == "id_conflict" {
+            conflict()
+        } else {
+            unavailable()
+        }
+    })?;
+    sqlx::query("INSERT INTO supervisor_posts(message_id,conversation_id,anchor) VALUES($1,$2,$3)")
+        .bind(request.message_id)
+        .bind(conversation)
+        .bind(anchor)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let response = json!({"contract":POST_CONTRACT,"operation_id":request.operation_id,"message_id":request.message_id,"conversation_id":conversation,"cursor":cursor.to_string(),"disposition":"queued"});
+    receipt(
+        &mut tx,
+        &sender_key,
+        request.operation_id,
+        &payload,
+        &response,
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(response))
+}
