@@ -32,10 +32,19 @@ impl OverviewRead<'_> {
             let eligible = aq_machine_control::holds::unclaimed_count(&state.store.pool, &ids)
                 .await
                 .map_err(|_| Error::Unavailable)?;
-            n += eligible;
-            more |= page.next_cursor.is_some();
+            // A disabled project's ready tasks are not offered: they are
+            // reported apart as paused, never counted as ready.
+            let paused = p.binding["enabled"] == false;
+            if !paused {
+                n += eligible;
+                more |= page.next_cursor.is_some();
+            }
             let mut s = source(
-                "graph_ready",
+                if paused {
+                    "graph_ready_paused"
+                } else {
+                    "graph_ready"
+                },
                 Some(p.label.clone()),
                 SourceSample {
                     at: page.stamp.received_at_ms,
@@ -46,6 +55,9 @@ impl OverviewRead<'_> {
             )?;
             if let Some(o) = &mut s.observation {
                 o.fresh_until = timestamp(page.stamp.expires_at_ms)?;
+            }
+            if paused {
+                s.coverage.reason = Some("project_disabled".into());
             }
             c.sources.push(s);
         }
