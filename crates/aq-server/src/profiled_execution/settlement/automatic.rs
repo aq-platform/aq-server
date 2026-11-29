@@ -18,6 +18,7 @@ use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub(super) mod publication_retry;
+mod rebase;
 
 const OWNER: &str = "aq.settlement-owner.auto.1";
 const ACTOR: &str = "aq.settlement.default-policy@1";
@@ -144,7 +145,9 @@ pub async fn settle_after_record(
         }
         Verdict::Hold(reason) => ("held", reason),
         Verdict::Complete => {
-            let row = prepare_locked(state, &mut tx, &r, evidence, time, "Default policy").await?;
+            let task = r.spec.task.clone();
+            let row =
+                prepare_locked(state, &mut tx, &r, &task, evidence, time, "Default policy").await?;
             return dispatch(state, tx, &row, &r).await.map(Some);
         }
     };
@@ -517,16 +520,18 @@ fn result_acceptance(
     }
 }
 
+/// Prepares the completion of `r`'s task at `task`: the attempt's pinned
+/// revision, or a later one of the same task with the same content.
 async fn prepare_locked(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
+    task: &aq_admission::TaskRevision,
     evidence: Value,
     time: i64,
     accepted_by: &str,
 ) -> Result<sqlx::postgres::PgRow> {
     let rt = state.agent_access.as_deref().ok_or_else(unavailable)?;
-    let task = &r.spec.task;
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
     let payload = bytes(
@@ -718,7 +723,18 @@ async fn playbook_locked<'a>(
 /// claim is released only on a validated Graph receipt. Idempotent per
 /// report: a confirmed result is `Completed` again, a dispatched one replays
 /// the same payload, and a Graph version conflict is never dispatched again.
+/// A first completion expects the task's current Graph version when only its
+/// scheduling metadata (priority, route, labels) moved since the attempt
+/// started ([`rebase`]); a content edit keeps the pinned version.
 pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<Settled> {
+    complete_at(state, report_id, None).await
+}
+
+async fn complete_at(
+    state: &AppState,
+    report_id: Uuid,
+    observed: Option<aq_admission::TaskRevision>,
+) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
         AutoDisposition::Confirmed => Settled::Completed,
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
@@ -754,8 +770,19 @@ pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<S
     if !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await? {
         return Ok(Settled::Pending);
     }
-    let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.complete", "report": r.receipt_artifact});
-    let row = prepare_locked(state, &mut tx, &r, evidence, now(state)?, "Playbook").await?;
+    let Some(observed) = observed else {
+        // Read Graph without the locks, then decide again under them.
+        let original = rebase::retained_context(&mut tx, &r).await;
+        tx.rollback().await.map_err(db)?;
+        let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
+        return Box::pin(complete_at(state, report_id, Some(task))).await;
+    };
+    let task = rebase::expected_for(&r, &observed).clone();
+    let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.complete", "report": r.receipt_artifact});
+    if task != r.spec.task {
+        evidence["expected_task"] = json!(task);
+    }
+    let row = prepare_locked(state, &mut tx, &r, &task, evidence, now(state)?, "Playbook").await?;
     Ok(settled(&dispatch(state, tx, &row, &r).await?))
 }
 
