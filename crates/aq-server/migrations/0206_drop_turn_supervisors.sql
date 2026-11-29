@@ -39,7 +39,6 @@ DROP FUNCTION central_global_mail_source_valid(UUID);
 -- retained mailbox tables and support rolling retention; keep those guards.
 -- supervisor_hold_waits and supervisor_hold_waits_recorded feed the digest.
 
--- Older Settings documents may carry the discontinued reminder interval.
-UPDATE role_settings SET delivery_limits=delivery_limits-'hold_followup_interval_ms'
-WHERE delivery_limits ? 'hold_followup_interval_ms';
+-- delivery_limits keeps hold_followup_interval_ms: it paces definitive
+-- publication rejections.
 UPDATE meta SET value='206' WHERE key='state_format_version';

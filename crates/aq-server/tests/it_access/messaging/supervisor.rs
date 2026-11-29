@@ -50,7 +50,10 @@ pub(super) async fn verify_record(e: &Env, message_id: Uuid) {
         .bind(message_id).fetch_one(&e.pool).await.unwrap();
     assert_eq!(sender, json!({"kind":"session","binding":e.binding}));
     assert_eq!(thread, inbox, "agent mail lands in the supervisor's inbox");
-    assert_eq!(recipient, json!({"kind":"supervisor_inbox","inbox_id":inbox}));
+    assert_eq!(
+        recipient,
+        json!({"kind":"supervisor_inbox","inbox_id":inbox})
+    );
     let retained: i64 = sqlx::query_scalar(
         "SELECT retained_operations FROM global_supervisor_conversation WHERE singleton",
     )

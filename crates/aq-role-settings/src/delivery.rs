@@ -42,7 +42,10 @@ pub struct DeliveryLimits {
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-
+    /// How long AQ waits before it offers a result again after a definitive
+    /// publication rejection, unless the result's facts change.
+    #[serde(default = "hold_followup_interval_ms")]
+    pub hold_followup_interval_ms: u64,
     /// The longest a merge waits in the base branch's merge queue before AQ
     /// takes it out and reports it not mergeable.
     /// Settings stored before this field existed read as the default.
@@ -60,7 +63,9 @@ fn require_landed_results() -> bool {
 fn check_log_bytes() -> u64 {
     16_384
 }
-
+fn hold_followup_interval_ms() -> u64 {
+    DAY_MS
+}
 fn longest_merge_queue_wait_ms() -> u64 {
     4 * 60 * 60 * SECOND_MS
 }
@@ -78,6 +83,7 @@ impl Default for DeliveryLimits {
             max_push_bytes: 268_435_456,
             require_landed_results: true,
             check_log_bytes: check_log_bytes(),
+            hold_followup_interval_ms: hold_followup_interval_ms(),
             longest_merge_queue_wait_ms: longest_merge_queue_wait_ms(),
             github_poll_interval_ms: github_poll_interval_ms(),
         }
@@ -86,7 +92,7 @@ impl Default for DeliveryLimits {
 impl DeliveryLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
-        let fields: [(&str, u64, u64, u64); 9] = [
+        let fields: [(&str, u64, u64, u64); 10] = [
             (
                 "main_sync_interval_ms",
                 self.main_sync_interval_ms,
@@ -130,6 +136,12 @@ impl DeliveryLimits {
                 CHECK_LOG_BYTES_CEILING,
             ),
             (
+                "hold_followup_interval_ms",
+                self.hold_followup_interval_ms,
+                60 * SECOND_MS,
+                WEEK_MS,
+            ),
+            (
                 "longest_merge_queue_wait_ms",
                 self.longest_merge_queue_wait_ms,
                 SECOND_MS,
@@ -155,20 +167,24 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 2] = ["longest_merge_queue_wait_ms", "github_poll_interval_ms"];
+const KEPT_WHEN_ABSENT: [&str; 3] = [
+    "hold_followup_interval_ms",
+    "longest_merge_queue_wait_ms",
+    "github_poll_interval_ms",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryLimitsChange {
     limits: DeliveryLimits,
     /// [`KEPT_WHEN_ABSENT`] by index: whether the request left it out.
-    kept: [bool; 2],
+    kept: [bool; 3],
 }
 
 impl DeliveryLimitsChange {
     pub(crate) fn replace(limits: DeliveryLimits) -> Self {
         Self {
             limits,
-            kept: [false; 2],
+            kept: [false; 3],
         }
     }
 
@@ -183,9 +199,12 @@ impl DeliveryLimitsChange {
     pub(crate) fn resolve(&self, stored: DeliveryLimits) -> DeliveryLimits {
         let mut limits = self.limits;
         if self.kept[0] {
-            limits.longest_merge_queue_wait_ms = stored.longest_merge_queue_wait_ms;
+            limits.hold_followup_interval_ms = stored.hold_followup_interval_ms;
         }
         if self.kept[1] {
+            limits.longest_merge_queue_wait_ms = stored.longest_merge_queue_wait_ms;
+        }
+        if self.kept[2] {
             limits.github_poll_interval_ms = stored.github_poll_interval_ms;
         }
         limits
@@ -236,7 +255,7 @@ mod tests {
     #[test]
     fn each_field_is_refused_at_zero_and_over_its_maximum() {
         type Set = fn(&mut DeliveryLimits, u64);
-        let setters: [(&str, Set, u64); 9] = [
+        let setters: [(&str, Set, u64); 10] = [
             (
                 "main_sync_interval_ms",
                 |l, v| l.main_sync_interval_ms = v,
@@ -267,6 +286,11 @@ mod tests {
                 "check_log_bytes",
                 |l, v| l.check_log_bytes = v,
                 CHECK_LOG_BYTES_CEILING,
+            ),
+            (
+                "hold_followup_interval_ms",
+                |l, v| l.hold_followup_interval_ms = v,
+                WEEK_MS,
             ),
             (
                 "longest_merge_queue_wait_ms",
@@ -357,7 +381,27 @@ mod tests {
         assert_eq!(change.resolve(owner).github_poll_interval_ms, 5_000);
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
     }
-
+    #[test]
+    fn hold_followup_interval_has_a_minute_floor_and_defaults_for_legacy_settings() {
+        let limits = DeliveryLimits {
+            hold_followup_interval_ms: 59_999,
+            ..Default::default()
+        };
+        assert!(
+            limits
+                .validate()
+                .unwrap_err()
+                .starts_with("hold_followup_interval_ms")
+        );
+        let mut stored = serde_json::to_value(limits).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("hold_followup_interval_ms");
+        let read: DeliveryLimits = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.hold_followup_interval_ms, DAY_MS);
+        assert_eq!(read.validate(), Ok(()));
+    }
     #[test]
     fn unknown_and_missing_fields_are_refused() {
         let whole = serde_json::to_value(DeliveryLimits::default()).unwrap();

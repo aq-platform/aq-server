@@ -2303,6 +2303,7 @@ mod delivery {
         let h = delivery(false).await;
         h.limits(DeliveryLimits {
             decision_repeat_ms: 120_000,
+            hold_followup_interval_ms: 600_000,
             ..Default::default()
         })
         .await;

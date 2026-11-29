@@ -279,7 +279,7 @@ impl RetryHistory {
             body.len()
         );
         assert!(
-            body.contains("retry with task.retry") && body.contains("supervisor.escalate"),
+            body.contains(aq_playbook_domain::hold_notice::COMMANDS),
             "the instructions stay"
         );
         // A tail read for another head is not this result's.
