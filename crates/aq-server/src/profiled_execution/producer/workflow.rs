@@ -602,7 +602,7 @@ async fn offers(
     // A paused project admits no new attempt: skipped like a disabled one.
     #[cfg(feature = "long_running_supervisors")]
     {
-        let held = crate::project_bindings::pause::paused_among(&state.store.pool, &ids).await?;
+        let held = crate::project_bindings::pause::paused_among(state, &ids).await?;
         candidates.retain(|c| !held.contains(&c.project_id));
     }
     let graph = state.agent_access.as_ref().ok_or_else(|| refused())?;

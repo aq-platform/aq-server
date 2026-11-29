@@ -42,12 +42,15 @@ pub(crate) async fn current_pause(pool: &sqlx::PgPool, id: Uuid) -> sqlx::Result
 
 /// The projects among `ids` that are paused: one primary-key predicate, so a
 /// paused project costs no per-task work.
-pub(crate) async fn paused_among(pool: &sqlx::PgPool, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+pub(crate) async fn paused_among(state: &AppState, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if !stored(state) {
+        return Ok(Vec::new());
+    }
     sqlx::query_scalar(
         "SELECT project_id FROM project_execution_bindings WHERE project_id=ANY($1) AND paused IS NOT NULL",
     )
     .bind(ids)
-    .fetch_all(pool)
+    .fetch_all(&state.store.pool)
     .await
     .map_err(db)
 }
@@ -61,6 +64,7 @@ pub(super) async fn with_reason(
     execution_read: bool,
 ) -> Result<Vec<String>> {
     if !execution_read
+        && stored(state)
         && current_pause(&state.store.pool, id)
             .await
             .map_err(db)?
@@ -71,12 +75,26 @@ pub(super) async fn with_reason(
     Ok(reasons)
 }
 
+/// False only for a historical test store older than migration 0199 (no
+/// pause column); its projects are never paused.
+#[allow(clippy::needless_return)]
+fn stored(_state: &AppState) -> bool {
+    #[cfg(feature = "test-support")]
+    return _state.store.fixture_profile.is_none_or(|v| v >= 199);
+    #[cfg(not(feature = "test-support"))]
+    true
+}
+
 /// The fence of a new offer, inside its transaction: the binding row is held
 /// shared to commit, so a pause waits for the offer or sees it refused.
 pub(crate) async fn fence_not_paused(
+    state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
 ) -> Result<()> {
+    if !stored(state) {
+        return Ok(());
+    }
     let paused: Option<Option<Value>> = sqlx::query_scalar(
         "SELECT paused FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
     )

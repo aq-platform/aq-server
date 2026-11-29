@@ -115,7 +115,8 @@ fn registry_agent_path(name: &str) -> String {
 // The source scan sees these router calls even when their cfg-gated
 // statement is not compiled. Keep them out of the mounted inventory in
 // that build; with the feature they must be classified by the registry.
-const SUPERVISOR_INBOX_ROUTES: [(&str, &str); 5] = [
+const SUPERVISOR_INBOX_ROUTES: [(&str, &str); 6] = [
+    ("message.send", "/v1/supervisor/messages/send"),
     ("message.inbox", "/v1/supervisor/inbox"),
     ("message.body", "/v1/supervisor/inbox/body"),
     ("message.ack", "/v1/supervisor/inbox/ack"),
@@ -520,7 +521,15 @@ fn the_project_environments_contract_adds_needs() {
         .get("task.needs.set")
         .unwrap();
     assert_eq!(c.grant, Some(aq_agent_grants::op::TASK_EDIT));
-    assert!(c.owner.is_some() && c.supervisor.is_none() && c.agent.is_none());
+    let owner = c.owner.expect("an owner route");
+    assert!(c.agent.is_none());
+    // With full access every owner command also reaches supervisors through
+    // the owner bridge.
+    let bridged = format!("{}{}", aq_command_registry::OWNER_PREFIX, owner.path);
+    assert_eq!(
+        c.supervisor.map(|r| r.path.to_owned()),
+        cfg!(feature = "supervisor_full_access").then_some(bridged)
+    );
     let schema = actions();
     let kinds = schema["$defs"]["ActionRequest"]["oneOf"]
         .as_array()
