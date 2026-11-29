@@ -31,7 +31,6 @@ async fn caller(
     let at = stamp(state)?;
     let principal =
         authenticate_in_transaction(&service.pool, tx, bearer(headers)?, "messaging", at).await?;
-<<<<<<< HEAD
     let identity = if principal.generation == 0 {
         "SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1"
     } else {
@@ -42,14 +41,6 @@ async fn caller(
         .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
-=======
-    let conversation: Uuid =
-        sqlx::query_scalar("SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1")
-            .bind(principal.actor_id)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db)?;
->>>>>>> refs/remotes/central/main
     Ok((principal, conversation))
 }
 
