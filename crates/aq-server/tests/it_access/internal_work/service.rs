@@ -706,7 +706,7 @@ async fn internal_work_runs_while_swarm_availability_is_off_and_adds_no_swarm_ad
     let _stop = start(&f.work);
     let (_, provider, _) = answered(f.work.run(request(true)).await.unwrap());
     assert_eq!(provider, "openai");
-    for table in ["swarm_supervisor_admissions", "swarm_waiting"] {
+    for table in ["supervisor_sessions", "swarm_waiting"] {
         let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
             .fetch_one(&f.pool)
             .await

@@ -76,12 +76,12 @@ Set these fields within the manager's `service` object.
 ```
 
 The fleet manager mounts the directory read-only. The controller reads the
-token for Claude turns and delivers it through the child environment. For
+token for Claude sessions and delivers it through the child environment. For
 rotation, atomically replace `token` inside the same directory, retaining
-ownership and mode. Upcoming turns read the new token. The shared mutable Codex
-login remains at `/login/auth.json` and its existing refresh path still applies.
+ownership and mode. The controller resumes Claude with the new token at the
+next idle point. Codex uses the versioned login lease described above.
 A Codex-only installation can omit both Claude fields. A Claude-only installation
-omits the three Codex fields and `subscription_file`.
+omits `native` and `native_digest` from `service`.
 
 To verify the CLI and tool broker before rollout, run the pinned native binary
 against the loopback qualification fixture. This uses synthetic credentials and
@@ -95,7 +95,7 @@ python3 scripts/claude-supervisor-cli-smoke.py "$CLAUDE_BINARY" --host-binary "$
 
 Keep the scope disabled during the upgrade. In the dashboard, stop the
 supervisor and wait for its confirmed Stopped report. If the report says
-Uncertain, resolve the retained generation before upgrading. Update the mode-0600
+Uncertain, resolve the retained session before upgrading. Update the mode-0600
 manager config and restart its reconciliation service with the new config.
 Run the upgrade for the conversation's UUID on the fleet host.
 
@@ -105,7 +105,7 @@ scripts/supervisor-service-manager.py "$PRIVATE_CONFIG" upgrade "$CONVERSATION_U
 
 The upgrade waits for a clean controller exit and parks the old container under
 a name ending in `-upgrade-backup`. It reuses the named state and workspace
-volumes and the shared Codex login. The replacement starts with the scope
+volumes. The replacement starts with the scope
 disabled and must publish its own Stopped report before the manager removes the
 parked container. Once the command succeeds, select the saved profile and
 start the scope. Repeat for the other conversations individually.
@@ -127,21 +127,21 @@ to list the root, and choose `main` (the default) or `aq/<task-id>` as the ref.
 
 A Git subprocess has up to 60 seconds. The broker limits file reads and raw
 directory listings to 128 KiB, individual Git pack files to 128 MiB, and a
-turn's repository storage to 256 MiB. Each broker can sync up to 32 projects.
-The host removes these shallow repositories from the turn's private home once
-the turn is confirmed stopped.
+session's repository storage to 256 MiB. Each broker can sync up to 32 projects.
+The host removes these shallow repositories from the session's private home once
+the session is confirmed stopped.
 
 Tools expose current scoped reads, task creation, task editing, priority and
 dependencies. Project supervisors can only discover, read and mutate their own
-project. Tools check current owner identity, enabled control, generation, scopes
-and central head under the central fence. Discover schemas with
+project; the global supervisor has access to every AQ command. Tools check
+the current owner identity, enabled control, session credential and scope.
+Discover schemas with
 `aq-supervisor-host tool commands [NAME]`; invoke NAME with one CommandRequest
 JSON on stdin. Files attached to an owner message are read with
-`aq-supervisor-host tool attachment-text ID` (the ID from the turn's
-`[attachment …]` line). It returns the extracted text, or `text: null` with an
-explicit state and message. Only files of messages dispatched to that
-supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Owner
-configuration commands remain unavailable. Exact mutation
+`aq-supervisor-host tool attachment-text ID` (the attachment ID returned by
+the mailbox read). It returns the extracted text, or `text: null` with an
+explicit state and message. Only files of messages received by that
+supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
 identities and receipts are retained across uncertain responses.
 
 ## Cutover and rollback
