@@ -342,6 +342,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "inputs_per_hour": 30, "redeliver_after_idle_count": 2, "crashloop_restarts": 3,
         "context_renew_tokens": 150000, "credential_ttl_ms": 3600000,
         "heartbeat_stale_ms": 120000, "notes_max_bytes": 65536, "inspect_actions": 50,
+        "inspect_terminal_lines": 100, "inspect_terminal_max_bytes": 16384,
         "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
         "mail_retained_messages": 5000});
     let (status, body) = f.owner().get(PATH).await;

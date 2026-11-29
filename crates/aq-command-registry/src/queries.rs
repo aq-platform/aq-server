@@ -411,7 +411,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read
         #[cfg(feature = "long_running_supervisors")]
-        "/api/platform/diagnostics" => NONE,
+        "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect

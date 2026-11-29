@@ -13,15 +13,15 @@ use uuid::Uuid;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone)]
 pub struct Service {
-    pool: PgPool,
-    owner: Auth,
+    pub(crate) pool: PgPool,
+    pub(crate) owner: Auth,
 }
 impl Service {
     pub fn new(pool: PgPool, owner: Auth) -> Self {
         Self { pool, owner }
     }
     pub fn routes<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
-        Router::new()
+        let routes = Router::new()
             .route("/api/supervisors", get(list))
             .route(
                 "/api/supervisors/{id}/control",
@@ -30,7 +30,10 @@ impl Service {
             .route(
                 "/api/supervisors/{id}/operations/{operation}",
                 get(operation),
-            )
+            );
+        #[cfg(feature = "long_running_supervisors")]
+        let routes = routes.merge(crate::global_tools::routes());
+        routes
             .layer(DefaultBodyLimit::max(16384))
             .with_state(self.clone())
     }
@@ -208,7 +211,7 @@ async fn control(
     tx.commit().await?;
     Ok(Json(receipt))
 }
-async fn replay_control(
+pub(crate) async fn replay_control(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     op: Uuid,
     actor: Uuid,

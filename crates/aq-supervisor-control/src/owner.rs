@@ -215,6 +215,21 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "long_running_supervisors")]
+    #[test]
+    fn project_supervisors_cannot_inspect_nudge_or_restart_supervisors() {
+        for target in [P, Q] {
+            for (method, tool) in [
+                (Method::GET, "inspect"),
+                (Method::POST, "nudge"),
+                (Method::POST, "restart"),
+            ] {
+                let path = format!("/api/supervisors/{target}/{tool}");
+                assert!(!names_only(P, &method, &path, None), "{method} {path}");
+            }
+        }
+    }
+
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
     /// refuses an attempt launched in another project.
     #[test]

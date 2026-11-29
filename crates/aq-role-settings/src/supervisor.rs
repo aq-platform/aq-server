@@ -78,6 +78,10 @@ limits! {
     notes_max_bytes: 65_536, 1, 16 * 1024 * 1024;
     /// The most actions one inspect read returns.
     inspect_actions: 50, 1, 10_000;
+    /// The most terminal lines one supervisor.inspect read returns.
+    inspect_terminal_lines: 100, 1, 10_000;
+    /// The most bytes of the terminal snapshot, after redaction.
+    inspect_terminal_max_bytes: 16_384, 1, 1_048_576;
     /// The most log lines one platform.diagnostics read returns.
     diagnostics_log_lines: 200, 1, 10_000;
     /// The most characters of a platform.diagnostics query.
@@ -151,13 +155,15 @@ mod tests {
                 d.heartbeat_stale_ms,
                 d.notes_max_bytes,
                 d.inspect_actions,
+                d.inspect_terminal_lines,
+                d.inspect_terminal_max_bytes,
                 d.diagnostics_log_lines,
                 d.diagnostics_query_chars,
                 d.mail_retained_messages,
             ],
             [
                 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3, 150_000,
-                3_600_000, 120_000, 65_536, 50, 200, 200, 5000
+                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000
             ]
         );
         assert_eq!(d.validate(), Ok(()));

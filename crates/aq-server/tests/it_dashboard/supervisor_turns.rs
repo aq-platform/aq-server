@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 #[cfg(not(feature = "supervisor_full_access"))]
 mod admin;
+#[cfg(feature = "long_running_supervisors")]
+mod global_tools;
 mod inbox;
 mod owner;
 
