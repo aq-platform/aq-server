@@ -412,6 +412,61 @@ async fn a_startup_over_its_limit_is_a_readiness_reason_until_an_offer_composes(
     assert!(!codes.contains(&"startup_over_limit"), "{work}");
 }
 
+/// An owner's retry of a task held `startup_over_limit` overrides it: the next
+/// poll offers the task although the execution profile's limit is still too
+/// small, the reason is gone, and the override names who and why.
+#[tokio::test]
+async fn an_owner_retry_overrides_a_startup_over_its_limit() {
+    use aq_role_settings::refusals::{StartupOverride, override_startup};
+    let mut c = setup().await;
+    let (pool, task) = (c.env.env.pool.clone(), c.env.lineage.task_id);
+    roles::save(
+        &pool,
+        c.env.actor,
+        Kind::Execution,
+        "sandbox",
+        &roles::execution(64),
+    )
+    .await;
+    poll(&c).await;
+    let work = super::holds::full_work(&c, task).await;
+    assert_eq!(
+        work["readiness"]["reasons"][0]["code"], "startup_over_limit",
+        "{work}"
+    );
+    let owner = StartupOverride {
+        operation_id: Uuid::new_v4(),
+        reason: "the task is big on purpose",
+        actor: "owner@example.test",
+        recorded_at_ms: 1,
+    };
+    assert!(override_startup(&pool, task, owner).await.unwrap());
+    // The same operation again is still the override; nothing else is held.
+    assert!(override_startup(&pool, task, owner).await.unwrap());
+    let other = StartupOverride {
+        operation_id: Uuid::new_v4(),
+        ..owner
+    };
+    assert!(!override_startup(&pool, task, other).await.unwrap());
+    c.request.operation_id = Uuid::new_v4();
+    offered(&c).await;
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 0);
+    let (actor, reason): (String, String) =
+        sqlx::query_as("SELECT actor,reason FROM task_startup_overrides WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (actor.as_str(), reason.as_str()),
+        ("owner@example.test", "the task is big on purpose")
+    );
+}
+
 /// An attempt recorded before roles and profiles (spec 0014 §10): its stored
 /// selection has the old catalog's shape and its summary names no snapshot.
 /// The task's work read still answers and shows what it ran with.

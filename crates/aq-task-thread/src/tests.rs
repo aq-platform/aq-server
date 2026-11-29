@@ -73,3 +73,24 @@ fn clip_respects_character_boundaries() {
     assert_eq!(clip("  short  ", 10), ("short".to_string(), false));
     assert!(render(&Thread::default(), BUDGET_BYTES).is_none());
 }
+
+#[test]
+fn older_comments_are_counted_and_left_to_the_pointer() {
+    let body = "y".repeat(900);
+    let t = thread(20, &body);
+    let text = render(&t, 4096).unwrap();
+    let shown = text.matches("owner: yyyy").count();
+    assert!((1..20).contains(&shown), "{shown}");
+    assert!(
+        text.contains(&format!(
+            "left out to fit the startup budget: {} comments",
+            20 - shown
+        )),
+        "{text}"
+    );
+    assert!(text.contains("`aq comment list`"));
+    // A roomy budget shows all of them and says nothing was left out.
+    let all = render(&t, 64 * 1024).unwrap();
+    assert_eq!(all.matches("owner: yyyy").count(), 20);
+    assert!(!all.contains("left out"));
+}

@@ -95,10 +95,12 @@ impl Composition<'_> {
             ));
         }
         let mut resources = input.ceilings.clone();
-        resources.context_bytes = resources
-            .context_bytes
-            .min(limits.context_bytes)
-            .min(launch.context_limit_bytes);
+        // The startup text was held to `context_limit_bytes` when it was
+        // assembled: the execution profile's limit after the owner's startup
+        // ceiling Setting. The project's and the harness's qualified
+        // `context_bytes` do not bound it, so raising the ceiling needs no
+        // new qualification.
+        resources.context_bytes = launch.context_limit_bytes;
         resources.wall_time_ms = resources.wall_time_ms.min(limits.wall_time_ms);
         resources.memory_bytes = resources.memory_bytes.min(limits.memory_bytes);
         resources.cpu_millis = resources.cpu_millis.min(limits.cpu_millis);
