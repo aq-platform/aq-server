@@ -9,6 +9,7 @@ pub mod git_grant;
 pub mod github;
 mod intent;
 pub mod main_sync;
+pub mod migration_renumber;
 pub mod offer_source;
 use intent::IntentRequest;
 mod dispatch;

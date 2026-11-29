@@ -223,6 +223,14 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<Vec<String>> {
         Err(GitHubApiError::Unconfigured)
     }
+    /// Where git fetches and pushes the repository, with the HTTP header that
+    /// authenticates it (a secret, for git's environment only).
+    async fn git_remote(
+        &self,
+        _repo: &GitHubRepository,
+    ) -> GitHubResult<crate::migration_renumber::ForgeRemote> {
+        Err(GitHubApiError::Unconfigured)
+    }
 }
 
 /// Every operation refuses with `github_unconfigured`.
