@@ -8661,7 +8661,7 @@
       },
       "summary": "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
       "target": {
-        "rule": "own"
+        "rule": "own_task"
       }
     },
     {
@@ -8709,6 +8709,36 @@
       "target": {
         "param": "task_id",
         "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
+        "targets"
+      ],
+      "grant": "task.workspace.request",
+      "kind": "read",
+      "name": "task.workspace.targets",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "params",
+          "params_digest": "sha256:99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/agent/workspace/targets"
+          }
+        }
+      },
+      "summary": "List projects and access modes this task may request with task.workspace.request",
+      "target": {
+        "rule": "own_task"
       }
     },
     {

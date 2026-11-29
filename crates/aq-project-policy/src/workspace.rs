@@ -65,6 +65,31 @@ pub fn valid_list(requirements: &[Requirement]) -> bool {
         })
 }
 
+/// Eligibility shared by discovery and checkout requests. Source resolution and
+/// revision fencing happen later, after this sharing decision.
+pub fn request_disposition(
+    home: &ProjectRecord,
+    target: &ProjectRecord,
+    access: Access,
+) -> Result<Disposition, &'static str> {
+    if !home.binding.enabled {
+        return Err("workspace home is unavailable");
+    }
+    let decision = disposition(home.binding.project_id, target, access)?;
+    if home.binding.repository_id == target.binding.repository_id {
+        return Err("sibling project aliases the home repository");
+    }
+    Ok(decision)
+}
+
+/// All access modes accepted by the same eligibility rule used for requests.
+pub fn requestable_access(home: &ProjectRecord, target: &ProjectRecord) -> Vec<Access> {
+    [Access::Read, Access::Write]
+        .into_iter()
+        .filter(|access| request_disposition(home, target, *access).is_ok())
+        .collect()
+}
+
 pub fn disposition(
     home: Uuid,
     target: &ProjectRecord,
@@ -174,6 +199,58 @@ mod tests {
         );
         target.binding.enabled = false;
         assert!(disposition(home, &target, Access::Read).is_err());
+    }
+
+    #[test]
+    fn discovery_and_requests_agree_for_every_project_access_pair() {
+        let mut home = target();
+        home.binding.project_id = Uuid::from_u128(100);
+        home.binding.repository_id = Uuid::from_u128(200);
+        for operations in [
+            vec![],
+            vec!["read"],
+            vec!["write"],
+            vec!["request"],
+            vec!["read", "request"],
+        ] {
+            for enabled in [false, true] {
+                for same_project in [false, true] {
+                    for alias in [false, true] {
+                        let mut target = target();
+                        target.binding.enabled = enabled;
+                        if same_project {
+                            target.binding.project_id = home.binding.project_id;
+                        }
+                        if alias {
+                            target.binding.repository_id = home.binding.repository_id;
+                        }
+                        target.binding.ceilings.permissions = operations
+                            .iter()
+                            .map(|op| OperationScope {
+                                operation: format!("workspace.share.{op}"),
+                                scope_reference: format!("project:{}", home.binding.project_id),
+                            })
+                            .collect();
+                        let listed = requestable_access(&home, &target);
+                        for access in [Access::Read, Access::Write] {
+                            let expected = enabled
+                                && !same_project
+                                && !alias
+                                && (operations.contains(&"write")
+                                    || operations.contains(&"request")
+                                    || (access == Access::Read && operations.contains(&"read")));
+                            assert_eq!(listed.contains(&access), expected);
+                            assert_eq!(
+                                request_disposition(&home, &target, access).is_ok(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        home.binding.enabled = false;
+        assert!(requestable_access(&home, &target()).is_empty());
     }
 
     #[test]

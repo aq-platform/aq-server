@@ -31,6 +31,13 @@ only in a checkout granted write access. The worker captures each writable
 checkout when the attempt stops. Use the sandbox's `DATABASE_URL` for SQL
 tests when a private PostgreSQL service was requested.
 
+Run `aq run task.workspace.targets` to discover the project UUIDs and read/write
+access modes your task may request under current sharing rules. Each item
+includes its label, repository (`owner/name`), default branch and `access` array.
+Legacy projects without onboarding metadata report null repository/branch;
+they remain listed when sharing allows them. Source availability and policy
+changes are checked again when requesting a checkout.
+
 If a required checkout or database is missing, use
 `aq run task.workspace.request --params-file FILE` from the task sandbox.
 For example, substitute the dashboard project UUID in this request file:

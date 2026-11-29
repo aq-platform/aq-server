@@ -233,6 +233,27 @@ fn every_route_grant_is_grantable() {
             Target::OwnAttempt
         );
     }
+    // Workspace discovery and requests always target the caller's own task.
+    for path in ["/v1/agent/workspace/targets", "/v1/agent/workspace/request"] {
+        let target = route_grant(path, h, Relation::Other).unwrap().target;
+        assert_eq!(
+            target,
+            Target::Task {
+                project: h.project,
+                relation: Relation::Own
+            }
+        );
+        for (scope, allowed) in [
+            (Scope::TaskSelf, true),
+            (Scope::TaskSubtree, true),
+            (Scope::ProjectSelf, true),
+            (Scope::Project(h.project), true),
+            (Scope::Project(id(2)), false),
+            (Scope::AttemptSelf, false),
+        ] {
+            assert_eq!(allows(scope, h, target), allowed, "{path} {scope}");
+        }
+    }
     // Result reads are project targets: only a project scope reaches them.
     for path in [
         "/v1/agent/results/list",

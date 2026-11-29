@@ -11,11 +11,18 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod workspace_targets;
+
 const WORKSPACE_ROUTE: &str = "/v1/agent/workspace/request";
-const ROUTES: [(&str, &str, &str); 15] = [
+const ROUTES: [(&str, &str, &str); 16] = [
     (
         WORKSPACE_ROUTE,
         "task.workspace.request",
+        "task.workspace.request",
+    ),
+    (
+        "/v1/agent/workspace/targets",
+        "task.workspace.targets",
         "task.workspace.request",
     ),
     ("/v1/agent/questions", "question.ask", "question.ask"),
@@ -54,6 +61,26 @@ const ROUTES: [(&str, &str, &str); 15] = [
     ),
 ];
 
+/// The status of a request whose refusal body may be plain text, such as
+/// the framework's rejection of a body with an unknown field.
+async fn status_only(e: &Env, path: &str, body: &Value) -> StatusCode {
+    e.app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("X-AQ-Request", "1")
+                .header("authorization", format!("Bearer {}", e.token))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
 async fn structured(e: &Env, path: &str, body: &Value) -> (StatusCode, Value) {
     let r = e
         .app
@@ -91,6 +118,8 @@ async fn agent_routes_refuse_without_their_grant_and_name_it() {
     for (path, command, grant) in ROUTES {
         let request = if path == WORKSPACE_ROUTE {
             json!({"target_project_id": Uuid::new_v4(), "access": "read"})
+        } else if path == "/v1/agent/workspace/targets" {
+            json!({})
         } else {
             json!({"api_version":1})
         };
@@ -206,19 +235,21 @@ fn route_contracts_publish_the_grant_each_route_checks() {
         "../../../../protocol/commands/v1/commands.json"
     ))
     .unwrap();
-    let workspace_request = commands["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["name"] == "task.workspace.request")
-        .unwrap();
-    published.insert(
-        workspace_request["principals"]["agent"]["route"]["path"]
-            .as_str()
+    for name in ["task.workspace.request", "task.workspace.targets"] {
+        let command = commands["commands"]
+            .as_array()
             .unwrap()
-            .to_owned(),
-        workspace_request["grant"].as_str().unwrap().to_owned(),
-    );
+            .iter()
+            .find(|command| command["name"] == name)
+            .unwrap();
+        published.insert(
+            command["principals"]["agent"]["route"]["path"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            command["grant"].as_str().unwrap().to_owned(),
+        );
+    }
     // Spec 0017's routes are published when `project_environments` is removed.
     #[cfg(feature = "project_environments")]
     for path in [
@@ -344,4 +375,34 @@ async fn reject_narrow_result_scopes() {
     let (status, body) = structured(&e, "/v1/agent/results/list", &json!({"api_version":1})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "scope_denied", "{body}");
+}
+
+#[tokio::test]
+async fn workspace_targets_refuses_foreign_scope_and_task_selectors() {
+    let other = format!("project:{}", Uuid::new_v4());
+    let e = setup_with(Some(
+        json!([{"operation":"task.workspace.request","scope":other}]),
+    ))
+    .await;
+    for (path, request) in [
+        ("/v1/agent/workspace/targets", json!({})),
+        (
+            WORKSPACE_ROUTE,
+            json!({"target_project_id":Uuid::new_v4(),"access":"read"}),
+        ),
+    ] {
+        let (status, body) = structured(&e, path, &request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}");
+        assert_eq!(body["code"], "scope_denied", "{path} {body}");
+    }
+    let (status, _) = send(&e.app, "/v1/agent/workspace/targets", None, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // The route has no task selector that could read another task's targets.
+    let status = status_only(
+        &e,
+        "/v1/agent/workspace/targets",
+        &json!({"task_id":Uuid::new_v4()}),
+    )
+    .await;
+    assert!(status.is_client_error());
 }
