@@ -119,6 +119,9 @@ pub struct Completion {
     pub pull_request: Option<Box<PullRequestObserved>>,
     /// Diagnostic retained with the operation, outside the versioned catalog response.
     pub diagnostic: Option<&'static str>,
+    /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
+    /// Only on completions whose diagnostic no query matches exactly.
+    pub detail: Option<String>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -127,6 +130,7 @@ impl Completion {
             output,
             pull_request: None,
             diagnostic: None,
+            detail: None,
         }
     }
     fn behind_base() -> Self {

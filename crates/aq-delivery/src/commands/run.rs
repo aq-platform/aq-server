@@ -206,6 +206,7 @@ impl FrozenCommand<'_> {
                     branch: TaskOperation::new(self.operation, target, task),
                     accepted,
                     now_ms,
+                    output_bytes: self.request["check_log_bytes"].as_u64().unwrap_or(0),
                 })
                 .await,
         )
