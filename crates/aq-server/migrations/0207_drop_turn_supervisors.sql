@@ -41,4 +41,4 @@ DROP FUNCTION central_global_mail_source_valid(UUID);
 
 -- delivery_limits keeps hold_followup_interval_ms: it paces definitive
 -- publication rejections.
-UPDATE meta SET value='206' WHERE key='state_format_version';
+UPDATE meta SET value='207' WHERE key='state_format_version';

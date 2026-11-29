@@ -153,9 +153,9 @@ default in both release images.
 1. Review the owner's completed qualification record and actions log.
 2. Disable every supervisor with `supervisor.control enabled=false` and wait for
    `stopped` with proof.
-3. Take and verify a database backup before migration 0206 runs.
+3. Take and verify a database backup before migration 0207 runs.
 4. Deploy the matching server and supervisor image pair together. Migration
-   0206 preserves mailbox conversations and converts retained replies (including
+   0207 preserves mailbox conversations and converts retained replies (including
    attachments and cursor order) to posts, then drops bounded-turn state.
 5. Upgrade fleet containers and re-enable supervisors. Each starts a fresh
    session pointing at its inbox, including mail received while stopped.
