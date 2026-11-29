@@ -366,6 +366,7 @@ async fn a_startup_over_its_limit_is_a_readiness_reason_until_an_offer_composes(
     .await;
     let (status, page) = poll(&c).await;
     assert_eq!(status, 200, "{page}");
+    assembled(&c).await;
     let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
         .fetch_one(&pool)
         .await
@@ -451,6 +452,7 @@ async fn assert_startup_retry(prior_attempt: bool) {
     .await;
     c.request.operation_id = Uuid::new_v4();
     poll(&c).await;
+    assembled(&c).await;
     let work = super::holds::full_work(&c, task).await;
     assert_eq!(
         work["readiness"]["reasons"][0]["code"], "startup_over_limit",
@@ -461,10 +463,10 @@ async fn assert_startup_retry(prior_attempt: bool) {
     let (status, receipt) = super::holds::retry_with(&c, operation, Some(reason), false).await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
-    // Replaying the public owner action returns the original receipt.
+    // Replaying returns the original operation receipt in a new request envelope.
     let (status, replay) = super::holds::retry_with(&c, operation, Some(reason), false).await;
     assert_eq!(status, 200, "{replay}");
-    assert_eq!(replay, receipt);
+    assert_eq!(replay["data"], receipt["data"]);
     c.request.operation_id = Uuid::new_v4();
     offered(&c).await;
     let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals")
