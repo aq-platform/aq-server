@@ -252,6 +252,15 @@ impl<'a> Observer<'a> {
         selected.observation(self, object)
     }
 }
+#[cfg(feature = "long_running_supervisors")]
+mod default_branch_checks;
+
+#[cfg(feature = "long_running_supervisors")]
+pub async fn follow_main(state: AppState, stop: tokio::sync::watch::Receiver<bool>) {
+    default_branch_checks::follow(state, stop).await;
+}
+
+#[cfg(not(feature = "long_running_supervisors"))]
 /// Spec 0016 §4: the loop syncing each enabled project's followed named ref.
 pub async fn follow_main(state: AppState, stop: tokio::sync::watch::Receiver<bool>) {
     let (Some(runtime), Some(config), Some(delivery)) = (
