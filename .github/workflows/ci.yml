@@ -95,6 +95,8 @@ jobs:
   #                succeeded. This is the name to read (and to require).
   tests-build:
     name: tests (build archive)
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -142,6 +144,8 @@ jobs:
   tests-shard:
     name: tests (shard ${{ matrix.shard }}/6)
     needs: tests-build
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -199,6 +203,8 @@ jobs:
   # features, so they cannot use the archive. They run beside the build job.
   tests-extra:
     name: tests (feature-on runs)
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -251,6 +257,8 @@ jobs:
   # nextest does not run doctests.
   tests-doc:
     name: tests (doctests)
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -292,9 +300,12 @@ jobs:
       - name: Every test job must have succeeded
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "job results: $RESULTS"
           for r in $RESULTS; do
+            # On a pull request the suite is skipped on purpose; the merge queue runs it.
+            if [ "$EVENT" = pull_request ] && [ "$r" = skipped ]; then continue; fi
             if [ "$r" != success ]; then
               echo "::error::a test job did not succeed ($RESULTS)"
               exit 1
@@ -344,6 +355,8 @@ jobs:
 
   smoke:
     name: smoke (built images)
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -366,6 +379,8 @@ jobs:
 
   execution-smoke:
     name: real daemon and standalone synthetic worker
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -388,6 +403,8 @@ jobs:
 
   recovery-smoke:
     name: distributed recovery failure matrix
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -409,6 +426,8 @@ jobs:
 
   update-lifecycle:
     name: update lifecycle suite
+    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
