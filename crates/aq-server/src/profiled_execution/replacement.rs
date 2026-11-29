@@ -55,9 +55,6 @@ async fn assess_on(
     now: u64,
     decide: fn(&[Prior], &Limits, u64) -> Assessment,
 ) -> Result<Assessment, AppError> {
-    if super::disposition::task_disposed(conn, task).await? {
-        return Ok(Assessment::Blocked("task_terminally_disposed"));
-    }
     // H3 rung 5: a quarantined lineage is never replaced until an owner acts.
     if sql::lineage_quarantined(conn, task)
         .await
@@ -312,6 +309,67 @@ pub async fn release_as(
     }
     tx.commit().await.map_err(db)?;
     Ok(())
+}
+
+/// Whether a replacement of `predecessor` observes the project's moving ref, as a new offer
+/// does, instead of the predecessor's retained base: the predecessor was returned to update from
+/// main or produced no changes, or its base lacks the recorded merge of a satisfied
+/// same-repository blocker of `context` (the task's Graph context). Otherwise the retained base,
+/// and the work on it, is kept. An ancestry that cannot be read keeps it too, and so does a
+/// project whose configured source is a fixed commit (no moving ref).
+pub async fn fresh_base(
+    state: &AppState,
+    task: Uuid,
+    predecessor: Uuid,
+    context: &serde_json::Value,
+) -> Result<bool, AppError> {
+    use aq_delivery::main_sync::{MainFollower, OfferAncestry};
+    use aq_role_settings::refusals::DeliveryAncestryWait;
+    let pool = &state.store.pool;
+    let row: Option<(bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM profiled_result_heads h JOIN delivery_decisions d ON d.result_id=h.report_id
+           WHERE h.attempt_id=x.attempt_id AND d.decision='returned' AND d.update_from_main)
+         OR EXISTS(SELECT 1 FROM profiled_result_heads h JOIN delivery_pushed_results p USING(attempt_id,report_id)
+           JOIN delivery_git_grants g USING(attempt_id)
+           WHERE h.attempt_id=x.attempt_id AND p.head=g.base AND (g.lease IS NULL OR g.lease=g.base)),
+         e.request_bytes
+         FROM profiled_launch_source_exports x JOIN profiled_source_exports e USING(operation_id) WHERE x.attempt_id=$1",
+    )
+    .bind(predecessor)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    let (Some((returned_or_unchanged, request)), Some(runtime)) = (row, &state.source_retention)
+    else {
+        return Ok(false);
+    };
+    let request: aq_profiled_state::source_export::Request =
+        serde_json::from_slice(&request).map_err(internal)?;
+    let projects = state.config.profiled_execution.as_deref();
+    let moving = projects
+        .and_then(|c| {
+            c.projects
+                .iter()
+                .find(|p| p.project_id == request.project_id)
+        })
+        .is_some_and(|p| matches!(p.source, aq_admission::SourceSelection::NamedRef { .. }));
+    if !moving || returned_or_unchanged {
+        return Ok(moving);
+    }
+    let repository = aq_delivery::commands::GitTarget {
+        repository_id: request.repository_id,
+        binding_generation: request.binding_generation,
+    };
+    let Ok(required) = OfferAncestry::load(pool, repository, task, context).await else {
+        return Ok(false);
+    };
+    let clock = || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
+    let follower = MainFollower::new(pool, &runtime.config.git_socket, clock);
+    let checked = required.verify_or_refresh(&follower, &request.base.hex, None);
+    Ok(matches!(
+        checked.await,
+        Err(DeliveryAncestryWait::MergeMissingFromBase { .. })
+    ))
 }
 
 /// Read the immutable release receipt before selecting the predecessor's owned

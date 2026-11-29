@@ -235,10 +235,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     // A named ref is admitted as the exact commit it resolved to at offer time:
     // that commit is frozen into the export operation key, and the workflow
     // refuses an admission whose commit differs from the export's base (D1:
-    // a ref-following project source). Anything else stays refused.
+    // a ref-following project source; also a replacement on a fresh base).
+    // Anything else stays refused.
     if let SourceSelection::NamedRef { .. } = &source.admission.selection
-        && (source.admission.resolved_object.format != aq_admission::ObjectFormat::Sha1
-            || decision.inputs.replacement.is_some())
+        && source.admission.resolved_object.format != aq_admission::ObjectFormat::Sha1
     {
         return Err(refused());
     }
