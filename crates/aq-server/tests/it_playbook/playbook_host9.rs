@@ -2838,13 +2838,10 @@ mod delivery {
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
-<<<<<<< HEAD
             /// The git remote `branch.renumber_migrations` fetches and pushes.
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
-=======
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
->>>>>>> refs/remotes/central/main
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3072,11 +3069,8 @@ mod delivery {
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
-<<<<<<< HEAD
                 remote: Mutex::new(None),
-=======
                 check_reads: Mutex::default(),
->>>>>>> refs/remotes/central/main
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
