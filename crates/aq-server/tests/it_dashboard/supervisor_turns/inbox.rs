@@ -378,3 +378,74 @@ async fn owner_mail_is_read_and_acknowledged_through_the_same_scoped_api() {
             .unwrap();
     assert_eq!(disposition, "read");
 }
+
+/// The cutover migration (0207) turns each per-turn supervisor reply into a
+/// post, so the owner chat keeps it in order with its attachments.
+#[tokio::test]
+async fn per_turn_replies_stay_in_the_owner_chat_after_the_cutover() {
+    let f = Fixture::new(aq_server::STATE_FORMAT_VERSION - 1).await;
+    let first = f.send().await;
+    let second = f.send().await;
+    let (actor, session) = (Uuid::new_v4(), Uuid::new_v4());
+    let history: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-supervisor-conversation/v1/history-attachments.example.json"
+    ))
+    .unwrap();
+    let mut draft = history["items"][1]["attachments"][0].clone();
+    let mut tx = f.pool.begin().await.unwrap();
+    // The per-turn rows as the deleted writer left them; their guards and
+    // keys belong to that writer, so the fixture skips them.
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut replies = Vec::new();
+    for (generation, answered, body) in [(1_i64, first, "first reply"), (2, second, "second reply")]
+    {
+        let (reply, dispatch, reservation) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let attachments = if generation == 1 {
+            draft["message_id"] = json!(reply);
+            json!([draft])
+        } else {
+            json!([])
+        };
+        sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,repeat('e',64),$2,$3,$4,$5,repeat('f',64),$6,1000+$2)")
+            .bind(reply).bind(generation).bind(f.conversation)
+            .bind(json!({"kind":"central_supervisor","actor_id":actor,"generation":generation,"session_id":session}))
+            .bind(json!({"kind":"global_supervisor_reply","conversation_id":f.conversation}))
+            .bind(body).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO central_supervisor_mail_members(actor_id,reservation_id,ordinal,message_id,mailbox_key,cursor,payload_digest) SELECT $1,$2,0,message_id,mailbox_key,cursor,payload_digest FROM mailbox_messages WHERE message_id=$3")
+            .bind(actor).bind(reservation).bind(answered).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO central_supervisor_dispatches(dispatch_id,host_operation_id,actor_id,reservation_id,generation,session_id,batch_digest,input_digest,input_bytes,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,repeat('a',64),encode(sha256('turn'::bytea),'hex'),'turn'::bytea,1000)")
+            .bind(dispatch).bind(Uuid::new_v4()).bind(actor).bind(reservation).bind(generation).bind(session)
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO central_supervisor_replies(reply_message_id,reply_operation_id,dispatch_id,body_digest,association,attachments) VALUES($1,$2,$3,repeat('b',64),$4,$5)")
+            .bind(reply).bind(Uuid::new_v4()).bind(dispatch)
+            .bind(json!({"reply_message_id":reply})).bind(attachments)
+            .execute(&mut *tx).await.unwrap();
+        replies.push(reply);
+    }
+    tx.commit().await.unwrap();
+    f.db.store().await;
+    let (status, history) = f.human("GET", &f.history_path(), None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let items = history["items"].as_array().unwrap();
+    let order: Vec<_> = items.iter().map(|i| i["message_id"].clone()).collect();
+    assert_eq!(
+        order,
+        [
+            json!(first),
+            json!(replies[0]),
+            json!(second),
+            json!(replies[1])
+        ],
+        "each reply follows the owner message it answered"
+    );
+    assert_eq!(
+        items[1]["author"],
+        json!({"kind":"supervisor","actor_id":actor,"generation":1,"session_id":session})
+    );
+    assert_eq!(items[1]["body"], "first reply");
+    assert_eq!(items[1]["attachments"], json!([draft]));
+    assert_eq!(items[3]["attachments"], json!([]));
+}

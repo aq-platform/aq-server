@@ -1,14 +1,22 @@
 -- Cutover requires server and supervisor images from the same build. Stop all
 -- supervisors with proof and take a database backup before applying this file.
 -- Keep conversation history (including reply attachments and cursor order).
+-- A reply becomes a post anchored, like a new post, after the newest owner
+-- message it answered: the last member of its turn's mail batch, or for a turn
+-- without owner mail the newest owner message of the thread before the reply.
+-- The reply message keeps its central_supervisor sender (actor_id, generation,
+-- session_id) and global_supervisor_reply recipient, which the post reader
+-- accepts.
 ALTER TABLE supervisor_posts ADD COLUMN attachments JSONB NOT NULL DEFAULT '[]';
 INSERT INTO supervisor_posts(message_id,conversation_id,anchor,attachments)
-SELECT r.reply_message_id,m.thread_id,GREATEST(1,COALESCE(max(mm.cursor),1)),r.attachments
+SELECT r.reply_message_id,m.thread_id,GREATEST(1,COALESCE(max(mm.cursor),
+    (SELECT max(o.cursor) FROM mailbox_messages o WHERE o.thread_id=m.thread_id
+     AND o.sender->>'kind'='owner' AND o.created_at_ms<=m.created_at_ms),1)),r.attachments
 FROM central_supervisor_replies r
 JOIN mailbox_messages m ON m.message_id=r.reply_message_id
 JOIN central_supervisor_dispatches d ON d.dispatch_id=r.dispatch_id
 LEFT JOIN central_supervisor_mail_members mm ON mm.reservation_id=d.reservation_id AND mm.actor_id=d.actor_id
-GROUP BY r.reply_message_id,m.thread_id,r.attachments
+GROUP BY r.reply_message_id,m.thread_id,m.created_at_ms,r.attachments
 ON CONFLICT(message_id) DO NOTHING;
 
 -- The journal keeps its historical supervisor principal without a generation FK.
