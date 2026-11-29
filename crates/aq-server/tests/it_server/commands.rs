@@ -349,6 +349,18 @@ fn reviewed_node_route(path: &str) -> bool {
         )
 }
 
+/// The source scan ignores `cfg`, so the project pause routes (long-running
+/// supervisors P8) appear mounted in a build without the flag, where the
+/// registry does not carry their commands. With the flag they are the
+/// `project.pause` and `project.resume` command routes.
+fn flagged_command_route(path: &str) -> bool {
+    !cfg!(feature = "long_running_supervisors")
+        && matches!(
+            path,
+            "/api/projects/{id}/pause" | "/api/projects/{id}/resume"
+        )
+}
+
 #[test]
 fn every_mounted_route_is_a_command_or_reviewed() {
     let registry = aq_server::commands::registry();
@@ -357,7 +369,9 @@ fn every_mounted_route_is_a_command_or_reviewed() {
     let unclassified: Vec<_> = mounted
         .iter()
         .filter(|(path, _)| {
-            routes::classify(registry, path).is_none() && !reviewed_node_route(path)
+            routes::classify(registry, path).is_none()
+                && !reviewed_node_route(path)
+                && !flagged_command_route(path)
         })
         .collect();
     assert!(

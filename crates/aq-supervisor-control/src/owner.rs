@@ -298,6 +298,23 @@ mod tests {
         }
     }
 
+    /// A project supervisor may pause and resume its own project, and no other.
+    #[cfg(feature = "long_running_supervisors")]
+    #[test]
+    fn a_project_supervisor_pauses_and_resumes_only_its_own_project() {
+        for verb in ["pause", "resume"] {
+            let path = |project| format!("/api/projects/{project}/{verb}");
+            assert!(names_only(P, &Method::POST, &path(P), None), "{verb}");
+            assert!(!names_only(P, &Method::POST, &path(Q), None), "{verb}");
+            assert!(!names_only(
+                P,
+                &Method::POST,
+                &format!("/api/projects/{verb}"),
+                None
+            ));
+        }
+    }
+
     #[test]
     fn names_only_ignores_queries() {
         assert!(!names_only(P, &Method::GET, "/api/v1/tasks/overview", None));
