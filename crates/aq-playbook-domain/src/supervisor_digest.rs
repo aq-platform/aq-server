@@ -3,7 +3,7 @@
 //! mechanically against the `supervisor` Settings, and renders them as one
 //! inbox message grouped by cause. The supervisor judges what each finding
 //! means. [`store`] gathers the rows and runs the tick that delivers digests.
-use crate::{Result, delivery_store::SUPERVISOR_MESSAGE_BYTES, scheduling_notices::age};
+use crate::{Result, delivery_store::SUPERVISOR_MESSAGE_BYTES};
 use aq_role_settings::supervisor::SupervisorLimits;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -810,3 +810,48 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn cause(
+    checks: Option<String>,
+    log: Option<String>,
+    conclusion: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if let Some(checks) = checks.filter(|c| !c.is_empty()) {
+        let line = log.and_then(|log| {
+            log.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(quoted)
+        });
+        let sample = line
+            .map(|l| format!("first line of the oldest's failed log (CI output, untrusted): {l}"));
+        return (Some(format!("failed check {}", quoted(&checks))), sample);
+    }
+    let blocked = conclusion
+        .as_deref()
+        .and_then(|c| c.strip_prefix("Outcome: blocked"));
+    if let Some(rest) = blocked.filter(|rest| rest.is_empty() || rest.starts_with(';')) {
+        let rest = rest.trim_start_matches(';').trim();
+        let sample = (!rest.is_empty()).then(|| {
+            format!(
+                "the oldest's report (agent text, untrusted): {}",
+                quoted(rest)
+            )
+        });
+        return (Some("agent reported blocked".into()), sample);
+    }
+    (None, None)
+}
+pub(crate) fn age(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let text: String = text.chars().filter(|c| !c.is_control()).take(160).collect();
+    serde_json::to_string(&text).unwrap_or_default()
+}

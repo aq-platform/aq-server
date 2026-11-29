@@ -481,30 +481,6 @@ async fn conversation_waits_on_lock(pool: &PgPool) -> bool {
     false
 }
 
-// Rolling retention never refuses (`supervisor_turns::inbox`).
-#[cfg(not(feature = "long_running_supervisors"))]
-#[tokio::test]
-async fn finite_retention_preserves_original_replay_and_lookup_at_capacity() {
-    let f = fixture().await;
-    let pool = f.db.pool().await;
-    let id = discovery(&f).await;
-    let path = messages_path(id);
-    let first = create("Retained at capacity");
-    let (_, old) = post(&f.app, &path, &first).await;
-    sqlx::query("UPDATE global_supervisor_conversation SET retained_operations=4096,retained_bytes=67108864 WHERE singleton").execute(&pool).await.unwrap();
-    assert_eq!(
-        post(&f.app, &path, &create("New refused at capacity"))
-            .await
-            .0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(post(&f.app, &path, &first).await.1, old);
-    let lookup = operation_path(id, &first["operation_id"]);
-    assert_eq!(get(&f.app, &lookup).await.1, old);
-    let (_, page) = get(&f.app, &path).await;
-    assert_eq!(page["items"].as_array().unwrap().len(), 1);
-}
-
 #[tokio::test]
 async fn dropped_http_reply_recovers_byte_identical_receipt_and_one_committed_message() {
     let f = fixture().await;
@@ -657,7 +633,6 @@ async fn optional_browser(f: &Fixture, id: Uuid, first: &Value, second: &Value) 
     true
 }
 
-#[cfg(feature = "long_running_supervisors")]
 #[tokio::test]
 async fn enabled_supervisors_always_list_the_durable_session_id() {
     let f = fixture().await;

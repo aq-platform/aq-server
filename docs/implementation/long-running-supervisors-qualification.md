@@ -1,6 +1,6 @@
 # Long-running supervisors live qualification
 
-Owner-run checklist for ms1 after deployment with `long_running_supervisors`.
+Owner-run checklist for ms1 after deployment with persistent sessions.
 Record the server and supervisor image revisions, deployment date, operator,
 project and conversation IDs here before starting. Leave outcomes blank until
 observed on the deployment; fixture tests do not qualify live providers.

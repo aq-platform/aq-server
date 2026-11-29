@@ -86,7 +86,7 @@ async fn reconcile(policy: &Policy, state: &AppState) -> bool {
         .await
         .is_ok();
     ok &= policy.reconcile_tasks().await.is_ok();
-    #[cfg(feature = "long_running_supervisors")]
+
     {
         ok &= policy.reconcile_global_supervisor().await.is_ok();
     }

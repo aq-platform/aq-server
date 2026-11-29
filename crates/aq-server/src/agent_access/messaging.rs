@@ -307,7 +307,6 @@ async fn send(
 /// Where a message is stored: its thread, its stored recipient and its mailbox
 /// key. Mail a session sends to a supervisor goes to that supervisor's inbox,
 /// apart from the conversation the owner reads.
-#[cfg(feature = "long_running_supervisors")]
 async fn mail_address(
     tx: &mut Transaction<'_, Postgres>,
     request: &Send,
@@ -324,18 +323,7 @@ async fn mail_address(
         request.recipient.key()?,
     ))
 }
-#[cfg(not(feature = "long_running_supervisors"))]
-async fn mail_address(
-    _: &mut Transaction<'_, Postgres>,
-    request: &Send,
-    _: Option<Uuid>,
-) -> Result<(Uuid, Value, String)> {
-    Ok((
-        request.thread_id,
-        serde_json::to_value(&request.recipient)?,
-        request.recipient.key()?,
-    ))
-}
+
 /// Reserve retained capacity under the sending project's supervisor scope.
 async fn admit_supervisor(
     tx: &mut Transaction<'_, Postgres>,

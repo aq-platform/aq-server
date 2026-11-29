@@ -199,11 +199,10 @@ pub async fn set_limits(
     if settings.revision != request.expected_revision {
         return Err(conflict("Swarm settings changed; reload before saving"));
     }
-    #[cfg(feature = "long_running_supervisors")]
+
     let supervisor_edit =
         request.supervisor_capacity.is_some() || request.supervisor_provider.is_some();
-    #[cfg(not(feature = "long_running_supervisors"))]
-    let supervisor_edit = false;
+
     if request.provider.is_none()
         && request.cell.is_none()
         && request.balancing.is_none()
@@ -211,11 +210,11 @@ pub async fn set_limits(
     {
         return Err(invalid("Select a provider or intelligence class limit"));
     }
-    #[cfg(feature = "long_running_supervisors")]
+
     if let Some(capacity) = request.supervisor_capacity {
         settings.limits.supervisor_capacity = Some(capacity);
     }
-    #[cfg(feature = "long_running_supervisors")]
+
     if let Some(provider) = request.supervisor_provider {
         if !levels.iter().any(|c| c.provider == provider.provider) {
             return Err(invalid("Select a supported supervisor provider"));

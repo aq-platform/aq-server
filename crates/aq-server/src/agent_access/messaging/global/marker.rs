@@ -5,7 +5,7 @@ use super::*;
 use reads::{Position, position, render};
 
 const UNREAD_CAP: i64 = 100;
-const REPLIES: &str = "SELECT x.anchor,x.cursor FROM (SELECT m.cursor,(SELECT max(mm.cursor) FROM central_supervisor_mail_members mm WHERE mm.actor_id=d.actor_id AND mm.reservation_id=d.reservation_id) AS anchor FROM central_supervisor_replies r JOIN central_supervisor_dispatches d ON d.dispatch_id=r.dispatch_id JOIN mailbox_messages m ON m.message_id=r.reply_message_id WHERE m.mailbox_key=$1) x WHERE x.anchor>0";
+const REPLIES: &str = "SELECT x.anchor,x.cursor FROM (SELECT p.anchor,m.cursor FROM supervisor_posts p JOIN mailbox_messages m USING(message_id) WHERE m.mailbox_key=$1) x WHERE x.anchor>0";
 
 #[derive(Serialize)]
 struct Unread {

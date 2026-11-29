@@ -5,8 +5,6 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-# Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = []
 # Spec 0017: environment offer refusals and task needs. Off by default.
 project_environments = ["aq-profiles/project_environments"]
 

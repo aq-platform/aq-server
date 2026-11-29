@@ -14,20 +14,6 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
         }
         tokio::select! {
             _ = notices.tick() => {
-                if let Err(error) = aq_playbook_domain::scheduling_notices::notify_with_graph(
-                    &state.store.pool,
-                    (state.clock)().timestamp_millis(),
-                    |workspace, task| {
-                        let runtime = state.agent_access.clone();
-                        async move { runtime.closed(workspace, task).await }
-                    },
-                    crate::agent_access::supervisor_conversation::system_message_in,
-                ).await {
-                    tracing::warn!(?error, "scheduler supervisor escalation deferred");
-                }
-                // P6: the digest replaces the hold sweep's notices, which
-                // send nothing under the flag.
-                #[cfg(feature = "long_running_supervisors")]
                 if let Err(error) = aq_playbook_domain::supervisor_digest::store::tick(
                     &state.store.pool,
                     (state.clock)().timestamp_millis(),
@@ -84,7 +70,7 @@ async fn retain_rows(state: &crate::AppState) {
         }
         Err(error) => tracing::warn!(%error, "registration history retention deferred"),
     }
-    #[cfg(feature = "long_running_supervisors")]
+
     supervisor_mail(state).await;
     // R6: a held task closed or retired in Graph is no longer held.
     if let Err(error) =
@@ -99,7 +85,6 @@ async fn retain_rows(state: &crate::AppState) {
 /// keeps its newest `mail_retained_messages` and loses the rest, so mail is
 /// never refused for want of room. Read at the point of use, so an owner edit
 /// applies at the next tick.
-#[cfg(feature = "long_running_supervisors")]
 async fn supervisor_mail(state: &crate::AppState) {
     let keep = match aq_role_settings::supervisor_limits(&state.store.pool).await {
         Ok((limits, _)) => limits.mail_retained_messages,
@@ -117,7 +102,6 @@ async fn supervisor_mail(state: &crate::AppState) {
 /// Deletes up to `batch` messages per thread beyond the newest `keep`, oldest
 /// first, and answers how many went. A message a turn reserved, or that an
 /// attempt received or read, stays: other rows still name it.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn roll_supervisor_mail(
     pool: &sqlx::PgPool,
     keep: u64,
@@ -136,7 +120,7 @@ pub async fn roll_supervisor_mail(
             .execute(&mut *tx)
             .await?;
         deleted += sqlx::query(
-            "DELETE FROM mailbox_messages m WHERE m.message_id IN (SELECT message_id FROM mailbox_messages WHERE thread_id=$1 ORDER BY created_at_ms DESC,cursor DESC,message_id DESC OFFSET $2 LIMIT $3) AND NOT EXISTS(SELECT 1 FROM central_supervisor_mail_members c WHERE c.message_id=m.message_id) AND NOT EXISTS(SELECT 1 FROM central_supervisor_replies r WHERE r.reply_message_id=m.message_id) AND NOT EXISTS(SELECT 1 FROM mailbox_receipts r WHERE r.message_id=m.message_id) AND NOT EXISTS(SELECT 1 FROM mailbox_deliveries d WHERE d.message_id=m.message_id)",
+            "DELETE FROM mailbox_messages m WHERE m.message_id IN (SELECT message_id FROM mailbox_messages WHERE thread_id=$1 ORDER BY created_at_ms DESC,cursor DESC,message_id DESC OFFSET $2 LIMIT $3) AND NOT EXISTS(SELECT 1 FROM mailbox_receipts r WHERE r.message_id=m.message_id) AND NOT EXISTS(SELECT 1 FROM mailbox_deliveries d WHERE d.message_id=m.message_id)",
         )
         .bind(thread)
         .bind(keep)

@@ -196,7 +196,6 @@ impl<'a> Session<'a> {
 
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
-    #[cfg(feature = "long_running_supervisors")]
     async fn default_branch_checks(
         &self,
         repo: &GitHubRepository,

@@ -610,7 +610,6 @@ fn request_uuid(request: &Value, field: &str) -> Option<Uuid> {
 
 /// Whether `project` is paused (`project.pause`): a mechanism of the project's
 /// binding row, read where the merge is decided.
-#[cfg(feature = "long_running_supervisors")]
 async fn project_paused(pool: &PgPool, project: Uuid) -> Result<bool, DeliveryError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM project_execution_bindings WHERE project_id=$1 AND paused IS NOT NULL)",
@@ -670,7 +669,7 @@ impl MergeStep<'_> {
         // A paused project runs no merge: the step waits, and the merge is
         // sent only after the project is resumed. A merge already recorded
         // finishes its cleanup.
-        #[cfg(feature = "long_running_supervisors")]
+
         if retained.is_none() && project_paused(pool, self.project).await? {
             return Ok(Some(Step::Retry("project paused".into())));
         }
@@ -681,7 +680,7 @@ impl MergeStep<'_> {
         {
             return Ok(step);
         }
-        #[cfg(feature = "long_running_supervisors")]
+
         if let Err(error) = delivery
             .observe_default_branch(pool, self.project, target, self.now_ms)
             .await

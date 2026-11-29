@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
-#[cfg(feature = "long_running_supervisors")]
+
 mod supervisor_login;
 const SECRET: &[u8] = b"synthetic-private-provider-material";
 const REFRESHED: &[u8] = b"synthetic-refreshed-login-material";

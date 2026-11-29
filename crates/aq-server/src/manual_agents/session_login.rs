@@ -9,7 +9,7 @@
 //! body as version N+1 while N is current (origin `refresh`) and otherwise
 //! answers `409` with the current version, exactly like an attempt's write-back.
 //!
-//! With `long_running_supervisors`, `POST /v1/supervisor/login` and
+//! For persistent supervisors, `POST /v1/supervisor/login` and
 //! `POST /v1/supervisor/login/refresh?base_version=N` serve a Codex
 //! supervisor's login the same way, authenticated by its session credential.
 use crate::{
@@ -48,7 +48,7 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
     let router = Router::new()
         .route("/v1/worker/manual-agents/{id}/login", post(lease))
         .route("/v1/worker/manual-agents/{id}/login/refresh", post(refresh));
-    #[cfg(feature = "long_running_supervisors")]
+
     let router = router
         .route("/v1/supervisor/login", post(supervisor::lease))
         .route("/v1/supervisor/login/refresh", post(supervisor::refresh));
@@ -274,7 +274,6 @@ async fn refresh_held(
 /// A long-running Codex supervisor's login: the same lease and write-back,
 /// authorized by the session credential of its current instance instead of a
 /// node, and the provider's login open to every enrolled node.
-#[cfg(feature = "long_running_supervisors")]
 mod supervisor {
     use super::*;
 

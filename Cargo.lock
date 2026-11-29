@@ -201,22 +201,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aq-central-authority"
-version = "0.1.0"
-dependencies = [
- "aq-session-protocol",
- "async-trait",
- "schemars",
- "serde",
- "serde_json",
- "sqlx",
- "sqlx-postgres",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "aq-codex-mapper"
 version = "0.1.1"
 dependencies = [
@@ -966,7 +950,6 @@ dependencies = [
  "aq-admission 0.3.3",
  "aq-agent-api",
  "aq-agent-grants",
- "aq-central-authority",
  "aq-command-registry",
  "aq-dashboard-contract",
  "aq-delegated-permits",
@@ -1128,7 +1111,6 @@ dependencies = [
 name = "aq-supervisor-control"
 version = "0.1.0"
 dependencies = [
- "aq-central-authority",
  "aq-delivery",
  "aq-manual-sessions",
  "aq-role-settings",
@@ -1154,7 +1136,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-agent-api",
- "aq-central-authority",
  "aq-codex-mapper",
  "aq-command-registry",
  "aq-intelligence-config",

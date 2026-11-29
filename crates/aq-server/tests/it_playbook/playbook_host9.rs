@@ -4197,7 +4197,6 @@ mod delivery {
 
         /// `project.pause` stops the merge where it is decided: the step waits, no
         /// merge reaches the forge, and `project.resume` lets the same step through.
-        #[cfg(feature = "long_running_supervisors")]
         #[tokio::test]
         async fn a_paused_project_runs_no_merge_until_it_is_resumed() {
             let (h, fake) = harness().await;

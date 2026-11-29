@@ -78,33 +78,9 @@ struct SupervisorAuthor {
     generation: u64,
     session_id: Uuid,
 }
-#[derive(Serialize)]
-struct DispatchRef {
-    dispatch_id: Uuid,
-    host_operation_id: Uuid,
-    batch_digest: String,
-}
-/// A supervisor reply. Its cursor is `"anchor.r"` (see [`Position`]).
-#[derive(Serialize)]
-struct Reply {
-    message_id: Uuid,
-    thread_id: Uuid,
-    conversation_id: Uuid,
-    cursor: String,
-    author: SupervisorAuthor,
-    body: String,
-    body_digest: String,
-    created_at_ms: u64,
-    dispatch: DispatchRef,
-    /// Typed proposed-draft and action-receipt items this reply produced.
-    attachments: Vec<Value>,
-    logical_admission: &'static str,
-    host_delivery: &'static str,
-    agent_receipt: Option<Value>,
-}
+
 /// `supervisor.post`: a message the supervisor posted on its own, with no
 /// dispatch behind it. Its cursor is `"anchor.r"` like a reply's.
-#[cfg(feature = "long_running_supervisors")]
 #[derive(Serialize)]
 struct Post {
     message_id: Uuid,
@@ -124,8 +100,7 @@ struct Post {
 #[serde(untagged)]
 enum Item {
     Human(Message),
-    Supervisor(Reply),
-    #[cfg(feature = "long_running_supervisors")]
+
     Posted(Post),
 }
 #[derive(Serialize)]
@@ -243,22 +218,15 @@ async fn history_items(
     forward: bool,
 ) -> Result<Vec<(Position, Item)>> {
     let mailbox = key(id)?;
-    let replies_key = digest(&reply::reply_recipient(id)).map_err(|_| unavailable())?;
     // Exclusive bound in the merged order; both streams are filtered by the
     // same row comparison so a page boundary may fall between any two items.
     let (anchor, at) = bound;
     // Owner mail only: agent-sent supervisor mail (bold-stone-51) is not yet
     // rendered to humans; it reaches the supervisor through dispatch.
-    let (human_sql, reply_sql) = if forward {
-        (
-            "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)>($2,$3) AND m.cursor<=$4 ORDER BY m.cursor LIMIT $5",
-            "SELECT * FROM (SELECT r.dispatch_id,r.attachments,d.host_operation_id,d.batch_digest,d.actor_id,d.generation,d.session_id,m.*,(SELECT max(mm.cursor) FROM central_supervisor_mail_members mm WHERE mm.actor_id=d.actor_id AND mm.reservation_id=d.reservation_id) AS anchor FROM central_supervisor_replies r JOIN central_supervisor_dispatches d ON d.dispatch_id=r.dispatch_id JOIN mailbox_messages m ON m.message_id=r.reply_message_id WHERE m.mailbox_key=$1) x WHERE (x.anchor,x.cursor)>($2,$3) AND x.anchor<=$4 ORDER BY x.anchor,x.cursor LIMIT $5",
-        )
+    let human_sql = if forward {
+        "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)>($2,$3) AND m.cursor<=$4 ORDER BY m.cursor LIMIT $5"
     } else {
-        (
-            "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)<($2,$3) AND m.cursor<=$4 ORDER BY m.cursor DESC LIMIT $5",
-            "SELECT * FROM (SELECT r.dispatch_id,r.attachments,d.host_operation_id,d.batch_digest,d.actor_id,d.generation,d.session_id,m.*,(SELECT max(mm.cursor) FROM central_supervisor_mail_members mm WHERE mm.actor_id=d.actor_id AND mm.reservation_id=d.reservation_id) AS anchor FROM central_supervisor_replies r JOIN central_supervisor_dispatches d ON d.dispatch_id=r.dispatch_id JOIN mailbox_messages m ON m.message_id=r.reply_message_id WHERE m.mailbox_key=$1) x WHERE (x.anchor,x.cursor)<($2,$3) AND x.anchor<=$4 ORDER BY x.anchor DESC,x.cursor DESC LIMIT $5",
-        )
+        "SELECT m.*,c.refs AS context_refs,{descriptors} AS attachment_items FROM mailbox_messages m LEFT JOIN global_supervisor_message_context c ON c.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND (m.cursor,0::bigint)<($2,$3) AND m.cursor<=$4 ORDER BY m.cursor DESC LIMIT $5"
     };
     let fetch = i64::from(limit) + 1;
     let human_sql = human_sql.replace("{descriptors}", attachments::DESCRIPTORS);
@@ -277,41 +245,14 @@ async fn history_items(
             message(row, id).map(|m| (position, m))
         })
         .collect::<Result<Vec<_>>>()?;
-    let replies = sqlx::query(reply_sql)
-        .bind(&replies_key)
-        .bind(anchor)
-        .bind(at)
-        .bind(through)
-        .bind(fetch)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(db)?
-        .into_iter()
-        .map(|row| reply(row, id))
-        .collect::<Result<Vec<_>>>()?;
-    // Merge both streams (each already in page order) into page order.
     let mut humans = humans
         .into_iter()
         .map(|(p, m)| (p, Item::Human(m)))
         .peekable();
-    let replies = replies
+    let mut replies = posts(tx, id, bound, through, fetch, forward)
+        .await?
         .into_iter()
-        .map(|(p, r)| (p, Item::Supervisor(r)))
-        .collect::<Vec<_>>();
-    // Posts share the reply mailbox's cursors, so their positions never
-    // collide with a reply's.
-    #[cfg(feature = "long_running_supervisors")]
-    let replies = {
-        let mut both = replies;
-        both.extend(posts(tx, id, bound, through, fetch, forward).await?);
-        both.sort_by_key(|(position, _)| *position);
-        if !forward {
-            both.reverse();
-        }
-        both.truncate(fetch as usize);
-        both
-    };
-    let mut replies = replies.into_iter().peekable();
+        .peekable();
     let mut merged = Vec::new();
     while merged.len() <= usize::from(limit) {
         let next = match (humans.peek(), replies.peek()) {
@@ -327,7 +268,6 @@ async fn history_items(
 }
 /// The supervisor's own posts in the same exclusive bound as the other
 /// streams, in page order.
-#[cfg(feature = "long_running_supervisors")]
 async fn posts(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
@@ -338,9 +278,9 @@ async fn posts(
 ) -> Result<Vec<(Position, Item)>> {
     let (anchor, at) = bound;
     let sql = if forward {
-        "SELECT m.*,p.anchor FROM supervisor_posts p JOIN mailbox_messages m ON m.message_id=p.message_id WHERE p.conversation_id=$1 AND (p.anchor,m.cursor)>($2,$3) AND p.anchor<=$4 ORDER BY p.anchor,m.cursor LIMIT $5"
+        "SELECT m.*,p.anchor,p.attachments AS post_attachments FROM supervisor_posts p JOIN mailbox_messages m ON m.message_id=p.message_id WHERE p.conversation_id=$1 AND (p.anchor,m.cursor)>($2,$3) AND p.anchor<=$4 ORDER BY p.anchor,m.cursor LIMIT $5"
     } else {
-        "SELECT m.*,p.anchor FROM supervisor_posts p JOIN mailbox_messages m ON m.message_id=p.message_id WHERE p.conversation_id=$1 AND (p.anchor,m.cursor)<($2,$3) AND p.anchor<=$4 ORDER BY p.anchor DESC,m.cursor DESC LIMIT $5"
+        "SELECT m.*,p.anchor,p.attachments AS post_attachments FROM supervisor_posts p JOIN mailbox_messages m ON m.message_id=p.message_id WHERE p.conversation_id=$1 AND (p.anchor,m.cursor)<($2,$3) AND p.anchor<=$4 ORDER BY p.anchor DESC,m.cursor DESC LIMIT $5"
     };
     sqlx::query(sql)
         .bind(id)
@@ -355,7 +295,7 @@ async fn posts(
         .map(|row| post(row, id).map(|(position, post)| (position, Item::Posted(post))))
         .collect()
 }
-#[cfg(feature = "long_running_supervisors")]
+
 fn post(row: sqlx::postgres::PgRow, id: Uuid) -> Result<(Position, Post)> {
     let sender: Value = row.get("sender");
     let author = |field: &str| {
@@ -378,6 +318,18 @@ fn post(row: sqlx::postgres::PgRow, id: Uuid) -> Result<(Position, Post)> {
         row.get("anchor"),
     );
     let message_id: Uuid = row.get("message_id");
+    let attachments = row
+        .get::<Value, _>("post_attachments")
+        .as_array()
+        .cloned()
+        .filter(|items| {
+            items.len() <= 4
+                && items
+                    .iter()
+                    .all(|item| item["message_id"] == json!(message_id))
+        })
+        .ok_or_else(unavailable)?;
+
     if sender["kind"] != "central_supervisor"
         || row.get::<Value, _>("recipient") != reply::reply_recipient(id)
         || row.get::<Uuid, _>("thread_id") != id
@@ -405,7 +357,7 @@ fn post(row: sqlx::postgres::PgRow, id: Uuid) -> Result<(Position, Post)> {
             body_digest: hash(body.as_bytes()),
             body,
             created_at_ms: at as u64,
-            attachments: Vec::new(),
+            attachments,
             logical_admission: "queued",
             host_delivery: "not_attempted",
             agent_receipt: None,
@@ -467,7 +419,7 @@ pub(super) async fn history(
         .filter(|v| *v >= 0)
         .ok_or_else(unavailable)?;
     // A post made before any owner message is anchored at 1.
-    #[cfg(feature = "long_running_supervisors")]
+
     let through = {
         let anchored: Option<i64> =
             sqlx::query_scalar("SELECT max(anchor) FROM supervisor_posts WHERE conversation_id=$1")
@@ -488,41 +440,8 @@ pub(super) async fn history(
         next_cursor: None,
         has_more: false,
     };
-    let mut page = result.page(merged, limit, forward)?;
-    let ids: Vec<Uuid> = page
-        .iter()
-        .filter_map(|(_, item)| match item {
-            Item::Human(m) => Some(m.message_id),
-            Item::Supervisor(_) => None,
-            #[cfg(feature = "long_running_supervisors")]
-            Item::Posted(_) => None,
-        })
-        .collect();
-    let carriers: Vec<(Uuid, Uuid, i64)> = sqlx::query("SELECT b.message_id,d.actor_id,d.generation FROM central_supervisor_mail_members b JOIN central_supervisor_dispatches d ON d.actor_id=b.actor_id AND d.reservation_id=b.reservation_id WHERE b.message_id=ANY($1) LIMIT 64")
-        .bind(&ids)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?
-        .into_iter()
-        .map(|r| (r.get("message_id"), r.get("actor_id"), r.get("generation")))
-        .collect();
+    let page = result.page(merged, limit, forward)?;
     tx.commit().await.map_err(db)?;
-    let sessions = dispatch::sessions(&service.pool);
-    for (_, item) in page.iter_mut() {
-        let Item::Human(owner_item) = item else {
-            continue;
-        };
-        if let Some((_, actor, generation)) = carriers.iter().find(|c| c.0 == owner_item.message_id)
-        {
-            let generation = u64::try_from(*generation).map_err(|_| unavailable())?;
-            let snapshot = sessions
-                .generation(*actor, generation)
-                .await
-                .map_err(|_| unavailable())?;
-            owner_item.host_delivery =
-                dispatch::delivery(snapshot.as_ref().map(|s| s.run.dispatch()));
-        }
-    }
     result.items = page.into_iter().map(|(_, item)| item).collect();
     if serde_json::to_vec(&result)
         .map_err(|_| unavailable())?
@@ -532,63 +451,4 @@ pub(super) async fn history(
         return Err(unavailable());
     }
     Ok(Json(result))
-}
-fn reply(row: sqlx::postgres::PgRow, id: Uuid) -> Result<(Position, Reply)> {
-    let sender: Value = row.get("sender");
-    let actor_id: Uuid = row.get("actor_id");
-    let generation = u64::try_from(row.get::<i64, _>("generation")).map_err(|_| unavailable())?;
-    let session_id: Uuid = row.get("session_id");
-    let body: String = row.get("body");
-    let cursor: i64 = row.get("cursor");
-    let at: i64 = row.get("created_at_ms");
-    let anchor: Option<i64> = row.get("anchor");
-    let message_id: Uuid = row.get("message_id");
-    let attachments = match row.get::<Value, _>("attachments") {
-        Value::Array(items)
-            if items.len() <= reply::MAX_ATTACHMENTS
-                && items.iter().all(|a| a["message_id"] == json!(message_id)) =>
-        {
-            items
-        }
-        _ => return Err(unavailable()),
-    };
-    let expected = json!({"kind":"central_supervisor","actor_id":actor_id,"generation":generation,"session_id":session_id});
-    if sender != expected
-        || row.get::<Value, _>("recipient") != reply::reply_recipient(id)
-        || row.get::<Uuid, _>("thread_id") != id
-        || body.trim().is_empty()
-        || body.len() > 16384
-        || cursor <= 0
-        || at <= 0
-    {
-        return Err(unavailable());
-    }
-    let anchor = anchor.filter(|a| *a > 0).ok_or_else(unavailable)?;
-    Ok((
-        (anchor, cursor),
-        Reply {
-            message_id,
-            thread_id: id,
-            conversation_id: id,
-            cursor: render((anchor, cursor)),
-            author: SupervisorAuthor {
-                kind: "supervisor",
-                actor_id,
-                generation,
-                session_id,
-            },
-            body_digest: hash(body.as_bytes()),
-            body,
-            created_at_ms: at as u64,
-            dispatch: DispatchRef {
-                dispatch_id: row.get("dispatch_id"),
-                host_operation_id: row.get("host_operation_id"),
-                batch_digest: row.get("batch_digest"),
-            },
-            attachments,
-            logical_admission: "queued",
-            host_delivery: "not_attempted",
-            agent_receipt: None,
-        },
-    ))
 }

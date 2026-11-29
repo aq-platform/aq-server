@@ -6,7 +6,7 @@ Capabilities: `supervisor.history.read@1`, `supervisor.message.enqueue@1`. The
 `supervisor.conversation` is true only while an active central session serves
 the conversation. Discovery and History `runtime` (`$defs/Runtime`) is
 `unavailable` with null binding until then, and `available` with
-`binding: {actor_id, generation, session_id}` and reason
+`binding: {session_id, instance_id, phase}` and reason
 `central_session_active` while that session is active. Receipts keep the
 admission-time unavailable runtime and never change after they are written.
 
@@ -60,11 +60,11 @@ sender and exact conversation into its private operation digest. UI validates
 conversation/operation/message/actor/digests before accepting a receipt. A queued
 receipt's cursor points to the actual history message; never infer from body text.
 
-History authors are server-derived human UUIDs. Every message has the stable
+History authors are server-derived owner or supervisor identities. Every message has the stable
 conversation UUID as thread_id. Delivery remains not_attempted and agent receipt
 null; no runtime/worker fallback, external notification or provider call occurs.
-Retention is bounded to 4096 operations and 64 MiB reserved bytes; capacity refuses
-new operations while history, lookup and exact replay remain available.
+Conversation and inbox retention rolls under `supervisor.mail_retained_messages`.
+New mail is never refused for want of history capacity.
 
 ## Owner attachments (agile-vault-27)
 
@@ -237,7 +237,7 @@ and owner review process.
 
 ## Supervisor History attachments (additive, for G8)
 
-Published schema digest: `sha256:eda588e205779a11b74a319628f603a55e311358b3de345200d87fe6031f3ed3`
+Published schema digest: `sha256:f5fc207057a685f8684e41d34f7b79d7552194c32712b01364dae572e2e19a28`
 (also in `schema.sha256`; `supervisor_turns` fails if the two diverge). Pin it.
 
 A supervisor `SupervisorItem` may carry `attachments` (0–4 items, schema
@@ -270,3 +270,9 @@ accounting are unchanged and include attachments.
 `history-attachments.example.json` is a complete page.
 
 Project conversations use the same contract with a scope-specific immutable id and bounded label. A fresh enabled controller may report runtime `idle` / `central_service_ready` between physical turns; admission receipts keep their original unavailable snapshot.
+
+After cutover, supervisor messages are explicit `supervisor.post` posts. Their
+author generation is 0 and they carry no dispatch. Retained bounded-turn replies
+are migrated to posts with their original attachments and cursor positions;
+the historical examples and dispatch field remain readable. The retired reply
+request examples above describe historical data, not a mounted endpoint.

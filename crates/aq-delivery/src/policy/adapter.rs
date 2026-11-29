@@ -159,7 +159,6 @@ pub trait GitHubAdapter: Send + Sync {
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// Every reported check and commit status on the default branch head.
-    #[cfg(feature = "long_running_supervisors")]
     async fn default_branch_checks(
         &self,
         _repo: &GitHubRepository,

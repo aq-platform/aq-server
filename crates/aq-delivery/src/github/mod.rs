@@ -12,7 +12,6 @@ pub use auth::{AppCredentials, AppJwtClaims, InstallationToken};
 
 /// `text` with credentials replaced by `[redacted]`, as in a kept check log
 /// (long-running supervisors: platform diagnostics reuse the patterns).
-#[cfg(feature = "long_running_supervisors")]
 pub fn redact_credentials(text: &str) -> String {
     log_tail::redact(text)
 }

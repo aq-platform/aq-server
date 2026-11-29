@@ -42,7 +42,8 @@ pub struct DeliveryLimits {
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-    /// How long AQ waits between project supervisor reminders for a still-current hold.
+    /// How long AQ waits before it offers a result again after a definitive
+    /// publication rejection, unless the result's facts change.
     #[serde(default = "hold_followup_interval_ms")]
     pub hold_followup_interval_ms: u64,
     /// The longest a merge waits in the base branch's merge queue before AQ

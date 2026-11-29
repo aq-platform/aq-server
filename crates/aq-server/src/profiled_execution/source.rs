@@ -252,46 +252,13 @@ impl<'a> Observer<'a> {
         selected.observation(self, object)
     }
 }
-#[cfg(feature = "long_running_supervisors")]
+
 mod default_branch_checks;
 
-#[cfg(feature = "long_running_supervisors")]
 pub async fn follow_main(state: AppState, stop: tokio::sync::watch::Receiver<bool>) {
     default_branch_checks::follow(state, stop).await;
 }
 
-#[cfg(not(feature = "long_running_supervisors"))]
-/// Spec 0016 §4: the loop syncing each enabled project's followed named ref.
-pub async fn follow_main(state: AppState, stop: tokio::sync::watch::Receiver<bool>) {
-    let (Some(runtime), Some(config), Some(delivery)) = (
-        &state.source_retention,
-        &state.config.profiled_execution,
-        &state.config.delivery,
-    ) else {
-        return;
-    };
-    // Task-limited enrollment only needs a sync when its selected task is offered.
-    if delivery.task_allowlist.is_some() {
-        return;
-    }
-    let projects = config
-        .projects
-        .iter()
-        .filter(|p| p.enabled && delivery.project_allowlist.contains(&p.project_id))
-        .filter_map(|p| match &p.source {
-            SourceSelection::NamedRef { reference } => {
-                Some((p.project_id, reference.as_str().to_owned()))
-            }
-            SourceSelection::Immutable { .. } => None,
-        });
-    let now_ms = || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
-    let follower = aq_delivery::main_sync::MainFollower::new(
-        &state.store.pool,
-        &runtime.config.git_socket,
-        now_ms,
-    );
-    follower.run(projects.collect(), stop).await
-}
 /// Resolve the actual configured repository's logical identity, never a path or
 /// guessed UUID alias. The export owner subsequently verifies the exact name.
 pub(crate) async fn repository_identity(

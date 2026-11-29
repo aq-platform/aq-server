@@ -96,14 +96,9 @@ fn loud() -> Request {
 
 /// Long-running supervisors: a notice is mail in the supervisor's inbox, which
 /// its session reads; no turn reserves it, so there is no source proof.
-#[cfg(feature = "long_running_supervisors")]
 const THREAD: &str = "inbox_id";
-#[cfg(feature = "long_running_supervisors")]
+
 const DELIVERABLE: &str = "true";
-#[cfg(not(feature = "long_running_supervisors"))]
-const THREAD: &str = "conversation_id";
-#[cfg(not(feature = "long_running_supervisors"))]
-const DELIVERABLE: &str = "central_global_mail_source_valid(message_id)";
 
 async fn mail(pool: &PgPool, thread: Uuid) -> Vec<(Value, String, bool)> {
     sqlx::query_as(&format!(

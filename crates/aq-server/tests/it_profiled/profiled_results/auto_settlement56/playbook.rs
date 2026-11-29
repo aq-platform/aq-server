@@ -270,8 +270,6 @@ mod owner_retry;
 #[path = "playbook/result_facts.rs"]
 mod result_facts;
 pub(super) use result_facts::work_reasons;
-#[path = "playbook/scheduling.rs"]
-mod scheduling;
 
 fn check_graph_completion(env: &AutoEnv) {
     let bodies = env.bodies.lock().unwrap();
