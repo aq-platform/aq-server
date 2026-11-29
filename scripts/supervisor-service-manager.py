@@ -65,18 +65,28 @@ class Fleet:
         self.cfg = cfg
         self.image = immutable_image(cfg['image'])
         self.prefix = scoped_prefix(cfg['prefix'])
-        # A refresh rotates the refresh token, so per-container copies lock each
-        # other out. One login file for the fleet: the host's flock on its
-        # directory serializes copy-backs and each turn starts from the newest.
-        # shortcut: two turns refreshing in the same seconds can still collide;
-        # upgrade to refreshing under the lock if that is seen.
         codex = ('native', 'native_digest', 'secret_file')
         configured = [key for key in codex if cfg['service'].get(key) is not None]
         self.login_volume = None
-        if configured:
+        # Long-running supervisors P5 (P12 deletes the shared volume below):
+        # each Codex controller leases its login from the server's versioned
+        # login store, so no login file, volume or host lock is configured.
+        self.leased_codex_login = cfg.get('leased_codex_login', False)
+        if not isinstance(self.leased_codex_login, bool):
+            raise ValueError('leased_codex_login must be true or false')
+        if self.leased_codex_login:
+            if configured and (configured != ['native', 'native_digest'] or 'subscription_file' in cfg):
+                raise ValueError('a leased Codex login takes native and native_digest only')
+        elif configured:
+            # A refresh rotates the refresh token, so per-container copies lock each
+            # other out. One login file for the fleet: the host's flock on its
+            # directory serializes copy-backs and each turn starts from the newest.
+            # shortcut: two turns refreshing in the same seconds can still collide;
+            # upgrade to refreshing under the lock if that is seen.
             if len(configured) != len(codex) or cfg['service']['secret_file'] != '/login/auth.json':
                 raise ValueError('complete Codex configuration and shared supervisor login required')
             self.login_volume = self.prefix + 'login'
+        self.codex = bool(configured)
 
         self.claude_dir = None
         claude = cfg['service'].get('claude')
@@ -95,7 +105,7 @@ class Fleet:
             self.validate_claude_login()
         elif 'claude_subscription_dir' in cfg:
             raise ValueError('Claude subscription directory requires service.claude')
-        if self.login_volume is None and self.claude_dir is None:
+        if not self.codex and self.claude_dir is None:
             raise ValueError('at least one supervisor harness is required')
 
     def validate_claude_login(self):

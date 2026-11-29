@@ -746,3 +746,189 @@ async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
     assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 0);
     f.stop(&mut c, 1003).await;
 }
+
+/// Long-running supervisors P5: the server's versioned login store as the
+/// controller sees it (`/v1/supervisor/login`), in process. A write-back on a
+/// version that is no longer the newest is refused with `409`, as the server
+/// does; bumping `version` stands for a task attempt's write-back.
+#[derive(Default)]
+struct LoginStore {
+    version: i64,
+    login: Vec<u8>,
+    /// The `base_version` of each write-back.
+    posts: Vec<i64>,
+}
+type SharedStore = std::sync::Arc<std::sync::Mutex<LoginStore>>;
+
+fn codex_login() -> Vec<u8> {
+    json!({"auth_mode":"chatgpt","tokens":{"id_token":Uuid::new_v4().to_string(),"access_token":Uuid::new_v4().to_string(),"refresh_token":Uuid::new_v4().to_string(),"account_id":"fixture"}}).to_string().into_bytes()
+}
+
+async fn login_service(store: SharedStore) -> String {
+    use axum::{
+        Json,
+        body::Bytes,
+        extract::{Query, State},
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    fn authorized(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.len() > "Bearer ".len() && v.starts_with("Bearer "))
+    }
+    async fn lease(State(store): State<SharedStore>, headers: HeaderMap) -> Response {
+        assert!(authorized(&headers));
+        let store = store.lock().unwrap();
+        let version = store.version.to_string();
+        (
+            StatusCode::OK,
+            [("aq-material-version", version)],
+            store.login.clone(),
+        )
+            .into_response()
+    }
+    async fn refresh(
+        State(store): State<SharedStore>,
+        Query(query): Query<std::collections::HashMap<String, i64>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        assert!(authorized(&headers));
+        let mut store = store.lock().unwrap();
+        let base = query["base_version"];
+        store.posts.push(base);
+        if base != store.version {
+            let lost = json!({"accepted":false,"version":store.version,"replayed":false});
+            return (StatusCode::CONFLICT, Json(lost)).into_response();
+        }
+        store.version += 1;
+        store.login = body.to_vec();
+        Json(json!({"accepted":true,"version":store.version,"replayed":false})).into_response()
+    }
+    let app = axum::Router::new()
+        .route("/v1/supervisor/login", post(lease))
+        .route("/v1/supervisor/login/refresh", post(refresh))
+        .with_state(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}/")
+}
+
+impl Fixture {
+    /// A Codex supervisor without a login file, leasing from `store`.
+    async fn leased() -> (Self, SharedStore) {
+        let mut f = Fixture::new("codex").await;
+        let store = SharedStore::default();
+        store.lock().unwrap().login = codex_login();
+        f.config.secret_file = None;
+        f.config.server_origin = login_service(store.clone()).await;
+        (f, store)
+    }
+    fn auth(&self) -> Vec<u8> {
+        std::fs::read(self.home().join("auth.json")).unwrap()
+    }
+    fn pid(&self) -> String {
+        std::fs::read_to_string(self.home().join("pid")).unwrap()
+    }
+    fn last_argv(&self) -> String {
+        let args = std::fs::read_to_string(self.home().join("argv.log")).unwrap();
+        args.lines().last().unwrap().to_owned()
+    }
+    /// Codex refreshing its login: a new whole file, as the CLI's own uid.
+    fn refresh_login(&self) -> Vec<u8> {
+        let login = codex_login();
+        std::fs::write(self.home().join("auth.json"), &login).unwrap();
+        login
+    }
+}
+
+#[tokio::test]
+async fn a_changed_codex_login_is_posted_once_and_a_conflict_resumes_at_idle() {
+    let (f, store) = Fixture::leased().await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    // The newest stored version is leased into the private home.
+    assert_eq!(f.auth(), store.lock().unwrap().login);
+    assert_eq!(f.state()["login_version"], 0);
+    // Codex refreshes: the change is written back once, on the leased version.
+    let refreshed = f.refresh_login();
+    c.step(1002).await.unwrap();
+    c.step(1003).await.unwrap();
+    assert_eq!(store.lock().unwrap().posts, [0]);
+    assert_eq!(store.lock().unwrap().login, refreshed);
+    assert_eq!(f.state()["login_version"], 1);
+    // A task attempt writes a newer version while the CLI is busy; the CLI's
+    // next refresh is refused and posted only once.
+    std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
+    f.input("busy").await;
+    f.wait_input("busy").await;
+    let newest = codex_login();
+    {
+        let mut store = store.lock().unwrap();
+        store.version = 2;
+        store.login = newest.clone();
+    }
+    let pid = f.pid();
+    f.refresh_login();
+    c.step(1004).await.unwrap();
+    c.step(1005).await.unwrap();
+    assert_eq!(store.lock().unwrap().posts, [0, 1]);
+    assert_eq!(f.state()["login_stale"], true);
+    assert_eq!(f.pid(), pid, "no restart while the CLI is busy");
+    // At the next idle point it resumes on the store's newest login.
+    std::fs::remove_file(f.config.workspace.join("no-idle")).unwrap();
+    f.input("done").await;
+    f.wait_idle().await;
+    c.step(1006).await.unwrap();
+    f.wait_idle().await;
+    assert_ne!(f.pid(), pid);
+    assert!(f.last_argv().contains(" resume "));
+    assert_eq!(f.auth(), newest);
+    assert_eq!(f.state()["login_version"], 2);
+    assert_eq!(f.state()["login_stale"], false);
+    assert_eq!(f.state()["reason"], "Codex login superseded");
+    assert_eq!(store.lock().unwrap().posts, [0, 1], "nothing posted twice");
+    f.stop(&mut c, 1007).await;
+    assert_eq!(store.lock().unwrap().posts, [0, 1]);
+}
+
+#[tokio::test]
+async fn a_newer_stored_codex_login_resumes_the_cli_on_it_at_the_next_idle_point() {
+    let (f, store) = Fixture::leased().await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let pid = f.pid();
+    // A task attempt of the same login refreshed it: version 1 in the store.
+    let newest = codex_login();
+    {
+        let mut store = store.lock().unwrap();
+        store.version = 1;
+        store.login = newest.clone();
+    }
+    c.step(1002).await.unwrap();
+    assert_eq!(f.pid(), pid, "only an idle point checks the store");
+    f.input("next").await;
+    f.wait_input("next").await;
+    f.wait_idle().await;
+    c.step(1003).await.unwrap();
+    f.wait_idle().await;
+    assert_ne!(f.pid(), pid);
+    assert!(f.last_argv().contains(" resume "));
+    assert_eq!(f.auth(), newest);
+    assert_eq!(f.state()["login_version"], 1);
+    assert!(store.lock().unwrap().posts.is_empty());
+    // A refresh of the newest login is then accepted on its version.
+    let refreshed = f.refresh_login();
+    c.step(1004).await.unwrap();
+    assert_eq!(store.lock().unwrap().posts, [1]);
+    assert_eq!(store.lock().unwrap().login, refreshed);
+    f.stop(&mut c, 1005).await;
+}
