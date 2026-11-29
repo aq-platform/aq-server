@@ -16,4 +16,4 @@ CREATE TABLE task_startup_overrides (
     recorded_at_ms BIGINT NOT NULL CHECK (recorded_at_ms > 0)
 );
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='206' WHERE key='state_format_version';
+UPDATE meta SET value='207' WHERE key='state_format_version';
