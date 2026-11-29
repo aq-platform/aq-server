@@ -38,6 +38,18 @@ pub async fn issue_credential(
         .await
         .map_err(authority_error)
 }
+#[cfg(feature = "long_running_supervisors")]
+pub async fn issue_session_credential(
+    pool: &PgPool,
+    conversation: Uuid,
+    instance: Uuid,
+    ttl_ms: u64,
+    at_ms: u64,
+) -> Result<String> {
+    aq_supervisor_control::session::issue_credential(pool, conversation, instance, ttl_ms, at_ms)
+        .await
+        .map_err(authority_error)
+}
 pub async fn authenticate(
     pool: &PgPool,
     bearer: &str,

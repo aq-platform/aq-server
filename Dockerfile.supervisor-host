@@ -40,6 +40,7 @@ COPY --from=build /out/aq-session-host /usr/local/bin/aq-session-host
 COPY --from=build /out/aq-playbooks /usr/local/libexec/aq-playbooks
 # Root owns transport/credential; only the native child runs as 10001.
 # Run in a private PID namespace without a Docker socket or privileged mode.
+COPY --chmod=755 scripts/supervisor-idle.sh /usr/local/libexec/aq-supervisor-idle
 USER 0:0
 ENTRYPOINT ["/usr/local/bin/aq-supervisor-host"]
 CMD ["run", "/config/supervisor.json"]

@@ -51,6 +51,13 @@ pub struct IndividualCellLimit {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
+    /// Independent supervisor capacity; absent or zero is unlimited.
+    #[cfg(feature = "long_running_supervisors")]
+    #[serde(default)]
+    pub supervisor_capacity: Option<u32>,
+    #[cfg(feature = "long_running_supervisors")]
+    #[serde(default)]
+    pub supervisor_provider_limits: Vec<ProviderLimit>,
     #[serde(default)]
     pub balancing: aq_selection::BalancingPolicy,
     #[serde(default)]
@@ -61,6 +68,12 @@ pub struct Limits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsRequest {
+    #[cfg(feature = "long_running_supervisors")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_provider: Option<ProviderLimit>,
+    #[cfg(feature = "long_running_supervisors")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_capacity: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancing: Option<aq_selection::BalancingPolicy>,
     pub operation_id: uuid::Uuid,

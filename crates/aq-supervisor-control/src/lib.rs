@@ -179,6 +179,15 @@ pub async fn project(
 
 /// The controller is alive and accepting mail, including between physical turns.
 pub async fn connected(pool: &sqlx::PgPool, conversation: Uuid) -> bool {
+    #[cfg(feature = "long_running_supervisors")]
+    {
+        let Ok((limits, _)) = aq_role_settings::supervisor_limits(pool).await else {
+            return false;
+        };
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_controls c JOIN supervisor_sessions s USING(conversation_id) WHERE c.conversation_id=$1 AND c.enabled AND s.heartbeat_at_ms>$2 AND s.phase IN ('starting','running','restarting'))")
+            .bind(conversation).bind(chrono::Utc::now().timestamp_millis().saturating_sub(limits.heartbeat_stale_ms as i64)).fetch_one(pool).await.unwrap_or(false)
+    }
+    #[cfg(not(feature = "long_running_supervisors"))]
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_controls c JOIN supervisor_service_reports r USING(conversation_id) WHERE c.conversation_id=$1 AND c.enabled AND r.observed_at_ms>$2 AND r.phase IN ('idle','working','waiting'))")
         .bind(conversation).bind(chrono::Utc::now().timestamp_millis()-15000).fetch_one(pool).await.unwrap_or(false)
 }
@@ -238,3 +247,6 @@ pub async fn admit_mail(
         .await
         .map(Some)
 }
+
+#[cfg(feature = "long_running_supervisors")]
+pub mod session;
