@@ -35,10 +35,10 @@ impl Delivery {
     /// The same commands, giving each aq-git call `deadline` (Settings
     /// `delivery-limits.git_transfer_timeout_ms`).
     pub fn git_waiting(&self, git_socket: &Path, deadline: Duration) -> Self {
-        Self::new(
-            Arc::new(SocketGit::new(git_socket).waiting(deadline)),
-            self.github.clone(),
-        )
+        Self {
+            git: Arc::new(SocketGit::new(git_socket).waiting(deadline)),
+            ..self.clone()
+        }
     }
 }
 
@@ -201,6 +201,19 @@ pub async fn frozen_request(
         "pull_request.await_checks" => {
             request["pull_request"] = json!(known.as_ref().map(number));
             accepting.freeze_wait(&mut request, input, now_ms)?;
+        }
+        "branch.renumber_migrations" => {
+            let Some(task) = task.filter(|_| !accepting.head.is_empty()) else {
+                return Ok(Err("no_branch"));
+            };
+            // The heads the forge branch may be at: the last publication's
+            // lease and a refresh recorded for this result head.
+            request["result_head"] = json!(accepting.head);
+            request["expected_old"] = json!(published_head(pool, task).await?);
+            request["pull_request_head"] =
+                json!(accepted_head(pool, Some(task), accepting.head).await?);
+            request["pull_request"] = json!(known.as_ref().map(number));
+            request["renumber_target"] = serde_json::to_value(&accepting.target)?;
         }
         _ => {}
     }
@@ -376,6 +389,12 @@ async fn record_refresh(
             .bind(task).bind(project).bind(repository).bind(result).bind(from).bind(base).bind(now_ms),
         Refreshed::Merged(head) => sqlx::query("UPDATE delivery_branch_refreshes SET merged_head=$3 WHERE task_id=$1 AND result_head=$2 AND merged_head IS NULL")
             .bind(task).bind(result).bind(head),
+        // A renumbering is a refresh that is already merged: the forge branch is at `head`.
+        Refreshed::Renumbered { from, base, head } => sqlx::query("INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,base_head,merged_head,refreshes,queued_at_ms,seen_at_ms,requested_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$8,$8) \
+             ON CONFLICT(task_id) DO UPDATE SET project_id=$2,repository_id=$3,result_head=$4,from_head=$5,base_head=$6,merged_head=$7,seen_at_ms=$8,requested_at_ms=$8, \
+             queued_at_ms=CASE WHEN delivery_branch_refreshes.result_head=$4 THEN delivery_branch_refreshes.queued_at_ms ELSE $8 END, \
+             refreshes=CASE WHEN delivery_branch_refreshes.result_head=$4 THEN LEAST(delivery_branch_refreshes.refreshes+1,1000) ELSE 1 END")
+            .bind(task).bind(project).bind(repository).bind(result).bind(from).bind(base).bind(head).bind(now_ms),
     }
     .execute(db)
     .await?;

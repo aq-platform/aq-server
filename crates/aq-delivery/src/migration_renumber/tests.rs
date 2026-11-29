@@ -1,0 +1,343 @@
+//! Renumbering against a bare "forge" repository with the real git and the
+//! repository's own scripts (copied from `scripts/` into the fixture's main).
+use super::*;
+use std::path::Path;
+
+const MIGRATIONS: &str = "crates/aq-server/migrations";
+const BRANCH_A: &str = "refs/heads/aq/00000000-0000-4000-8000-00000000000a";
+const BRANCH_B: &str = "refs/heads/aq/00000000-0000-4000-8000-00000000000b";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn migration(number: u32) -> String {
+    format!(
+        "-- migration {number}\nUPDATE meta SET value='{number}' WHERE key='state_format_version';\n"
+    )
+}
+
+/// A bare forge with `main` (migrations 1 and 2, the two scripts and a
+/// source file), and a clone to make commits in.
+struct Forge {
+    _dir: tempfile::TempDir,
+    bare: PathBuf,
+    work: PathBuf,
+    scratch: PathBuf,
+}
+impl Forge {
+    fn new(with_tools: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, work, scratch) = (
+            dir.path().join("forge.git"),
+            dir.path().join("work"),
+            dir.path().join("scratch"),
+        );
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        git(
+            dir.path(),
+            &["init", "--quiet", "--bare", "-b", "main", "forge.git"],
+        );
+        git(&work, &["init", "--quiet", "-b", "main"]);
+        let forge = Self {
+            _dir: dir,
+            bare,
+            work,
+            scratch,
+        };
+        if with_tools {
+            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+            for script in [RENUMBER_SCRIPT, CATALOG_SCRIPT] {
+                let name = Path::new(script).file_name().unwrap();
+                forge.write(
+                    script,
+                    &std::fs::read_to_string(scripts.join(name)).unwrap(),
+                );
+            }
+        }
+        forge.write(&format!("{MIGRATIONS}/0001_one.sql"), &migration(1));
+        forge.write(&format!("{MIGRATIONS}/0002_two.sql"), &migration(2));
+        forge.write("src/lib.rs", "// shared\nfn base() {}\n");
+        forge.commit("base");
+        forge.push("main");
+        forge
+    }
+    fn write(&self, path: &str, text: &str) {
+        let path = self.work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    fn commit(&self, message: &str) -> String {
+        git(&self.work, &["add", "--all"]);
+        git(&self.work, &["commit", "--quiet", "-m", message]);
+        git(&self.work, &["rev-parse", "HEAD"])
+    }
+    fn push(&self, to: &str) {
+        let bare = self.bare.to_str().unwrap();
+        git(
+            &self.work,
+            &["push", "--quiet", "--force", bare, &format!("HEAD:{to}")],
+        );
+    }
+    /// A task branch off main that adds migration `number` under `name` and
+    /// writes the number where the renumbering script rewrites it.
+    fn branch_adding(&self, branch: &str, number: u32, name: &str) -> String {
+        git(&self.work, &["checkout", "--quiet", "--detach", "main"]);
+        self.write(
+            &format!("{MIGRATIONS}/{number:04}_{name}.sql"),
+            &migration(number),
+        );
+        self.write(
+            &format!("src/{name}.rs"),
+            &format!("// {name} needs migration {number}\npub const FORMAT: u32 = {number};\n"),
+        );
+        let head = self.commit(name);
+        self.push(branch);
+        head
+    }
+    /// Main gains `branch` as a merge commit, the way a merged pull request lands.
+    fn merge_into_main(&self, branch: &str) -> String {
+        let bare = self.bare.to_str().unwrap();
+        git(
+            &self.work,
+            &[
+                "fetch",
+                "--quiet",
+                bare,
+                &format!("+{branch}:refs/tmp/merged"),
+            ],
+        );
+        git(&self.work, &["checkout", "--quiet", "main"]);
+        git(
+            &self.work,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+                "refs/tmp/merged",
+            ],
+        );
+        self.push("main");
+        git(&self.work, &["rev-parse", "HEAD"])
+    }
+    fn head(&self, branch: &str) -> String {
+        git(&self.bare, &["rev-parse", branch])
+    }
+    fn remote(&self) -> ForgeRemote {
+        ForgeRemote {
+            url: format!("file://{}", self.bare.display()),
+            header: None,
+        }
+    }
+    async fn renumber(&self, branch: &str, accepted: &[&str], operation: Uuid) -> Renumbered {
+        let remote = self.remote();
+        renumber(&RenumberJob {
+            remote: &remote,
+            branch,
+            default_branch: "main",
+            accepted,
+            operation,
+            at_s: 1_800_000_000,
+            scratch: &self.scratch,
+            timeout: Duration::from_secs(120),
+        })
+        .await
+        .unwrap()
+    }
+    /// The migrations and the catalog's answer at `commit`.
+    fn catalog_at(&self, commit: &str) -> (Vec<String>, std::process::Output) {
+        let tree = self._dir.path().join(format!("tree-{commit}"));
+        let bare = self.bare.to_str().unwrap();
+        git(&self.work, &["fetch", "--quiet", bare, commit]);
+        git(
+            &self.work,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                tree.to_str().unwrap(),
+                commit,
+            ],
+        );
+        let mut names: Vec<String> = std::fs::read_dir(tree.join(MIGRATIONS))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let catalog = std::process::Command::new("python3")
+            .arg(tree.join(CATALOG_SCRIPT))
+            .arg("--root")
+            .arg(&tree)
+            .output()
+            .unwrap();
+        (names, catalog)
+    }
+}
+
+/// Two results add migration 3. Once the first is on main, the second is
+/// renumbered to 4 on its own branch: main merged in, the number rewritten
+/// where the branch wrote it, the catalog passing, nothing returned.
+#[tokio::test]
+async fn the_second_result_adding_the_same_number_is_renumbered_after_main() {
+    let forge = Forge::new(true);
+    let a = forge.branch_adding(BRANCH_A, 3, "first");
+    let b = forge.branch_adding(BRANCH_B, 3, "second");
+    // Before the first merges there is nothing to renumber.
+    let operation = Uuid::new_v4();
+    let main = forge.head("main");
+    assert_eq!(
+        forge.renumber(BRANCH_A, &[&a], operation).await,
+        Renumbered::Current { main: main.clone() }
+    );
+    let main = forge.merge_into_main(BRANCH_A);
+    let (names, catalog) = forge.catalog_at(&main);
+    assert!(catalog.status.success(), "main passes: {names:?}");
+
+    let pushed = forge.renumber(BRANCH_B, &[&b], operation).await;
+    let Renumbered::Pushed {
+        from,
+        main: base,
+        head,
+    } = pushed.clone()
+    else {
+        panic!("{pushed:?}");
+    };
+    assert_eq!((from.as_str(), base.as_str()), (b.as_str(), main.as_str()));
+    assert_eq!(forge.head(BRANCH_B), head, "pushed to the task branch");
+    assert_eq!(forge.head("main"), main, "main is untouched");
+    let (names, catalog) = forge.catalog_at(&head);
+    assert_eq!(
+        names,
+        [
+            "0001_one.sql",
+            "0002_two.sql",
+            "0003_first.sql",
+            "0004_second.sql"
+        ]
+    );
+    assert!(
+        catalog.status.success(),
+        "{}",
+        String::from_utf8_lossy(&catalog.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&catalog.stdout).trim(), "4");
+    let show = |path: &str| git(&forge.bare, &["show", &format!("{head}:{path}")]);
+    assert!(show(&format!("{MIGRATIONS}/0004_second.sql")).contains("value='4'"));
+    assert!(show("src/second.rs").contains("pub const FORMAT: u32 = 4;"));
+    assert!(show("src/first.rs").contains("pub const FORMAT: u32 = 3;"));
+    // The head merges main into the result and carries the operation.
+    let parents = git(
+        &forge.bare,
+        &["rev-list", "--parents", "-n", "1", &format!("{head}^")],
+    );
+    assert_eq!(
+        parents,
+        format!(
+            "{} {b} {main}",
+            git(&forge.bare, &["rev-parse", &format!("{head}^")])
+        )
+    );
+    let message = git(&forge.bare, &["log", "-1", "--format=%B", &head]);
+    assert!(
+        message.contains(&format!("{OPERATION_TRAILER}: {operation}")),
+        "{message}"
+    );
+
+    // A replay of the same operation finds its own push; another one does not.
+    assert_eq!(forge.renumber(BRANCH_B, &[&b], operation).await, pushed);
+    assert_eq!(
+        forge.renumber(BRANCH_B, &[&b], Uuid::new_v4()).await,
+        Renumbered::Moved
+    );
+    // The renumbered head itself, accepted, needs nothing more.
+    assert_eq!(
+        forge.renumber(BRANCH_B, &[&head], Uuid::new_v4()).await,
+        Renumbered::Current { main }
+    );
+}
+
+/// A real content conflict with main is not renumbered: nothing is pushed.
+#[tokio::test]
+async fn a_content_conflict_with_main_is_reported_and_nothing_is_pushed() {
+    let forge = Forge::new(true);
+    git(&forge.work, &["checkout", "--quiet", "--detach", "main"]);
+    forge.write(&format!("{MIGRATIONS}/0003_conflicting.sql"), &migration(3));
+    forge.write("src/lib.rs", "// the branch's line\nfn base() {}\n");
+    let head = forge.commit("branch edits the shared line");
+    forge.push(BRANCH_B);
+    git(&forge.work, &["checkout", "--quiet", "main"]);
+    forge.write(&format!("{MIGRATIONS}/0003_main.sql"), &migration(3));
+    forge.write("src/lib.rs", "// main's line\nfn base() {}\n");
+    let main = forge.commit("main edits the shared line");
+    forge.push("main");
+
+    assert_eq!(
+        forge.renumber(BRANCH_B, &[&head], Uuid::new_v4()).await,
+        Renumbered::Conflict { main }
+    );
+    assert_eq!(forge.head(BRANCH_B), head);
+}
+
+/// A forge branch at none of the accepted heads is not touched, nor one the
+/// forge does not have; and a repository without the tools on main is not
+/// renumbered.
+#[tokio::test]
+async fn a_moved_or_missing_branch_or_no_tool_on_main_pushes_nothing() {
+    let forge = Forge::new(true);
+    let head = forge.branch_adding(BRANCH_B, 3, "second");
+    let other = "0".repeat(40);
+    assert_eq!(
+        forge.renumber(BRANCH_B, &[&other], Uuid::new_v4()).await,
+        Renumbered::Moved
+    );
+    assert_eq!(
+        forge.renumber(BRANCH_A, &[&head], Uuid::new_v4()).await,
+        Renumbered::NoBranch
+    );
+    assert_eq!(forge.head(BRANCH_B), head);
+
+    let bare = Forge::new(false);
+    let a = bare.branch_adding(BRANCH_A, 3, "first");
+    let b = bare.branch_adding(BRANCH_B, 3, "second");
+    bare.merge_into_main(BRANCH_A);
+    let _ = a;
+    assert_eq!(
+        bare.renumber(BRANCH_B, &[&b], Uuid::new_v4()).await,
+        Renumbered::Failed("no_tool")
+    );
+    assert_eq!(bare.head(BRANCH_B), b);
+}
+
+/// The credential is only ever handed to git, never printed.
+#[test]
+fn the_remote_header_is_redacted() {
+    let remote = ForgeRemote {
+        url: "https://example.test/acme/widgets.git".into(),
+        header: Some(format!("Authorization: Basic {}", "c2VjcmV0")),
+    };
+    let shown = format!("{remote:?}");
+    assert!(
+        !shown.contains("c2VjcmV0") && shown.contains("<redacted>"),
+        "{shown}"
+    );
+}

@@ -448,4 +448,54 @@ impl GitHubAdapter for GitHubApp {
         }
         Ok(commit.parents.into_iter().map(|p| p.sha).collect())
     }
+    /// The repository over git's smart HTTP on the forge's web host, with the
+    /// installation token as git's HTTPS credential (`x-access-token`).
+    async fn git_remote(
+        &self,
+        repo: &GitHubRepository,
+    ) -> GitHubResult<crate::migration_renumber::ForgeRemote> {
+        use base64::Engine;
+        let s = Session::new(self, repo).await?;
+        let credential = base64::engine::general_purpose::STANDARD
+            .encode(format!("x-access-token:{}", s.token.secret()));
+        Ok(crate::migration_renumber::ForgeRemote {
+            url: format!(
+                "{}/{}/{}.git",
+                git_web_base(self.client().base()),
+                repo.owner,
+                repo.name
+            ),
+            header: Some(format!("Authorization: Basic {credential}")),
+        })
+    }
+}
+
+/// The web host git serves repositories on, for an API base: github.com for
+/// `api.github.com`, and the same host without `/api/v3` for an Enterprise
+/// server.
+fn git_web_base(api: &reqwest::Url) -> String {
+    let mut web = api.clone();
+    if web.host_str() == Some("api.github.com") {
+        let _ = web.set_host(Some("github.com"));
+    }
+    let path = web.path().trim_end_matches('/');
+    let path = path.strip_suffix("/api/v3").unwrap_or(path).to_owned();
+    web.set_path(&path);
+    web.as_str().trim_end_matches('/').to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn the_git_host_follows_the_api_base() {
+    let base = |s: &str| git_web_base(&reqwest::Url::parse(s).unwrap());
+    assert_eq!(base("https://api.github.com"), "https://github.com");
+    assert_eq!(base("https://api.github.com/"), "https://github.com");
+    assert_eq!(
+        base("https://ghe.example.test/api/v3"),
+        "https://ghe.example.test"
+    );
+    assert_eq!(
+        base("http://127.0.0.1:8080/api/v3/"),
+        "http://127.0.0.1:8080"
+    );
 }

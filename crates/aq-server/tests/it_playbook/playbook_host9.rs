@@ -1729,8 +1729,18 @@ mod delivery {
             let contract = &registry.commands[name];
             assert_eq!(contract.capabilities, BTreeSet::from([name.to_string()]));
         }
+        // Catalog 2.10.0 adds branch.renumber_migrations, the one command
+        // served that 2.3.0 does not have.
+        let v2_10: aq_playbook_host::model::Registry = serde_json::from_str(include_str!(
+            "../../../../vendor/aq-host-catalog-2.10.0/registry.json"
+        ))
+        .unwrap();
         for name in DELIVERY_COMMANDS {
-            let contract = &registry.commands[name];
+            let contract = match registry.commands.get(name) {
+                Some(contract) => contract,
+                None if name == "branch.renumber_migrations" => &v2_10.commands[name],
+                None => panic!("{name}"),
+            };
             assert!(contract.asynchronous.is_some(), "{name}");
             assert!(contract.capabilities.contains(name), "{name}");
         }
@@ -1763,7 +1773,7 @@ mod delivery {
         }
     }
 
-    /// Catalogs 2.6.0 to 2.9.0, vendored and pinned byte for byte.
+    /// Catalogs 2.6.0 to 2.10.0, vendored and pinned byte for byte.
     fn vendored_delivery_catalog(version: &str) -> (Value, aq_playbook_host::model::Registry) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../vendor/aq-host-catalog-{version}"));
@@ -1797,13 +1807,13 @@ mod delivery {
         (manifest, registry)
     }
 
-    /// The delivery record is authored against catalog 2.9.0 (2.8.0 with the
-    /// head whose checks failed as a plain fact): a Host10 namespace accepts
-    /// its contracts, its work.read and 2.8.0's, 2.7.0's and 2.6.0's
-    /// (artifacts sealed before 2.9.0 keep theirs) included, beside routing's
-    /// 2.2.0 one.
+    /// The delivery record is authored against catalog 2.10.0 (2.9.0, which
+    /// is 2.8.0 with the head whose checks failed as a plain fact, with
+    /// `branch.renumber_migrations` added): a Host10 namespace accepts its
+    /// contracts, its work.read and 2.8.0's, 2.7.0's and 2.6.0's (artifacts
+    /// sealed before 2.9.0 keep theirs) included, beside routing's 2.2.0 one.
     #[test]
-    fn host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_9_0() {
+    fn host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_10_0() {
         let registry = CatalogProfile::Host10.registry();
         let (v2_6_manifest, v2_6) = vendored_delivery_catalog("2.6.0");
         assert_eq!(
@@ -1836,17 +1846,32 @@ mod delivery {
             }
             assert_eq!(older.events, newer.events);
         }
+        // 2.10.0 adds branch.renumber_migrations and changes nothing else.
+        let (v2_10_manifest, v2_10) = vendored_delivery_catalog("2.10.0");
+        assert_eq!(
+            v2_10_manifest["supersedes"]["fingerprint"],
+            v2_9_manifest["fingerprint"]
+        );
+        for (name, contract) in &v2_10.commands {
+            assert_eq!(
+                name == "branch.renumber_migrations",
+                v2_9.commands.get(name) != Some(contract),
+                "{name}"
+            );
+        }
+        assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
+        assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record's catalog is 2.9.0 whole.
+        // record's catalog is 2.10.0 whole.
         {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned, v2_9);
+            assert_eq!(pinned, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
         }
         let host9 = CatalogProfile::Host9.registry();
-        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9] {
+        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9, &v2_10] {
             for contract in catalog.commands.values() {
                 assert!(
                     aq_playbook_host::accepts_command(&registry, contract),
@@ -2813,6 +2838,8 @@ mod delivery {
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
+            /// The git remote `branch.renumber_migrations` fetches and pushes.
+            remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -2987,6 +3014,13 @@ mod delivery {
             ) -> GitHubResult<Vec<String>> {
                 Ok(self.parents.lock().unwrap().clone())
             }
+            async fn git_remote(
+                &self,
+                _: &GitHubRepository,
+            ) -> GitHubResult<aq_delivery::migration_renumber::ForgeRemote> {
+                (self.remote.lock().unwrap().clone())
+                    .ok_or(aq_delivery::github::GitHubApiError::Unconfigured)
+            }
         }
         struct Ops(Arc<Fake>, DeliveryTarget);
         #[async_trait::async_trait]
@@ -3032,6 +3066,7 @@ mod delivery {
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
+                remote: Mutex::new(None),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
@@ -3527,15 +3562,27 @@ mod delivery {
             }
             /// One step of `command` for `task`'s result head a; a wait ends at `deadline`.
             async fn run(&self, task: Uuid, command: &str, deadline: i64) -> Option<String> {
+                let done = self.run_at(task, &oid('a'), command, deadline).await;
+                done.map(|c| c.outcome.to_owned())
+            }
+            /// One step of `command` for `task`'s result head `head`.
+            async fn run_at(
+                &self,
+                task: Uuid,
+                head: &str,
+                command: &str,
+                deadline: i64,
+            ) -> Option<aq_delivery::commands::Completion> {
                 use aq_delivery::commands::{accepted_head, published_head};
                 let pool = &self.pool;
                 let mut request = json!({
                     "command": command, "project": self.h.scope.project_id, "task": task,
-                    "pull_request": 7, "result_head": oid('a'), "check_target": self.target,
-                    "merge_target": self.target, "method": "merge", "expected_head_sha": oid('a'),
+                    "pull_request": 7, "result_head": head, "check_target": self.target,
+                    "merge_target": self.target, "renumber_target": self.target,
+                    "method": "merge", "expected_head_sha": head,
                     "deadline_at_ms": deadline, "longest_check_wait_ms": 3_600_000,
                     "expected_old": published_head(pool, task).await.unwrap(),
-                    "pull_request_head": accepted_head(pool, Some(task), &oid('a')).await.unwrap(),
+                    "pull_request_head": accepted_head(pool, Some(task), head).await.unwrap(),
                 });
                 if command == "branch.publish" {
                     let latest = self.h.port.latest.lock().unwrap()[&task].clone();
@@ -3556,7 +3603,7 @@ mod delivery {
                         .await
                         .unwrap();
                 tx.commit().await.unwrap();
-                done.map(|c| c.outcome.to_owned())
+                done
             }
             async fn wait(&self, task: Uuid) -> Option<String> {
                 self.run(
@@ -3670,6 +3717,246 @@ mod delivery {
             .await
             .unwrap();
             assert_eq!(rows, 0);
+        }
+
+        /// A bare forge repository with this repository's migration scripts on
+        /// `main` (migrations 1 and 2), and a clone to commit in.
+        struct MigrationForge {
+            dir: tempfile::TempDir,
+        }
+        impl MigrationForge {
+            fn git(&self, args: &[&str]) -> String {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(self.dir.path().join("work"))
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_AUTHOR_NAME", "fixture")
+                    .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "fixture")
+                    .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            }
+            fn new() -> Self {
+                let forge = Self {
+                    dir: tempfile::tempdir().unwrap(),
+                };
+                let work = forge.dir.path().join("work");
+                std::fs::create_dir_all(&work).unwrap();
+                forge.git(&["init", "--quiet", "--bare", "-b", "main", "../forge.git"]);
+                forge.git(&["init", "--quiet", "-b", "main"]);
+                let scripts =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+                for name in ["renumber-migrations.py", "migration_catalog.py"] {
+                    let text = std::fs::read_to_string(scripts.join(name)).unwrap();
+                    forge.write(&format!("scripts/{name}"), &text);
+                }
+                forge.write(
+                    "crates/aq-server/migrations/0001_one.sql",
+                    &Self::migration(1),
+                );
+                forge.write(
+                    "crates/aq-server/migrations/0002_two.sql",
+                    &Self::migration(2),
+                );
+                forge.write("src/lib.rs", "// shared\n");
+                forge.commit_to("base", "main");
+                forge
+            }
+            fn migration(n: u32) -> String {
+                format!("UPDATE meta SET value='{n}' WHERE key='state_format_version';\n")
+            }
+            fn write(&self, path: &str, text: &str) {
+                let path = self.dir.path().join("work").join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            fn commit_to(&self, message: &str, branch: &str) -> String {
+                self.git(&["add", "--all"]);
+                self.git(&["commit", "--quiet", "-m", message]);
+                self.git(&[
+                    "push",
+                    "--quiet",
+                    "--force",
+                    "../forge.git",
+                    &format!("HEAD:{branch}"),
+                ]);
+                self.git(&["rev-parse", "HEAD"])
+            }
+            /// The result of `task`: a branch off main that adds `file`.
+            fn result(&self, task: Uuid, file: &str, text: &str) -> String {
+                self.git(&["checkout", "--quiet", "--detach", "main"]);
+                self.write(file, text);
+                self.commit_to(file, &aq_delivery::commands::task_branch(task))
+            }
+            /// Main gains `task`'s branch as a merge commit: its pull request merged.
+            fn merged(&self, task: Uuid) -> String {
+                let branch = aq_delivery::commands::task_branch(task);
+                self.git(&[
+                    "fetch",
+                    "--quiet",
+                    "../forge.git",
+                    &format!("+{branch}:refs/tmp/m"),
+                ]);
+                self.git(&["checkout", "--quiet", "main"]);
+                self.git(&["merge", "--quiet", "--no-ff", "--no-edit", "refs/tmp/m"]);
+                self.git(&["push", "--quiet", "../forge.git", "HEAD:main"]);
+                self.git(&["rev-parse", "HEAD"])
+            }
+            fn head(&self, task: Uuid) -> String {
+                self.git(&[
+                    "ls-remote",
+                    "../forge.git",
+                    &aq_delivery::commands::task_branch(task),
+                ])
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+            }
+            fn remote(&self) -> aq_delivery::migration_renumber::ForgeRemote {
+                aq_delivery::migration_renumber::ForgeRemote {
+                    url: format!("file://{}", self.dir.path().join("forge.git").display()),
+                    header: None,
+                }
+            }
+        }
+
+        /// Task e8fd200b: two results add migration 3. After the first merges,
+        /// the second is renumbered on its forge branch by
+        /// `branch.renumber_migrations`, its checks pass on the renumbered head
+        /// (recorded as the result's refresh) and it merges at that head, with
+        /// no return and no new publication; the renumbered branch passes
+        /// `migration_catalog.py`. A real content conflict answers `conflict`
+        /// and pushes nothing.
+        #[tokio::test]
+        async fn a_migration_clash_is_renumbered_and_merged_without_a_return() {
+            let (h, fake) = harness().await;
+            let steps = Steps::new(&h, &fake).await;
+            let forge = MigrationForge::new();
+            *fake.remote.lock().unwrap() = Some(forge.remote());
+            let (first, second, third) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let sql = MigrationForge::migration(3);
+            let a = forge.result(first, "crates/aq-server/migrations/0003_first.sql", &sql);
+            let b = forge.result(second, "crates/aq-server/migrations/0003_second.sql", &sql);
+            const RENUMBER: &str = "branch.renumber_migrations";
+            // Before either merges there is nothing to renumber.
+            let current = steps.run_at(first, &a, RENUMBER, 0).await.unwrap();
+            assert_eq!((current.outcome, &current.output), ("passed", &json!({})));
+            assert_eq!(forge.head(first), a);
+            // The first merges; the second now clashes with main.
+            let main = forge.merged(first);
+            let renumbered = steps.run_at(second, &b, RENUMBER, 0).await.unwrap();
+            assert_eq!(renumbered.outcome, "published");
+            let head = renumbered.output["head"].as_str().unwrap().to_owned();
+            assert_eq!(forge.head(second), head);
+            assert_ne!(head, b);
+            // It is the result's refresh: from b, onto main, at the new head.
+            let (from, base, merged): (String, String, String) = sqlx::query_as(
+                "SELECT from_head,base_head,merged_head FROM delivery_branch_refreshes WHERE task_id=$1 AND result_head=$2",
+            )
+            .bind(second)
+            .bind(&b)
+            .fetch_one(&steps.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (from, base, merged),
+                (b.clone(), main.clone(), head.clone())
+            );
+            // The renumbered branch passes the catalog: migration 4 follows main's 3.
+            let tree = forge.dir.path().join("renumbered");
+            forge.git(&["fetch", "--quiet", "../forge.git", &head]);
+            forge.git(&[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                tree.to_str().unwrap(),
+                &head,
+            ]);
+            assert!(
+                tree.join("crates/aq-server/migrations/0004_second.sql")
+                    .exists()
+            );
+            let catalog = std::process::Command::new("python3")
+                .arg(tree.join("scripts/migration_catalog.py"))
+                .arg("--root")
+                .arg(&tree)
+                .output()
+                .unwrap();
+            assert!(
+                catalog.status.success(),
+                "{}",
+                String::from_utf8_lossy(&catalog.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&catalog.stdout).trim(), "4");
+
+            // The forge runs the checks on the renumbered head; they pass and
+            // the merge is pinned to it under the result head b.
+            *fake.pr_head.lock().unwrap() = head.clone();
+            *fake.mergeability.lock().unwrap() = Mergeability::Clean;
+            *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            let wait = steps
+                .run_at(
+                    second,
+                    &b,
+                    "pull_request.await_checks",
+                    h.clock() + 1_800_000,
+                )
+                .await
+                .unwrap();
+            assert_eq!(wait.outcome, "passed");
+            let merge = steps
+                .run_at(second, &b, "pull_request.merge", 0)
+                .await
+                .unwrap();
+            assert_eq!(merge.outcome, "merged");
+            let log = fake.log.lock().unwrap().clone();
+            assert!(log.contains(&format!("merge merge {head}")), "{log:?}");
+            assert!(!log.iter().any(|l| l.starts_with("publish")), "{log:?}");
+            let returns: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM delivery_tasks WHERE returns>0")
+                    .fetch_one(&steps.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(returns, 0, "a renumbering is not a return");
+
+            // A real content conflict with main is not renumbered.
+            forge.git(&["checkout", "--quiet", "--detach", "main"]);
+            forge.write(
+                "crates/aq-server/migrations/0004_third.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.write("src/lib.rs", "// the result's line\n");
+            let c = forge.commit_to("third", &aq_delivery::commands::task_branch(third));
+            forge.git(&["checkout", "--quiet", "main"]);
+            forge.write(
+                "crates/aq-server/migrations/0004_main.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.write("src/lib.rs", "// main's line\n");
+            forge.commit_to("main moves", "main");
+            let conflict = steps.run_at(third, &c, RENUMBER, 0).await.unwrap();
+            assert_eq!(
+                (conflict.outcome, &conflict.output),
+                ("conflict", &json!({}))
+            );
+            assert_eq!(forge.head(third), c);
+            // A forge branch that is not at a head of the result is not touched.
+            let moved = steps.run_at(third, &oid('e'), RENUMBER, 0).await.unwrap();
+            assert_eq!(
+                (moved.outcome, &moved.output["reason"]),
+                ("refused", &json!("head_changed"))
+            );
         }
 
         #[tokio::test]

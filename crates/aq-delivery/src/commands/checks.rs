@@ -35,6 +35,13 @@ pub enum Refreshed {
     Requested { from: String, base: String },
     /// GitHub's merge commit of the requested refresh is the head now.
     Merged(String),
+    /// `branch.renumber_migrations` merged `base` into `from`, renumbered its
+    /// migrations and pushed `head`: the head now, with nothing to wait for.
+    Renumbered {
+        from: String,
+        base: String,
+        head: String,
+    },
 }
 
 pub struct CheckRequest<'a> {
