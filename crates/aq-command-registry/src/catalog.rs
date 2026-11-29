@@ -196,10 +196,10 @@ pub fn catalog() -> Vec<CommandSpec> {
 /// Long-running supervisors P2: a supervisor reads and acknowledges its own
 /// inbox with `message.inbox`, `message.body` and `message.ack` (its own routes
 /// on the supervisor listener, not the owner bridge, so it reaches no other
-/// supervisor's inbox), and posts to the conversation the owner reads with
-/// `supervisor.post`.
+/// supervisor's inbox), posts to the conversation the owner reads with
+/// `supervisor.post`, and asks for its own renewal with `supervisor.renew`.
 #[cfg(feature = "long_running_supervisors")]
-fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 1] {
+fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 2] {
     for c in commands.iter_mut() {
         let path = match c.name {
             "message.send" => "/v1/supervisor/messages/send",
@@ -230,7 +230,19 @@ fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 1] {
         &[],
         r#"{"type":"object","additionalProperties":false,"required":["body"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Retry with the same ID to post once"},"message_id":{"type":"string","format":"uuid","description":"Omitted: derived from the operation ID"},"body":{"type":"string","minLength":1,"maxLength":16384,"description":"What the owner should read"}}}"#,
     ));
-    [post]
+    // The credential names the caller, so a supervisor renews only itself.
+    let mut renew = mutation(
+        "supervisor.renew",
+        "supervisor.control",
+        TargetRule::Own,
+        "Ask for your own fresh start, with an empty context, at your next idle point; update notes.md first",
+    );
+    renew.supervisor = Some(post_route(
+        "/v1/supervisor/renew",
+        &[],
+        r#"{"type":"object","additionalProperties":false,"required":["operation_id"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Retry with the same ID to ask once"}}}"#,
+    ));
+    [post, renew]
 }
 
 /// Spec 0017 §6.2: an agent tries a recipe of its project. The node's channel

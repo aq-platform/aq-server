@@ -84,6 +84,7 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
         });
         out.push((cell, status == "pending"));
     }
+    // Under the flag supervisors use their own capacity, not workers' (design §8.1, owner decision Q2).
     #[cfg(not(feature = "long_running_supervisors"))]
     {
         // Central supervisor generations reserve before dispatch and retain the

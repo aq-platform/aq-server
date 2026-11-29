@@ -19,7 +19,25 @@ if [[ " $* " != *" --session-id "* && " $* " != *" --resume "* ]]; then
     if [[ -z "$id" ]]; then id=$(cat /proc/sys/kernel/random/uuid); fi
     printf '{"type":"session_meta","payload":{"id":"%s"}}\n' "$id" > "$HOME/sessions/current.jsonl"
 fi
+# The supervisor container has no `aq`; its one tool entry point is below.
+command_form="^echo '(\{[^']*\})' \| /usr/local/bin/aq-supervisor-host tool ([a-z][a-z._-]*)$"
+# A controller line must name a command in that exact form. With the built
+# binary linked as ./broker (a live server), the command also has to succeed.
+run_named_command() {
+    if [[ ! "$1" =~ (Read it|Run):\ (.*)$ || ! "${BASH_REMATCH[2]}" =~ $command_form ]]; then
+        printf '%s\n' "$1" >> "$HOME/refused.log"
+        return
+    fi
+    local request="${BASH_REMATCH[1]}" name="${BASH_REMATCH[2]}"
+    if [[ -x "$PWD/broker" ]] && ! printf '%s' "$request" | "$PWD/broker" tool "$name" > "$HOME/$name.json"; then
+        printf '%s\n' "$1" >> "$HOME/refused.log"
+    fi
+}
 while IFS= read -r line; do
+    # Refusals are recorded before the input, so a test that sees the input sees them.
+    case "$line" in
+        Mail\ *|Start:\ *|Renewed\ *|*\ new\ messages\ *) run_named_command "$line" ;;
+    esac
     printf '%s\n' "$line" >> "$HOME/inputs.log"
     case "$line" in
         /exit) exit 0 ;;
@@ -27,18 +45,9 @@ while IFS= read -r line; do
         PRINT\ *) printf '%s\n' "${line#PRINT }" ;;
         Mail\ *)
             if [[ -f "$PWD/respond-to-mail" ]]; then
-                read -r _ message _ <<< "$line"
-                recipient=$(cat "$PWD/mailbox.json")
-                printf '{"params":{"recipient":%s,"message_id":"%s","offset":"0","max_bytes":16384}}' "$recipient" "$message" |
-                    "$PWD/broker" tool message.body > "$HOME/read.json"
                 printf '{"params":{"body":"Fixture reply to the owner."}}' |
                     "$PWD/broker" tool supervisor.post > "$HOME/post.json"
             fi
-            ;;
-        aq\ *)
-            read -ra words <<< "$line"
-            command="${words[1]}.${words[2]}"
-            printf '{"params":{}}' | /usr/local/bin/aq-supervisor-host tool "$command"
             ;;
     esac
     if [[ ! -f "$PWD/no-idle" ]]; then

@@ -82,7 +82,8 @@ fn marker(path: &Path) -> Result<String> {
         m.ctime_nsec()
     ))
 }
-fn pointer(mail: &[&SessionMail]) -> String {
+fn pointer(conversation: Uuid, mail: &[&SessionMail], delivery: &Delivery) -> String {
+    let recipient = aq_supervisor_control::wire::recipient(conversation);
     if mail.len() == 1 {
         let m = mail[0];
         let sender = if m.owner {
@@ -94,17 +95,36 @@ fn pointer(mail: &[&SessionMail]) -> String {
                 _ => "system",
             }
         };
-        format!(
-            "Mail {} from {sender}. Read it: aq message body {}",
-            m.id, m.id
-        )
+        let read = super::goal::command(
+            "message.body",
+            serde_json::json!({"recipient":recipient,"message_id":m.id,"offset":"0","max_bytes":16384}),
+        );
+        format!("Mail {} from {sender}. Read it: {read}", m.id)
     } else {
+        // The page starts just before the oldest named mail of each stream.
+        let after = |owner: bool, cursor: i64| {
+            mail.iter()
+                .filter(|m| m.owner == owner)
+                .map(|m| m.cursor - 1)
+                .min()
+                .unwrap_or(cursor) as u128
+        };
+        let after =
+            (after(true, delivery.delivered_cursor) << 64) | after(false, delivery.inbox_cursor);
         format!(
-            "{} new messages ({} owner). Run aq message inbox.",
+            "{} new messages ({} owner). Run: {}",
             mail.len(),
-            mail.iter().filter(|m| m.owner).count()
+            mail.iter().filter(|m| m.owner).count(),
+            inbox(conversation, after)
         )
     }
+}
+/// The inbox page after the packed owner and internal cursor pair `after`.
+pub(super) fn inbox(conversation: Uuid, after: u128) -> String {
+    super::goal::command(
+        "message.inbox",
+        serde_json::json!({"recipient":aq_supervisor_control::wire::recipient(conversation),"after":after.to_string(),"limit":32}),
+    )
 }
 impl Controller {
     async fn delivery_cursors(&self, delivery: &Delivery) -> Result<()> {
@@ -163,7 +183,7 @@ impl Controller {
             .iter()
             .find(|m| !delivery.outstanding.contains_key(&m.id))
             .map_or_else(Uuid::new_v4, |m| m.id);
-        let line = pointer(&due);
+        let line = pointer(state.conversation, &due, &delivery);
         for m in &mail {
             if m.owner {
                 delivery.delivered_cursor = delivery.delivered_cursor.max(m.cursor);
