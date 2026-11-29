@@ -98,7 +98,7 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
                 .map_err(|_| corrupt())?;
         expected.as_array_mut().ok_or_else(corrupt)?.extend(clock);
     }
-    if supported >= 200 {
+    if supported >= 201 {
         // P2 rolling retention changes the guard on mailbox_operations too.
         // Migrations run in every build, so attestation follows the schema
         // version even when long_running_supervisors is disabled.

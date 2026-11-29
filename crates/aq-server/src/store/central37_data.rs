@@ -54,7 +54,7 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, version: u32) -
     } else {
         query.to_owned()
     };
-    let query = if version >= 200 {
+    let query = if version >= 201 {
         // Rolling retention may remove original mail while its idempotency
         // receipt stays. Validate the sources of surviving queued messages;
         // the member checks below still require every reserved message.
