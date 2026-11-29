@@ -23,7 +23,7 @@ pub mod refusals;
 pub mod startup;
 mod store;
 pub mod suggestions;
-#[cfg(feature = "long_running_supervisors")]
+
 pub mod supervisor;
 pub mod tasks;
 pub use store::{
@@ -36,7 +36,7 @@ pub use store::{
 pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
 #[cfg(feature = "project_environments")]
 pub use store::{environment_limits, save_environment_limits};
-#[cfg(feature = "long_running_supervisors")]
+
 pub use store::{
     global_supervisor_document, save_global_supervisor_document, save_supervisor_limits,
     supervisor_limits,
@@ -151,14 +151,12 @@ pub struct Settings {
     pub delivery_limits: delivery::DeliveryLimits,
     pub delivery_limits_revision: i64,
     /// The `supervisor` limits group, a Settings value of its own.
-    #[cfg(feature = "long_running_supervisors")]
     pub supervisor_limits: supervisor::SupervisorLimits,
-    #[cfg(feature = "long_running_supervisors")]
+
     pub supervisor_limits_revision: i64,
     /// The global supervisor's role text. Empty means the compiled text.
-    #[cfg(feature = "long_running_supervisors")]
     pub global_supervisor_markdown: String,
-    #[cfg(feature = "long_running_supervisors")]
+
     pub global_supervisor_revision: i64,
 }
 
@@ -199,10 +197,8 @@ pub enum Change {
     /// The delivery limits. They are not part of a snapshot.
     DeliveryLimits(delivery::DeliveryLimitsChange),
     /// The `supervisor` limits group. It is not part of a snapshot.
-    #[cfg(feature = "long_running_supervisors")]
     SupervisorLimits(supervisor::SupervisorLimitsChange),
     /// The global supervisor's role text. It is not part of a snapshot.
-    #[cfg(feature = "long_running_supervisors")]
     GlobalSupervisorDocument(String),
     /// The environment limits (spec 0017 §6.7). They are not part of a snapshot.
     #[cfg(feature = "project_environments")]

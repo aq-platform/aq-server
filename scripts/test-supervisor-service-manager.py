@@ -15,7 +15,7 @@ Fleet = manager['Fleet']
 SCOPE = '836bd70d-f570-4876-b3ca-5e94c16fc929'
 IMAGE = 'sha256:' + 'a' * 64
 PREFIX = 'aq-ms1-supervisor-fixture-'
-CODEX = {'native': '/opt/codex/codex', 'native_digest': 'b' * 64, 'secret_file': '/login/auth.json'}
+CODEX = {'native': '/opt/codex/codex', 'native_digest': 'b' * 64}
 CLAUDE = {'native': '/opt/claude/claude', 'native_digest': 'c' * 64, 'secret_file': '/claude-login/token'}
 
 
@@ -32,7 +32,6 @@ class FleetTest(unittest.TestCase):
     def fleet(self, codex=True, claude=True):
         cfg = {'image': IMAGE, 'prefix': PREFIX, 'network': 'supervisors', 'service': {}}
         if codex:
-            cfg['subscription_file'] = '/fixture/auth.json'
             cfg['service'].update(CODEX)
         if claude:
             cfg['claude_subscription_dir'] = self.directory
@@ -47,14 +46,12 @@ class FleetTest(unittest.TestCase):
             with self.subTest(codex=codex, claude=claude):
                 self.calls.clear()
                 fleet = self.fleet(codex, claude)
-                with (patch.object(fleet, 'container', return_value={}),
-                      patch.object(fleet, 'seed_login') as seed):
+                with patch.object(fleet, 'container', return_value={}):
                     fleet.create(PREFIX + SCOPE, SCOPE)
                 cmd = next(args for args, _ in self.calls if args[:2] == ['docker', 'create'])
                 self.assertIn(['--restart', 'unless-stopped'], [cmd[i:i + 2] for i in range(len(cmd))])
-                self.assertEqual(any('dst=/login' in arg for arg in cmd), codex)
+                self.assertFalse(any('dst=/login' in arg for arg in cmd))
                 self.assertEqual(any(arg.endswith('dst=/claude-login,readonly') for arg in cmd), claude)
-                self.assertEqual(seed.called, codex)
                 payload = next(data for args, data in self.calls if args[:2] == ['docker', 'cp'])
                 with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
                     self.assertEqual(tar.getnames(), ['service.json'])
@@ -66,13 +63,11 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(service['image_digest'], IMAGE)
 
     def test_leased_codex_login_has_no_shared_volume_or_login_file(self):
-        cfg = {'image': IMAGE, 'prefix': PREFIX, 'network': 'supervisors', 'leased_codex_login': True,
+        cfg = {'image': IMAGE, 'prefix': PREFIX, 'network': 'supervisors',
                'service': {'native': CODEX['native'], 'native_digest': CODEX['native_digest']}}
         fleet = Fleet(cfg)
-        with (patch.object(fleet, 'container', return_value={}),
-              patch.object(fleet, 'seed_login') as seed):
+        with patch.object(fleet, 'container', return_value={}):
             fleet.create(PREFIX + SCOPE, SCOPE)
-        seed.assert_not_called()
         cmd = next(args for args, _ in self.calls if args[:2] == ['docker', 'create'])
         self.assertFalse(any('dst=/login' in arg for arg in cmd))
         payload = next(data for args, data in self.calls if args[:2] == ['docker', 'cp'])
@@ -84,24 +79,9 @@ class FleetTest(unittest.TestCase):
         shared = {'/login': {'Name': PREFIX + 'login', 'Type': 'volume', 'RW': True}}
         self.assertFalse(fleet.matches_deployment({'Image': IMAGE}, shared))
         self.assertTrue(fleet.matches_deployment({'Image': IMAGE}, {}))
-        for extra in [{'service': dict(CODEX)}, {'subscription_file': '/fixture/auth.json'},
-                      {'leased_codex_login': 'yes'}]:
+        for extra in [{'service': dict(CODEX, secret_file='/login/auth.json')}, {'subscription_file': '/fixture/auth.json'}]:
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 Fleet(dict(cfg, **extra))
-
-    def test_shared_codex_login_survives_existing_auth_or_failed_probe(self):
-        fleet = self.fleet(claude=False)
-        cached = manager['archive']({'login/auth.json': b'refreshed'})
-        probe = ['docker', 'cp', 'retained:/login/.', '-']
-        read = Mock(return_value=cached)
-        with patch.dict(Fleet.create.__globals__, run=read):
-            fleet.seed_login('retained')
-            read.assert_called_once_with(probe)
-            read.reset_mock()
-            read.side_effect = subprocess.CalledProcessError(1, probe)
-            with self.assertRaises(subprocess.CalledProcessError):
-                fleet.seed_login('retained')
-            read.assert_called_once_with(probe)
 
     def test_disabled_stale_stop_is_rejected_before_moving_controller(self):
         fleet = self.fleet()

@@ -121,7 +121,6 @@ impl Integration for DeliveryIntegration {
         }))
     }
 
-    #[cfg(feature = "long_running_supervisors")]
     async fn paused(&self, project: Uuid) -> Result<bool> {
         crate::project_bindings::pause::current_pause(&self.state.store.pool, project)
             .await

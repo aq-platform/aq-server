@@ -279,7 +279,7 @@ impl RetryHistory {
             body.len()
         );
         assert!(
-            body.contains("retry with task.retry") && body.contains("supervisor.escalate"),
+            body.contains(aq_playbook_domain::hold_notice::COMMANDS),
             "the instructions stay"
         );
         // A tail read for another head is not this result's.
@@ -369,26 +369,6 @@ impl RetryHistory {
                 .as_str()
                 .is_some_and(|m| m.contains("tests (shard 3/6)"))
         }));
-        let calls = AtomicUsize::new(0);
-        aq_playbook_domain::scheduling_notices::notify(
-            &self.pool,
-            NOW as i64 + 600_001,
-            async |_, scope, body: &str, _| {
-                assert_eq!(scope, Some(lineage.project_id));
-                assert!(
-                    body.contains("lineage_cost_budget_exhausted")
-                        && body.contains(&"4".repeat(40))
-                        && body.contains("conflict")
-                        && body.contains(&evidence)
-                        && body.contains("tests (shard 3/6)")
-                );
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ()>(Uuid::new_v4())
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 

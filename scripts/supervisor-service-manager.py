@@ -67,25 +67,8 @@ class Fleet:
         self.prefix = scoped_prefix(cfg['prefix'])
         codex = ('native', 'native_digest', 'secret_file')
         configured = [key for key in codex if cfg['service'].get(key) is not None]
-        self.login_volume = None
-        # Long-running supervisors P5 (P12 deletes the shared volume below):
-        # each Codex controller leases its login from the server's versioned
-        # login store, so no login file, volume or host lock is configured.
-        self.leased_codex_login = cfg.get('leased_codex_login', False)
-        if not isinstance(self.leased_codex_login, bool):
-            raise ValueError('leased_codex_login must be true or false')
-        if self.leased_codex_login:
-            if configured and (configured != ['native', 'native_digest'] or 'subscription_file' in cfg):
-                raise ValueError('a leased Codex login takes native and native_digest only')
-        elif configured:
-            # A refresh rotates the refresh token, so per-container copies lock each
-            # other out. One login file for the fleet: the host's flock on its
-            # directory serializes copy-backs and each turn starts from the newest.
-            # shortcut: two turns refreshing in the same seconds can still collide;
-            # upgrade to refreshing under the lock if that is seen.
-            if len(configured) != len(codex) or cfg['service']['secret_file'] != '/login/auth.json':
-                raise ValueError('complete Codex configuration and shared supervisor login required')
-            self.login_volume = self.prefix + 'login'
+        if configured and (configured != ['native', 'native_digest'] or 'subscription_file' in cfg):
+            raise ValueError('a leased Codex login takes native and native_digest only')
         self.codex = bool(configured)
 
         self.claude_dir = None
@@ -130,19 +113,10 @@ class Fleet:
         return self.query('SELECT conversation_id FROM supervisor_controls WHERE enabled ORDER BY conversation_id')
 
     def stopped_at(self, scope):
-        sessions = self.query("SELECT to_regclass('supervisor_sessions') IS NOT NULL") == ['t']
-        if sessions:
-            rows = self.query(
-                "SELECT r.heartbeat_at_ms FROM supervisor_controls c JOIN supervisor_sessions r USING(conversation_id) "
-                f"WHERE NOT c.enabled AND c.conversation_id = '{scope}' "
-                "AND r.phase = 'stopped' AND r.heartbeat_at_ms >= c.updated_at_ms"
-            )
-            if rows:
-                return int(rows[0])
         rows = self.query(
-            "SELECT r.observed_at_ms FROM supervisor_controls c JOIN supervisor_service_reports r USING(conversation_id) "
+            "SELECT r.heartbeat_at_ms FROM supervisor_controls c JOIN supervisor_sessions r USING(conversation_id) "
             f"WHERE NOT c.enabled AND c.conversation_id = '{scope}' "
-            "AND r.phase = 'stopped' AND r.observed_at_ms >= c.updated_at_ms"
+            "AND r.phase = 'stopped' AND r.heartbeat_at_ms >= c.updated_at_ms"
         )
         return int(rows[0]) if len(rows) == 1 else None
 
@@ -196,11 +170,7 @@ class Fleet:
     def matches_deployment(self, record, mounts):
         if record['Image'] != self.image:
             return False
-        login = mounts.get('/login')
-        if self.login_volume is None:
-            if login is not None:
-                return False
-        elif login is None or login.get('Name') != self.login_volume or login.get('Type') != 'volume' or not login.get('RW'):
+        if '/login' in mounts:
             return False
         claude = mounts.get(CLAUDE_LOGIN)
         if self.claude_dir is None:
@@ -291,8 +261,6 @@ class Fleet:
                '--mount', 'type=volume,src=' + volume + ',dst=/state',
                '--mount', 'type=volume,src=' + name + '-workspace,dst=/workspace',
                '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
-        if self.login_volume:
-            cmd.extend(['--mount', 'type=volume,src=' + self.login_volume + ',dst=/login'])
         if self.claude_dir:
             self.validate_claude_login()
             cmd.extend(['--mount', f'type=bind,src={self.claude_dir},dst={CLAUDE_LOGIN},readonly'])
@@ -302,26 +270,11 @@ class Fleet:
 
     def initialize(self, target, scope, record):
         service = dict(self.cfg['service'], conversation_id=scope, image_digest=self.image)
-        if self.login_volume:
-            self.seed_login(target)
         run(['docker', 'cp', '-', target + ':/state'], archive({'service.json': json.dumps(service).encode()}))
         egress = self.cfg.get('egress_network')
         if egress and egress not in (record['NetworkSettings']['Networks'] or {}):
             run(['docker', 'network', 'connect', egress, target])
         run(['docker', 'start', target])
-
-    def seed_login(self, name):
-        # A successful directory read distinguishes an empty volume from
-        # Docker or mount failures, which must never trigger credential writes.
-        current = run(['docker', 'cp', name + ':/login/.', '-'])
-        with tarfile.open(fileobj=io.BytesIO(current)) as tar:
-            if any(Path(entry.name).name == 'auth.json' for entry in tar):
-                return
-        auth = private(Path(self.cfg['subscription_file']))
-        parsed = json.loads(auth)
-        if parsed.get('auth_mode') != 'chatgpt' or parsed.get('OPENAI_API_KEY'):
-            raise ValueError('subscription authentication required')
-        run(['docker', 'cp', '-', name + ':/login'], archive({'auth.json': auth}))
 
 
 def main():

@@ -47,9 +47,8 @@ pub mod retry_check;
 pub mod review_domain;
 pub mod route_effect;
 pub mod route_store;
-pub mod scheduling_notices;
 mod step_inspection;
-#[cfg(feature = "long_running_supervisors")]
+
 pub mod supervisor_digest;
 pub mod view_store;
 pub mod work_mutations;

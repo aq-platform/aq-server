@@ -92,42 +92,11 @@ pub async fn definition(
         label: row.get("label"),
     })
 }
-/// Counts one retained operation against the conversation. Without the
-/// flag, a full conversation refuses (`false`).
-#[cfg(not(feature = "long_running_supervisors"))]
-pub async fn charge(
-    tx: &mut Transaction<'_, Postgres>,
-    conversation: Uuid,
-    bytes: i64,
-    max_ops: i64,
-    max_bytes: i64,
-) -> Result<bool, sqlx::Error> {
-    let global: Uuid = sqlx::query_scalar(
-        "SELECT conversation_id FROM global_supervisor_conversation WHERE singleton",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    let project = global != conversation;
-    let sql = if project {
-        "UPDATE project_supervisor_conversations SET retained_operations=retained_operations+1,retained_bytes=retained_bytes+$2 WHERE conversation_id=$1 AND retained_operations<$3 AND retained_bytes<=$4-$2"
-    } else {
-        "UPDATE global_supervisor_conversation SET retained_operations=retained_operations+1,retained_bytes=retained_bytes+$2 WHERE conversation_id=$1 AND retained_operations<$3 AND retained_bytes<=$4-$2"
-    };
-    Ok(sqlx::query(sql)
-        .bind(conversation)
-        .bind(bytes)
-        .bind(max_ops)
-        .bind(max_bytes)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected()
-        == 1)
-}
+
 /// Counts one retained operation against the conversation, and never
 /// refuses: retention is rolling (the newest `mail_retained_messages` of a
 /// thread are kept), so mail is not refused for want of room. The counters
 /// are statistics only. `false` means the conversation does not exist.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn charge(
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,
@@ -155,7 +124,6 @@ pub async fn charge(
 }
 /// The mailbox thread of a supervisor's inbox: digests, notices, escalations
 /// and mail from workers, apart from the conversation the owner reads.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn inbox_id(
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,
@@ -179,7 +147,6 @@ pub async fn project(
 
 /// The controller is alive and accepting mail, including between physical turns.
 pub async fn connected(pool: &sqlx::PgPool, conversation: Uuid) -> bool {
-    #[cfg(feature = "long_running_supervisors")]
     {
         let Ok((limits, _)) = aq_role_settings::supervisor_limits(pool).await else {
             return false;
@@ -187,41 +154,6 @@ pub async fn connected(pool: &sqlx::PgPool, conversation: Uuid) -> bool {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_controls c JOIN supervisor_sessions s USING(conversation_id) WHERE c.conversation_id=$1 AND c.enabled AND s.heartbeat_at_ms>$2 AND s.phase IN ('starting','running','restarting'))")
             .bind(conversation).bind(chrono::Utc::now().timestamp_millis().saturating_sub(limits.heartbeat_stale_ms as i64)).fetch_one(pool).await.unwrap_or(false)
     }
-    #[cfg(not(feature = "long_running_supervisors"))]
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_controls c JOIN supervisor_service_reports r USING(conversation_id) WHERE c.conversation_id=$1 AND c.enabled AND r.observed_at_ms>$2 AND r.phase IN ('idle','working','waiting'))")
-        .bind(conversation).bind(chrono::Utc::now().timestamp_millis()-15000).fetch_one(pool).await.unwrap_or(false)
-}
-/// Bounded prior context is frozen with the new dispatch, never reserved again.
-pub async fn history(
-    tx: &mut Transaction<'_, Postgres>,
-    conversation: Uuid,
-    before: i64,
-) -> Result<Vec<u8>, sqlx::Error> {
-    let rows=sqlx::query("SELECT body,who FROM (SELECT m.body,'Human'::text AS who,m.cursor AS anchor,0::bigint AS ordinal FROM mailbox_messages m WHERE m.thread_id=$1 AND m.sender->>'kind'='owner' AND m.cursor<$2 UNION ALL SELECT m.body,'Supervisor'::text,d.anchor,m.cursor FROM central_supervisor_replies r JOIN mailbox_messages m ON m.message_id=r.reply_message_id JOIN (SELECT d.dispatch_id,max(mm.cursor) AS anchor FROM central_supervisor_dispatches d JOIN central_supervisor_mail_members mm ON mm.reservation_id=d.reservation_id GROUP BY d.dispatch_id) d ON d.dispatch_id=r.dispatch_id WHERE m.thread_id=$1 AND d.anchor<$2) h ORDER BY anchor DESC,ordinal DESC LIMIT 32").bind(conversation).bind(before).fetch_all(&mut **tx).await?;
-    let mut items = Vec::new();
-    let mut bytes = 0;
-    for row in rows {
-        let item = format!(
-            "--- prior {} ---\n{}\n",
-            row.get::<String, _>("who"),
-            row.get::<String, _>("body")
-        );
-        if bytes + item.len() > 65536 {
-            break;
-        }
-        bytes += item.len();
-        items.push(item);
-    }
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut text = String::from(
-        "Prior conversation context (already handled; do not replay these requests):\n",
-    );
-    for item in items.into_iter().rev() {
-        text.push_str(&item);
-    }
-    Ok(text.into_bytes())
 }
 
 /// Agent completion/blocker mail may target Global or the sending project.
@@ -248,10 +180,8 @@ pub async fn admit_mail(
         .map(Some)
 }
 
-#[cfg(feature = "long_running_supervisors")]
 pub mod login;
-#[cfg(feature = "long_running_supervisors")]
+
 pub mod session;
 
-#[cfg(feature = "long_running_supervisors")]
 pub mod global_tools;

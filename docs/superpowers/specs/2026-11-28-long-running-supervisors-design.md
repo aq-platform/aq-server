@@ -884,7 +884,7 @@ Still open:
 - **Q6. Flag or single-branch replacement.** Your 2026-11-16 direction
   allows a wholesale replacement to be built on one branch and merged once,
   but asked to be consulted before treating another epic that way. The implementation spec uses the compile-time flag
-  `long_running_supervisors` and a final cutover phase that deletes the old
+  a temporary compile-time feature and a final cutover phase that deletes the old
   path. Is that what you want, or one branch?
 - **Q7. Owner typing in a supervisor terminal.** Should taking control of a
   supervisor's terminal be allowed, as with manual sessions, or should it be

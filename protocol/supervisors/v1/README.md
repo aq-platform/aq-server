@@ -1,6 +1,6 @@
 # Supervisor observability (P11)
 
-`GET /api/supervisors`, with `long_running_supervisors`, retains its existing
+`GET /api/supervisors`, with persistent sessions, retains its existing
 response envelope and adds the following fields to each supervisor row.
 `list.example.json` is the dashboard contract fixture, checked against the
 server by `it_dashboard::supervisor_turns::stream::list_matches_the_dashboard_contract`.

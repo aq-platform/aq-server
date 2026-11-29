@@ -270,7 +270,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     ),
     // Long-running supervisors (design 7.4): bounded, read-only excerpts for the
     // global supervisor and the owner. The supervisor route is set in `catalog()`.
-    #[cfg(feature = "long_running_supervisors")]
     owner(
         "platform.diagnostics",
         "dashboard.read",

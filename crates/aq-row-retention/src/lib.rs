@@ -496,8 +496,6 @@ impl Sweep<'_> {
         WHERE e.task_id=t.task_id AND (e.holds_task OR COALESCE(h.state->>'status',e.state->>'status','unknown') NOT IN ('finished','declined','never_granted')))
       AND (m.retention_ready_at_ms IS NOT NULL OR EXISTS(SELECT 1 FROM mailbox_receipts r WHERE r.message_id=m.message_id AND r.disposition='read' AND r.acknowledged_at_ms<$2)
         OR (m.recipient->>'kind'='session' AND EXISTS(SELECT 1 FROM execution_attempts e WHERE e.attempt_id::text=m.recipient->>'attempt_id' AND NOT e.holds_task)))
-      AND NOT EXISTS(SELECT 1 FROM central_supervisor_mail_members c WHERE c.message_id=m.message_id)
-      AND NOT EXISTS(SELECT 1 FROM central_supervisor_replies r WHERE r.reply_message_id=m.message_id)
       ORDER BY m.created_at_ms,m.message_id LIMIT $3"#;
         let mut tx = pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout='10s'")

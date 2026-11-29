@@ -50,7 +50,6 @@ async fn missing_intelligence_registry_refuses_new_selection_and_offer_fence_exp
 /// `project.pause` and `project.resume`: a paused project admits no new attempt,
 /// a running attempt (a decision already offered) is fenced as before, a binding
 /// replacement leaves the pause alone, and a retry of either call replays.
-#[cfg(feature = "long_running_supervisors")]
 #[tokio::test]
 async fn a_paused_project_refuses_new_admission_keeps_running_attempts_and_resume_lifts_it() {
     use aq_server::intelligence::resolver::{self, ResolveRequest};

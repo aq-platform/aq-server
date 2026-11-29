@@ -495,7 +495,7 @@
             },
             "generation": {
               "type": "integer",
-              "minimum": 1,
+              "minimum": 0,
               "maximum": 1024
             },
             "session_id": {
@@ -573,7 +573,6 @@
         "author",
         "body",
         "body_digest",
-        "dispatch",
         "created_at_ms",
         "logical_admission",
         "host_delivery",
@@ -940,7 +939,7 @@
       "description": "Entry of the optional attachments array (at most 4, at most 65536 serialized bytes, unique nonnil draft/operation IDs) on POST /v1/supervisor/conversation/replies. The server derives every other History field."
     },
     "Runtime": {
-      "description": "Active central session, or a fresh enabled controller waiting between turns. Admission receipts retain their unavailable snapshot.",
+      "description": "Active persistent session, or an enabled controller preparing it. Admission receipts retain their unavailable snapshot.",
       "oneOf": [
         {
           "type": "object",
@@ -969,27 +968,57 @@
               "const": "available"
             },
             "binding": {
-              "type": "object",
-              "properties": {
-                "actor_id": {
-                  "type": "string",
-                  "format": "uuid"
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "actor_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "generation": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "session_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "actor_id",
+                    "generation",
+                    "session_id"
+                  ],
+                  "additionalProperties": false
                 },
-                "generation": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "session_id": {
-                  "type": "string",
-                  "format": "uuid"
+                {
+                  "type": "object",
+                  "properties": {
+                    "session_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "instance_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "phase": {
+                      "enum": [
+                        "starting",
+                        "running",
+                        "restarting"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "session_id",
+                    "instance_id",
+                    "phase"
+                  ],
+                  "additionalProperties": false
                 }
-              },
-              "required": [
-                "actor_id",
-                "generation",
-                "session_id"
-              ],
-              "additionalProperties": false
+              ]
             },
             "reason": {
               "const": "central_session_active"

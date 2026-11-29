@@ -101,12 +101,16 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
     if supported >= 201 {
         // P2 rolling retention changes the guard on mailbox_operations too.
         // Migrations run in every build, so attestation follows the schema
-        // version even when long_running_supervisors is disabled.
+        // version.
         let name = "guard_central_global_mail";
         replace_function(
             &mut expected,
             name,
-            super::central37::function_body(name, supported)?,
+            aq_profiled_state::sql_function_body(
+                include_str!("../../migrations/0201_supervisor_inbox.sql"),
+                name,
+            )
+            .ok_or_else(corrupt)?,
         )?;
     }
     Ok(expected)

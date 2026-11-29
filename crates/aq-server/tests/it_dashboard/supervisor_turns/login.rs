@@ -2,6 +2,7 @@
 use super::*;
 use aq_intelligence_config::{CredentialConfig, IntelligenceConfig, MaterialDeliveryMode};
 use aq_selection::{AuthorizedCredential, CredentialKind};
+use aq_server::agent_access::supervisor_conversation::reply;
 use std::os::unix::fs::PermissionsExt;
 
 fn login(now: i64) -> Vec<u8> {

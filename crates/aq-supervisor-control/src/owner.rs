@@ -215,7 +215,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "long_running_supervisors")]
     #[test]
     fn project_supervisors_cannot_inspect_nudge_or_restart_supervisors() {
         for target in [P, Q] {
@@ -314,7 +313,6 @@ mod tests {
     }
 
     /// A project supervisor may pause and resume its own project, and no other.
-    #[cfg(feature = "long_running_supervisors")]
     #[test]
     fn a_project_supervisor_pauses_and_resumes_only_its_own_project() {
         for verb in ["pause", "resume"] {

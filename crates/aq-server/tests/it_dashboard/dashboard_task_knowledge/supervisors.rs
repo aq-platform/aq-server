@@ -1,72 +1,7 @@
 use super::*;
 
-use aq_central_authority::{
-    ArtifactRef, CentralPlan, Clock, Digest, Document, Event, HostLaunchRef, Run, Text, owner::*,
-};
-struct Verifier;
-#[async_trait::async_trait]
-impl EvidenceVerifier for Verifier {
-    async fn authorize_plan(
-        &self,
-        _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        _: &CentralPlan,
-    ) -> OwnerResult<()> {
-        Ok(())
-    }
-    async fn verify_event(
-        &self,
-        _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        _: &Run,
-        _: &Event,
-    ) -> OwnerResult<()> {
-        Ok(())
-    }
-}
-
 async fn supervisor_token(x: &Fixture) -> String {
-    let examples: Value = serde_json::from_str(include_str!(
-        "../../../../aq-central-authority/artifacts/examples.json"
-    ))
-    .unwrap();
-    let Document::Plan(plan) =
-        aq_central_authority::decode(&serde_json::to_vec(&examples["plan"]).unwrap()).unwrap()
-    else {
-        panic!("plan")
-    };
-    let actor = plan.subject.actor_id();
-    let pool = x.f.db.pool().await;
-    configure_reservation_actor(x, &pool, actor).await;
-    let sessions = SessionOwner::new(pool.clone(), Verifier);
-    let clock = Clock {
-        machine_boot_id: Uuid::from_u128(9),
-        boot_ms: 1000,
-    };
-    sessions.prepare(plan.clone(), clock.clone()).await.unwrap();
-    let launch = HostLaunchRef {
-        binding: plan.binding().unwrap(),
-        launch_id: Uuid::new_v4(),
-        intent: ArtifactRef {
-            id: Text::new("fixture").unwrap(),
-            version: Text::new("1").unwrap(),
-            digest: Digest::of(b"fixture"),
-        },
-    };
-    sessions
-        .start(
-            &plan.binding().unwrap(),
-            launch,
-            PermitWindow::new(60_000, clock),
-        )
-        .await
-        .unwrap();
-    aq_server::agent_access::supervisor_conversation::reply::issue_credential(
-        &pool,
-        actor,
-        60_000,
-        (x.f.state.clock)().timestamp_millis() as u64,
-    )
-    .await
-    .unwrap()
+    crate::common::supervisor::supervisor_token(&x.f.state, &x.f.db.pool().await, None).await
 }
 
 async fn machine(
@@ -96,77 +31,6 @@ async fn machine(
         serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!({"raw":String::from_utf8_lossy(&bytes)})),
     )
-}
-
-#[tokio::test]
-async fn supervisor_creates_graph_with_dependencies_idempotently() {
-    let x = setup().await;
-    let token = supervisor_token(&x).await;
-    let (a, b, e) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    x.reply(
-        200,
-        change_set(vec![
-            node(a, x.workspace(), "task", 1),
-            node(b, x.workspace(), "task", 1),
-            edge(e, x.workspace(), a, b),
-        ]),
-    );
-    let request = graph_create(x.project(), a, b, e);
-    let (status, receipt) = machine(&x, &token, "/api/v1/actions", Some(&request)).await;
-    assert_eq!(status, 200, "{receipt}");
-    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
-    assert_eq!(
-        receipt["data"]["affected_entities"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
-    assert_eq!(x.posts().len(), 1);
-    assert_eq!(x.posts()[0]["operations"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        x.posts()[0]["operations"][0]["metadata"]["aq:priority"],
-        300
-    );
-    let (_, replay) = machine(&x, &token, "/api/v1/actions", Some(&request)).await;
-    assert_eq!(replay["data"], receipt["data"]);
-    let path = format!(
-        "/api/v1/operations/{}",
-        request["operation_id"].as_str().unwrap()
-    );
-    let (status, lookup) = machine(&x, &token, &path, None).await;
-    assert_eq!(status, 200, "{lookup}");
-    assert_eq!(lookup["data"], receipt["data"]);
-    let mut changed = request.clone();
-    changed["payload"]["tasks"][0]["title"] = json!("Changed");
-    assert_eq!(
-        machine(&x, &token, "/api/v1/actions", Some(&changed))
-            .await
-            .0,
-        409
-    );
-    assert_eq!(x.act(&request).await.0, 404);
-    assert_eq!(
-        machine(&x, "invalid", "/api/v1/actions", Some(&request))
-            .await
-            .0,
-        401
-    );
-    // Synthetic reduced grant: production credentials are otherwise immutable.
-    sqlx::query("ALTER TABLE central_supervisor_credentials DISABLE TRIGGER central_supervisor_credential_guard").execute(&x.f.db.pool().await).await.unwrap();
-    sqlx::query("UPDATE central_supervisor_credentials SET scopes=ARRAY['graph.read']")
-        .execute(&x.f.db.pool().await)
-        .await
-        .unwrap();
-    sqlx::query("ALTER TABLE central_supervisor_credentials ENABLE TRIGGER central_supervisor_credential_guard").execute(&x.f.db.pool().await).await.unwrap();
-    assert_eq!(machine(&x, &token, &path, None).await.0, 403);
-    assert_eq!(
-        machine(&x, &token, "/api/v1/actions", Some(&request))
-            .await
-            .0,
-        403
-    );
-    assert_eq!(x.posts().len(), 1);
 }
 
 #[tokio::test]
@@ -212,23 +76,14 @@ async fn supervisor_single_create_and_credential_denials() {
         422
     );
     let now = (x.f.state.clock)().timestamp_millis();
-    sqlx::query("UPDATE central_supervisor_credentials SET revoked_at_ms=$1")
+    sqlx::query("UPDATE supervisor_session_credentials SET revoked_at_ms=$1")
         .bind(now)
         .execute(&pool)
         .await
         .unwrap();
     assert_credential_denied(&x, &token, &path, &request).await;
     // Issue a replacement credential, then advance the injected wall clock.
-    let actor: Uuid =
-        sqlx::query_scalar("SELECT actor_id FROM central_supervisor_credentials LIMIT 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let expired = aq_server::agent_access::supervisor_conversation::reply::issue_credential(
-        &pool, actor, 60_000, now as u64,
-    )
-    .await
-    .unwrap();
+    let expired = supervisor_token(&x).await;
     x.f.state.clock =
         Arc::new(move || chrono::DateTime::from_timestamp_millis(now + 60_000).unwrap());
     assert_credential_denied(&x, &expired, &path, &request).await;
@@ -396,44 +251,66 @@ async fn enqueue_principal_migration_preserves_retired_tombstones() {
     );
 }
 
-async fn configure_reservation_actor(x: &Fixture, pool: &sqlx::PgPool, actor: Uuid) {
-    // Managed credentials resolve scope through the reservation actor registry.
-    // This synthetic session fixture must configure that actor just as the
-    // production supervisor controller does before issuing its credential.
-    use aq_server::agent_access::supervisor_conversation::reservations::{
-        Configure, LocalPolicy, PolicyKind, ReservationOwner,
-    };
-    let user = x.f.state.store.find_user(x.f.actor).await.unwrap().unwrap();
-    let conversation: Uuid =
-        sqlx::query_scalar("SELECT conversation_id FROM global_supervisor_conversation")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    ReservationOwner::new(&x.f.state)
-        .configure_actor(
-            &user,
-            &serde_json::to_vec(&Configure {
-                operation_id: Uuid::new_v4(),
-                actor_id: actor,
-                expected_actor_revision: 0,
-                policy: LocalPolicy {
-                    schema_version: 1,
-                    kind: PolicyKind::GlobalSupervisorReservation,
-                    actor_id: actor,
-                    conversation_id: conversation,
-                    enabled: true,
-                },
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-}
-
 async fn assert_credential_denied(x: &Fixture, token: &str, path: &str, request: &Value) {
     assert_eq!(machine(x, token, path, None).await.0, 401);
     assert_eq!(
         machine(x, token, "/api/v1/actions", Some(request)).await.0,
+        401
+    );
+}
+
+#[tokio::test]
+async fn supervisor_creates_graph_with_dependencies_idempotently() {
+    let x = setup().await;
+    let token = supervisor_token(&x).await;
+    let (a, b, e) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    x.reply(
+        200,
+        change_set(vec![
+            node(a, x.workspace(), "task", 1),
+            node(b, x.workspace(), "task", 1),
+            edge(e, x.workspace(), a, b),
+        ]),
+    );
+    let request = graph_create(x.project(), a, b, e);
+    let (status, receipt) = machine(&x, &token, "/api/v1/actions", Some(&request)).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    assert_eq!(
+        receipt["data"]["affected_entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(x.posts().len(), 1);
+    assert_eq!(x.posts()[0]["operations"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        x.posts()[0]["operations"][0]["metadata"]["aq:priority"],
+        300
+    );
+    let (_, replay) = machine(&x, &token, "/api/v1/actions", Some(&request)).await;
+    assert_eq!(replay["data"], receipt["data"]);
+    let path = format!(
+        "/api/v1/operations/{}",
+        request["operation_id"].as_str().unwrap()
+    );
+    let (status, lookup) = machine(&x, &token, &path, None).await;
+    assert_eq!(status, 200, "{lookup}");
+    assert_eq!(lookup["data"], receipt["data"]);
+    let mut changed = request.clone();
+    changed["payload"]["tasks"][0]["title"] = json!("Changed");
+    assert_eq!(
+        machine(&x, &token, "/api/v1/actions", Some(&changed))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(x.act(&request).await.0, 404);
+    assert_eq!(
+        machine(&x, "invalid", "/api/v1/actions", Some(&request))
+            .await
+            .0,
         401
     );
 }

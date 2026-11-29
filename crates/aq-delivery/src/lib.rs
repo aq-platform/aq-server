@@ -4,7 +4,7 @@
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
 pub mod artifact_files;
 pub mod commands;
-#[cfg(feature = "long_running_supervisors")]
+
 pub use commands::default_branch_checks;
 pub mod diff_patch;
 pub mod git_grant;

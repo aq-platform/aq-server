@@ -772,13 +772,9 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "result.show",
         "result.detail",
         "attempt.show",
-        #[cfg(feature = "long_running_supervisors")]
         "message.send",
-        #[cfg(feature = "long_running_supervisors")]
         "message.inbox",
-        #[cfg(feature = "long_running_supervisors")]
         "message.body",
-        #[cfg(feature = "long_running_supervisors")]
         "message.ack",
     ];
     let r = Registry::new(&actions()).unwrap();
@@ -846,8 +842,65 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
 }
 
 #[test]
+fn workspace_commands_check_the_callers_task_scope() {
+    use aq_agent_grants::{
+        Decision, Grant, GrantSet, Holder, RefusalCode, Relation, Scope, Target,
+    };
+    let registry = Registry::new(&actions()).unwrap();
+    let project = Uuid::from_u128(1);
+    let own_task = Uuid::from_u128(2);
+    for name in ["task.workspace.targets", "task.workspace.request"] {
+        let spec = registry.get(name).unwrap();
+        for (scope, allowed) in [
+            (Scope::TaskSelf, true),
+            (Scope::TaskSubtree, true),
+            (Scope::ProjectSelf, true),
+            (Scope::Project(project), true),
+            (Scope::Project(Uuid::from_u128(3)), false),
+            (Scope::AttemptSelf, false),
+        ] {
+            let grants = GrantSet::new(vec![Grant::new(
+                aq_agent_grants::op::WORKSPACE_REQUEST,
+                scope,
+            )])
+            .unwrap();
+            let (decision, target) = authorize(
+                spec,
+                &mut Map::new(),
+                &grants,
+                AgentScope {
+                    holder: Holder { project },
+                    own_task,
+                    relation: Relation::Other,
+                },
+            );
+            assert_eq!(
+                target,
+                Target::Task {
+                    project,
+                    relation: Relation::Own
+                }
+            );
+            match decision {
+                Decision::Allow(_) => assert!(allowed, "{name} {scope}"),
+                Decision::Deny(refusal) => {
+                    assert!(!allowed, "{name} {scope}: {refusal:?}");
+                    assert_eq!(refusal.code, RefusalCode::ScopeDenied);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
     let registry = Registry::new(&actions()).unwrap();
+    let targets = registry.get("task.workspace.targets").unwrap();
+    assert_eq!(targets.kind, Kind::Read);
+    assert_eq!(targets.grant, Some(aq_agent_grants::op::WORKSPACE_REQUEST));
+    assert_eq!(targets.target, TargetRule::OwnTask);
+    assert!(targets.owner.is_none() && targets.supervisor.is_none());
+    assert_eq!(targets.agent.unwrap().path, "/v1/agent/workspace/targets");
     let request = registry.get("task.workspace.request").unwrap();
     assert!(request.supervisor.is_none());
     assert_eq!(request.agent.unwrap().path, "/v1/agent/workspace/request");
@@ -939,7 +992,6 @@ fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
     }
 }
 
-#[cfg(feature = "long_running_supervisors")]
 #[test]
 fn global_supervisor_tools_are_owner_and_supervisor_only() {
     let r = Registry::new(&actions()).unwrap();

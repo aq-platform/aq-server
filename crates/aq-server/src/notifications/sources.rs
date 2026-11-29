@@ -21,7 +21,6 @@ impl Policy {
     /// Notification routes are project-scoped. Like central storage pressure,
     /// global supervisor failure is reported to each enabled project's owner
     /// route. One episode remains open until recovery or an intentional stop.
-    #[cfg(feature = "long_running_supervisors")]
     pub async fn reconcile_global_supervisor(&self) -> Result<usize> {
         let (limits, _) = aq_role_settings::supervisor_limits(&self.service().pool)
             .await

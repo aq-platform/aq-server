@@ -33,9 +33,8 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/api/workers/{id}/revoke", post(revoke_worker))
         .route("/api/users", get(list_users).post(create_user))
         .merge(crate::updates::update_routes());
-    #[cfg(feature = "long_running_supervisors")]
-    let routes = routes.merge(crate::platform_diagnostics::routes());
-    routes
+
+    routes.merge(crate::platform_diagnostics::routes())
 }
 
 /// `Json` extractor whose rejections are `ApiError` bodies with 400.

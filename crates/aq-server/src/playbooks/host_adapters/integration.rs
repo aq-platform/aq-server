@@ -121,7 +121,6 @@ pub trait Integration: Send + Sync {
     async fn binding(&self, workspace: Uuid, project: Uuid) -> Result<Option<IntegrationBinding>>;
     /// Whether the project is paused (`project.pause`): publication, which
     /// merges onto the target, is refused until it is resumed.
-    #[cfg(feature = "long_running_supervisors")]
     async fn paused(&self, _project: Uuid) -> Result<bool> {
         Ok(false)
     }
@@ -652,7 +651,7 @@ impl Service {
             Some(b) if !b.evidence.names_nothing() => b,
             _ => return refuse(tx, None, "policy_unavailable").await,
         };
-        #[cfg(feature = "long_running_supervisors")]
+
         if port.paused(project).await? {
             return refuse(tx, Some(&binding), "project_paused").await;
         }

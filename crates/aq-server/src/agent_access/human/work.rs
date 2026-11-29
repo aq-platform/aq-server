@@ -239,7 +239,6 @@ pub(super) async fn work(
     )
     .await
     .map_err(|_| unavailable())?;
-    aq_human_work::delivery::show_followup(&r.pool, p, id, &mut readiness).await;
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});

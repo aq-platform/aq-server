@@ -45,10 +45,9 @@ async fn read_settings(conn: &mut PgConnection, lock: Lock) -> Result<Settings> 
         Lock::Share => " FOR SHARE",
         Lock::Update => " FOR UPDATE",
     };
-    #[cfg(feature = "long_running_supervisors")]
+
     const SUPERVISOR: &str = ",supervisor,supervisor_limits_revision,global_supervisor_markdown,global_supervisor_revision";
-    #[cfg(not(feature = "long_running_supervisors"))]
-    const SUPERVISOR: &str = "";
+
     let sql = format!(
         "SELECT {COLUMNS}{DELIVERY}{SUPERVISOR} FROM role_settings WHERE singleton{suffix}"
     );
@@ -79,15 +78,15 @@ async fn read_settings(conn: &mut PgConnection, lock: Lock) -> Result<Settings> 
         delivery_revision: row.get("delivery_revision"),
         delivery_limits: stored(row.get("delivery_limits"))?,
         delivery_limits_revision: row.get("delivery_limits_revision"),
-        #[cfg(feature = "long_running_supervisors")]
+
         supervisor_limits: stored(row.get("supervisor"))?,
-        #[cfg(feature = "long_running_supervisors")]
+
         supervisor_limits_revision: row.get("supervisor_limits_revision"),
-        #[cfg(feature = "long_running_supervisors")]
+
         global_supervisor_markdown: row
             .get::<Option<String>, _>("global_supervisor_markdown")
             .unwrap_or_default(),
-        #[cfg(feature = "long_running_supervisors")]
+
         global_supervisor_revision: row.get("global_supervisor_revision"),
     })
 }
@@ -367,7 +366,6 @@ pub async fn delivery_limits(pool: &PgPool) -> Result<(delivery::DeliveryLimits,
 /// Replace the `supervisor` limits group. A field the change leaves out keeps
 /// its stored value; the result is validated
 /// ([`supervisor::SupervisorLimits::validate`]) before anything is stored.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn save_supervisor_limits(
     edit: Edit<'_>,
     limits: &supervisor::SupervisorLimits,
@@ -379,7 +377,6 @@ pub async fn save_supervisor_limits(
 }
 /// The `supervisor` limits and their revision; the defaults at revision 0
 /// until saved. Read at the point of use, so an owner edit applies at once.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn supervisor_limits(pool: &PgPool) -> Result<(supervisor::SupervisorLimits, i64)> {
     let settings = settings(pool).await?;
     Ok((
@@ -389,14 +386,12 @@ pub async fn supervisor_limits(pool: &PgPool) -> Result<(supervisor::SupervisorL
 }
 /// Replace the global supervisor document (its role text). `expected_revision`
 /// is its revision as last read, 0 before the first save.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn save_global_supervisor_document(edit: Edit<'_>, markdown: &str) -> Result<Receipt> {
     edit.apply(Change::GlobalSupervisorDocument(markdown.into()))
         .await
 }
 /// The global supervisor document and its revision; empty at revision 0 until
 /// saved, which means the compiled global role text.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn global_supervisor_document(pool: &PgPool) -> Result<(String, i64)> {
     let settings = settings(pool).await?;
     Ok((

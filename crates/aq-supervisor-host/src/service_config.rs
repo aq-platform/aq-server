@@ -4,11 +4,9 @@ use aq_session_protocol::Digest;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-#[cfg(not(feature = "long_running_supervisors"))]
-type NativePaths<'a> = (&'a Path, &'a Digest, &'a Path);
+
 /// Without a login file a Codex supervisor leases its login from the server's
 /// versioned store (long-running supervisors P5).
-#[cfg(feature = "long_running_supervisors")]
 type NativePaths<'a> = (&'a Path, &'a Digest, Option<&'a Path>);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,9 +30,6 @@ pub struct ServiceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<NativeInstallation>,
     pub server_origin: String,
-    /// Retries for each retained message after a provably unstarted turn.
-    #[serde(default = "default_turn_retries")]
-    pub automatic_turn_retries: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,9 +40,6 @@ pub struct NativeInstallation {
     pub secret_file: PathBuf,
 }
 
-pub(crate) fn default_turn_retries() -> u8 {
-    1
-}
 impl ServiceConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let c: Self = serde_json::from_slice(&protected_read(path, 65536)?)?;
@@ -67,11 +59,7 @@ impl ServiceConfig {
             codex.is_some() || c.claude.is_some(),
             "at least one supervisor harness must be installed"
         );
-        #[cfg(not(feature = "long_running_supervisors"))]
-        if let Some((native, _, secret)) = codex {
-            validate_native_paths(native, secret, &c.workspace)?;
-        }
-        #[cfg(feature = "long_running_supervisors")]
+
         if let Some((native, _, secret)) = codex {
             ensure!(native.is_absolute(), "absolute supervisor native path");
             if let Some(secret) = secret {
@@ -97,18 +85,10 @@ impl ServiceConfig {
             self.native_digest.as_ref(),
             self.secret_file.as_deref(),
         ) {
-            #[cfg(not(feature = "long_running_supervisors"))]
-            (Some(native), Some(digest), Some(secret)) => Ok(Some((native, digest, secret))),
-            #[cfg(feature = "long_running_supervisors")]
             (Some(native), Some(digest), secret) => Ok(Some((native, digest, secret))),
             (None, None, None) => Ok(None),
             _ => anyhow::bail!("Codex installation requires native, native_digest and secret_file"),
         }
-    }
-
-    #[cfg(not(feature = "long_running_supervisors"))]
-    pub(crate) fn turn_file(&self) -> PathBuf {
-        self.root.join("current-turn.json")
     }
 }
 fn validate_native_paths(native: &Path, secret: &Path, workspace: &Path) -> Result<()> {

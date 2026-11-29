@@ -4,10 +4,7 @@
 //! owner who approved the supervisor, and nothing else does.
 use super::Fixture;
 use crate::dashboard_task_knowledge::{Graph, Subject, action, change_set, graph_runtime, node};
-use aq_server::{
-    agent_access::supervisor_conversation::reply, config::AuthConfig,
-    identity::verifier_from_config, project_bindings::domain,
-};
+use aq_server::{config::AuthConfig, identity::verifier_from_config, project_bindings::domain};
 use aq_supervisor_control::{owner::DELEGATED_OWNER, read::ReadOwner};
 use axum::{
     Extension, Router,
@@ -21,14 +18,6 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const PREFIX: &str = "/v1/supervisor/owner";
-const SIX: [&str; 6] = [
-    "graph.read",
-    "graph.write",
-    "enqueue",
-    "messaging",
-    "decisions",
-    "settings",
-];
 
 struct Owner {
     f: Fixture,
@@ -69,12 +58,7 @@ async fn build(scoped: bool) -> Owner {
         f.scope_to(project).await;
     }
     f.send().await;
-    let r = f.reserve().await.reservation.unwrap();
-    let p = f.plan(r.id, 1).await;
-    f.start(&p).await;
-    let token = reply::issue_credential(&f.pool, f.actor, 60_000, 999_000)
-        .await
-        .unwrap();
+    let token = f.token().await;
     f.state.identity = verifier_from_config(
         &AuthConfig::Dev {
             dev_email: "nobody@localhost".into(),
@@ -287,41 +271,17 @@ async fn owner_mount_refuses_expired_and_revoked_credentials() {
     );
     o.f.skew.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(o.supervisor("GET", path, None).await.0, StatusCode::OK);
-    sqlx::query("UPDATE central_supervisor_credentials SET revoked_at_ms=999500 WHERE actor_id=$1")
-        .bind(o.f.actor)
-        .execute(&o.f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE supervisor_session_credentials SET revoked_at_ms=999500 WHERE conversation_id=$1",
+    )
+    .bind(o.f.conversation)
+    .execute(&o.f.pool)
+    .await
+    .unwrap();
     assert_eq!(
         o.supervisor("GET", path, None).await.0,
         StatusCode::UNAUTHORIZED
     );
-}
-
-#[tokio::test]
-async fn owner_mount_refuses_a_credential_without_owner_scope() {
-    use sha2::Digest as _;
-    let mut o = owner().await;
-    let digest = |t: &str| hex::encode(sha2::Sha256::digest(t.as_bytes()));
-    let old = format!("aqsv1_{}", digest("six scopes"));
-    sqlx::query("UPDATE central_supervisor_credentials SET revoked_at_ms=999500 WHERE actor_id=$1 AND revoked_at_ms IS NULL")
-        .bind(o.f.actor).execute(&o.f.pool).await.unwrap();
-    sqlx::query("INSERT INTO central_supervisor_credentials(token_digest,actor_id,generation,session_id,scopes,issued_at_ms,expires_at_ms) SELECT $1,actor_id,generation,session_id,$2,999000,1059000 FROM central_supervisor_credentials WHERE token_digest=$3")
-        .bind(digest(&old)).bind(SIX.map(String::from).to_vec()).bind(digest(&o.token))
-        .execute(&o.f.pool).await.unwrap();
-    o.token = old;
-    let (status, projects) = call(
-        &o.machine,
-        "GET",
-        "/v1/supervisor/projects",
-        As::Supervisor(&o.token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "otherwise live: {projects}");
-    let path = owner_path("supervisor.list");
-    let (status, out) = o.supervisor("GET", path, None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
 }
 
 #[tokio::test]
@@ -624,10 +584,9 @@ async fn project_supervisor_escalates_to_the_global_supervisor_for_its_own_proje
             .unwrap();
     // Long-running supervisors: the escalation is mail in the global
     // supervisor's inbox, not a line the owner reads in its conversation.
-    #[cfg(feature = "long_running_supervisors")]
+
     let column = "inbox_id";
-    #[cfg(not(feature = "long_running_supervisors"))]
-    let column = "conversation_id";
+
     let global: Uuid = sqlx::query_scalar(&format!(
         "SELECT {column} FROM supervisor_conversation_ids WHERE project_id IS NULL"
     ))
@@ -653,7 +612,7 @@ async fn project_supervisor_escalates_to_the_global_supervisor_for_its_own_proje
     assert_eq!(out["message"], REFUSAL, "{out}");
     assert_eq!(posted().await, before);
     // The project supervisor cannot read the global inbox it escalated to.
-    #[cfg(feature = "long_running_supervisors")]
+
     {
         let global_conversation: Uuid = sqlx::query_scalar(
             "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NULL",
@@ -850,9 +809,9 @@ mod git {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
         assert_eq!(g.get(&path).await, StatusCode::OK);
         sqlx::query(
-            "UPDATE central_supervisor_credentials SET revoked_at_ms=999500 WHERE actor_id=$1",
+            "UPDATE supervisor_session_credentials SET revoked_at_ms=999500 WHERE conversation_id=$1",
         )
-        .bind(g.o.f.actor)
+        .bind(g.o.f.conversation)
         .execute(&g.o.f.pool)
         .await
         .unwrap();
@@ -1031,7 +990,6 @@ async fn project_supervisor_cannot_attest_or_publish_a_sibling_workspace() {
     assert_eq!(actions, 0);
 }
 
-#[cfg(feature = "long_running_supervisors")]
 mod platform_diagnostics {
     use super::*;
     use aq_role_settings::supervisor::SupervisorLimits;
