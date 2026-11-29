@@ -894,6 +894,38 @@ fn accepts_base(registry: &Registry, artifact: &Registry) -> bool {
     })
 }
 
+/// The contract a namespace on `registry` serves under the command `name`:
+/// its catalog's, or on a delivery namespace (2.3.0, or 2.5.0 with
+/// environments) catalog 2.10.0's `branch.renumber_migrations`, which its
+/// catalog does not have. Dispatch and completion look commands up here, not
+/// in `registry` alone, or that command is never routed to the host.
+pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a CommandContract> {
+    if let Some(contract) = registry.commands.get(name) {
+        return Some(contract);
+    }
+    if name != RENUMBER_MIGRATIONS {
+        return None;
+    }
+    let delivery =
+        registry
+            .commands
+            .get("work.read")
+            .is_some_and(|read| match read.version.as_str() {
+                "2.3.0" => registry.commands.contains_key("branch.publish"),
+                "2.5.0" => cfg!(feature = "project_environments"),
+                _ => false,
+            });
+    if !delivery {
+        return None;
+    }
+    static DELIVERY_2_10: OnceLock<Registry> = OnceLock::new();
+    let v2_10 = include_str!("../../../vendor/aq-host-catalog-2.10.0/registry.json");
+    DELIVERY_2_10
+        .get_or_init(|| serde_json::from_str(v2_10).expect("vendored AQ host catalog parses"))
+        .commands
+        .get(name)
+}
+
 /// Exact host contracts, including the pinned Host9 work.read on Host10 so
 /// the existing routing artifact can be installed in the new namespace, and
 /// the catalog 2.9.0 work.read the delivery source is authored against (and
@@ -905,26 +937,8 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     if current == Some(contract) {
         return true;
     }
-    if contract.name == RENUMBER_MIGRATIONS && current.is_none() {
-        static DELIVERY_2_10: OnceLock<Registry> = OnceLock::new();
-        let v2_10 = include_str!("../../../vendor/aq-host-catalog-2.10.0/registry.json");
-        let delivery =
-            registry
-                .commands
-                .get("work.read")
-                .is_some_and(|read| match read.version.as_str() {
-                    "2.3.0" => registry.commands.contains_key("branch.publish"),
-                    "2.5.0" => cfg!(feature = "project_environments"),
-                    _ => false,
-                });
-        return delivery
-            && DELIVERY_2_10
-                .get_or_init(|| {
-                    serde_json::from_str(v2_10).expect("vendored AQ host catalog parses")
-                })
-                .commands
-                .get(&contract.name)
-                == Some(contract);
+    if contract.name == RENUMBER_MIGRATIONS {
+        return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);
     }
     if contract.name == "work.read" {
         let pinned = |catalog: &'static OnceLock<Registry>, json: &str| {

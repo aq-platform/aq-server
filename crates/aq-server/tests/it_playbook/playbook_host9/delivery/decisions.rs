@@ -213,6 +213,12 @@ async fn a_lost_settlement_answer_leaves_work_complete_pending_until_a_replay() 
 }
 
 async fn publication_driver(h: &D) -> aq_server::playbooks::driver::Driver {
+    delivery_driver(h, "branch.publish").await
+}
+
+/// A driver whose active artifact, sealed on the delivery record's pinned
+/// catalog (2.10.0), reads the task and then invokes the delivery `command`.
+async fn delivery_driver(h: &D, command: &str) -> aq_server::playbooks::driver::Driver {
     use aq_playbook_authoring::{builtin, request};
     use aq_playbook_host::{Error, postgres_client as pg, postgres_storage as store, protected};
     use aq_playbooks_compiler::draft;
@@ -229,11 +235,21 @@ async fn publication_driver(h: &D) -> aq_server::playbooks::driver::Driver {
     ))
     .unwrap();
     let step = &mut draft_value["steps"]["hold"];
-    step["op"]["command"] = json!("branch.publish");
+    step["op"]["command"] = json!(command);
     step["op"]["input"]["fields"] = json!({
         "task":{"op":"ref","root":"input","path":["task"]}
     });
-    step["edges"] = json!({"published":"delivered", "accepted":"delivered", "conflict":"failed", "refused":"failed"});
+    step["edges"] = catalog.commands[command]
+        .outcomes
+        .keys()
+        .map(|outcome| {
+            let to = match outcome.as_str() {
+                "accepted" | "published" | "passed" => "delivered",
+                _ => "failed",
+            };
+            (outcome.clone(), json!(to))
+        })
+        .collect();
     let artifact = draft::seal(&draft::Workspace {
         markdown: "Publish the retained result.".into(),
         record: request::engine_record(&source, "delivery-publication-replay"),
@@ -304,6 +320,73 @@ async fn the_driver_recovers_the_original_publication_after_a_lost_acceptance() 
         .await
         .unwrap();
     assert_eq!(runs.items.len(), 1);
+    assert_eq!(runs.items[0].status, "completed");
+    driver.stop().await.unwrap();
+}
+
+/// The Host10 namespace's catalog (2.3.0) has no `branch.renumber_migrations`;
+/// the engine takes 2.10.0's, and the driver must route its effect to the
+/// host's delivery adapter rather than reject it (the 2026-11-29 live runs).
+#[tokio::test]
+async fn a_catalog_2_10_0_renumber_effect_reaches_the_host() {
+    const RENUMBER: &str = "branch.renumber_migrations";
+    let h = delivery(false).await;
+    assert!(!h.service.registry().commands.contains_key(RENUMBER));
+    let driver = delivery_driver(&h, RENUMBER).await;
+    let pool = h.pool().await;
+    let records = || {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT operation_id,status FROM playbook_effects WHERE command_name=$1",
+        )
+        .bind(RENUMBER)
+        .fetch_all(&pool)
+    };
+    let mut admitted = Vec::new();
+    for _ in 0..20 {
+        driver.quantum().await.unwrap();
+        admitted = records().await.unwrap();
+        if !admitted.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(admitted.len(), 1, "the host recorded the effect");
+    assert_eq!(admitted[0].1, "accepted");
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM playbook_host_operations WHERE operation_id=$1 AND command_name=$2",
+    ).bind(admitted[0].0).bind(RENUMBER).fetch_one(&pool).await.unwrap(), 1);
+    let runs = driver
+        .inspect_runs(h.f.actor, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(runs.items.len(), 1);
+    let run = driver
+        .inspect_run_timeline(h.f.actor, runs.items[0].id.clone(), Default::default())
+        .await
+        .unwrap();
+    let effect = run.effects.items.iter().find(|e| e.command == RENUMBER);
+    assert_ne!(effect.unwrap().status, "rejected");
+    // The operation completes through the namespace's completion path too.
+    let mut status = String::new();
+    for _ in 0..20 {
+        driver.quantum().await.unwrap();
+        status =
+            sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+                .bind(admitted[0].0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if status != "running" {
+            break;
+        }
+        h.later(15_000);
+    }
+    // The harness configures no aq-git, so the renumbering is refused; its
+    // completion is validated against the 2.10.0 contract and ends the run.
+    assert_eq!(status, "refused");
+    let runs = driver
+        .inspect_runs(h.f.actor, Default::default())
+        .await
+        .unwrap();
     assert_eq!(runs.items[0].status, "completed");
     driver.stop().await.unwrap();
 }
