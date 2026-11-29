@@ -667,6 +667,175 @@ mod tests {
         );
     }
 
+    /// Incident 2026-11-29 (#366, #368): the merge-queue checks rule's
+    /// `draft.json` steps, as
+    /// `docs/implementation/delivery-merge-queue-checks-rule.md` gives them,
+    /// spliced into the published delivery example, check and seal against
+    /// catalog 2.10.0. A merge the queue removed for failed checks answers
+    /// `conflict`, and the reread's `failed_checks_head` sends it back as
+    /// `checks_failed`; a real conflict records none and stays `merge_conflict`.
+    #[test]
+    fn the_merge_queue_checks_rule_checks_on_catalog_2_10_0() {
+        use serde_json::{Value, json};
+        let root = env!("CARGO_MANIFEST_DIR");
+        let doc = std::fs::read_to_string(format!(
+            "{root}/../../docs/implementation/delivery-merge-queue-checks-rule.md"
+        ))
+        .unwrap();
+        let fenced = |open: &str, close: &str| {
+            let at = doc.find(open).unwrap() + open.len();
+            doc[at..at + doc[at..].find(close).unwrap()].to_owned()
+        };
+        let steps: serde_json::Map<String, Value> =
+            serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
+        let rule = fenced("\n````markdown\n", "\n````\n");
+        assert!(rule.contains("failed_checks_head") && rule.contains("merge_conflict"));
+        const DIR: &str = "../../vendor/aq-playbooks-c6c3f18/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
+        let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
+        // The change the document names: a conflicting merge is not parked.
+        let await_merge = &mut draft["steps"]["await_merge"];
+        assert_eq!(await_merge["edges"]["completed"], "complete");
+        await_merge["edges"]["completed"] = json!("merged_or_reread");
+        await_merge["op"]["accepted_outcomes"] = json!(["merged", "conflict"]);
+        draft["steps"].as_object_mut().unwrap().extend(steps);
+        let record = delivery(false);
+        let catalog = crate::request::pinned_catalog(&record).unwrap();
+        let markdown = format!("{}\n{rule}\n", read("source.md"));
+        let facts: std::collections::BTreeMap<String, Value> =
+            serde_json::from_str(&read("facts.json")).unwrap();
+
+        let head = format!("4fb76495{}", "0".repeat(32));
+        let facts_with = |failed_checks_head: &str| {
+            json!({"outcome": "observed", "output": {
+                "reference": "task-1@3", "subject": {"id": "task-1", "revision": 3},
+                "facts": {"kind": "", "title": "Add a route", "description": "Add it.",
+                    "origin": "owner", "level_hint": "", "charged_failures": 0,
+                    "ended_attempts": 0, "route": "router", "outcome": "success",
+                    "changed": true, "branch": "aq/task-1", "head": head, "base": "a1",
+                    "main_head": "a1", "returns": 0, "pull_request": null,
+                    "acceptance_criteria": "It routes.", "conclusion": "Outcome: done",
+                    "failed_checks_head": failed_checks_head}}})
+        };
+        let call = |command: &str, input: Value| json!({"command": command, "input": input});
+        let answer = |outcome: &str| json!({"outcome": outcome, "output": {}});
+        let task = json!({"task": "task-1"});
+        let reread = call(
+            "work.read",
+            json!({"subject": {"id": "task-1", "revision": 3}}),
+        );
+        let before_merge = [
+            reread.clone(),
+            call("branch.publish", task.clone()),
+            call("pull_request.open", task.clone()),
+            call(
+                "pull_request.await_checks",
+                json!({"task": "task-1", "deadline_ms": 1_800_000}),
+            ),
+        ];
+        let merge = call(
+            "pull_request.merge",
+            json!({"task": "task-1", "method": "squash", "expected_head_sha": head}),
+        );
+        let returned = |reason: &str| {
+            call(
+                "work.return",
+                json!({"task": "task-1", "result_id": "result-1",
+                "reason": reason, "update_from_main": true}),
+            )
+        };
+        // The checks' and the merge's answers, and the reread's, if any.
+        let case = |name: &str,
+                    (checks, merged): (&str, &str),
+                    reread_answer: Option<Value>,
+                    outcome: &str,
+                    after: Vec<Value>| {
+            let mut reads = vec![facts_with("")];
+            reads.extend(reread_answer);
+            let last = match outcome {
+                "delivered" => ("work.complete", answer("completed")),
+                _ => ("work.return", answer("returned")),
+            };
+            let mut returns = json!({
+            "work.read": reads,
+            "branch.publish": [{"outcome": "published", "output": {"head": head}}],
+            "pull_request.open": [{"outcome": "opened",
+                "output": {"number": 134, "url": "https://example.test/pr/134"}}],
+            "pull_request.await_checks": [match checks {
+                "failed" => json!({"outcome": "failed", "output": {"names": ["unit"]}}),
+                _ => answer(checks),
+            }]});
+            if checks == "passed" {
+                returns["pull_request.merge"] = json!([answer(merged)]);
+            }
+            returns[last.0] = json!([last.1]);
+            let calls: Vec<Value> = before_merge.iter().cloned().chain(after).collect();
+            serde_json::from_value::<aq_playbooks_simulation::cases::Case>(json!({
+                "name": name, "situation": name,
+                "start": {"kind": "event", "event": "aq.work.result_ready", "payload": {
+                    "task_id": "task-1", "project_id": "project-1", "attempt_id": "attempt-1",
+                    "result_id": "result-1", "version": 3}},
+                "returns": returns, "expect": {"outcome": outcome, "calls": calls}}))
+            .unwrap()
+        };
+        let refused = json!({"outcome": "refused", "output": {"reason": "unknown_task",
+            "reference": "task-1@3", "subject": {"id": "task-1", "revision": 3}}});
+        let complete = call(
+            "work.complete",
+            json!({"task": "task-1", "result_id": "result-1"}),
+        );
+        let cases = vec![
+            case(
+                "a_failed_merge_group_is_returned_for_failed_checks",
+                ("passed", "conflict"),
+                Some(facts_with(&head)),
+                "returned",
+                vec![merge.clone(), reread.clone(), returned("checks_failed")],
+            ),
+            case(
+                "a_real_conflict_is_still_returned_as_a_merge_conflict",
+                ("passed", "conflict"),
+                Some(facts_with("")),
+                "returned",
+                vec![merge.clone(), reread.clone(), returned("merge_conflict")],
+            ),
+            case(
+                "a_refused_reread_returns_a_merge_conflict",
+                ("passed", "conflict"),
+                Some(refused),
+                "returned",
+                vec![merge.clone(), reread.clone(), returned("merge_conflict")],
+            ),
+            case(
+                "a_merged_pull_request_completes_without_a_reread",
+                ("passed", "merged"),
+                None,
+                "delivered",
+                vec![merge, complete],
+            ),
+            case(
+                "failed_pull_request_checks_are_returned_as_before",
+                ("failed", ""),
+                None,
+                "returned",
+                vec![returned("checks_failed")],
+            ),
+        ];
+        let inputs = crate::Inputs {
+            grant_capabilities: record.capabilities.clone(),
+            catalog,
+            record: record.clone(),
+            markdown,
+            facts,
+            facts_version: "settings-1".into(),
+            previous: None,
+            previous_cases: vec![],
+        };
+        let saved = crate::check_saved(&draft, &cases, &inputs, &Default::default())
+            .unwrap_or_else(|refusal| panic!("{refusal:?}"));
+        assert_eq!(saved.artifact.content.playbook.id.as_str(), "aq.delivery");
+    }
+
     /// Spec 0017: catalog 2.5.0 adds the environment commands and the base
     /// event, and keeps every 2.10.0 contract the record used.
     #[cfg(feature = "project_environments")]

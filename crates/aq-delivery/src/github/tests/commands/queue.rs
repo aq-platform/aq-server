@@ -115,6 +115,8 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
     removed(&mock, "merge_conflict");
     let c = done(merge(&delivery, false, 0).await);
     assert_eq!((c.outcome, c.diagnostic), ("conflict", None));
+    // No failed checks recorded: the delivery playbook returns it as a merge conflict.
+    assert!(c.pull_request.is_none());
     removed(&mock, "manual");
     assert_eq!(
         done(merge(&delivery, false, 0).await).outcome,
@@ -153,16 +155,23 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
     assert!(git.operations().is_empty());
 }
 
+/// GitHub names a merge group's branch after the base commit it was built on
+/// (`gh-readonly-queue/main/pr-7-<base>`), not the pull request's head; the
+/// removal event names the group commit itself (`beforeCommit`), which is
+/// what is read (incident 2026-11-29: #366 and #368, no names, no log).
 #[tokio::test]
 async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
-    removed(&mock, "failed_checks");
-    mock.reply(
-        200,
-        vec![],
-        json!({"workflow_runs": [{"head_sha": sha('9')}]}),
+    let mut look = queue_look(
+        true,
+        None,
+        Some(("RemovedFromMergeQueueEvent", "failed_checks", AFTER)),
     );
+    look["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0]["beforeCommit"] =
+        json!({"oid": sha('9')});
+    mock.reply(200, vec![], pull(7, json!({})));
+    mock.reply(200, vec![], look);
     let group = json!({"total_count": 2, "check_runs": [
         {"id": 9, "name": "unit", "status": "completed", "conclusion": "failure"},
         {"id": 8, "name": "lint", "status": "completed", "conclusion": "success"}]});
@@ -180,7 +189,7 @@ async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() 
     mock.reply(
         200,
         vec![],
-        json!("compiling\nFAILED unit on the merge group\n"),
+        json!("compiling\n        FAIL [   0.10s] it_server commands::every_route\nthread 'commands::every_route' panicked at tests/commands.rs:377:5:\nnew routes are not listed\n\nwarning: done\n"),
     );
     let c = done(merge(&delivery, false, 4096).await);
     assert_eq!(
@@ -195,25 +204,17 @@ async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() 
     let log = pr.checks_log.unwrap();
     assert_eq!(log.head, sha('a'), "kept for the head the group tested");
     assert!(
-        log.tail.ends_with("FAILED unit on the merge group"),
+        log.tail
+            .contains("FAIL [   0.10s] it_server commands::every_route")
+            && log
+                .tail
+                .contains("panicked at tests/commands.rs:377:5:\nnew routes are not listed")
+            && !log.tail.contains("warning: done"),
         "{}",
         log.tail
     );
     let seen = mock.seen();
-    let runs = seen
-        .iter()
-        .find(|r| r.path.ends_with("/actions/runs"))
-        .unwrap();
-    assert_eq!(
-        runs.query.as_deref(),
-        Some(
-            format!(
-                "event=merge_group&branch=gh-readonly-queue%2Fmain%2Fpr-7-{}&per_page=1",
-                sha('a')
-            )
-            .as_str()
-        )
-    );
+    assert!(!seen.iter().any(|r| r.path.ends_with("/actions/runs")));
     assert!(seen.iter().any(|r| {
         r.path
             .ends_with(&format!("/commits/{}/check-runs", sha('9')))
