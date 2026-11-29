@@ -41,6 +41,10 @@ async fn main() {
 }
 async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(feature = "long_running_supervisors")]
+    if args.len() == 3 && args[1] == "session-native" {
+        return aq_supervisor_host::session::launch::native(std::path::Path::new(&args[2]));
+    }
     if args.get(1).is_some_and(|s| s == "tool") {
         return aq_supervisor_host::tool::run(&args[2..]).await;
     }

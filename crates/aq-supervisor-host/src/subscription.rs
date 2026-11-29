@@ -13,7 +13,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-mod claude;
+pub(crate) mod claude;
 
 /// The uid and gid agent work runs as; ordinary runs use [`Identity::NATIVE`]'s.
 pub(crate) const AGENT_UID: u32 = 10002;
@@ -151,7 +151,7 @@ async fn codex_turn(
     )
 }
 
-fn supervisor_overrides(
+pub(crate) fn supervisor_overrides(
     settings: &crate::config::Subscription,
     reasoning: &str,
     credential: &Path,
@@ -450,6 +450,24 @@ pub(crate) fn native_command(
     directories: CommandHome<'_>,
     identity: Identity,
 ) -> std::process::Command {
+    native_command_mode(executable, args, directories, identity, false)
+}
+#[cfg(feature = "long_running_supervisors")]
+pub(crate) fn interactive_command(
+    executable: &std::fs::File,
+    args: Vec<String>,
+    directories: CommandHome<'_>,
+    identity: Identity,
+) -> std::process::Command {
+    native_command_mode(executable, args, directories, identity, true)
+}
+fn native_command_mode(
+    executable: &std::fs::File,
+    args: Vec<String>,
+    directories: CommandHome<'_>,
+    identity: Identity,
+    terminal: bool,
+) -> std::process::Command {
     let CommandHome { home, cwd } = directories;
     use std::os::fd::AsRawFd;
     let fd = executable.as_raw_fd();
@@ -470,7 +488,9 @@ pub(crate) fn native_command(
     } = identity;
     unsafe {
         command.pre_exec(move || {
-            crate::adapter::new_session()?;
+            if !terminal {
+                crate::adapter::new_session()?;
+            }
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }

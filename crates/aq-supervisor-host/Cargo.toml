@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aq-manual-session = { path = "../../vendor/aq-manual-session-0.1.0", optional = true }
 reqwest.workspace = true
 aq-supervisor-control = { path = "../aq-supervisor-control" }
 aq-swarm-settings = { path = "../aq-swarm-settings" }
@@ -39,9 +40,10 @@ test-support = []
 supervisor_full_access = ["aq-server/supervisor_full_access"]
 project_environments = ["aq-server/project_environments"]
 # Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = ["aq-server/long_running_supervisors"]
+long_running_supervisors = ["aq-server/long_running_supervisors", "supervisor_full_access", "dep:aq-manual-session"]
 
 [dev-dependencies]
+aq-profiles = { path = "../aq-profiles" }
 aq-supervisor-host = { path = ".", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

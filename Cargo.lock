@@ -161,6 +161,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-agent-channel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "aq-agent-grants"
 version = "0.1.0"
 dependencies = [
@@ -317,6 +334,20 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aq-handoff-note"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-agent-channel",
+ "aq-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -485,6 +516,21 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aq-manual-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-agent-channel",
+ "aq-handoff-note",
+ "aq-session-host",
+ "libc",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1082,6 +1128,7 @@ dependencies = [
  "aq-central-authority",
  "aq-delivery",
  "aq-manual-sessions",
+ "aq-role-settings",
  "async-trait",
  "axum",
  "chrono",
@@ -1110,6 +1157,8 @@ dependencies = [
  "aq-intelligence-config",
  "aq-internal-work",
  "aq-machine-control",
+ "aq-manual-session",
+ "aq-profiles",
  "aq-responses-transport",
  "aq-role-settings",
  "aq-server",
