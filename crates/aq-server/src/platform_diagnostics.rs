@@ -180,13 +180,13 @@ fn per_minute(events: i64, span_ms: i64) -> f64 {
 }
 
 const STATEMENTS: &str = "SELECT pid, state, wait_event_type, wait_event, \
-    (EXTRACT(EPOCH FROM (now()-query_start))*1000)::bigint, left(query,$2) \
+    (EXTRACT(EPOCH FROM (now()-query_start))*1000)::bigint, left(query,$2::int) \
     FROM pg_stat_activity \
     WHERE datname=current_database() AND backend_type='client backend' \
     AND pid<>pg_backend_pid() AND state IS DISTINCT FROM 'idle' AND query_start IS NOT NULL \
     ORDER BY query_start LIMIT $1";
 const LOCK_WAITS: &str = "SELECT a.pid, l.locktype, l.mode, COALESCE(l.relation::regclass::text,''), \
-    (EXTRACT(EPOCH FROM (now()-a.query_start))*1000)::bigint, pg_blocking_pids(a.pid), left(a.query,$2) \
+    (EXTRACT(EPOCH FROM (now()-a.query_start))*1000)::bigint, pg_blocking_pids(a.pid), left(a.query,$2::int) \
     FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid \
     WHERE NOT l.granted AND a.datname=current_database() \
     ORDER BY a.query_start LIMIT $1";
