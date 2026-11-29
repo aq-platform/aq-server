@@ -41,7 +41,6 @@ pub(crate) fn choice_supported_by_harness(
         && h.qualification == c.qualification
         // An installed harness runs any model (spec 0014 §5.2): the held choice's
         // model and reasoning were resolved and sealed at selection.
-        && limits.context_bytes >= c.resources.context_bytes
         && limits.wall_time_ms >= c.resources.wall_time_ms
         && limits.memory_bytes >= c.resources.memory_bytes
         && limits.cpu_millis >= c.resources.cpu_millis

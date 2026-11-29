@@ -366,6 +366,7 @@ async fn a_startup_over_its_limit_is_a_readiness_reason_until_an_offer_composes(
     .await;
     let (status, page) = poll(&c).await;
     assert_eq!(status, 200, "{page}");
+    assembled(&c).await;
     let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
         .fetch_one(&pool)
         .await
@@ -410,6 +411,168 @@ async fn a_startup_over_its_limit_is_a_readiness_reason_until_an_offer_composes(
         .filter_map(|reason| reason["code"].as_str())
         .collect();
     assert!(!codes.contains(&"startup_over_limit"), "{work}");
+}
+
+/// An owner's retry of a task held `startup_over_limit` overrides it: the next
+/// poll offers the task although the execution profile's limit is still too
+/// small, the reason is gone, and the override names who and why.
+#[tokio::test]
+async fn an_owner_retry_overrides_a_startup_over_its_limit() {
+    assert_startup_retry(false).await;
+}
+
+#[tokio::test]
+async fn an_owner_retry_overrides_startup_after_a_failed_attempt() {
+    assert_startup_retry(true).await;
+}
+
+async fn assert_startup_retry(prior_attempt: bool) {
+    let mut c = setup().await;
+    super::holds::owner_actions(&mut c).await;
+    let (pool, task) = (c.env.env.pool.clone(), c.env.lineage.task_id);
+    if prior_attempt {
+        let native = offered(&c).await;
+        let predecessor = native.offered.offer.binding.attempt_id;
+        crate::common::native_offer::fail_and_release(&c, predecessor).await;
+        let state = &c.env.env.state;
+        let now = (state.clock)().timestamp_millis() as u64;
+        use aq_server::profiled_execution::replacement::{self, Assessment};
+        assert!(matches!(
+            replacement::assess_task(state, task, now).await.unwrap(),
+            Assessment::Replace(_)
+        ));
+    }
+    roles::save(
+        &pool,
+        c.env.actor,
+        Kind::Execution,
+        "sandbox",
+        &roles::execution(64),
+    )
+    .await;
+    c.request.operation_id = Uuid::new_v4();
+    poll(&c).await;
+    assembled(&c).await;
+    let work = super::holds::full_work(&c, task).await;
+    assert_eq!(
+        work["readiness"]["reasons"][0]["code"], "startup_over_limit",
+        "{work}"
+    );
+    let operation = Uuid::new_v4();
+    let reason = "the task is big on purpose";
+    let (status, receipt) = super::holds::retry_with(&c, operation, Some(reason), false).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    // Replaying returns the original operation receipt in a new request envelope.
+    let (status, replay) = super::holds::retry_with(&c, operation, Some(reason), false).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["data"], receipt["data"]);
+    c.request.operation_id = Uuid::new_v4();
+    offered(&c).await;
+    let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 0);
+    let (actor, reason): (String, String) =
+        sqlx::query_as("SELECT actor,reason FROM task_startup_overrides WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (actor.as_str(), reason.as_str()),
+        ("owner@localhost", "the task is big on purpose")
+    );
+}
+
+/// The actual offer path admits a 30 KiB task after twenty failed checks,
+/// including 50 KiB of project notes, under the default startup Settings.
+/// The fixture keeps its synthetic resource profile and uses the shipped
+/// sandbox's startup allowance; its harness still qualifies only 8 KiB.
+#[tokio::test]
+async fn a_large_task_with_twenty_failed_checks_is_offered_under_default_startup_settings() {
+    let body = "b".repeat(30 * 1024);
+    let mut c = crate::common::native_offer::setup_with_task_body(&body).await;
+    let pool = c.env.env.pool.clone();
+    let defaults = aq_role_settings::startup::StartupLimits::default();
+    assert_eq!(
+        aq_role_settings::settings(&pool)
+            .await
+            .unwrap()
+            .limits
+            .startup,
+        defaults
+    );
+    let shipped = aq_profiles::roles::default_documents()
+        .into_iter()
+        .find(|d| d.label == "execution/sandbox.md")
+        .unwrap();
+    let limit = aq_profiles::roles::parse_execution(&shipped.text)
+        .unwrap()
+        .limits
+        .startup_context_bytes;
+    roles::save(
+        &pool,
+        c.env.actor,
+        Kind::Execution,
+        "sandbox",
+        &roles::execution(limit),
+    )
+    .await;
+    c.env.env.body["role_notes"] = json!({"developer": "n".repeat(50 * 1024)});
+    let bind =
+        json!({"operation_id":Uuid::new_v4(),"expected_revision":2,"binding":c.env.env.body});
+    let (status, saved) = crate::common::selection::call(
+        &c.env.env.app,
+        &crate::common::selection::path(),
+        Some(bind),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    let thread = aq_task_comments::Thread {
+        project_id: c.env.lineage.project_id,
+        task_id: c.env.lineage.task_id,
+    };
+    let author = aq_task_comments::Author::System {
+        component: "failed-check".into(),
+    };
+    let now = (c.env.env.state.clock)();
+    for i in 0..20 {
+        aq_task_comments::add(
+            &pool,
+            Uuid::new_v4(),
+            thread,
+            &author,
+            &format!(
+                "Failed check {i}: {}",
+                "error: expected a value\n".repeat(200)
+            ),
+            now - chrono::Duration::milliseconds(20 - i),
+        )
+        .await
+        .unwrap();
+    }
+    let native = offered(&c).await;
+    let text = startup_text(&c, &native).await;
+    assert!(text.len() > 65_536);
+    assert!(text.len() as u64 <= defaults.limit(limit));
+    assert!(text.contains(&body));
+    assert!(text.contains("Failed check 19:"));
+    assert!(!text.contains("Failed check 0:"));
+    assert!(text.contains("left out to fit the startup budget"));
+    assert!(text.contains("`aq comment list`"));
+    let reference = native
+        .offered
+        .offer
+        .manifest
+        .context
+        .references
+        .iter()
+        .find(|r| r.provenance.as_str().starts_with("aq.task-thread/"))
+        .unwrap();
+    assert!(reference.bytes <= u64::from(defaults.thread_bytes));
 }
 
 /// An attempt recorded before roles and profiles (spec 0014 §10): its stored

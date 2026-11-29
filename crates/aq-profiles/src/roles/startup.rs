@@ -59,6 +59,12 @@ pub struct StartupText {
     pub rendered: String,
 }
 impl StartupText {
+    /// How many bytes each source contributes, in delivery order. The
+    /// separators between instructions are not counted in any part, so the
+    /// parts sum to `rendered.len()` minus the separators.
+    pub fn breakdown(&self) -> Vec<(StartupPart, u64)> {
+        breakdown(&self.instructions)
+    }
     /// Attach separately bounded evidence before hashing and counting the launch.
     pub fn with_retry_evidence(mut self, render: impl FnOnce(usize) -> Option<String>) -> Self {
         if let Some(evidence) = render(self.rendered.len()) {
@@ -70,6 +76,19 @@ impl StartupText {
         self
     }
 }
+/// The bytes of each instruction, by source.
+pub fn breakdown(instructions: &[(StartupPart, String)]) -> Vec<(StartupPart, u64)> {
+    (instructions.iter())
+        .map(|(part, text)| (*part, text.len() as u64))
+        .collect()
+}
+/// `breakdown` as one line: `platform text 887, role 1125, ...`.
+pub fn describe_breakdown(parts: &[(StartupPart, u64)]) -> String {
+    (parts.iter())
+        .map(|(part, bytes)| format!("{} {bytes}", part.label()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StartupError {
     #[error("the {} is empty", .0.label())]
@@ -77,7 +96,12 @@ pub enum StartupError {
     #[error(
         "the startup text is {bytes} bytes, over the execution profile's limit of {limit} bytes"
     )]
-    OverLimit { bytes: u64, limit: u64 },
+    OverLimit {
+        bytes: u64,
+        limit: u64,
+        /// Where the bytes come from, by source, in delivery order.
+        parts: Vec<(StartupPart, u64)>,
+    },
 }
 
 /// Assemble the startup text. `limit_bytes` is the execution profile's
@@ -126,6 +150,7 @@ pub fn assemble_startup(
         return Err(StartupError::OverLimit {
             bytes,
             limit: limit_bytes,
+            parts: breakdown(&instructions),
         });
     }
     Ok(StartupText {

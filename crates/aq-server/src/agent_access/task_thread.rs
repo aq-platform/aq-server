@@ -18,9 +18,10 @@ pub(crate) async fn startup_input(
     project: Uuid,
     task: Uuid,
     kind: Option<&str>,
+    limits: aq_role_settings::startup::StartupLimits,
 ) -> Option<StartupInput> {
     let pool = &state.store.pool;
-    let max = thread::MAX_ITEMS as u16;
+    let max = limits.thread_comments as u16;
     let (comments, more) = aq_task_comments::list(
         pool,
         aq_task_comments::Thread {
@@ -76,7 +77,7 @@ pub(crate) async fn startup_input(
     if t.comments.is_empty() && t.questions.is_empty() && t.messages.is_empty() {
         return None;
     }
-    let text = thread::render(&t, thread::BUDGET_BYTES)?;
+    let text = thread::render(&t, limits.thread_bytes as usize)?;
     let digest = aq_admission::Digest::of(text.as_bytes());
     Some(StartupInput {
         identity: format!("aq.task-thread/{}", digest.as_str()),

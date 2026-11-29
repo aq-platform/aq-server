@@ -259,6 +259,10 @@ pub(crate) async fn offer_refused(
     }
     AppError::Conflict(refusal.refusal())
 }
+/// Whether an owner's retry overrode the startup limit of `task`.
+pub(crate) async fn startup_overridden(state: &AppState, task: Uuid) -> bool {
+    tables(state) && refusals::startup_overridden(&state.store.pool, task).await
+}
 /// What `attempt` ran with (spec 0014 §7.1), as the dashboard reads show it.
 pub(crate) async fn ran_with(
     state: &AppState,
