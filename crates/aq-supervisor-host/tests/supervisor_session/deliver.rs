@@ -50,7 +50,7 @@ impl Fixture {
         tx.commit().await.unwrap();
         id
     }
-    fn inputs(&self) -> Vec<String> {
+    fn input_lines(&self) -> Vec<String> {
         std::fs::read_to_string(self.home().join("inputs.log"))
             .unwrap()
             .lines()
@@ -59,7 +59,7 @@ impl Fixture {
     }
     async fn wait_lines(&self, count: usize) {
         loop {
-            if self.inputs().len() >= count {
+            if self.input_lines().len() >= count {
                 return;
             }
             tokio::task::yield_now().await;
@@ -74,13 +74,6 @@ impl Fixture {
         )
         .unwrap();
         std::fs::rename(temporary, marker).unwrap();
-    }
-    async fn limits(&self, value: Value) {
-        sqlx::query("UPDATE role_settings SET supervisor=$1 WHERE singleton")
-            .bind(value)
-            .execute(&self.pool)
-            .await
-            .unwrap();
     }
 }
 fn owner_pointer(id: Uuid) -> String {
@@ -102,7 +95,7 @@ async fn owner_mail_is_one_pointer_without_a_new_process() {
     let mut c = f.controller();
     c.step(1002).await.unwrap();
     assert_eq!(c.pane_pid().await.unwrap(), pid);
-    assert_eq!(f.inputs().len(), 2);
+    assert_eq!(f.input_lines().len(), 2);
     let cursor: i64 = sqlx::query_scalar(
         "SELECT delivered_cursor FROM supervisor_sessions WHERE conversation_id=$1",
     )
@@ -128,13 +121,13 @@ async fn busy_mail_coalesces_and_names_owner_mail_first() {
     f.mail(true).await;
     f.mail(false).await;
     c.step(1001).await.unwrap();
-    assert_eq!(f.inputs().len(), 2);
+    assert_eq!(f.input_lines().len(), 2);
     let pid = c.pane_pid().await.unwrap();
     f.idle_point();
     c.step(1002).await.unwrap();
     f.wait_input("3 new messages (1 owner). Run aq message inbox.")
         .await;
-    assert_eq!(f.inputs().len(), 3);
+    assert_eq!(f.input_lines().len(), 3);
     assert_eq!(c.pane_pid().await.unwrap(), pid);
     let rows =
         aq_supervisor_control::read::session_mail(&f.pool, f.config.conversation_id, 0, 0, &[])
@@ -173,7 +166,7 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
             c.step(now).await.unwrap();
         }
         assert_eq!(
-            f.inputs()
+            f.input_lines()
                 .iter()
                 .filter(|l| **l == owner_pointer(id))
                 .count(),
@@ -194,7 +187,7 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
 #[tokio::test]
 async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
     let f = Fixture::new("claude").await;
-    f.limits(json!({"redeliver_after_idle_count":2})).await;
+    f.limits(|l| l.redeliver_after_idle_count = 2).await;
     let mut c = f.controller();
     c.step(1000).await.unwrap();
     f.wait_idle().await;
@@ -205,12 +198,16 @@ async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
     for now in 1002..1008 {
         c.step(now).await.unwrap();
     }
-    assert_eq!(f.inputs().len(), 2, "polls at the same Stop do not count");
+    assert_eq!(
+        f.input_lines().len(),
+        2,
+        "polls at the same Stop do not count"
+    );
     f.idle_point();
     c.step(1008).await.unwrap();
     f.wait_lines(3).await;
     f.wait_idle().await;
-    assert_eq!(f.inputs()[2], owner_pointer(id));
+    assert_eq!(f.input_lines()[2], owner_pointer(id));
     sqlx::query("INSERT INTO supervisor_inbox_receipts VALUES($1,'received',1009)")
         .bind(id)
         .execute(&f.pool)
@@ -220,16 +217,18 @@ async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
         f.idle_point();
         c.step(now).await.unwrap();
     }
-    assert_eq!(f.inputs().len(), 3);
+    assert_eq!(f.input_lines().len(), 3);
     f.stop(&mut c, 1012).await;
 }
 
 #[tokio::test]
 async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
     let f = Fixture::new("claude").await;
-    f.limits(
-        json!({"inputs_per_hour":1,"digest_interval_ms":100,"redeliver_after_idle_count":1000}),
-    )
+    f.limits(|l| {
+        l.inputs_per_hour = 1;
+        l.digest_interval_ms = 100;
+        l.redeliver_after_idle_count = 1000;
+    })
     .await;
     let mut c = f.controller();
     c.step(1000).await.unwrap();
@@ -242,25 +241,22 @@ async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
     c.step(2001).await.unwrap();
     f.mail(true).await;
     c.step(2002).await.unwrap();
-    assert_eq!(f.inputs().len(), 2);
+    assert_eq!(f.input_lines().len(), 2);
     drop(c);
     let mut c = f.controller();
     c.step(2099).await.unwrap();
-    assert_eq!(f.inputs().len(), 2);
+    assert_eq!(f.input_lines().len(), 2);
     c.step(2100).await.unwrap();
     f.wait_input("2 new messages (1 owner). Run aq message inbox.")
         .await;
     f.wait_idle().await;
-    assert_eq!(f.inputs().len(), 3);
-    f.limits(
-        json!({"inputs_per_hour":1,"digest_interval_ms":7_200_000,"redeliver_after_idle_count":1000}),
-    )
-    .await;
+    assert_eq!(f.input_lines().len(), 3);
+    f.limits(|l| l.digest_interval_ms = 7_200_000).await;
     let next = f.mail(true).await;
     c.step(3_602_100).await.unwrap();
     f.wait_input(&owner_pointer(next)).await;
     assert_eq!(
-        f.inputs().len(),
+        f.input_lines().len(),
         4,
         "the hour rolls even with a longer digest interval"
     );
@@ -352,7 +348,7 @@ async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
             .unwrap();
     assert_eq!(receipt, "read");
     assert_eq!(c.pane_pid().await.unwrap(), pid);
-    assert_eq!(f.inputs().len(), 2);
+    assert_eq!(f.input_lines().len(), 2);
     f.stop(&mut c, 1002).await;
     server.abort();
     let _ = server.await;

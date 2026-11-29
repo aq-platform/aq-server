@@ -564,10 +564,8 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     f.stop(&mut c, 1004).await;
 }
 
-<<<<<<< HEAD
 #[path = "deliver.rs"]
 mod deliver;
-=======
 const RENEWED_AFTER_FAILED_RESUME: &str =
     "Renewed (resume failed). Read notes.md, run aq message inbox, read the latest digest.";
 
@@ -748,4 +746,3 @@ async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
     assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 0);
     f.stop(&mut c, 1003).await;
 }
->>>>>>> refs/remotes/central/main

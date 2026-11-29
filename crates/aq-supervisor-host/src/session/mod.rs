@@ -1,10 +1,7 @@
 //! One durable interactive session per supervisor. Every reconciliation pass has
 //! an explicit clock; recoverable errors leave the process and phase intact.
-<<<<<<< HEAD
-mod deliver;
-=======
 mod context;
->>>>>>> refs/remotes/central/main
+mod deliver;
 mod goal;
 pub mod launch;
 mod notes;

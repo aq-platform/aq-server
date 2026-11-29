@@ -332,6 +332,40 @@ pub fn nest<S: Clone + Send + Sync + 'static>(
     axum::Router::new().nest("/v1/supervisor/read", routes)
 }
 
+/// Mail metadata for the live controller. Bodies stay in the authenticated
+/// message API; owner mail precedes the separate internal inbox stream.
+#[cfg(feature = "long_running_supervisors")]
+pub struct SessionMail {
+    pub id: Uuid,
+    pub cursor: i64,
+    pub owner: bool,
+    pub sender: serde_json::Value,
+    pub acknowledged: bool,
+}
+
+#[cfg(feature = "long_running_supervisors")]
+pub async fn session_mail(
+    pool: &sqlx::PgPool,
+    conversation: Uuid,
+    delivered_cursor: i64,
+    inbox_cursor: i64,
+    outstanding: &[Uuid],
+) -> sqlx::Result<Vec<SessionMail>> {
+    let rows = sqlx::query("SELECT m.message_id,m.cursor,m.sender,m.thread_id=$1 AS owner,r.message_id IS NOT NULL AS acknowledged FROM supervisor_conversation_ids i JOIN mailbox_messages m ON (m.thread_id=i.conversation_id AND m.recipient->>'kind'='global_supervisor' AND m.sender->>'kind'='owner') OR (m.thread_id=i.inbox_id AND m.recipient->>'kind'='supervisor_inbox') LEFT JOIN supervisor_inbox_receipts r USING(message_id) WHERE i.conversation_id=$1 AND (m.cursor>CASE WHEN m.thread_id=$1 THEN $2 ELSE $3 END OR m.message_id=ANY($4)) ORDER BY owner DESC,m.cursor")
+        .bind(conversation).bind(delivered_cursor).bind(inbox_cursor).bind(outstanding)
+        .fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| SessionMail {
+            id: row.get("message_id"),
+            cursor: row.get("cursor"),
+            owner: row.get("owner"),
+            sender: row.get("sender"),
+            acknowledged: row.get("acknowledged"),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,38 +435,4 @@ mod tests {
             assert_eq!(narrowed(Some(&query), p, true), None, "{query}");
         }
     }
-}
-
-/// Mail metadata for the live controller. Bodies stay in the authenticated
-/// message API; owner mail precedes the separate internal inbox stream.
-#[cfg(feature = "long_running_supervisors")]
-pub struct SessionMail {
-    pub id: Uuid,
-    pub cursor: i64,
-    pub owner: bool,
-    pub sender: serde_json::Value,
-    pub acknowledged: bool,
-}
-
-#[cfg(feature = "long_running_supervisors")]
-pub async fn session_mail(
-    pool: &sqlx::PgPool,
-    conversation: Uuid,
-    delivered_cursor: i64,
-    inbox_cursor: i64,
-    outstanding: &[Uuid],
-) -> sqlx::Result<Vec<SessionMail>> {
-    let rows = sqlx::query("SELECT m.message_id,m.cursor,m.sender,m.thread_id=$1 AS owner,r.message_id IS NOT NULL AS acknowledged FROM supervisor_conversation_ids i JOIN mailbox_messages m ON (m.thread_id=i.conversation_id AND m.recipient->>'kind'='global_supervisor' AND m.sender->>'kind'='owner') OR (m.thread_id=i.inbox_id AND m.recipient->>'kind'='supervisor_inbox') LEFT JOIN supervisor_inbox_receipts r USING(message_id) WHERE i.conversation_id=$1 AND (m.cursor>CASE WHEN m.thread_id=$1 THEN $2 ELSE $3 END OR m.message_id=ANY($4)) ORDER BY owner DESC,m.cursor")
-        .bind(conversation).bind(delivered_cursor).bind(inbox_cursor).bind(outstanding)
-        .fetch_all(pool).await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| SessionMail {
-            id: row.get("message_id"),
-            cursor: row.get("cursor"),
-            owner: row.get("owner"),
-            sender: row.get("sender"),
-            acknowledged: row.get("acknowledged"),
-        })
-        .collect())
 }
