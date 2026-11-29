@@ -772,6 +772,14 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "result.show",
         "result.detail",
         "attempt.show",
+        #[cfg(feature = "long_running_supervisors")]
+        "message.send",
+        #[cfg(feature = "long_running_supervisors")]
+        "message.inbox",
+        #[cfg(feature = "long_running_supervisors")]
+        "message.body",
+        #[cfg(feature = "long_running_supervisors")]
+        "message.ack",
     ];
     let r = Registry::new(&actions()).unwrap();
     for c in r.commands() {
@@ -928,5 +936,56 @@ fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
         assert_eq!(forwarded.method, "GET");
         assert_eq!(forwarded.uri, path);
         assert!(command.agent.is_none() && command.supervisor.is_none());
+    }
+}
+
+#[cfg(feature = "long_running_supervisors")]
+#[test]
+fn global_supervisor_tools_are_owner_and_supervisor_only() {
+    let r = Registry::new(&actions()).unwrap();
+    for (name, method, suffix) in [
+        ("supervisor.inspect", "GET", "inspect"),
+        ("supervisor.nudge", "POST", "nudge"),
+        ("supervisor.restart", "POST", "restart"),
+    ] {
+        let command = r.get(name).unwrap();
+        assert!(command.agent.is_none());
+        let owner = command.owner.unwrap();
+        assert_eq!(owner.method, method);
+        assert_eq!(owner.path, format!("/api/supervisors/{{id}}/{suffix}"));
+        assert_eq!(
+            command.supervisor.unwrap().path,
+            format!("{OWNER_PREFIX}{}", owner.path)
+        );
+        let params = params_schema(&owner, &BTreeMap::new(), name);
+        assert!(params.to_string().contains("conversation_id"));
+        let conversation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let mut stated = json!({"conversation_id":conversation});
+        if method == "POST" {
+            stated["operation_id"] = json!(operation);
+            if suffix == "restart" {
+                stated["fresh"] = json!(true);
+            } else {
+                stated["body"] = json!("Check stuck work");
+            }
+        }
+        let forwarded = command
+            .forward(command.supervisor.as_ref().unwrap(), &request(stated), None)
+            .unwrap();
+        assert_eq!(
+            forwarded.uri,
+            format!("{OWNER_PREFIX}/api/supervisors/{conversation}/{suffix}")
+        );
+        if method == "POST" {
+            let body = forwarded.body.unwrap();
+            assert_eq!(body["operation_id"], json!(operation));
+            assert!(
+                body.get("conversation_id").is_none(),
+                "path parameters do not reach the body"
+            );
+        } else {
+            assert!(forwarded.body.is_none());
+        }
     }
 }

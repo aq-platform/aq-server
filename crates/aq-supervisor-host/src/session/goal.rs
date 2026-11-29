@@ -7,7 +7,7 @@ pub(super) async fn instructions(pool: &PgPool, control: &Control) -> Result<Str
     let role = if let Some(project) = control.project {
         let mut conn = pool.acquire().await?;
         let (saved, _) = aq_role_settings::supervisor_document(&mut conn).await?;
-        let default = include_str!("../service/plan/project_role.txt");
+        let default = include_str!("project_role.txt");
         let text = if saved.trim().is_empty() {
             default
         } else {
@@ -16,14 +16,10 @@ pub(super) async fn instructions(pool: &PgPool, control: &Control) -> Result<Str
         text.replace("{project}", &project.to_string())
             .replace("{label}", &control.label)
             .replace("{conversation}", &control.conversation.to_string())
-            .replace(
-                "You run only when mail arrives, so act in the turn you have:",
-                "You run continuously; act when input arrives:",
-            )
     } else {
         let (saved, _) = aq_role_settings::global_supervisor_document(pool).await?;
         if saved.trim().is_empty() {
-            "You are the global AQ supervisor. Coordinate registered projects and their project supervisors. Use project.list to discover them. You may run every AQ command within owner authority. Respect human review gates. Delegate project work to its supervisor and report results to the owner.".into()
+            include_str!("global_role.txt").into()
         } else {
             saved
         }

@@ -747,6 +747,7 @@ async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
     f.stop(&mut c, 1003).await;
 }
 
+<<<<<<< HEAD
 /// Long-running supervisors P5: the server's versioned login store as the
 /// controller sees it (`/v1/supervisor/login`), in process. A write-back on a
 /// version that is no longer the newest is refused with `409`, as the server
@@ -935,4 +936,123 @@ async fn a_newer_stored_codex_login_resumes_the_cli_on_it_at_the_next_idle_point
     assert_eq!(store.lock().unwrap().posts, [1]);
     assert_eq!(store.lock().unwrap().login, refreshed);
     f.stop(&mut c, 1005).await;
+=======
+#[tokio::test]
+async fn requested_restarts_prove_stop_resume_or_start_fresh_and_replay_once() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let original = f.state()["cli_id"].clone();
+    for (now, fresh) in [(1002, false), (1004, true)] {
+        // Explicit restart works while busy, unlike idle-only context renewal.
+        std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
+        f.input("busy").await;
+        f.wait_input("busy").await;
+        // A queued idle-only renewal must not turn a resume request fresh.
+        c.request_renewal("pending context renewal").unwrap();
+        let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
+        let transcript = f.home().join(format!("projects/-workspace/{cli}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let old_instance = f.state()["instance"].clone();
+        let operation = Uuid::new_v4();
+        let request = json!({"operation_id":operation,"fresh":fresh,"requested_by":Uuid::new_v4(),"requested_at_ms":now});
+        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+            .bind(f.config.conversation_id)
+            .bind(&request)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        c.step(now).await.unwrap();
+        let marker = format!("after restart {now}");
+        f.input(&marker).await;
+        f.wait_input(&marker).await;
+        assert_ne!(f.state()["instance"], old_instance);
+        assert_eq!(f.state()["consecutive"], 0);
+        if fresh {
+            assert_ne!(f.state()["cli_id"], original);
+            assert!(
+                !transcript.exists(),
+                "fresh restart archives the old context"
+            );
+            f.wait_input(
+                "Renewed (Requested restart). Read notes.md, run aq message inbox, read the latest digest.",
+            )
+            .await;
+        } else {
+            assert_eq!(f.state()["cli_id"], original);
+            assert!(transcript.exists(), "resume keeps its context");
+        }
+        assert!(f.state()["renewal"].is_null());
+        let pending: Option<Value> = sqlx::query_scalar(
+            "SELECT restart_request FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(pending.is_none());
+        let instance = f.state()["instance"].clone();
+        // Recreate a crash between launch and acknowledgement, then adopt.
+        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+            .bind(f.config.conversation_id)
+            .bind(request)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        drop(c);
+        c = f.controller();
+        c.step(now + 1).await.unwrap();
+        assert_eq!(
+            f.state()["instance"],
+            instance,
+            "handled request survives adoption"
+        );
+        let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
+        assert_eq!(args.lines().last().unwrap().contains("--resume"), !fresh);
+        std::fs::remove_file(f.config.workspace.join("no-idle")).unwrap();
+    }
+    assert_eq!(f.state()["restarts"], 2);
+    f.stop(&mut c, 1006).await;
+}
+
+#[tokio::test]
+async fn inspect_terminal_snapshot_is_bounded_and_redacted() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    // Construct synthetic secret material only at runtime.
+    let secret = format!("{}{}", "sk-ant-", Uuid::new_v4().simple());
+    let line = format!("PRINT fixture output Authorization: Bearer {secret}");
+    f.input(&line).await;
+    f.wait_input(&line).await;
+    f.wait_idle().await;
+    // Wait for tmux to consume the fixture's stdout, independently of the hook.
+    loop {
+        c.step(1001).await.unwrap();
+        let (tail, at): (String, Option<i64>) = sqlx::query_as(
+            "SELECT terminal_tail,terminal_at_ms FROM supervisor_sessions WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if tail.contains("fixture output") {
+            assert_eq!(at, Some(1001));
+            assert!(!tail.contains(&secret));
+            assert!(tail.contains("[redacted]"));
+            assert!(
+                tail.len()
+                    <= aq_role_settings::supervisor::SupervisorLimits::default()
+                        .inspect_terminal_max_bytes as usize
+            );
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    f.stop(&mut c, 1002).await;
+>>>>>>> refs/remotes/central/main
 }

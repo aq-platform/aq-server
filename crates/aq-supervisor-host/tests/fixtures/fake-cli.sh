@@ -24,6 +24,7 @@ while IFS= read -r line; do
     case "$line" in
         /exit) exit 0 ;;
         CRASH) exit 23 ;;
+        PRINT\ *) printf '%s\n' "${line#PRINT }" ;;
         Mail\ *)
             if [[ -f "$PWD/respond-to-mail" ]]; then
                 read -r _ message _ <<< "$line"
