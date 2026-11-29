@@ -504,12 +504,12 @@ async fn execute(
             let at = (p.project_id, workspace, task, revision);
             assessment = override_limit(state, user, o, at, code).await?;
         }
-        // A task never offered because its startup text is over the limit has
-        // no attempt: the owner's retry overrides that refusal too.
-        let startup = matches!(assessment, replacement::Assessment::Fresh)
-            && limit.is_none()
-            && !prior_override
-            && override_startup(state, user, (&p, request), task, now).await?;
+        // Startup text can exceed its limit before the first attempt or after
+        // a delivery return adds comments. Override it whenever retry is allowed.
+        let startup = matches!(
+            assessment,
+            replacement::Assessment::Fresh | replacement::Assessment::Replace(_)
+        ) && override_startup(state, user, (&p, request), task, now).await?;
         // Review M-5: a refusal names its reason code on the receipt (spec 0004 item 10).
         let r = match &assessment {
             replacement::Assessment::Replace(r) => r,

@@ -80,6 +80,29 @@ fn one_line(s: &str) -> String {
         .join("\n  ")
 }
 
+fn omission_note(omitted: [usize; 3], more_comments: bool) -> String {
+    if !omitted.iter().any(|n| *n > 0) && !more_comments {
+        return String::new();
+    }
+    let mut note =
+        String::from("\n\n(Older or longer entries were left out to fit the startup budget");
+    let [comments, questions, mail] = omitted;
+    let counted: Vec<String> = [
+        (comments, "comments"),
+        (questions, "questions"),
+        (mail, "messages"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if !counted.is_empty() {
+        note.push_str(&format!(": {}", counted.join(", ")));
+    }
+    note.push_str(".)");
+    note
+}
+
 impl Thread {
     fn is_empty(&self) -> bool {
         self.comments.is_empty()
@@ -126,7 +149,14 @@ pub fn render(t: &Thread, budget: usize) -> Option<String> {
     }
     let footer = t.footer();
     let mut out = String::from(HEADER);
-    let room = budget.saturating_sub(footer.len());
+    // Reserve the largest possible omission note as well as the live pointers.
+    // Adding the note after filling the block must not clip the footer.
+    let note_bytes = omission_note(
+        [t.comments.len(), t.questions.len(), t.messages.len()],
+        t.more_comments,
+    )
+    .len();
+    let room = budget.saturating_sub(footer.len() + note_bytes);
     // Entries left out of each section, newest kept: comments, questions, mail.
     let mut omitted = [0usize; 3];
     let mut section = |out: &mut String, which: usize, title: &str, lines: Vec<String>| {
@@ -183,23 +213,7 @@ pub fn render(t: &Thread, budget: usize) -> Option<String> {
         })
         .collect();
     section(&mut out, 2, "Unread task mail (newest first)", messages);
-    if omitted.iter().any(|n| *n > 0) || t.more_comments {
-        out.push_str("\n\n(Older or longer entries were left out to fit the startup budget");
-        let [comments, questions, mail] = omitted;
-        let counted: Vec<String> = [
-            (comments, "comments"),
-            (questions, "questions"),
-            (mail, "messages"),
-        ]
-        .into_iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect();
-        if !counted.is_empty() {
-            out.push_str(&format!(": {}", counted.join(", ")));
-        }
-        out.push_str(".)");
-    }
+    out.push_str(&omission_note(omitted, t.more_comments));
     out.push_str(&footer);
     // The footer is reserved, so only an oversized command list can overrun.
     Some(clip(&out, budget).0)

@@ -65,14 +65,22 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false).await
+    setup_with(additional, false, None).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true)).await
+    Box::pin(setup_with(None, true, None)).await
 }
 
-async fn setup_with(additional: Option<aq_selection::TaskLineage>, secondary: bool) -> Case {
+pub async fn setup_with_task_body(body: &str) -> Case {
+    Box::pin(setup_with(None, false, Some(body))).await
+}
+
+async fn setup_with(
+    additional: Option<aq_selection::TaskLineage>,
+    secondary: bool,
+    body: Option<&str>,
+) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
     // This lane intentionally installs the frozen guard explicitly. Ordered
@@ -96,6 +104,14 @@ async fn setup_with(additional: Option<aq_selection::TaskLineage>, secondary: bo
     let workspace = env.lineage.workspace_id;
     let repository = env.frozen.project.binding.repository_id;
     let node = json!({"id":task,"workspace_id":workspace,"kind":"task","version":1,"content_revision":1,"title":"Synthetic native admission task","body":"Read the scoped source and report evidence.","acceptance_criteria":"Report exact inspected revisions.","labels":[],"metadata":{},"task_state":"active","verification":"unverified","provenance":[],"retired":false,"deleted":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","created_by":"fixture","last_verified_by":null,"last_verified_at":null,"retirement_reason":null,"content_type":null,"summary":null,"summary_of_revision":null,"valid_from":null,"valid_until":null,"review_at":null,"successor_id":null});
+    let node = match body {
+        Some(body) => {
+            let mut node = node;
+            node["body"] = json!(body);
+            node
+        }
+        None => node,
+    };
     let second_task = Uuid::new_v5(&task, b"aq.test.second-ready-task");
     let mut second = node.clone();
     second["id"] = json!(second_task);
