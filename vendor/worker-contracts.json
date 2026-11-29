@@ -1,6 +1,6 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "73c17c10152968b452f5ac8355796f9df2a19aa8",
+  "source_revision": "c559d98aedeb2007ce227e1309f03f3015b83290",
   "method": "Verified merged worker source; public package source inventories match the daemon vendored packages.",
   "packages": [
     {
