@@ -446,6 +446,6 @@ mod tests {
         assert_eq!(request.affected.kind, "playbook_source");
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
-        assert!(Config::default().valid());
+        assert_eq!(Config::default().validate(), Ok(()));
     }
 }

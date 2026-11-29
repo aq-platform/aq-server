@@ -158,7 +158,7 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
     let Some(task) = task_for(pool, run.id).await? else {
         return Ok(());
     };
-    let request = request::request(&now.record, files, &s.config());
+    let request = request::request(&now.record, files, &s.config().await?);
     match s.submit(task, &request).await {
         // Not a passing fault: the request is refused as it is, or there
         // is no internal work here to take it.
@@ -296,7 +296,8 @@ fn refusal(status: Ended, owner: &str) -> Finished {
 }
 
 async fn prune<S: Server>(s: &S, source: &str) -> Result<()> {
-    runs::prune(s.as_ref(), source, s.config().keep_finished_runs).await?;
+    let keep = s.config().await?.keep_finished_runs;
+    runs::prune(s.as_ref(), source, keep).await?;
     Ok(())
 }
 
@@ -552,11 +553,11 @@ pub fn internal_error(e: aq_internal_work::Error) -> Error {
     }
 }
 
-/// Runs [`tick`] every `poll_ms` until `stop`, after putting the active
+/// Runs [`tick`] every [`config::POLL_MS`](crate::config::POLL_MS) until `stop`, after putting the active
 /// playbooks back in the engine ([`reinstall_active`], tried until it
 /// succeeds once: the engine may open after the server does).
 pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let poll = Duration::from_millis(s.config().poll_ms.max(100));
+    let poll = Duration::from_millis(crate::config::POLL_MS);
     let mut reinstalled = false;
     for pass in 0_u64.. {
         // Every 15th pass until it has succeeded once.
