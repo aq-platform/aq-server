@@ -29,4 +29,4 @@ CREATE TABLE supervisor_session_credentials (
  revoked_at_ms BIGINT
 );
 CREATE INDEX supervisor_session_credentials_instance ON supervisor_session_credentials(conversation_id,instance_id);
-UPDATE meta SET value='196' WHERE key='state_format_version';
+UPDATE meta SET value='197' WHERE key='state_format_version';
