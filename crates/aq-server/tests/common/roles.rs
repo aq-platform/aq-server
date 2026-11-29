@@ -87,17 +87,21 @@ async fn stored(pool: &sqlx::PgPool) -> bool {
         .unwrap()
 }
 /// Give a store whose `role_settings` predates migration 0142 that
-/// migration's delivery columns: the role store reads them with the rest of
-/// its settings row. Only the columns, not the format stamp, so the store's
-/// format stays at its prefix.
+/// migration's delivery columns and migration 0195's supervisor columns: the
+/// role store reads them with the rest of its settings row. Only the columns,
+/// not the format stamp, so the store's format stays at its prefix.
 pub async fn add_delivery_settings(pool: &sqlx::PgPool) {
-    let migration = include_str!("../../migrations/0142_delivery_settings.sql");
-    let (columns, stamp) = migration.split_once("UPDATE meta").unwrap();
-    assert!(stamp.contains("state_format_version"));
-    sqlx::raw_sql(columns)
-        .execute(pool)
-        .await
-        .expect("delivery settings columns on a historical fixture store");
+    for migration in [
+        include_str!("../../migrations/0142_delivery_settings.sql"),
+        include_str!("../../migrations/0195_supervisor_settings.sql"),
+    ] {
+        let (columns, stamp) = migration.split_once("UPDATE meta").unwrap();
+        assert!(stamp.contains("state_format_version"));
+        sqlx::raw_sql(columns)
+            .execute(pool)
+            .await
+            .expect("role settings columns on a historical fixture store");
+    }
 }
 /// Drop the role tables [`install`] gave a historical fixture store, so the
 /// store can be upgraded by its registered migrations.

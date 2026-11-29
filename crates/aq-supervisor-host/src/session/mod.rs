@@ -528,10 +528,15 @@ impl Controller {
             ),
             None => format!("Start: read your notes file, then list your inbox. Run: {inbox}"),
         };
-        session
+        let typed = session
             .type_line(state.first_input, &self.config.root, &line)
-            .await?;
-        Ok(())
+            .await;
+        // A CLI that exits at once (a failed resume) can close its pane before
+        // the line is pasted. The next step sees the exit and restarts it.
+        if typed.is_err() && self.pane_exit().await?.is_some() {
+            return Ok(());
+        }
+        typed.map(drop)
     }
     /// One idle point: copy the notes, then measure context use against
     /// `context_renew_tokens`. Returns whether it typed into the session.

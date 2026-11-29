@@ -176,11 +176,13 @@ fn a_namespace_of_another_profile_is_refused_with_what_to_do() {
     }
     // A generation change alone is refused the same way.
     assert!(host9.namespace_refusal(2, Some((9, 1))).is_some());
-    // The first number after the last profile is none.
-    #[cfg(not(feature = "project_environments"))]
-    assert_eq!(CatalogProfile::from_number(12), None);
-    #[cfg(feature = "project_environments")]
-    assert_eq!(CatalogProfile::from_number(13), None);
+    // The first number after the last profile (Host13) is none; Host12 is
+    // compiled in only with the environments feature.
+    assert_eq!(CatalogProfile::from_number(14), None);
+    assert_eq!(
+        CatalogProfile::from_number(12).is_some(),
+        cfg!(feature = "project_environments")
+    );
 }
 
 // ------------------------------------------------------------------------
@@ -4209,12 +4211,15 @@ mod delivery {
                 let log = fake.log.lock().unwrap();
                 log.iter().filter(|l| l.starts_with("merge")).count()
             };
-            sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation,paused) VALUES($1,1,'{}',1,'{}',$2)")
-                .bind(h.scope.project_id)
-                .bind(json!({"by":"owner","reason":"main is red","at_ms":1}))
-                .execute(&steps.pool)
-                .await
-                .unwrap();
+            // The harness has bound the project; pause that binding.
+            let paused =
+                sqlx::query("UPDATE project_execution_bindings SET paused=$2 WHERE project_id=$1")
+                    .bind(h.scope.project_id)
+                    .bind(json!({"by":"owner","reason":"main is red","at_ms":1}))
+                    .execute(&steps.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(paused.rows_affected(), 1);
             assert_eq!(steps.run(task, "pull_request.merge", 0).await, None);
             assert_eq!(merges(&fake), 0);
             sqlx::query("UPDATE project_execution_bindings SET paused=NULL WHERE project_id=$1")

@@ -106,6 +106,7 @@ pub(super) async fn publish(
     // A project paused since the poll admits no new attempt.
 
     crate::project_bindings::pause::fence_not_paused(
+        state,
         &mut tx,
         built.decision.project.project.binding.project_id,
     )

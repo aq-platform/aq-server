@@ -1081,9 +1081,12 @@ mod platform_diagnostics {
             });
         }
         // One session holds an advisory lock and another waits for it, with a
-        // statement longer than the query bound.
+        // statement longer than the query bound. Both sessions come from a
+        // pool of their own: the fixture pool holds two connections, and the
+        // reads below need one while these two are held.
         let lock = 7_410_001_i64;
-        let mut holder = pool.acquire().await.unwrap();
+        let sessions = o.f.db.pool().await;
+        let mut holder = sessions.acquire().await.unwrap();
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(lock)
             .execute(&mut *holder)
@@ -1093,7 +1096,7 @@ mod platform_diagnostics {
             .fetch_one(&mut *holder)
             .await
             .unwrap();
-        let mut waiter = pool.acquire().await.unwrap();
+        let mut waiter = sessions.acquire().await.unwrap();
         let blocked = tokio::spawn(async move {
             sqlx::query(
                 "SELECT pg_advisory_xact_lock($1), 'a statement longer than the bound'::text",
