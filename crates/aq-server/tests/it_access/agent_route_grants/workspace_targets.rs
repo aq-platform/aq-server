@@ -79,7 +79,7 @@ async fn listing_matches_requests_in_both_directions_and_exposes_only_metadata()
         json!({"task_id":Uuid::new_v4()}),
         json!({"project_id":Uuid::new_v4()}),
     ] {
-        let (status, _) = structured(&e, "/v1/agent/workspace/targets", &selector).await;
+        let status = status_only(&e, "/v1/agent/workspace/targets", &selector).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
     let items = listing["items"].as_array().unwrap();

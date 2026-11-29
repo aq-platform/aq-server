@@ -61,6 +61,26 @@ const ROUTES: [(&str, &str, &str); 16] = [
     ),
 ];
 
+/// The status of a request whose refusal body may be plain text, such as
+/// the framework's rejection of a body with an unknown field.
+async fn status_only(e: &Env, path: &str, body: &Value) -> StatusCode {
+    e.app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("X-AQ-Request", "1")
+                .header("authorization", format!("Bearer {}", e.token))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
 async fn structured(e: &Env, path: &str, body: &Value) -> (StatusCode, Value) {
     let r = e
         .app
@@ -370,7 +390,7 @@ async fn workspace_targets_refuses_foreign_scope_and_task_selectors() {
     let (status, _) = send(&e.app, "/v1/agent/workspace/targets", None, Some(json!({}))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // The route has no task selector that could read another task's targets.
-    let (status, _) = structured(
+    let status = status_only(
         &e,
         "/v1/agent/workspace/targets",
         &json!({"task_id":Uuid::new_v4()}),
