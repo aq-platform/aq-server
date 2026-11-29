@@ -1,7 +1,9 @@
 //! One durable interactive session per supervisor. Every reconciliation pass has
 //! an explicit clock; recoverable errors leave the process and phase intact.
+mod context;
 mod goal;
 pub mod launch;
+mod notes;
 mod proof;
 mod tmux;
 use crate::{service::ServiceConfig, service_config::clean_homes};
@@ -49,6 +51,44 @@ struct State {
     first_input: Uuid,
     stop_input: Uuid,
     reason: Option<String>,
+    /// A fresh start waiting for an idle point (design §6.3).
+    #[serde(default)]
+    renewal: Option<Renewal>,
+    /// Why this CLI started fresh; selects the renewal start line.
+    #[serde(default)]
+    renewed: Option<String>,
+    #[serde(default)]
+    notes_copied: Option<Digest>,
+    #[serde(default)]
+    notes_warned: Option<Digest>,
+    /// The Stop marker of the last idle point; a new marker is a new idle point.
+    #[serde(default)]
+    idle_marker: Option<String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    /// Ask the CLI to update its notes with this input operation.
+    Warn(Uuid),
+    /// Renew at the next idle point.
+    Wait,
+    /// Stopping for the fresh start; a retried restart starts fresh.
+    Due,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Renewal {
+    reason: String,
+    stage: Stage,
+}
+const RENEW_WARNING: &str = "Update notes.md now; you will be renewed";
+/// Typed input derived from its cause, so a retried step replays nothing.
+fn operation(state: &State, purpose: &str, key: &str) -> Uuid {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(format!("{}:{purpose}:{key}", state.instance));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 pub struct Controller {
     config: ServiceConfig,
@@ -203,6 +243,11 @@ impl Controller {
             first_input: Uuid::new_v4(),
             stop_input: Uuid::new_v4(),
             reason: None,
+            renewal: None,
+            renewed: None,
+            notes_copied: None,
+            notes_warned: None,
+            idle_marker: None,
         };
         let home = self.home(&state);
         std::fs::create_dir_all(&home)?;
@@ -252,7 +297,7 @@ impl Controller {
             if let Some(code) = self.pane_exit().await? {
                 // Read Codex's actual session identity even if it died before Stop.
                 if state.profile["harness"] == "codex"
-                    && let Some(id) = launch::codex_id(&self.home(&state))?
+                    && let Some(id) = context::codex_id(&self.home(&state), self.identity.run_as)?
                 {
                     state.cli_id = id;
                 }
@@ -263,15 +308,51 @@ impl Controller {
             }
             let idle = session.is_idle().await?;
             if idle {
+                // Each Stop replaces the marker file, whoever typed the input.
+                let marker = std::fs::symlink_metadata(self.marker(&state))
+                    .ok()
+                    .map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        format!("{}:{}:{}", m.ino(), m.mtime(), m.mtime_nsec())
+                    });
+                let point = marker.is_some() && marker != state.idle_marker;
+                state.idle_marker = marker;
                 state.idle_since.get_or_insert(now);
                 state.consecutive = 0;
                 state.resume_fallback = false;
                 if state.profile["harness"] == "codex"
-                    && let Some(id) = launch::codex_id(&self.home(&state))?
+                    && let Some(id) = context::codex_id(&self.home(&state), self.identity.run_as)?
                 {
                     state.cli_id = id;
                 }
-                if state.profile["harness"] == "claude"
+                // Notes and context are read once per idle point. A typed line
+                // ends the idle point, so the CLI's answer is the next one.
+                let mut typed =
+                    point && self.idle_point(&session, &mut state, &limits, now).await?;
+                if !typed && let Some(renewal) = state.renewal.clone() {
+                    if let Stage::Warn(operation) = renewal.stage {
+                        session
+                            .type_line(operation, &self.config.root, RENEW_WARNING)
+                            .await?;
+                        state.renewal = Some(Renewal {
+                            stage: Stage::Wait,
+                            ..renewal
+                        });
+                        typed = true;
+                    } else {
+                        state.renewal = Some(Renewal {
+                            stage: Stage::Due,
+                            ..renewal.clone()
+                        });
+                        self.retain(&state)?;
+                        session.stop().await?;
+                        let reason = format!("renewed ({})", renewal.reason);
+                        return self.restart(state, &limits, now, &reason, false).await;
+                    }
+                }
+                if typed {
+                    state.idle_since = None;
+                } else if state.profile["harness"] == "claude"
                     && self.login_digest(&state.profile)? != state.login
                 {
                     session.stop().await?;
@@ -343,14 +424,63 @@ impl Controller {
         Ok(())
     }
     async fn initial_input(&self, session: &Session, state: &State) -> Result<()> {
+        let line = match &state.renewed {
+            Some(reason) => format!(
+                "Renewed ({reason}). Read notes.md, run aq message inbox, read the latest digest."
+            ),
+            None => "Start: read your notes file, then run aq message inbox.".into(),
+        };
         session
-            .type_line(
-                state.first_input,
-                &self.config.root,
-                "Start: read your notes file, then run aq message inbox.",
-            )
+            .type_line(state.first_input, &self.config.root, &line)
             .await?;
         Ok(())
+    }
+    /// One idle point: copy the notes, then measure context use against
+    /// `context_renew_tokens`. Returns whether it typed into the session.
+    async fn idle_point(
+        &self,
+        session: &Session,
+        state: &mut State,
+        limits: &SupervisorLimits,
+        now: u64,
+    ) -> Result<bool> {
+        if self.notes(session, state, limits, now).await? {
+            return Ok(true);
+        }
+        if state.renewal.is_none() && limits.context_renew_tokens != 0 {
+            let claude = state.profile["harness"] == "claude";
+            let uid = self.identity.run_as;
+            if let Some(path) = context::transcript(&self.home(state), claude, &state.cli_id, uid)?
+                && let Some(tokens) = context::tokens(&path, claude, uid)?
+                && tokens > limits.context_renew_tokens
+            {
+                state.renewal = Some(Renewal {
+                    reason: format!("context {tokens} tokens"),
+                    stage: Stage::Warn(operation(state, "renew", &state.cli_id)),
+                });
+            }
+        }
+        Ok(false)
+    }
+    /// A fresh start at the next idle point, for `supervisor.renew` and
+    /// `supervisor.restart` with `fresh`. The reason is shown to the new CLI.
+    pub fn request_renewal(&mut self, reason: &str) -> Result<()> {
+        let mut state = self
+            .state
+            .clone()
+            .filter(|s| s.phase != "stopped")
+            .context("no supervisor session to renew")?;
+        let reason = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect::<String>();
+        ensure!(!reason.trim().is_empty(), "renewal reason required");
+        state.renewal = Some(Renewal {
+            reason,
+            stage: Stage::Wait,
+        });
+        self.retain(&state)
     }
     async fn restart(
         &mut self,
@@ -377,12 +507,37 @@ impl Controller {
         // A resume that exits before reaching idle gets one fresh fallback.
         let failed_resume =
             crashed && state.resume && state.idle_since.is_none() && state.resume_fallback;
-        state.resume = !failed_resume;
-        state.resume_fallback = state.resume;
         if failed_resume {
-            state.cli_id = Uuid::new_v4().to_string();
-            state.reason = Some("resume failed; starting fresh".into());
+            state.renewal = Some(Renewal {
+                reason: "resume failed".into(),
+                stage: Stage::Due,
+            });
         }
+        let renewal = state.renewal.take_if(|r| r.stage == Stage::Due);
+        if let Some(renewal) = &renewal {
+            // The CLI is stopped with proof; its transcript is final.
+            let claude = state.profile["harness"] == "claude";
+            let uid = self.identity.run_as;
+            if let Some(path) = context::transcript(&self.home(&state), claude, &state.cli_id, uid)?
+            {
+                context::archive(
+                    &self.config.root,
+                    &path,
+                    uid,
+                    &state.cli_id,
+                    &renewal.reason,
+                    now,
+                    limits.mail_retained_messages,
+                )?;
+            }
+            state.cli_id = Uuid::new_v4().to_string();
+            if failed_resume {
+                state.reason = Some("resume failed; starting fresh".into());
+            }
+        }
+        state.renewed = renewal.map(|r| r.reason);
+        state.resume = state.renewed.is_none();
+        state.resume_fallback = state.resume;
         state.instance = Uuid::new_v4();
         state.first_input = Uuid::new_v4();
         state.stop_input = Uuid::new_v4();
