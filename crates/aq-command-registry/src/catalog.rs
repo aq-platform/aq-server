@@ -208,6 +208,15 @@ fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 1] {
             _ => continue,
         };
         c.supervisor = c.agent.map(|agent| Route { path, ..agent });
+        if c.name == "message.inbox" {
+            // Owner chat and internal mail have independent cursor streams.
+            // Only the supervisor route uses a packed decimal pair.
+            c.supervisor = Some(post_route(
+                path,
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["recipient","after","limit"],"properties":{"recipient":{"$ref":"protocol/agent-access/v1/schema.json#/$defs/MailboxRecipient"},"after":{"type":"string","pattern":"^(0|[1-9][0-9]{0,38})$","description":"Opaque next_cursor from the prior page; 0 starts with owner mail"},"thread_id":{"type":["string","null"],"format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":32}}}"#,
+            ));
+        }
     }
     let mut post = mutation(
         "supervisor.post",
