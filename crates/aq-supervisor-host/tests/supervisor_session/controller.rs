@@ -560,8 +560,192 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
     assert!(args.lines().last().unwrap().contains("--session-id"));
     assert!(!args.lines().last().unwrap().contains("--resume"));
+    f.wait_input(RENEWED_AFTER_FAILED_RESUME).await;
     f.stop(&mut c, 1004).await;
 }
 
+<<<<<<< HEAD
 #[path = "deliver.rs"]
 mod deliver;
+=======
+const RENEWED_AFTER_FAILED_RESUME: &str =
+    "Renewed (resume failed). Read notes.md, run aq message inbox, read the latest digest.";
+
+impl Fixture {
+    async fn limits(
+        &self,
+        change: impl FnOnce(&mut aq_role_settings::supervisor::SupervisorLimits),
+    ) {
+        let owner: Uuid = sqlx::query_scalar(
+            "SELECT approved_by FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(self.config.conversation_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        let (mut limits, revision) = aq_role_settings::supervisor_limits(&self.pool)
+            .await
+            .unwrap();
+        change(&mut limits);
+        aq_role_settings::save_supervisor_limits(
+            aq_role_settings::Writer::new(&self.pool, owner, 1000).edit(revision, Uuid::new_v4()),
+            &limits,
+        )
+        .await
+        .unwrap();
+    }
+    async fn notes(&self) -> (String, Option<i64>) {
+        sqlx::query_as("SELECT notes,notes_at_ms FROM supervisor_sessions WHERE conversation_id=$1")
+            .bind(self.config.conversation_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+    fn inputs(&self, line: &str) -> usize {
+        std::fs::read_to_string(self.home().join("inputs.log"))
+            .unwrap()
+            .lines()
+            .filter(|l| *l == line)
+            .count()
+    }
+    fn last_launch(&self) -> String {
+        std::fs::read_to_string(self.home().join("argv.log"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+#[tokio::test]
+async fn context_over_the_threshold_warns_then_renews_fresh() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
+    // Claude's transcript of this CLI session, 11 tokens over the default.
+    let transcript = f.home().join(format!("projects/-workspace/{cli}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let records = [
+        json!({"type":"user","message":{"role":"user","content":"start"}}),
+        json!({"type":"assistant","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":40000,"cache_read_input_tokens":110000,"output_tokens":1}}}),
+    ]
+    .map(|r| r.to_string())
+    .join("\n")
+        + "\n";
+    std::fs::write(&transcript, &records).unwrap();
+    c.step(1001).await.unwrap();
+    f.wait_input("Update notes.md now; you will be renewed")
+        .await;
+    assert!(f.last_launch().contains(&format!("--session-id {cli}")));
+    f.wait_idle().await;
+    c.step(1002).await.unwrap();
+    f.wait_input(
+        "Renewed (context 150011 tokens). Read notes.md, run aq message inbox, read the latest digest.",
+    )
+    .await;
+    let launch = f.last_launch();
+    let fresh = f.state()["cli_id"].as_str().unwrap().to_owned();
+    assert_ne!(fresh, cli);
+    assert!(
+        launch.contains(&format!("--session-id {fresh}")),
+        "{launch}"
+    );
+    assert!(!launch.contains("--resume"), "{launch}");
+    assert_eq!(f.state()["restarts"], 1);
+    let reason: String = sqlx::query_scalar(
+        "SELECT last_restart_reason FROM supervisor_sessions WHERE conversation_id=$1",
+    )
+    .bind(f.config.conversation_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "renewed (context 150011 tokens)");
+    // The old transcript moved to the archive with its digest.
+    assert!(!transcript.exists());
+    let archive = f.config.root.join("transcripts");
+    let name = std::fs::read_dir(&archive)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(&format!("{cli}.jsonl")))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(archive.join(&name)).unwrap(),
+        records
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(archive.join(name.replace(".jsonl", ".json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["sha256"], Digest::of(records.as_bytes()).as_str());
+    assert_eq!(record["cli_session_id"], cli);
+    // The fresh session's own idle point does not renew again.
+    f.wait_idle().await;
+    c.step(1003).await.unwrap();
+    assert_eq!(f.state()["restarts"], 1);
+    assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 1);
+    f.stop(&mut c, 1004).await;
+}
+
+#[tokio::test]
+async fn notes_are_copied_and_over_the_bound_only_asked_to_be_shortened() {
+    let f = Fixture::new("claude").await;
+    f.limits(|l| l.notes_max_bytes = 16).await;
+    let notes = f.config.workspace.join("notes.md");
+    std::fs::write(&notes, "open: none\n").unwrap();
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    assert_eq!(f.notes().await, ("open: none\n".into(), Some(1001)));
+    let long = "x".repeat(17);
+    std::fs::write(&notes, &long).unwrap();
+    f.input("next").await;
+    f.wait_input("next").await;
+    f.wait_idle().await;
+    c.step(1002).await.unwrap();
+    let shorten = "notes.md is over 16 bytes; shorten it";
+    f.wait_input(shorten).await;
+    f.wait_idle().await;
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), long);
+    assert_eq!(f.notes().await, ("open: none\n".into(), Some(1001)));
+    // The same oversized file is not asked about again at later idle points.
+    c.step(1003).await.unwrap();
+    f.input("again").await;
+    f.wait_input("again").await;
+    f.wait_idle().await;
+    c.step(1004).await.unwrap();
+    assert_eq!(f.inputs(shorten), 1);
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), long);
+    std::fs::write(&notes, "short\n").unwrap();
+    f.input("shortened").await;
+    f.wait_input("shortened").await;
+    f.wait_idle().await;
+    c.step(1005).await.unwrap();
+    assert_eq!(f.notes().await, ("short\n".into(), Some(1005)));
+    f.stop(&mut c, 1006).await;
+}
+
+#[tokio::test]
+async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
+    let f = Fixture::new("claude").await;
+    f.limits(|l| l.context_renew_tokens = 0).await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
+    c.request_renewal("requested by owner").unwrap();
+    c.step(1002).await.unwrap();
+    f.wait_input(
+        "Renewed (requested by owner). Read notes.md, run aq message inbox, read the latest digest.",
+    )
+    .await;
+    assert_ne!(f.state()["cli_id"], cli);
+    assert!(!f.last_launch().contains("--resume"));
+    assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 0);
+    f.stop(&mut c, 1003).await;
+}
+>>>>>>> refs/remotes/central/main
