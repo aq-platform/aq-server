@@ -160,3 +160,55 @@ async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repai
     );
     assert!(git.operations().is_empty());
 }
+
+/// The live shape of #347 (2026-11-28): the wait's first read of the pull
+/// request is answered, the check read after it hits the GitHub App's hourly
+/// rate limit. The look records the pull request with no checks evaluated
+/// (`none`) and decides nothing; once the limit lifts, the same look sees
+/// every required check green on the head and passes.
+#[tokio::test]
+async fn a_rate_limited_check_read_decides_nothing_and_the_next_look_passes() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    mock.reply(200, vec![], pull(7, json!({})));
+    let limited = vec![
+        ("x-ratelimit-remaining", "0".into()),
+        ("x-ratelimit-reset", "1795910400".into()),
+    ];
+    mock.reply(403, limited, json!({"message": "API rate limit exceeded"}));
+    let p = poll_of(&delivery, 1_000, 5_000).await;
+    assert!(p.completion.is_none());
+    let seen = p.observed.unwrap();
+    assert_eq!((seen.checks_state, seen.checks_head), ("none", None));
+
+    poll(
+        &mock,
+        pull(7, json!({})),
+        pull(7, json!({})),
+        runs(&[("unit", "completed", Some("success"))]),
+    );
+    let p = poll_of(&delivery, 2_000, 5_000).await;
+    assert_eq!(p.completion.unwrap().outcome, "passed");
+    assert_eq!(p.observed.unwrap().checks_head, Some(sha('a')));
+}
+
+/// A required check GitHub has not reported on the head keeps the wait open
+/// however many other checks passed, and the deadline ends it as `timeout`.
+#[tokio::test]
+async fn a_missing_required_check_waits_until_the_deadline() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    let others = || {
+        runs(&[
+            ("lint", "completed", Some("success")),
+            ("docs", "completed", Some("success")),
+        ])
+    };
+    poll(&mock, pull(7, json!({})), pull(7, json!({})), others());
+    let p = poll_of(&delivery, 1_000, 5_000).await;
+    assert!(p.completion.is_none());
+    assert_eq!(p.observed.unwrap().checks_state, "pending");
+    poll(&mock, pull(7, json!({})), pull(7, json!({})), others());
+    let c = step(&delivery, 5_000, 5_000).await.unwrap();
+    assert_eq!(c.outcome, "timeout");
+}

@@ -582,7 +582,7 @@ async fn offers(
     {
         diagnostics.record(None, "project_history_capacity_hold");
     }
-    let candidates = config
+    let mut candidates = config
         .projects
         .iter()
         .filter(|p| p.enabled && !gate.is_held(p.project_id))
@@ -591,6 +591,14 @@ async fn offers(
             priority: p.priority,
         })
         .collect::<Vec<_>>();
+    // A project disabled with `project.disable` is skipped up front, before
+    // any Graph read or per-task assessment, and reported once, not per pass.
+    let ids: Vec<Uuid> = candidates.iter().map(|c| c.project_id).collect();
+    let off = on_heap(|| fairness::disabled(&state.store.pool, &ids))
+        .await
+        .map_err(db)?;
+    fairness::report_disabled(&ids, &off);
+    candidates.retain(|c| !off.contains(&c.project_id));
     let graph = state.agent_access.as_ref().ok_or_else(|| refused())?;
     let polled_at = now(state)?;
     let recorded = on_heap(|| fairness::recorded(&state.store.pool))

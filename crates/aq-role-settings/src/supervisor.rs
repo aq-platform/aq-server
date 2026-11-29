@@ -1,0 +1,235 @@
+//! The `supervisor` Settings group (long-running supervisors, design §7 and
+//! P1): every limit of the supervisor controller, digest, mail and bridge. A
+//! Settings value stored beside the delivery limits; an owner edit takes effect
+//! on the next read, without a deploy. A value of 0 turns the four limits that
+//! name it off; no Setting stops a command that is already running.
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+const SECOND_MS: u64 = 1000;
+const HOUR_MS: u64 = 60 * 60 * SECOND_MS;
+const DAY_MS: u64 = 24 * HOUR_MS;
+const WEEK_MS: u64 = 7 * DAY_MS;
+
+macro_rules! limits {
+    ($($(#[$doc:meta])* $name:ident: $default:expr, $least:expr, $most:expr;)*) => {
+        /// What the supervisors wait for, repeat and carry. Fields are in
+        /// milliseconds unless the name says otherwise. Fields a stored value
+        /// lacks read as their default.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields, default)]
+        pub struct SupervisorLimits {
+            $($(#[$doc])* pub $name: u64,)*
+        }
+        impl Default for SupervisorLimits {
+            fn default() -> Self {
+                Self { $($name: $default,)* }
+            }
+        }
+        impl SupervisorLimits {
+            /// Every value in its range; the message names the first that is not.
+            pub fn validate(&self) -> Result<(), String> {
+                let fields: &[(&str, u64, u64, u64)] =
+                    &[$((stringify!($name), self.$name, $least, $most),)*];
+                for &(name, value, least, most) in fields {
+                    if !(least..=most).contains(&value) {
+                        return Err(format!(
+                            "{name} is {value}; it must be between {least} and {most}"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+limits! {
+    /// How often the digest is typed into a supervisor session; 0 is off.
+    digest_interval_ms: 600_000, 0, WEEK_MS;
+    /// How long a project may show no progress before the digest says so.
+    digest_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
+    /// How many repeated failures of one kind the digest reports.
+    digest_repeat_failures: 5, 1, 1000;
+    /// How long an operation may run before the digest reports it.
+    digest_operation_running_ms: 900_000, SECOND_MS, WEEK_MS;
+    /// The window over which the digest compares throughput.
+    digest_throughput_window_ms: 21_600_000, SECOND_MS, WEEK_MS;
+    /// The throughput drop, in percent, the digest reports.
+    digest_throughput_drop_pct: 50, 1, 100;
+    /// How long a finding may stay open before the digest calls it stale.
+    digest_stale_finding_ms: 3_600_000, SECOND_MS, WEEK_MS;
+    /// How many repeated overrides of one thing the digest reports.
+    digest_repeat_overrides: 3, 1, 1000;
+    /// The most inputs AQ types into one session per hour; 0 is off.
+    inputs_per_hour: 30, 0, 100_000;
+    /// How many idle points pass before an undelivered input is typed again.
+    redeliver_after_idle_count: 2, 1, 1000;
+    /// How many restarts in a row make a crash loop; 0 is off.
+    crashloop_restarts: 3, 0, 1000;
+    /// The context size, in tokens, at which a session is renewed at an idle
+    /// point; 0 is off.
+    context_renew_tokens: 150_000, 0, 10_000_000;
+    /// How long a supervisor's bridge credential lives.
+    credential_ttl_ms: HOUR_MS, SECOND_MS, WEEK_MS;
+    /// How old a heartbeat may be before the session counts as stale.
+    heartbeat_stale_ms: 120_000, SECOND_MS, DAY_MS;
+    /// The most bytes of a supervisor's notes.
+    notes_max_bytes: 65_536, 1, 16 * 1024 * 1024;
+    /// The most actions one inspect read returns.
+    inspect_actions: 50, 1, 10_000;
+    /// The most log lines one platform.diagnostics read returns.
+    diagnostics_log_lines: 200, 1, 10_000;
+    /// The most characters of a platform.diagnostics query.
+    diagnostics_query_chars: 200, 1, 10_000;
+    /// The most mail messages kept per supervisor.
+    mail_retained_messages: 5000, 1, 1_000_000;
+}
+
+/// A request for the group: the fields it states. A field it leaves out keeps
+/// the stored value, so a client that does not know a field cannot reset it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorLimitsChange {
+    stated: Map<String, Value>,
+}
+
+impl SupervisorLimitsChange {
+    pub(crate) fn replace(limits: SupervisorLimits) -> Self {
+        match serde_json::to_value(limits) {
+            Ok(Value::Object(stated)) => Self { stated },
+            _ => unreachable!("the limits are a struct of integers"),
+        }
+    }
+
+    /// Refuses a request that is not an object, names an unknown field or
+    /// gives a field a value of the wrong type.
+    pub(crate) fn from_request(value: Value) -> serde_json::Result<Self> {
+        serde_json::from_value::<SupervisorLimits>(value.clone())?;
+        match value {
+            Value::Object(stated) => Ok(Self { stated }),
+            _ => Err(serde::de::Error::custom("the limits must be an object")),
+        }
+    }
+
+    pub(crate) fn resolve(&self, stored: SupervisorLimits) -> serde_json::Result<SupervisorLimits> {
+        let mut merged = serde_json::to_value(stored)?;
+        if let Value::Object(fields) = &mut merged {
+            fields.extend(self.stated.clone());
+        }
+        serde_json::from_value(merged)
+    }
+}
+
+impl Serialize for SupervisorLimitsChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.stated.serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_are_the_specified_numbers_and_valid() {
+        let d = SupervisorLimits::default();
+        assert_eq!(
+            [
+                d.digest_interval_ms,
+                d.digest_no_progress_ms,
+                d.digest_repeat_failures,
+                d.digest_operation_running_ms,
+                d.digest_throughput_window_ms,
+                d.digest_throughput_drop_pct,
+                d.digest_stale_finding_ms,
+                d.digest_repeat_overrides,
+                d.inputs_per_hour,
+                d.redeliver_after_idle_count,
+                d.crashloop_restarts,
+                d.context_renew_tokens,
+                d.credential_ttl_ms,
+                d.heartbeat_stale_ms,
+                d.notes_max_bytes,
+                d.inspect_actions,
+                d.diagnostics_log_lines,
+                d.diagnostics_query_chars,
+                d.mail_retained_messages,
+            ],
+            [
+                600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3, 150_000,
+                3_600_000, 120_000, 65_536, 50, 200, 200, 5000
+            ]
+        );
+        assert_eq!(d.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_four_off_limits_accept_zero_and_the_others_do_not() {
+        let off = [
+            "digest_interval_ms",
+            "inputs_per_hour",
+            "crashloop_restarts",
+            "context_renew_tokens",
+        ];
+        let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
+        for field in whole.as_object().unwrap().keys() {
+            let mut zero = whole.clone();
+            zero[field] = 0.into();
+            let limits: SupervisorLimits = serde_json::from_value(zero).unwrap();
+            match limits.validate() {
+                Ok(()) => assert!(off.contains(&field.as_str()), "{field} accepts 0"),
+                Err(message) => {
+                    assert!(!off.contains(&field.as_str()), "{field} is off at 0");
+                    assert!(message.starts_with(field.as_str()), "{message}");
+                }
+            }
+            let mut huge = whole.clone();
+            huge[field] = u64::MAX.into();
+            let limits: SupervisorLimits = serde_json::from_value(huge).unwrap();
+            let message = limits.validate().unwrap_err();
+            assert!(message.starts_with(field.as_str()), "{message}");
+        }
+        let limits = SupervisorLimits {
+            digest_throughput_drop_pct: 101,
+            ..Default::default()
+        };
+        assert!(limits.validate().is_err());
+    }
+
+    #[test]
+    fn absent_fields_read_as_defaults_and_unknown_fields_are_refused() {
+        let read: SupervisorLimits = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(read, SupervisorLimits::default());
+        let some: SupervisorLimits =
+            serde_json::from_value(serde_json::json!({"inputs_per_hour": 7})).unwrap();
+        assert_eq!(some.inputs_per_hour, 7);
+        assert_eq!(some.digest_interval_ms, 600_000);
+        let mut extra = serde_json::to_value(SupervisorLimits::default()).unwrap();
+        extra["surprise"] = 1.into();
+        assert!(serde_json::from_value::<SupervisorLimits>(extra.clone()).is_err());
+        assert!(SupervisorLimitsChange::from_request(extra).is_err());
+        assert!(SupervisorLimitsChange::from_request(Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_request_keeps_the_stored_value_of_a_field_it_leaves_out() {
+        let change =
+            SupervisorLimitsChange::from_request(serde_json::json!({"inputs_per_hour": 7}))
+                .unwrap();
+        let stored = SupervisorLimits {
+            digest_interval_ms: 60_000,
+            ..Default::default()
+        };
+        let resolved = change.resolve(stored).unwrap();
+        assert_eq!(
+            (resolved.inputs_per_hour, resolved.digest_interval_ms),
+            (7, 60_000)
+        );
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({"inputs_per_hour": 7})
+        );
+        let whole = SupervisorLimitsChange::replace(SupervisorLimits::default());
+        assert_eq!(whole.resolve(stored).unwrap(), SupervisorLimits::default());
+    }
+}
