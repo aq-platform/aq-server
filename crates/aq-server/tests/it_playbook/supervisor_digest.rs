@@ -1,0 +1,239 @@
+#![cfg(feature = "long_running_supervisors")]
+//! Long-running supervisors P6: the digest tick reads its sources from the
+//! database and delivers one digest to the supervisor's inbox, grouped by
+//! cause. A tick with nothing changed delivers nothing.
+use aq_playbook_domain::supervisor_digest::store::{self, Tick};
+use aq_server::{agent_access::supervisor_conversation::digest_in, test_support::TestDb};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// A whole minute, well after every fixture row.
+const NOW: i64 = 1_800_000_000_000;
+const MINUTE: i64 = 60_000;
+/// The default `digest_interval_ms`.
+const INTERVAL: i64 = 600_000;
+
+/// A project whose supervisor is enabled: the project and its conversation.
+async fn supervised(pool: &PgPool) -> (Uuid, Uuid) {
+    let project = Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
+        .bind(project)
+        .bind(json!({"name": "Museum"}))
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    // Fixture construction only: the approving owner is not a stored user.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=TRUE,profile='{}',approved_by=$2 FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id=$1 RETURNING c.conversation_id")
+        .bind(project)
+        .bind(Uuid::new_v4())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (project, conversation)
+}
+
+/// What is wrong in the project: a hold, a publication refused five times
+/// (the default `digest_repeat_failures`) and an operation running for 47 min.
+struct Trouble {
+    held: Uuid,
+    refused: Uuid,
+    stuck: Uuid,
+    operation: Uuid,
+}
+
+async fn trouble(pool: &PgPool, project: Uuid) -> Trouble {
+    let t = Trouble {
+        held: Uuid::new_v4(),
+        refused: Uuid::new_v4(),
+        stuck: Uuid::new_v4(),
+        operation: Uuid::new_v4(),
+    };
+    let (attempt, namespace) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = pool.begin().await.unwrap();
+    // Fixture construction only: rows stand in for the worker and the owner.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,TRUE,'{}')")
+        .bind(attempt).bind(t.held).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'budget exhausted',to_timestamp($5))")
+        .bind(Uuid::new_v4()).bind(t.held).bind(project).bind(attempt).bind((NOW - 2 * 60 * MINUTE) as f64 / 1000.0)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'delivery',$2,$3,$4,repeat('a',64),repeat('b',64))")
+        .bind(namespace).bind(Uuid::new_v4()).bind(project).bind(Uuid::new_v4())
+        .execute(&mut *tx).await.unwrap();
+    let operation = "INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,$4,$5,1,'{}',$6,$7,$8,$9)";
+    for n in 0..5 {
+        let at = NOW - 60 * MINUTE + n * MINUTE;
+        sqlx::query(operation)
+            .bind(Uuid::new_v4())
+            .bind(namespace)
+            .bind(format!("publish-{n}"))
+            .bind("branch.publish")
+            .bind(t.refused.to_string())
+            .bind("refused")
+            .bind(json!({"reason": "unreachable"}))
+            .bind(at)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query(operation)
+        .bind(t.operation)
+        .bind(namespace)
+        .bind("sync")
+        .bind("main.sync")
+        .bind(t.stuck.to_string())
+        .bind("running")
+        .bind(None::<serde_json::Value>)
+        .bind(NOW - 47 * MINUTE)
+        .bind(None::<i64>)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    t
+}
+
+/// The inbox mail of `conversation`: sender and body, oldest first.
+async fn inbox(pool: &PgPool, conversation: Uuid) -> Vec<(serde_json::Value, String)> {
+    sqlx::query_as("SELECT m.sender,m.body FROM mailbox_messages m JOIN supervisor_conversation_ids i ON m.thread_id=i.inbox_id WHERE i.conversation_id=$1 ORDER BY m.cursor")
+        .bind(conversation)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn conversation_mail(pool: &PgPool, conversation: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mailbox_messages WHERE thread_id=$1")
+        .bind(conversation)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn tick(pool: &PgPool, now: i64) -> Tick {
+    store::tick(pool, now, digest_in).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_hold_a_repeated_failure_and_a_stuck_operation_make_one_digest_in_three_groups() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let t = trouble(&pool, project).await;
+    assert_eq!(
+        tick(&pool, NOW).await,
+        Tick {
+            composed: 1,
+            delivered: 1
+        }
+    );
+    let mail = inbox(&pool, conversation).await;
+    assert_eq!(mail.len(), 1);
+    let (sender, body) = &mail[0];
+    assert_eq!(sender, &json!({"kind":"system","component":"digest"}));
+    assert!(
+        body.starts_with(&format!(
+            "AQ digest for project {project} at 2027-01-15T08:00:00Z: 3 findings in 3 groups"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "\n\nSteps failing repeatedly:\nbranch.publish refused: unreachable (1):\n- branch.publish for task {}: 5 failures (refused: unreachable) since 1h 0m ago, the last 56m ago.",
+            t.refused
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "\n\nOperations stuck running:\nmain.sync (1):\n- main.sync operation {} for task {}: running for 47m, past 15m.",
+            t.operation, t.stuck
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "\n\nHolds:\nlineage_retry_budget_exhausted (1):\n- task {}, attempt ",
+            t.held
+        )),
+        "{body}"
+    );
+    // The digest is inbox mail: the owner's conversation is untouched.
+    assert_eq!(conversation_mail(&pool, conversation).await, 0);
+    let recorded: (i64, Option<Uuid>, i32) = sqlx::query_as("SELECT composed_at_ms,message_id,jsonb_array_length(findings) FROM supervisor_digests WHERE conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        (recorded.0, recorded.1.is_some(), recorded.2),
+        (NOW, true, 3)
+    );
+
+    // Nothing changed and the interval has not passed: nothing is delivered.
+    assert_eq!(tick(&pool, NOW + MINUTE).await, Tick::default());
+    assert_eq!(inbox(&pool, conversation).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_quiet_project_is_told_once_that_its_findings_cleared_and_then_nothing() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    // Nothing wrong: composed and recorded, never delivered.
+    assert_eq!(
+        tick(&pool, NOW).await,
+        Tick {
+            composed: 1,
+            delivered: 0
+        }
+    );
+    assert!(inbox(&pool, conversation).await.is_empty());
+    trouble(&pool, project).await;
+    assert_eq!(tick(&pool, NOW + INTERVAL).await.delivered, 1);
+    // The trouble clears.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for table in ["task_holds", "playbook_host_operations"] {
+        sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(tick(&pool, NOW + 2 * INTERVAL).await.delivered, 1);
+    let mail = inbox(&pool, conversation).await;
+    assert!(
+        mail[1]
+            .1
+            .ends_with("no findings. What the last digest reported has cleared."),
+        "{}",
+        mail[1].1
+    );
+    // Unchanged and quiet: composed, not delivered.
+    assert_eq!(
+        tick(&pool, NOW + 3 * INTERVAL).await,
+        Tick {
+            composed: 1,
+            delivered: 0
+        }
+    );
+    assert_eq!(inbox(&pool, conversation).await.len(), 2);
+}

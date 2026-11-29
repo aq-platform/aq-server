@@ -25,6 +25,16 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                 ).await {
                     tracing::warn!(?error, "scheduler supervisor escalation deferred");
                 }
+                // P6: the digest replaces the hold sweep's notices, which
+                // send nothing under the flag.
+                #[cfg(feature = "long_running_supervisors")]
+                if let Err(error) = aq_playbook_domain::supervisor_digest::store::tick(
+                    &state.store.pool,
+                    (state.clock)().timestamp_millis(),
+                    crate::agent_access::supervisor_conversation::digest_in,
+                ).await {
+                    tracing::warn!(?error, "supervisor digest deferred");
+                }
             },
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
