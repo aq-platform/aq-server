@@ -249,6 +249,8 @@ pub async fn admit_mail(
 }
 
 #[cfg(feature = "long_running_supervisors")]
+pub mod login;
+#[cfg(feature = "long_running_supervisors")]
 pub mod session;
 
 #[cfg(feature = "long_running_supervisors")]

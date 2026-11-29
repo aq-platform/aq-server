@@ -33,6 +33,8 @@ mod admin;
 #[cfg(feature = "long_running_supervisors")]
 mod global_tools;
 mod inbox;
+#[cfg(feature = "long_running_supervisors")]
+mod login;
 mod owner;
 
 #[derive(Clone)]
