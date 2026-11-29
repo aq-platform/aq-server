@@ -3389,6 +3389,78 @@ mod delivery {
                     .unwrap();
             assert_eq!(decision, "completed");
         }
+        /// Live 2026-11-29 (#356): the merged result's completion was refused
+        /// (`graph_version_conflict`), and each recheck of its hold saw the PR merged and brought
+        /// it back, so the replay republished, rechecked and remerged it, and was refused again,
+        /// until the owner stepped in. A held result comes back at most once per refusal reason.
+        #[tokio::test]
+        async fn a_held_result_whose_completion_keeps_being_refused_rejoins_once_per_reason() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "not_mergeable").await;
+            let pool = h.pool().await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let refused = |reason: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    let mut tx = pool.begin().await.unwrap();
+                    sqlx::query("SET LOCAL session_replication_role=replica")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','held',$3,'{}',1,1) ON CONFLICT(report_id) DO UPDATE SET reason=$3")
+                        .bind(result).bind(attempt).bind(reason).execute(&mut *tx).await.unwrap();
+                    tx.commit().await.unwrap();
+                }
+            };
+            let reannounced = || async {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT reannounced_refusal FROM delivery_decisions WHERE result_id=$1",
+                )
+                .bind(result)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            refused("graph_version_conflict").await;
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            *forge.pr_state.lock().unwrap() = PullRequestState::Merged;
+            *forge.merge_sha.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(
+                h.asked().await,
+                1,
+                "the merged PR brings the result back once"
+            );
+            assert_eq!(
+                reannounced().await.as_deref(),
+                Some("graph_version_conflict")
+            );
+            // Its replay ended (the run is done) in the same refusal: the hold stays.
+            h.acknowledge_ready(None, true).await;
+            for _ in 0..3 {
+                h.later(120_000);
+                assert_eq!(h.asked().await, 0, "the same refusal is not replayed again");
+            }
+            // A different refusal of the same result is worth one more replay.
+            refused("graph_completion_receipt_conflict").await;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                reannounced().await.as_deref(),
+                Some("graph_completion_receipt_conflict")
+            );
+            h.acknowledge_ready(None, true).await;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            let decision: String =
+                sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+                    .bind(result)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(decision, "held", "the owner still decides the held result");
+        }
+
         /// A disposable Host10 producer with its real operation/evidence store.
         /// Only central Git and the forge response are scripted.
         pub(crate) struct GraphMergeHost {
@@ -4233,6 +4305,33 @@ mod delivery {
                 *fake.log.lock().unwrap(),
                 [format!("merge merge {}", oid('a')), delete.clone(), delete]
             );
+        }
+
+        /// Live 2026-11-29 (#356): each replay of a held, already merged result merged its pull
+        /// request again under a new operation, and its merge evidence grew a row per replay.
+        #[tokio::test]
+        async fn a_replayed_merge_of_a_merged_result_records_its_evidence_once() {
+            let (h, _fake) = harness().await;
+            let (task, result) = h.stopped(h.scope.project_id, "success");
+            h.pull_request(task, "passed", json!([])).await;
+            let merge = json!({"task": task, "method": "merge", "expected_head_sha": oid('a')});
+            let first = h.accepted("pull_request.merge", merge.clone()).await;
+            assert_eq!(h.pass().await, 1);
+            let second = h.accepted("pull_request.merge", merge).await;
+            assert_ne!(first, second);
+            assert_eq!(h.pass().await, 1);
+            let outcomes: Vec<Value> = (h.completions().await.into_iter())
+                .map(|(_, answer)| answer["outcome"].clone())
+                .collect();
+            assert_eq!(outcomes, [json!("merged"), json!("merged")]);
+            let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                "SELECT operation_id,result_id FROM delivery_merge_evidence WHERE task_id=$1",
+            )
+            .bind(task)
+            .fetch_all(&h.pool().await)
+            .await
+            .unwrap();
+            assert_eq!(rows, [(Uuid::parse_str(&first).unwrap(), result.result_id)]);
         }
 
         #[tokio::test]

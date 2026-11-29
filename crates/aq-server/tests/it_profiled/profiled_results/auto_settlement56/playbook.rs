@@ -61,6 +61,83 @@ async fn a_graph_version_conflict_is_stale_and_never_dispatched_again() {
     assert!(env.holds_task().await);
 }
 
+/// A delivered result whose attempt retained its JSON startup projection, on
+/// a Graph that applies a write only at the task's current version.
+async fn compare_and_set_env() -> AutoEnv {
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        true,
+        Some(default_policy("not_required")),
+        true,
+    ))
+    .await;
+    let env = finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    )
+    .await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    env
+}
+
+/// Live 2026-11-29 (#356): the owner ran `task.reprioritize` and
+/// `task.route.set` on a task whose result was in delivery. Both only edit
+/// Graph metadata, yet they moved the task's version, and the completion
+/// against the attempt's pinned version was refused. A metadata edit is not
+/// a change of what the result was made against.
+#[tokio::test]
+async fn a_priority_or_route_edit_during_delivery_does_not_block_completion() {
+    let env = compare_and_set_env().await;
+    env.recovery
+        .edit_task(|node| node["metadata"] = json!({"aq:priority": 50}));
+    env.recovery.edit_task(|node| {
+        node["metadata"]["aq:route"] = json!({"class":"deep-high","source":"owner"});
+        node["labels"] = json!(["urgent"]);
+    });
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    let operation = env.bodies.lock().unwrap()[0]["operations"][0].clone();
+    assert_eq!(
+        operation["expected_version"],
+        json!(env.expected_version + 2)
+    );
+    assert_eq!(operation["patch"], json!({"task_state":"completed"}));
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "confirmed",
+        "the receipt of the current version is validated"
+    );
+    assert!(!env.holds_task().await, "the receipt releases the claim");
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_content_edit_during_delivery_still_refuses_with_a_version_conflict_once() {
+    let env = compare_and_set_env().await;
+    env.recovery.edit_task(|node| {
+        node["body"] = json!("A different task now");
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    assert_eq!(complete(&env).await, Settled::Stale);
+    let operation = env.bodies.lock().unwrap()[0]["operations"][0].clone();
+    assert_eq!(
+        operation["expected_version"],
+        json!(env.expected_version),
+        "the pinned version is sent, and Graph refuses it"
+    );
+    check_version_conflict(&env).await;
+    // Held once: a replay never dispatches the stale version again.
+    assert_eq!(complete(&env).await, Settled::Stale);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    check_version_conflict(&env).await;
+    assert!(env.holds_task().await);
+}
+
 #[tokio::test]
 async fn a_superseded_report_is_never_completed_or_returned() {
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
