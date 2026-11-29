@@ -20,3 +20,6 @@ sqlx-postgres.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+aq-task-thread = { path = "../aq-task-thread" }

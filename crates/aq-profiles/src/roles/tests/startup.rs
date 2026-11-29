@@ -78,12 +78,14 @@ fn startup_text_over_the_limit_is_refused_not_trimmed() {
                 .count() as u64
     );
     assemble_startup(&input, bytes).unwrap();
+    let text = assemble_startup(&input, bytes).unwrap();
     let error = assemble_startup(&input, bytes - 1).unwrap_err();
     assert_eq!(
         error,
         StartupError::OverLimit {
             bytes,
-            limit: bytes - 1
+            limit: bytes - 1,
+            parts: text.breakdown(),
         }
     );
     assert_eq!(
@@ -119,5 +121,49 @@ fn startup_text_over_the_limit_is_refused_not_trimmed() {
     assert_eq!(
         StartupError::Empty(StartupPart::Task).to_string(),
         "the task is empty"
+    );
+}
+#[test]
+fn startup_text_breakdown_names_the_bytes_of_every_source() {
+    let role = parse_role(ROLE).unwrap();
+    let thread = "## Task thread\n- a comment";
+    let input = StartupInput {
+        task_thread: Some(thread),
+        ..startup(&role)
+    };
+    let text = assemble_startup(&input, 65_536).unwrap();
+    let parts = text.breakdown();
+    assert_eq!(
+        parts.iter().map(|(part, _)| *part).collect::<Vec<_>>(),
+        [
+            StartupPart::Platform,
+            StartupPart::Role,
+            StartupPart::Rules,
+            StartupPart::ProjectNotes,
+            StartupPart::RepositoryNotes,
+            StartupPart::Task,
+            StartupPart::TaskThread,
+            StartupPart::Reporting,
+        ]
+    );
+    let bytes = |part| parts.iter().find(|(p, _)| *p == part).unwrap().1;
+    assert_eq!(bytes(StartupPart::Platform), "Platform.".len() as u64);
+    assert_eq!(bytes(StartupPart::Task), "Task é.".len() as u64);
+    assert_eq!(bytes(StartupPart::TaskThread), thread.len() as u64);
+    // The parts and the blank lines between them are the rendered text.
+    let total: u64 = parts.iter().map(|(_, n)| n).sum();
+    assert_eq!(
+        total + 2 * (parts.len() as u64 - 1),
+        text.rendered.len() as u64
+    );
+    // A refusal carries the same breakdown, so it can say what to cut.
+    let StartupError::OverLimit { parts: refused, .. } = assemble_startup(&input, 10).unwrap_err()
+    else {
+        panic!("not over the limit");
+    };
+    assert_eq!(refused, parts);
+    assert_eq!(
+        describe_breakdown(&parts[..2]),
+        format!("platform text 9, role {}", bytes(StartupPart::Role))
     );
 }
