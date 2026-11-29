@@ -56,7 +56,8 @@ async fn listing_matches_requests_in_both_directions_and_exposes_only_metadata()
             .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind("b".repeat(64)).bind(project).bind(repository)
             .bind(json!({"binding_generation":1,"request":{"github":{"owner":"example","name":"source"}},"default_branch":"main"}))
             .execute(&e.pool).await.unwrap();
-        expected.push((project, enabled && !alias, operation));
+        // A sharing grant scoped to another home project grants this task nothing.
+        expected.push((project, enabled && !alias && operation != "none", operation));
     }
     let unavailable = Uuid::new_v4();
     seed(
