@@ -1,10 +1,8 @@
-#![cfg(feature = "long_running_supervisors")]
 //! Long-running supervisors P2: the inbox is a thread of its own, a supervisor
 //! reads and acknowledges it with its own credential, `supervisor.post` is the
 //! only thing besides the owner's messages that the owner chat shows, and
 //! retention rolls instead of refusing mail.
 use super::Fixture;
-use aq_server::agent_access::supervisor_conversation::reply;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -23,12 +21,7 @@ pub(super) async fn running(project: Option<Uuid>) -> (Fixture, String) {
         f.scope_to(project).await;
     }
     f.send().await;
-    let r = f.reserve().await.reservation.unwrap();
-    let p = f.plan(r.id, 1).await;
-    f.start(&p).await;
-    let token = reply::issue_credential(&f.pool, f.actor, 60_000, 999_000)
-        .await
-        .unwrap();
+    let token = f.token().await;
     (f, token)
 }
 

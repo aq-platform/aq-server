@@ -151,14 +151,14 @@ impl Candidate {
                 self.state.delivery_limits = limits.resolve(self.state.delivery_limits);
                 self.state.delivery_limits_revision
             }
-            #[cfg(feature = "long_running_supervisors")]
+
             Change::SupervisorLimits(limits) => {
                 self.state.supervisor_limits = limits
                     .resolve(self.state.supervisor_limits)
                     .map_err(|_| Error::Internal)?;
                 self.state.supervisor_limits_revision
             }
-            #[cfg(feature = "long_running_supervisors")]
+
             Change::GlobalSupervisorDocument(_) => self.state.global_supervisor_revision,
             #[cfg(feature = "project_environments")]
             Change::EnvironmentLimits(_) => environment_limits_on(conn).await?.1,
@@ -246,13 +246,13 @@ impl Candidate {
                 .delivery_limits
                 .validate()
                 .map_err(|message| invalid(&message))?,
-            #[cfg(feature = "long_running_supervisors")]
+
             Change::SupervisorLimits(_) => self
                 .state
                 .supervisor_limits
                 .validate()
                 .map_err(|message| invalid(&message))?,
-            #[cfg(feature = "long_running_supervisors")]
+
             Change::GlobalSupervisorDocument(markdown) => {
                 self.validate_markdown("global supervisor", markdown)?
             }
@@ -336,9 +336,9 @@ async fn persist(conn: &mut PgConnection, change: &Change, candidate: &Candidate
         Change::SupervisorDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,supervisor_markdown=$2,supervisor_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::DeliveryDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,delivery_markdown=$2,delivery_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::DeliveryLimits(_) => update_json(conn, "UPDATE role_settings SET revision=$1,delivery_limits=$2,delivery_limits_revision=$1 WHERE singleton",revision,&candidate.state.delivery_limits).await?,
-        #[cfg(feature = "long_running_supervisors")]
+
         Change::SupervisorLimits(_) => update_json(conn, "UPDATE role_settings SET revision=$1,supervisor=$2,supervisor_limits_revision=$1 WHERE singleton",revision,&candidate.state.supervisor_limits).await?,
-        #[cfg(feature = "long_running_supervisors")]
+
         Change::GlobalSupervisorDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,global_supervisor_markdown=$2,global_supervisor_revision=$1 WHERE singleton", revision,markdown).await?,
         #[cfg(feature = "project_environments")]
         Change::EnvironmentLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,environment_limits=$2,environment_limits_revision=$1 WHERE singleton",revision,limits).await?,

@@ -27,11 +27,10 @@ pub enum Kind {
     /// H3 stall ladder rung 3: subject = attempt ID; opened once per episode.
     SessionStalled,
     /// P11: the enabled global supervisor has stopped reporting or crashloops.
-    #[cfg(feature = "long_running_supervisors")]
     GlobalSupervisorUnavailable,
 }
 impl Kind {
-    pub const ALL: [Kind; 9 + cfg!(feature = "long_running_supervisors") as usize] = [
+    pub const ALL: [Kind; 10] = [
         Kind::TaskFailedOrBlocked,
         Kind::DecisionNeeded,
         Kind::QuestionAsked,
@@ -41,7 +40,6 @@ impl Kind {
         Kind::StoragePressure,
         Kind::SandboxPreserved,
         Kind::SessionStalled,
-        #[cfg(feature = "long_running_supervisors")]
         Kind::GlobalSupervisorUnavailable,
     ];
     fn description(self) -> (&'static str, &'static str) {
@@ -55,7 +53,7 @@ impl Kind {
             Self::StoragePressure => ("storage.pressure", "Storage pressure"),
             Self::SandboxPreserved => ("sandbox.preserved", "Sandbox preserved"),
             Self::SessionStalled => ("session.stalled", "Session stalled"),
-            #[cfg(feature = "long_running_supervisors")]
+
             Self::GlobalSupervisorUnavailable => (
                 "supervisor.global_unavailable",
                 "Global supervisor unavailable",

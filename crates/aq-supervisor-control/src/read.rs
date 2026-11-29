@@ -42,27 +42,14 @@ pub fn delegated(extensions: &axum::http::Extensions) -> Option<ReadOwner> {
     }
 }
 pub async fn owner(tx: &mut Transaction<'_, Postgres>, actor: Uuid) -> Result<ReadOwner, Error> {
-    #[cfg(feature = "long_running_supervisors")]
-    if let Some(row) = sqlx::query("SELECT u.id,u.email,u.issuer,u.subject FROM supervisor_controls c JOIN users u ON u.id=c.approved_by WHERE c.actor_id=$1 AND c.enabled AND u.role='owner' FOR SHARE OF c,u")
-        .bind(actor).fetch_optional(&mut **tx).await? {
-        return Ok(ReadOwner { id: row.get("id"), email: row.get("email"), issuer: row.get("issuer"), subject: row.get("subject") });
-    }
-
-    let row=sqlx::query("SELECT u.id,u.email,u.issuer,u.subject,a.approved_identity FROM central_supervisor_actors a JOIN users u ON u.id=a.approved_by WHERE a.actor_id=$1 AND u.role='owner' FOR SHARE OF u").bind(actor).fetch_optional(&mut **tx).await?.ok_or(Error(StatusCode::FORBIDDEN,"Supervisor owner authorization is unavailable"))?;
-    let owner = ReadOwner {
+    let row = sqlx::query("SELECT u.id,u.email,u.issuer,u.subject FROM supervisor_controls c JOIN users u ON u.id=c.approved_by WHERE c.actor_id=$1 AND c.enabled AND u.role='owner' FOR SHARE OF c,u")
+        .bind(actor).fetch_optional(&mut **tx).await?.ok_or(Error(StatusCode::FORBIDDEN,"Supervisor owner authorization is unavailable"))?;
+    Ok(ReadOwner {
         id: row.get("id"),
         email: row.get("email"),
         issuer: row.get("issuer"),
         subject: row.get("subject"),
-    };
-    let expected = serde_json::json!({"id":owner.id,"email":owner.email,"issuer":owner.issuer,"subject":owner.subject,"role":"owner"});
-    if row.get::<serde_json::Value, _>("approved_identity") != expected {
-        return Err(Error(
-            StatusCode::FORBIDDEN,
-            "Supervisor owner identity changed",
-        ));
-    }
-    Ok(owner)
+    })
 }
 /// A refusal of the supervisor read API. Its own error code, so a supervisor
 /// can tell it from a manual-session refusal.
@@ -334,7 +321,6 @@ pub fn nest<S: Clone + Send + Sync + 'static>(
 
 /// Mail metadata for the live controller. Bodies stay in the authenticated
 /// message API; owner mail precedes the separate internal inbox stream.
-#[cfg(feature = "long_running_supervisors")]
 pub struct SessionMail {
     pub id: Uuid,
     pub cursor: i64,
@@ -343,7 +329,6 @@ pub struct SessionMail {
     pub acknowledged: bool,
 }
 
-#[cfg(feature = "long_running_supervisors")]
 pub async fn session_mail(
     pool: &sqlx::PgPool,
     conversation: Uuid,

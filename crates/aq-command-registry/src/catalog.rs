@@ -132,14 +132,14 @@ pub fn catalog() -> Vec<CommandSpec> {
             ..owner
         });
     }
-    #[cfg(feature = "long_running_supervisors")]
+
     {
         let post = supervisor_inbox(&mut commands);
         commands.extend(post);
     }
     // Global only: a project supervisor reaches this bridge path and the bridge
     // refuses it (the request names no project of its own).
-    #[cfg(feature = "long_running_supervisors")]
+
     for c in commands
         .iter_mut()
         .filter(|c| c.name == "platform.diagnostics")
@@ -198,7 +198,6 @@ pub fn catalog() -> Vec<CommandSpec> {
 /// on the supervisor listener, not the owner bridge, so it reaches no other
 /// supervisor's inbox), and posts to the conversation the owner reads with
 /// `supervisor.post`.
-#[cfg(feature = "long_running_supervisors")]
 fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 1] {
     for c in commands.iter_mut() {
         let path = match c.name {

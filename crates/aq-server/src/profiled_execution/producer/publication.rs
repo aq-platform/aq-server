@@ -104,7 +104,7 @@ pub(super) async fn publish(
     }
     crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision).await?;
     // A project paused since the poll admits no new attempt.
-    #[cfg(feature = "long_running_supervisors")]
+
     crate::project_bindings::pause::fence_not_paused(
         &mut tx,
         built.decision.project.project.binding.project_id,

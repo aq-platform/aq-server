@@ -924,7 +924,7 @@ async fn supervisor_notify_tells_the_projects_supervisor_once_per_identity() {
     assert_eq!(h.messages(&text).await, 2);
     // Long-running supervisors: the notices are in the supervisors' inboxes,
     // and none is in a conversation the owner reads.
-    #[cfg(feature = "long_running_supervisors")]
+
     {
         let pool = h.pool().await;
         let placed = |column: &str| {

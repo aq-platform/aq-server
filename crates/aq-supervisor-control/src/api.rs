@@ -31,7 +31,7 @@ impl Service {
                 "/api/supervisors/{id}/operations/{operation}",
                 get(operation),
             );
-        #[cfg(feature = "long_running_supervisors")]
+
         let routes = routes.merge(crate::global_tools::routes());
         routes
             .layer(DefaultBodyLimit::max(16384))
@@ -102,10 +102,7 @@ fn stored(mut choice: Value) -> Value {
 }
 async fn list(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Value>> {
     (s.owner)(headers).await?;
-    #[cfg(not(feature = "long_running_supervisors"))]
-    let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'actor_id',c.actor_id,'project_id',i.project_id,'label',COALESCE(p.label,'Global supervisor'),'enabled',c.enabled,'revision',c.revision,'profile',c.profile,'phase',CASE WHEN r.observed_at_ms IS NULL OR r.observed_at_ms<$1 THEN 'unavailable' WHEN NOT c.enabled AND r.phase NOT IN ('working','stopping','uncertain') THEN 'stopped' ELSE r.phase END,'stage',CASE WHEN r.observed_at_ms IS NULL OR r.observed_at_ms<$1 THEN 'Supervisor service is unavailable' ELSE r.stage END,'observed_at_ms',r.observed_at_ms,'generation',r.generation,'session_id',r.session_id,'last_error',r.last_error) FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) LEFT JOIN supervisor_service_reports r USING(conversation_id) ORDER BY i.project_id IS NOT NULL,p.label,c.conversation_id")
-        .bind(chrono::Utc::now().timestamp_millis()-15000).fetch_all(&s.pool).await?;
-    #[cfg(feature = "long_running_supervisors")]
+
     let rows: Vec<Value> = {
         let (limits, _) = aq_role_settings::supervisor_limits(&s.pool)
             .await

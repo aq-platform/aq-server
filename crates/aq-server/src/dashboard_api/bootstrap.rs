@@ -18,10 +18,9 @@ async fn global_supervisor(pool: &sqlx::PgPool) -> Supervisor {
             reason: "The global supervisor conversation is not provisioned".into(),
         };
     };
-    let bound = crate::agent_access::supervisor_conversation::dispatch::binding(pool, Some(id))
-        .await
-        .is_some();
-    let ready = aq_supervisor_control::connected(pool, id).await;
+    let bound: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_sessions WHERE conversation_id=$1 AND phase IN ('starting','running','restarting'))")
+        .bind(id).fetch_one(pool).await.unwrap_or(false);
+    let ready = !bound && aq_supervisor_control::connected(pool, id).await;
     let (status, reason) = match (bound, ready) {
         (true, _) => ("available", "central_session_active"),
         (false, true) => ("available", "central_service_ready"),

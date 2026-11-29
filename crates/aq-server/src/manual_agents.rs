@@ -56,7 +56,6 @@ pub(super) fn supervisor_controls(state: &AppState) -> axum::Router<AppState> {
     aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner).routes()
 }
 
-#[cfg(feature = "long_running_supervisors")]
 pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Router<AppState>) {
     let pool = state.store.pool.clone();
     let clock = state.clock.clone();

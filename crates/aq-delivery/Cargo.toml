@@ -35,8 +35,6 @@ unicode-normalization = "=0.1.26"
 uuid.workspace = true
 
 [features]
-# Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = ["aq-role-settings/long_running_supervisors"]
 # Gates the `source_checks::observation` readers (aq-server enables it).
 source_observation = []
 # Spec 0017 §6.2 (enabled by aq-environments' `project_environments`): an

@@ -600,7 +600,7 @@ async fn offers(
     fairness::report_disabled(&ids, &off);
     candidates.retain(|c| !off.contains(&c.project_id));
     // A paused project admits no new attempt: skipped like a disabled one.
-    #[cfg(feature = "long_running_supervisors")]
+
     {
         let held = crate::project_bindings::pause::paused_among(&state.store.pool, &ids).await?;
         candidates.retain(|c| !held.contains(&c.project_id));

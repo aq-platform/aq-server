@@ -3,7 +3,7 @@
 //! is `digest_interval_ms` old gets a new one composed, and delivered to its
 //! inbox unless [`should_deliver`] says a quiet digest would only repeat itself.
 use super::*;
-use crate::{Error, scheduling_notices};
+use crate::Error;
 use sqlx::{Acquire, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::fmt::Debug;
 
@@ -67,7 +67,7 @@ WHERE a.status IN ('pending','unknown') AND a.created_at_ms<=$1
 ORDER BY a.created_at_ms,a.request_id LIMIT $2";
 
 /// Every current hold, with the evidence that names its cause (as the
-/// project review of `scheduling_notices` groups them).
+/// digest groups them).
 const HOLDS: &str = "
 SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
  CASE WHEN pr.checks_state='failed' THEN
@@ -260,7 +260,7 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
     let holds = sqlx::query(HOLDS)
         .bind(ROWS)
         .try_map(|row: PgRow| {
-            let (cause, _) = scheduling_notices::cause(
+            let (cause, _) = super::cause(
                 row.try_get("checks")?,
                 row.try_get("log")?,
                 row.try_get("conclusion")?,

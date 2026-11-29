@@ -84,21 +84,7 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
         });
         out.push((cell, status == "pending"));
     }
-    #[cfg(not(feature = "long_running_supervisors"))]
-    {
-        // Central supervisor generations reserve before dispatch and retain the
-        // pinned admission class even if the owner's supervisor profile changes.
-        let supervisors:Vec<(Option<String>,Option<String>)>=sqlx::query_as("SELECT s.provider,s.intelligence_class FROM central_session_generations g LEFT JOIN swarm_supervisor_admissions s USING(actor_id,generation) WHERE g.state_bytes::jsonb#>>'{data,phase}' NOT IN ('stopped_reported','cancelled_before_start')").fetch_all(&mut *conn).await?;
-        for (provider, class) in supervisors {
-            out.push((
-                Cell {
-                    provider: provider.unwrap_or_else(|| "unknown".into()),
-                    intelligence_class: class.unwrap_or_else(|| "__unclassified".into()),
-                },
-                false,
-            ));
-        }
-    }
+
     Ok(out)
 }
 fn attempt_cell(row: &sqlx::postgres::PgRow) -> Cell {
@@ -417,10 +403,8 @@ pub async fn clear_waiting(conn: &mut PgConnection, task: Uuid) -> Result<(), sq
     Ok(())
 }
 
-/// Supervisors never enter worker occupancy. During the flag-on transition,
-/// legacy generations and interactive session reservations share only this
-/// independent capacity, serialized with the Settings singleton lock.
-#[cfg(feature = "long_running_supervisors")]
+/// Supervisors never enter worker occupancy. Session reservations use their
+/// own capacity, serialized with the Settings singleton lock.
 pub async fn supervisor_check(
     conn: &mut PgConnection,
     provider: &str,
@@ -443,7 +427,7 @@ pub async fn supervisor_check(
     if total.is_none() && provider_limit.is_none() {
         return Ok(None);
     }
-    let active: Vec<Option<String>> = sqlx::query_scalar("SELECT provider FROM supervisor_sessions WHERE phase IN ('starting','running','restarting','stopping') UNION ALL SELECT s.provider FROM central_session_generations g LEFT JOIN swarm_supervisor_admissions s USING(actor_id,generation) WHERE g.state_bytes::jsonb#>>'{data,phase}' NOT IN ('stopped_reported','cancelled_before_start')")
+    let active: Vec<Option<String>> = sqlx::query_scalar("SELECT provider FROM supervisor_sessions WHERE phase IN ('starting','running','restarting','stopping')")
         .fetch_all(conn).await?;
     let running = active
         .iter()

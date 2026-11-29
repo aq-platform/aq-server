@@ -103,7 +103,6 @@ impl Fixture {
                 secret_file: secret,
             }),
             server_origin: "http://127.0.0.1:1".into(),
-            automatic_turn_retries: 1,
         };
         Self {
             _db: db,

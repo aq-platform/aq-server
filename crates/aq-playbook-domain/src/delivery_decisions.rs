@@ -482,7 +482,7 @@ fn delivery_notice(
         evidence.push(' ');
         evidence.push_str(pr);
     }
-    let decision = crate::scheduling_notices::DECISION;
+    let decision = crate::hold_notice::COMMANDS;
     format!(
         "{context}\n{evidence}\n\n{body}\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one. {decision}"
     )
@@ -567,7 +567,7 @@ mod tests {
                 origin.task_id,
                 origin.attempt_id,
                 origin.result_id,
-                crate::scheduling_notices::DECISION
+                crate::hold_notice::COMMANDS
             );
             assert_eq!(
                 delivery_notice(

@@ -1,7 +1,7 @@
 //! Revisioned central project policy. Graph tasks and Git bindings remain external.
 pub use aq_project_policy as domain;
 mod external;
-#[cfg(feature = "long_running_supervisors")]
+
 pub(crate) mod pause;
 pub(crate) mod workspace;
 use crate::{AppState, authz::RequireOwner, error::AppError};
@@ -44,7 +44,7 @@ struct Page {
 }
 pub fn admin_routes() -> Router<AppState> {
     let routes = Router::new().merge(workspace::owner_routes());
-    #[cfg(feature = "long_running_supervisors")]
+
     let routes = routes.merge(pause::routes());
     routes
         .route("/api/projects", get(list))
@@ -517,7 +517,7 @@ async fn check_eligibility_current(
     let initial_node_live = node_current(state, request.node_id).await?;
     let early = local_reasons(&record, request, &state.config.projects, initial_node_live);
     // A paused project admits no new attempt; a pinned execution continues.
-    #[cfg(feature = "long_running_supervisors")]
+
     let early = pause::with_reason(state, id, early, execution_read).await?;
     if !early.is_empty() {
         return Ok(Eligibility {

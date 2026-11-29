@@ -1,43 +1,14 @@
-# Central supervisors
+# Supervisors
 
-2026-11-13: aligned with the rolling-records principle
-([architecture 0006](../architecture/0006-records-are-rolling.md));
-implementation pending.
+Each enabled supervisor runs one persistent interactive CLI in its own
+server-side container, with separate supervisor capacity. Owner chat contains
+owner messages and explicit `supervisor.post` messages. Internal inbox mail and
+periodic digests stay separate. The terminal is read-only.
 
-Global and project supervisors use the retained mailbox and dispatch protocol.
-Each project has a distinct immutable conversation, actor, controller, container,
-native home and workspace. These are central services, not enrolled workers.
-Starting one does not consume a worker slot. Implementation is delegated to AQ
-tasks and remains visible in Work and Agents.
-
-Open Supervisor, choose a scope, select a saved supervisor intelligence profile, and
-Start. The controller reports Ready between turns and Working during a physical
-generation. Confirmed task creations appear as task links beneath its reply.
-Proposals use draft tasks; active work requires an execution request. Stop
-revokes tools immediately and waits for physical stopped-writer evidence.
-A conversation keeps its most recent 4,096 messages, and older ones are deleted
-as new ones arrive; task operations keep their receipts for their replay window
-(architecture 0006; pending, today a full conversation refuses new messages).
-Profile changes affect subsequent turns. Inspect the retained dispatch and
-actual task state before retrying a command whose outcome is uncertain.
-
-When the guardian proves a turn never started, the controller retries its
-retained messages automatically. Set `automatic_turn_retries` in the manager's
-`service` JSON to change the one-retry default. Zero disables automatic turn
-retries. The allowance follows the individual messages across batches and
-controller restarts. A confirmed reply finishes the turn. If the turn may
-have made a task change, the controller reports its dispatch ID and keeps
-the messages pending for inspection, including across a stop and start.
-An operator can stop and start to retry a verified nonstart after its
-automatic allowance is exhausted.
-
-The central fleet supports subscription-backed OpenAI profiles through Codex CLI
-0.166.0 and Anthropic profiles through Claude Code 2.1.318 when Claude is installed
-and configured. Each turn uses the harness selected by its saved profile.
-Turns respect the existing one-hour central authority limit and renew the
-physical permit. Prior history is frozen with new
-input (32 messages / 64 KiB); it is context, not re-reserved work. Workers can
-send completion and blocker messages to their supervisor conversation.
+The controller adopts a live tmux instance after restart, resumes a crashed CLI,
+and renews context at idle points. Settings control digest and delivery limits,
+crash-loop handling, context renewal, credential leases, and rolling retention.
+Stop revokes credentials after proving tmux and the native UID's processes gone.
 
 ## Local fleet manager
 
@@ -47,34 +18,25 @@ service with Docker access. It creates only scope-labelled
 read-only root filesystem, private writable workspace/home/tmp, private PID namespace, 0.5 CPU, 2 GiB memory, 512 processes, a distinct durable
 state volume, and no Docker socket. Routine reconciliation retains existing
 containers. The explicit upgrade command replaces a controller after a confirmed
-stop. An uncertain generation requires operator inspection. Stopping the manager leaves controllers alive; dashboard
+stop. An uncertain stop requires operator inspection. Stopping the manager leaves controllers alive; dashboard
 Stop requests a confirmed native stop.
 
 The mode-0600 manager JSON supplies `image` (Docker sha256 image ID), `prefix`,
 `network`, `postgres_container`, and `service`. The latter is ServiceConfig
 without `conversation_id`: private PostgreSQL URL, `authority_id`, `root`,
 `workspace`, `homes`, `helper`, `tmux`, `tmux_version` and machine
-`server_origin`. For Codex, add `native`, `native_digest` and `secret_file`
-(`/login/auth.json`) inside `service`, plus `subscription_file` at the top
-level. The
-manager supplies the scope and copies protected configuration through stdin
-before startup. Every Codex-capable supervisor mounts a shared login volume
-(`<prefix>login`) at `/login`, seeded once from `subscription_file`. A refresh
-rotates the ChatGPT refresh token, so separate copies lock each other out; with
-one file, validated refreshes are copied back under the host's lock on `/login`
-and every turn starts from the newest. Host authentication is never rewritten.
-With the `long_running_supervisors` build, set `"leased_codex_login": true` in
-the manager JSON and give Codex only `native` and `native_digest` (no
-`secret_file`, no `subscription_file`). Each Codex controller then leases its
-login from the server's versioned login store (`/v1/supervisor/login`, the
-provider's subscription login open to all enrolled nodes) and writes every
-refresh back with compare-and-swap, as task attempts do; no login volume or
-host lock is used. Existing controllers that mount `/login` need an explicit
-upgrade. P12 removes the shared volume.
+`server_origin`. For Codex, add only `native` and `native_digest` inside
+`service`. Each controller leases its login from the server's versioned login
+store (`/v1/supervisor/login`) and writes refreshes back with compare-and-swap.
+The fleet manager has no Codex login file or shared login volume. Existing
+controllers that mount `/login` require an explicit upgrade. For Claude, use
+`claude` and `claude_subscription_dir` as described below.
+The manager supplies the scope and copies protected configuration through stdin
+before startup.
 Native processes use UID 10001. Lifecycle, admission and database material
 remain root-only.
 
-The image and executable digests are in the immutable turn plan. Install the complete pinned Codex package: codex, adjacent codex-code-mode-host, codex-path/rg and codex-resources/bwrap. Verify all four against the matching aq-worker native-runtime pins. The CLI alone can answer text but cannot execute tools. This local
+The controller checks the configured image and executable digests. Install the complete pinned Codex package: codex, adjacent codex-code-mode-host, codex-path/rg and codex-resources/bwrap. Verify all four against the matching aq-worker native-runtime pins. The CLI alone can answer text but cannot execute tools. This local
 subscription adapter does not claim a new native mapper/resource qualification
 or hostile-network containment. The development stack network is trusted.
 
@@ -181,3 +143,26 @@ explicit state and message. Only files of messages dispatched to that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Owner
 configuration commands remain unavailable. Exact mutation
 identities and receipts are retained across uncertain responses.
+
+## Cutover and rollback
+
+Deploy the server and supervisor images from the same source and feature set:
+the supervisor binary embeds the command registry. Persistent sessions are the
+default in both release images.
+
+1. Review the owner's completed qualification record and actions log.
+2. Disable every supervisor with `supervisor.control enabled=false` and wait for
+   `stopped` with proof.
+3. Take and verify a database backup before migration 0205 runs.
+4. Deploy the matching server and supervisor image pair together. Migration
+   0205 preserves mailbox conversations and converts retained replies (including
+   attachments and cursor order) to posts, then drops bounded-turn state.
+5. Upgrade fleet containers and re-enable supervisors. Each starts a fresh
+   session pointing at its inbox, including mail received while stopped.
+
+Rollback requires the previous image pair and a database restored from the
+pre-cutover backup. Mail received after the backup is lost on rollback; record
+that loss window in the cutover record. There is no compatibility path.
+
+Deployment, qualification, backups, and production cutover are operator actions;
+this source change does not perform them.

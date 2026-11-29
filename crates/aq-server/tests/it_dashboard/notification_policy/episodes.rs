@@ -138,7 +138,6 @@ fn every_kind_has_a_stable_wire_name_and_label() {
             "storage.pressure",
             "sandbox.preserved",
             "session.stalled",
-            #[cfg(feature = "long_running_supervisors")]
             "supervisor.global_unavailable",
         ]
     );

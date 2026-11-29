@@ -16,4 +16,3 @@ axum.workspace = true
 aq-selection = { path = "../aq-selection" }
 
 [features]
-long_running_supervisors = []

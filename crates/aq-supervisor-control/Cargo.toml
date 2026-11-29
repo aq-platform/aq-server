@@ -4,11 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 [features]
+default = ["supervisor_full_access"]
 # Supervisors get full access (owner scope and registry), including read-only
 # code access through aq-git (`/v1/supervisor/git`); off by default.
 supervisor_full_access = ["dep:tower", "dep:aq-delivery"]
-# Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = ["aq-manual-sessions/long_running_supervisors", "supervisor_full_access", "aq-role-settings/long_running_supervisors"]
 
 [dependencies]
 axum.workspace = true
@@ -22,7 +21,6 @@ tower = { workspace = true, optional = true }
 uuid.workspace = true
 aq-role-settings = { path = "../aq-role-settings" }
 aq-manual-sessions = { path = "../aq-manual-sessions" }
-aq-central-authority = { path = "../aq-central-authority" }
 aq-delivery = { path = "../aq-delivery", optional = true }
 async-trait.workspace = true
 sha2.workspace = true

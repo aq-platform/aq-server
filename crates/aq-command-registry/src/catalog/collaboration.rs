@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
-    #[cfg(feature = "long_running_supervisors")]
+
     read(
         "supervisor.inspect",
         "supervisor.control",
@@ -12,7 +12,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/supervisors/{id}/inspect",
         &[("id", "conversation_id")],
     ))),
-    #[cfg(feature = "long_running_supervisors")]
+
     owner_write(
         "supervisor.nudge",
         "supervisor.control",
@@ -23,7 +23,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","body"],"properties":{"conversation_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":16384}}}"#,
         ),
     ),
-    #[cfg(feature = "long_running_supervisors")]
+
     owner_write(
         "supervisor.restart",
         "supervisor.control",

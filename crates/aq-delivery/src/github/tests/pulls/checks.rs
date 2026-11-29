@@ -251,7 +251,6 @@ async fn check_runs_are_read_across_pages() {
 }
 
 /// Museum: branch protection permits ci, while optional smoke breaks main.
-#[cfg(feature = "long_running_supervisors")]
 #[tokio::test]
 async fn default_branch_checks_include_optional_runs_and_commit_statuses() {
     for (smoke, status, expected, failed) in [

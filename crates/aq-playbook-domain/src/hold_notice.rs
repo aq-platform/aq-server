@@ -2,8 +2,7 @@
 //! 5.2), whatever the hold's source: the attempts of the task with their
 //! outcomes, the recorded result's pull request and failed check evidence
 //! with the log tail, and the commands that apply. The delivery playbook's
-//! notice ([`crate::delivery_decisions::notification`]) and the scheduler's
-//! ([`crate::scheduling_notices`]) both end with it, so that a delivery hold
+//! notice ([`crate::delivery_decisions::notification`]) and the digest share its evidence, so that a delivery hold
 //! is one case of the general notice. Mechanism only: it states facts and
 //! names commands; what to do is the supervisor's decision.
 use crate::{Result, delivery_store};

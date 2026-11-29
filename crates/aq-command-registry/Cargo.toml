@@ -6,10 +6,9 @@ publish = false
 description = "The AQ command registry (spec 0006 §4): command specs, per-principal dispatch, discovery, commands.json and the route classification"
 
 [features]
-# Supervisors get full access (owner scope and registry); off by default.
+default = ["supervisor_full_access"]
+# Supervisors use the owner bridge and command registry by default.
 supervisor_full_access = []
-# Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = ["supervisor_full_access"]
 # Spec 0017: the agent's `environment.try` commands. Off by default.
 project_environments = ["aq-agent-grants/project_environments"]
 

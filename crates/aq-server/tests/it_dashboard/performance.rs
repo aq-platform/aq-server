@@ -246,23 +246,6 @@ impl ReportTask {
         .await
         .unwrap();
     }
-
-    async fn record_reminder(&self, pool: &PgPool) {
-        sqlx::query(
-            "INSERT INTO supervisor_hold_followups(project_id,identity_digest,since_ms,task_id,
-             attempt_id,next_check_at_ms,initial_message_id,last_message_id,reminders_sent)
-             SELECT project_id,key,since_ms,task_id,attempt_id,$1,$2,$3,1
-             FROM supervisor_hold_waits WHERE project_id=$4 AND task_id=$5",
-        )
-        .bind(MERGE + 45 * MINUTE)
-        .bind(Uuid::new_v4())
-        .bind(Uuid::new_v4())
-        .bind(self.project)
-        .bind(self.task)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
 }
 
 async fn sibling(f: &Fixture, project: Uuid) -> Fixture {
@@ -360,7 +343,6 @@ async fn reference_report_preserves_evidence_across_scope_cutoff_and_replay() {
         json!(held.task)
     );
     assert_eq!(holds_before["holds"]["rows"][0]["age_ms"], 90 * MINUTE);
-    held.record_reminder(&pool).await;
 
     let fleet = success(&app, "summary", None, CUTOFF).await;
     assert_eq!(fleet["outcomes"]["verified_merges"], 2);
@@ -388,10 +370,7 @@ async fn reference_report_preserves_evidence_across_scope_cutoff_and_replay() {
     let after = success(&app, "holds", Some(task.project), CUTOFF).await;
     assert_eq!(after["holds"]["oldest_age_ms"], 90 * MINUTE);
     assert_eq!(after["holds"]["rows"][0]["since_ms"], READY);
-    assert_eq!(
-        after["holds"]["rows"][0]["next_check_at_ms"],
-        MERGE + 45 * MINUTE
-    );
+    assert_eq!(after["holds"]["rows"][0]["next_check_at_ms"], Value::Null);
     assert_hold_pagination(&app, task.project, [held.task, hidden.task]).await;
 }
 

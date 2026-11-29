@@ -1,4 +1,3 @@
-#![cfg(feature = "long_running_supervisors")]
 //! Long-running supervisors P6: the digest tick reads its sources from the
 //! database and delivers one digest to the supervisor's inbox, grouped by
 //! cause. A tick with nothing changed delivers nothing.

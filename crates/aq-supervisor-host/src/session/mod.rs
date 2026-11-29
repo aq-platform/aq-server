@@ -718,7 +718,7 @@ impl Controller {
         Ok(true)
     }
     async fn stopped_report(&self, now: u64) -> Result<()> {
-        sqlx::query("INSERT INTO supervisor_service_reports(conversation_id,instance_id,observed_at_ms,phase,stage) VALUES($1,$2,$3,'stopped','Supervisor stopped with proof') ON CONFLICT(conversation_id) DO UPDATE SET instance_id=EXCLUDED.instance_id,observed_at_ms=EXCLUDED.observed_at_ms,phase=EXCLUDED.phase,stage=EXCLUDED.stage,session_id=NULL,last_error=NULL")
+        sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms) VALUES($1,$2,'stopped','','','','','',$3,$3) ON CONFLICT(conversation_id) DO UPDATE SET phase='stopped',heartbeat_at_ms=EXCLUDED.heartbeat_at_ms,last_error=NULL")
             .bind(self.config.conversation_id).bind(self.state.as_ref().map_or_else(Uuid::new_v4, |s| s.instance)).bind(now as i64).execute(&self.pool).await?;
         Ok(())
     }

@@ -2301,7 +2301,6 @@ mod delivery {
         let h = delivery(false).await;
         h.limits(DeliveryLimits {
             decision_repeat_ms: 120_000,
-            hold_followup_interval_ms: 600_000,
             ..Default::default()
         })
         .await;
@@ -4195,7 +4194,6 @@ mod delivery {
 
         /// `project.pause` stops the merge where it is decided: the step waits, no
         /// merge reaches the forge, and `project.resume` lets the same step through.
-        #[cfg(feature = "long_running_supervisors")]
         #[tokio::test]
         async fn a_paused_project_runs_no_merge_until_it_is_resumed() {
             let (h, fake) = harness().await;

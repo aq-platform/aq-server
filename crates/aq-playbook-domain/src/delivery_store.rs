@@ -447,7 +447,7 @@ pub async fn plan(
     let timing = Timing {
         repeat_ms,
         run_bound_ms: (limits.longest_check_wait_ms as i64).saturating_add(repeat_ms),
-        rejection_repeat_ms: (limits.hold_followup_interval_ms as i64).max(repeat_ms),
+        rejection_repeat_ms: repeat_ms,
     };
     if !active(db, namespace).await? {
         return Ok(vec![]);

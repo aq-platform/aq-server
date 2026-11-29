@@ -1,12 +1,10 @@
 //! Human global-conversation admission over AQ-11 mail, never runtime delivery.
 mod attachments;
-pub mod dispatch;
-#[cfg(feature = "long_running_supervisors")]
+
 mod inbox;
 mod marker;
 mod reads;
 pub mod reply;
-pub mod reservations;
 mod writes;
 use super::{Envelope as Mail, append, digest, receipt, replay, sender_key};
 use crate::{AppState, authz::RequireOwner, error::AppError, store::User};
@@ -26,7 +24,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 pub(crate) use writes::action::SendMessage;
-#[cfg(feature = "long_running_supervisors")]
+
 pub use writes::digest_in;
 pub(crate) use writes::system_message;
 pub(crate) use writes::system_message_in;
@@ -75,9 +73,8 @@ fn runtime() -> Runtime {
 /// X4: owner reads report the active central session bound to this
 /// conversation. Admission receipts keep the admission-time [`runtime`].
 async fn live_runtime(pool: &PgPool, conversation: Uuid) -> Runtime {
-    let binding = dispatch::binding(pool, Some(conversation))
-        .await
-        .map(|b| json!(b));
+    let binding = sqlx::query_scalar::<_, Value>("SELECT jsonb_build_object('session_id',c.session_id,'instance_id',s.instance_id,'phase',s.phase) FROM supervisor_controls c JOIN supervisor_sessions s USING(conversation_id) WHERE c.conversation_id=$1 AND c.enabled AND s.phase IN ('starting','running','restarting')")
+        .bind(conversation).fetch_optional(pool).await.ok().flatten();
     let ready = binding.is_none() && aq_supervisor_control::connected(pool, conversation).await;
     Runtime::live(binding, ready)
 }
@@ -154,7 +151,6 @@ pub fn routes(state: &AppState) -> Router<AppState> {
 pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
     let service = Arc::new(Service::new(state));
     let router = Router::new()
-        .route("/v1/supervisor/conversation/replies", post(reply::reply))
         .route(
             "/v1/supervisor/conversation/attachments/{attachment}",
             get(attachments::supervisor_download),
@@ -163,7 +159,7 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
             "/v1/supervisor/conversation/attachments/{attachment}/text",
             get(attachments::supervisor_download),
         );
-    #[cfg(feature = "long_running_supervisors")]
+
     let router = router
         .route("/v1/supervisor/messages/send", post(inbox::send))
         .route("/v1/supervisor/inbox", post(inbox::list))
@@ -224,7 +220,6 @@ fn key(conversation: Uuid) -> Result<String> {
 /// A supervisor's inbox: its thread, the recipient stored with its mail and
 /// the mailbox key. Notices, escalations and worker mail go here, not to the
 /// conversation the owner reads.
-#[cfg(feature = "long_running_supervisors")]
 pub(super) async fn inbox_of(
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,

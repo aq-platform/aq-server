@@ -772,13 +772,9 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "result.show",
         "result.detail",
         "attempt.show",
-        #[cfg(feature = "long_running_supervisors")]
         "message.send",
-        #[cfg(feature = "long_running_supervisors")]
         "message.inbox",
-        #[cfg(feature = "long_running_supervisors")]
         "message.body",
-        #[cfg(feature = "long_running_supervisors")]
         "message.ack",
     ];
     let r = Registry::new(&actions()).unwrap();
@@ -939,7 +935,6 @@ fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
     }
 }
 
-#[cfg(feature = "long_running_supervisors")]
 #[test]
 fn global_supervisor_tools_are_owner_and_supervisor_only() {
     let r = Registry::new(&actions()).unwrap();

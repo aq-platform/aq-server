@@ -1,4 +1,4 @@
-//! The feature-selected serve entry point; no per-turn files or sticky failures.
+//! Persistent session controller entry point.
 pub use crate::service_config::{NativeInstallation, ServiceConfig};
 use crate::session::Controller;
 use anyhow::Result;

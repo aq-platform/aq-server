@@ -13,31 +13,6 @@ fn actions() -> serde_json::Value {
     serde_json::from_slice(&aq_server::dashboard_api::actions::contract::schema_bytes()).unwrap()
 }
 
-/// The published contract is the feature-off build's; with
-/// `project_environments` the generated one adds `task.needs.set` and
-/// `needs` (checked by [`the_project_environments_contract_adds_needs`]).
-#[cfg(not(feature = "project_environments"))]
-// commands.json documents the default build.
-#[cfg(not(feature = "supervisor_full_access"))]
-// and so does not add the inbox commands of `long_running_supervisors`.
-#[cfg(not(feature = "long_running_supervisors"))]
-#[test]
-fn commands_json_is_generated_from_the_registry() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/commands/v1/commands.json");
-    let mut generated = serde_json::to_string_pretty(&aq_server::commands::document()).unwrap();
-    generated.push('\n');
-    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
-        std::fs::write(&path, &generated).unwrap();
-    }
-    let published = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        published == generated,
-        "protocol/commands/v1/commands.json drifted from the registry; regenerate it with \
-         AQ_REGENERATE_COMMANDS=1 cargo nextest run -p aq-server --test it_server -E 'test(/^commands::/)'"
-    );
-}
-
 #[test]
 fn every_action_kind_is_a_command_with_a_declared_grant() {
     let registry = aq_server::commands::registry();
@@ -220,18 +195,8 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             if !name.ends_with(".rs") || name == "dashboard_assets.rs" {
                 continue;
             }
-            // lib.rs mounts this module only in the feature-on build.
-            if name == "platform_diagnostics.rs" && !cfg!(feature = "long_running_supervisors") {
-                continue;
-            }
             let text = std::fs::read_to_string(&path).unwrap();
             for route in parse_source_routes(&path, &text, &consts) {
-                if !cfg!(feature = "long_running_supervisors")
-                    && name == "global.rs"
-                    && SUPERVISOR_INBOX_ROUTES.iter().any(|(_, p)| *p == route)
-                {
-                    continue;
-                }
                 out.entry(route).or_default().insert(name.clone());
             }
         }
@@ -240,32 +205,25 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
 }
 
 #[test]
-fn supervisor_inbox_routes_follow_the_build_feature() {
+fn supervisor_inbox_routes_are_always_mounted() {
     let registry = aq_server::commands::registry();
     let mounted = mounted();
     for (command, path) in SUPERVISOR_INBOX_ROUTES {
         let route = registry.get(command).and_then(|c| c.supervisor);
-        if cfg!(feature = "long_running_supervisors") {
-            assert_eq!(route.map(|r| r.path), Some(path), "{command}");
-            assert_eq!(routes::classify(registry, path), Some(Class::Command));
-            assert!(mounted.contains_key(path), "{path}");
-        } else {
-            assert_ne!(route.map(|r| r.path), Some(path), "{command}");
-            assert!(!mounted.contains_key(path), "{path}");
-            assert!(routes::classify(registry, path).is_none(), "{path}");
-        }
+
+        assert_eq!(route.map(|r| r.path), Some(path), "{command}");
+        assert_eq!(routes::classify(registry, path), Some(Class::Command));
+        assert!(mounted.contains_key(path), "{path}");
     }
 }
 
 #[test]
-fn platform_diagnostics_route_and_command_follow_the_feature() {
-    let enabled = cfg!(feature = "long_running_supervisors");
-    assert_eq!(mounted().contains_key("/api/platform/diagnostics"), enabled);
-    assert_eq!(
+fn platform_diagnostics_route_and_command_are_always_mounted() {
+    assert!(mounted().contains_key("/api/platform/diagnostics"));
+    assert!(
         aq_server::commands::registry()
             .get("platform.diagnostics")
-            .is_some(),
-        enabled
+            .is_some()
     );
 }
 
@@ -349,18 +307,6 @@ fn reviewed_node_route(path: &str) -> bool {
         )
 }
 
-/// The source scan ignores `cfg`, so the project pause routes (long-running
-/// supervisors P8) appear mounted in a build without the flag, where the
-/// registry does not carry their commands. With the flag they are the
-/// `project.pause` and `project.resume` command routes.
-fn flagged_command_route(path: &str) -> bool {
-    !cfg!(feature = "long_running_supervisors")
-        && matches!(
-            path,
-            "/api/projects/{id}/pause" | "/api/projects/{id}/resume"
-        )
-}
-
 #[test]
 fn every_mounted_route_is_a_command_or_reviewed() {
     let registry = aq_server::commands::registry();
@@ -369,9 +315,7 @@ fn every_mounted_route_is_a_command_or_reviewed() {
     let unclassified: Vec<_> = mounted
         .iter()
         .filter(|(path, _)| {
-            routes::classify(registry, path).is_none()
-                && !reviewed_node_route(path)
-                && !flagged_command_route(path)
+            routes::classify(registry, path).is_none() && !reviewed_node_route(path)
         })
         .collect();
     assert!(

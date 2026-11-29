@@ -9,7 +9,7 @@ pub mod intelligence;
 pub mod logins;
 mod management;
 mod stream;
-#[cfg(feature = "long_running_supervisors")]
+
 mod supervisor;
 mod terminal;
 mod worker;
@@ -29,7 +29,7 @@ pub struct Runtime(
     Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
     Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
     Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
-    #[cfg(feature = "long_running_supervisors")] Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
+    Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
 );
 /// What a live terminal stream is attached to. Each kind has its own screens.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,7 @@ enum Subject {
     HostShell,
     /// A queued attempt's session-host terminal on the node that runs it.
     Attempt,
-    #[cfg(feature = "long_running_supervisors")]
+
     Supervisor,
 }
 impl Subject {
@@ -48,7 +48,6 @@ impl Subject {
         self == Self::Attempt || self.read_only()
     }
     fn read_only(self) -> bool {
-        #[cfg(feature = "long_running_supervisors")]
         if self == Self::Supervisor {
             return true;
         }
@@ -152,7 +151,6 @@ impl Service {
         self
     }
     /// Separate screens and producer authority from enrolled worker terminals.
-    #[cfg(feature = "long_running_supervisors")]
     pub fn supervisor_routes<S: Clone + Send + Sync + 'static>(
         &self,
         producer: Auth,
@@ -253,7 +251,7 @@ async fn terminal_subject(s: &Service, id: Uuid) -> Result<(Uuid, bool)> {
     match s.subject {
         Subject::HostShell => host::subject(s, id).await,
         Subject::Attempt => attempt::subject(s, id).await,
-        #[cfg(feature = "long_running_supervisors")]
+
         Subject::Supervisor => supervisor::subject(s, id).await,
         Subject::Manual => {
             let v = session(s, id).await?;

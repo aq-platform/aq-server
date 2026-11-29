@@ -45,17 +45,6 @@ impl ContextRef {
     fn valid(&self) -> bool {
         !self.id.is_nil() && self.revision.as_deref().is_none_or(|r| positive(r).is_ok())
     }
-    /// One stable line for the supervisor turn text.
-    pub(super) fn render(&self) -> String {
-        let kind = serde_json::to_value(self.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        match &self.revision {
-            Some(r) => format!("{kind} {} revision {r}", self.id),
-            None => format!("{kind} {}", self.id),
-        }
-    }
 }
 /// Decodes stored context refs, refusing anything the writer could not produce.
 pub(super) fn stored_context(raw: Option<Value>) -> Result<Vec<ContextRef>> {
@@ -209,19 +198,6 @@ pub(super) async fn enqueue(
     }
     Ok(receipt.outcome())
 }
-/// Seed historical fixtures through the real mailbox writer without requiring
-/// the dashboard action journal introduced after their migration prefix.
-#[cfg(test)]
-pub(super) async fn enqueue_historical_fixture(
-    state: &AppState,
-    user: &User,
-    id: Uuid,
-    bytes: Bytes,
-) -> Result<Response> {
-    enqueue_domain(state, &Service::new(state), user, id, bytes)
-        .await
-        .map(Receipt::outcome)
-}
 
 async fn enqueue_domain(
     state: &AppState,
@@ -351,11 +327,10 @@ async fn append_owner_message(
     Ok(Some(cursor))
 }
 /// Spec 0012 §8: AQ itself tells a supervisor, through the same mailbox
-/// append and retained-capacity charge as an owner's message, so the next
-/// turn of that supervisor receives it. `project` addresses that project's
+/// append as owner mail. Its next idle input points to the inbox. `project` addresses that project's
 /// supervisor, or the global one when it is `None` or the project has none.
 /// The sender is the fixed system component, as for the stall ladder's
-/// nudges; the receipt is what `central_global_mail_source_valid` proves.
+/// nudges; the receipt records admission.
 pub(crate) async fn system_message(
     pool: &PgPool,
     project: Option<Uuid>,
@@ -401,7 +376,7 @@ pub(crate) async fn system_message_in(
         .map_err(|_| unavailable())?;
     // The notice goes to the supervisor's inbox, not the conversation the
     // owner reads. Retention is rolling, so nothing is charged or refused.
-    #[cfg(feature = "long_running_supervisors")]
+
     let (conversation, mail) = {
         let (thread, to, mailbox_key) = super::inbox_of(tx, conversation).await?;
         let mail = Mail {
@@ -413,25 +388,7 @@ pub(crate) async fn system_message_in(
         };
         (thread, mail)
     };
-    #[cfg(not(feature = "long_running_supervisors"))]
-    let mail = {
-        let reserved = i64::try_from(body.len() + 4096).map_err(|_| invalid())?;
-        if !aq_supervisor_control::charge(tx, conversation, reserved, MAX_OPERATIONS, MAX_BYTES)
-            .await
-            .map_err(db)?
-        {
-            return Err(AppError::Maintenance(
-                "supervisor mailbox retention capacity exhausted".into(),
-            ));
-        }
-        Mail {
-            message_id: message,
-            thread_id: conversation,
-            recipient: recipient(conversation),
-            mailbox_key: key(conversation)?,
-            body,
-        }
-    };
+
     let cursor = append(tx, mail, &sender, &payload, at_ms)
         .await
         .map_err(|_| unavailable())?;
@@ -445,7 +402,6 @@ pub(crate) async fn system_message_in(
 /// `conversation`, appended to that supervisor's inbox in the caller's
 /// transaction. The sender is the fixed `digest` system component, so a reader
 /// of the inbox tells a digest from other mail.
-#[cfg(feature = "long_running_supervisors")]
 pub async fn digest_in(
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,
