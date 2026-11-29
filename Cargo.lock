@@ -668,6 +668,7 @@ dependencies = [
  "aq-role-settings",
  "aq-routing",
  "aq-session-protocol",
+ "aq-stall-ladder",
  "async-trait",
  "axum",
  "chrono",

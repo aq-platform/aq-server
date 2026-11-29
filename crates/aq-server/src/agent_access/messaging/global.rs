@@ -26,6 +26,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 pub(crate) use writes::action::SendMessage;
+#[cfg(feature = "long_running_supervisors")]
+pub use writes::digest_in;
 pub(crate) use writes::system_message;
 pub(crate) use writes::system_message_in;
 type Result<T> = std::result::Result<T, AppError>;

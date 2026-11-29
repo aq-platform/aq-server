@@ -441,6 +441,42 @@ pub(crate) async fn system_message_in(
         .map_err(|_| unavailable())?;
     Ok(message)
 }
+/// Long-running supervisors P6: AQ's digest for the supervisor of
+/// `conversation`, appended to that supervisor's inbox in the caller's
+/// transaction. The sender is the fixed `digest` system component, so a reader
+/// of the inbox tells a digest from other mail.
+#[cfg(feature = "long_running_supervisors")]
+pub async fn digest_in(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    body: &str,
+    at_ms: u64,
+) -> Result<Uuid> {
+    if body.trim().is_empty() || body.len() > 16384 || body.contains('\0') || at_ms == 0 {
+        return Err(invalid());
+    }
+    let sender = json!({"kind":"system","component":"digest"});
+    let sender_key = sender_key(&sender).map_err(|_| unavailable())?;
+    let (operation, message) = (Uuid::new_v4(), Uuid::new_v4());
+    let (thread, recipient, mailbox_key) = super::inbox_of(tx, conversation).await?;
+    let payload = digest(&json!({"kind":"supervisor_digest","conversation_id":conversation,"operation_id":operation,"body":body}))
+        .map_err(|_| unavailable())?;
+    let mail = Mail {
+        message_id: message,
+        thread_id: thread,
+        recipient,
+        mailbox_key,
+        body,
+    };
+    let cursor = append(tx, mail, &sender, &payload, at_ms)
+        .await
+        .map_err(|_| unavailable())?;
+    let response = json!({"contract":"supervisor-digest-1","operation_id":operation,"message_id":message,"thread_id":thread,"cursor":cursor.to_string(),"disposition":"queued"});
+    receipt(tx, &sender_key, operation, &payload, &response)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(message)
+}
 pub(super) async fn lookup(
     Extension(service): Extension<Arc<Service>>,
     RequireOwner(user): RequireOwner,
