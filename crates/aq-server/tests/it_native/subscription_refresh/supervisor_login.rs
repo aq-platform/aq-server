@@ -62,6 +62,13 @@ async fn a_codex_supervisor_and_a_task_attempt_share_the_newest_login() {
         supervisor_refresh(&c, &token, 0, &first).await,
         (StatusCode::OK, ok(1, false))
     );
+    // Retrying after a lost response replays the same version, leaving the
+    // attempt's view of the shared lineage unchanged.
+    assert_eq!(
+        supervisor_refresh(&c, &token, 0, &first).await,
+        (StatusCode::OK, ok(1, true))
+    );
+    assert_eq!(rows(&c).await.len(), 1);
     // The attempt still holds version 0: refused with the current version,
     // and its write-back on version 1 is the next version.
     let second = codex_login("acct", NOW as i64 + 9);

@@ -877,6 +877,10 @@ async fn a_changed_codex_login_is_posted_once_and_a_conflict_resumes_at_idle() {
     let pid = f.pid();
     f.refresh_login();
     c.step(1004).await.unwrap();
+    // A controller restart retains both the pending idle restart and the
+    // digest of the refused file, so it does not post that change again.
+    drop(c);
+    let mut c = f.controller();
     c.step(1005).await.unwrap();
     assert_eq!(store.lock().unwrap().posts, [0, 1]);
     assert_eq!(f.state()["login_stale"], true);
