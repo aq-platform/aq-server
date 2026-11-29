@@ -42,4 +42,4 @@ DROP FUNCTION central_global_mail_source_valid(UUID);
 -- Older Settings documents may carry the discontinued reminder interval.
 UPDATE role_settings SET delivery_limits=delivery_limits-'hold_followup_interval_ms'
 WHERE delivery_limits ? 'hold_followup_interval_ms';
-UPDATE meta SET value='205' WHERE key='state_format_version';
+UPDATE meta SET value='206' WHERE key='state_format_version';
