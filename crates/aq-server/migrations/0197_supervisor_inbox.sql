@@ -94,4 +94,4 @@ CREATE INDEX supervisor_posts_order ON supervisor_posts(conversation_id, anchor)
 -- Rolling retention reads one thread newest first.
 CREATE INDEX supervisor_mail_thread_age ON mailbox_messages(thread_id, created_at_ms);
 
-UPDATE meta SET value='196' WHERE key='state_format_version';
+UPDATE meta SET value='197' WHERE key='state_format_version';
