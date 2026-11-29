@@ -2,7 +2,8 @@
 //! and a delivery decision are separate records and have different lifetimes.
 //! A new hold is told to its project's supervisor once, on its own; after
 //! that every open hold of the project appears in one grouped project review
-//! per interval, for as long as it lasts.
+//! per interval, for as long as it lasts. With `long_running_supervisors` the
+//! sweep sends nothing: the supervisor digest reports the holds instead.
 use crate::{Result, delivery_decisions, delivery_store};
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::{fmt::Debug, time::Duration};
@@ -290,7 +291,7 @@ fn quoted(text: &str) -> String {
 
 /// The cause a hold notice's evidence already names: the failed checks with
 /// the first line of the failed log, or the reason of an explicit agent blocker.
-fn cause(
+pub(crate) fn cause(
     checks: Option<String>,
     log: Option<String>,
     conclusion: Option<String>,
@@ -322,7 +323,7 @@ fn cause(
     (None, None)
 }
 
-fn age(ms: i64) -> String {
+pub(crate) fn age(ms: i64) -> String {
     let minutes = ms.max(0) / 60_000;
     match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
         (0, 0, m) => format!("{m}m"),
@@ -486,6 +487,11 @@ where
     E: Debug,
     GraphCheck: Future<Output = std::result::Result<bool, G>> + Send,
 {
+    // Long-running supervisors (P6): the digest reports every hold, so the
+    // sweep sends no first notice, reminder or review of its own.
+    if cfg!(feature = "long_running_supervisors") {
+        return Ok(());
+    }
     let supported: bool =
         sqlx::query_scalar("SELECT to_regclass('supervisor_hold_followups') IS NOT NULL")
             .fetch_one(pool)
