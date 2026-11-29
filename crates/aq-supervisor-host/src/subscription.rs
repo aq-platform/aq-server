@@ -2,7 +2,9 @@
 use crate::config::{Config, protected_read};
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::Digest;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(not(feature = "long_running_supervisors"))]
+use serde_json::json;
 use std::{
     io::{Read, Write},
     os::unix::{
@@ -91,9 +93,19 @@ pub async fn native(c: &Config, home: &Path, credential: &Path, startup: &[u8]) 
         "claude" => claude::turn(c, home, credential, startup, &executable, &actions).await?,
         _ => anyhow::bail!("unsupported subscription harness"),
     };
-    let token = protected_read_native(credential, identity.run_as)?;
-    let text = text.replace(std::str::from_utf8(&token)?, "[credential redacted]");
-    publish(c, credential, &shorten_message(text), &actions).await
+    #[cfg(feature = "long_running_supervisors")]
+    {
+        // Only explicit supervisor.post calls belong in the owner chat.
+        // The per-turn CLI remains until the session controller replaces it.
+        drop(text);
+        Ok(())
+    }
+    #[cfg(not(feature = "long_running_supervisors"))]
+    {
+        let token = protected_read_native(credential, identity.run_as)?;
+        let text = text.replace(std::str::from_utf8(&token)?, "[credential redacted]");
+        publish(c, credential, &shorten_message(text), &actions).await
+    }
 }
 
 async fn codex_turn(
@@ -553,6 +565,7 @@ pub(crate) fn read_reply(path: &Path, owner: u32) -> Result<String> {
     Ok(body)
 }
 
+#[cfg(not(feature = "long_running_supervisors"))]
 fn shorten_message(mut body: String) -> String {
     if body.len() > 16000 {
         let mut end = 15900;
@@ -565,6 +578,7 @@ fn shorten_message(mut body: String) -> String {
     body
 }
 
+#[cfg(not(feature = "long_running_supervisors"))]
 async fn publish(c: &Config, credential: &Path, body: &str, actions: &Path) -> Result<()> {
     // One short connection, closed before the HTTP retries: no pool, and no
     // session held for their duration.
@@ -615,6 +629,7 @@ async fn publish(c: &Config, credential: &Path, body: &str, actions: &Path) -> R
     anyhow::bail!("supervisor reply confirmation unavailable")
 }
 
+#[cfg(not(feature = "long_running_supervisors"))]
 fn action_receipts(actions: &Path) -> Result<Vec<uuid::Uuid>> {
     let Ok(bytes) = protected_read_native(actions, Identity::NATIVE.run_as) else {
         return Ok(Vec::new());

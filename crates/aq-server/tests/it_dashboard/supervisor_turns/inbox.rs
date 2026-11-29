@@ -295,4 +295,14 @@ async fn retention_rolls_and_never_refuses_mail() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
+    // Retention must also survive a server restart before more mail arrives.
+    let reopened = f.db.store().await;
+    drop(reopened);
+    // With no mail retained, the cursor still advances past any reserved
+    // message left behind. That is valid at startup too.
+    aq_server::row_retention::roll_supervisor_mail(&f.pool, 0, 512)
+        .await
+        .unwrap();
+    let _reopened = f.db.store().await;
+    f.send().await;
 }

@@ -98,6 +98,17 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
                 .map_err(|_| corrupt())?;
         expected.as_array_mut().ok_or_else(corrupt)?.extend(clock);
     }
+    if supported >= 197 {
+        // P2 rolling retention changes the guard on mailbox_operations too.
+        // Migrations run in every build, so attestation follows the schema
+        // version even when long_running_supervisors is disabled.
+        let name = "guard_central_global_mail";
+        replace_function(
+            &mut expected,
+            name,
+            super::central37::function_body(name, supported)?,
+        )?;
+    }
     Ok(expected)
 }
 
@@ -118,7 +129,11 @@ mod tests {
 
     #[test]
     fn catalog_overrides_follow_frozen_migration_boundaries() {
-        for name in ["settlement_claim_guard", "profiled_result_origin_valid"] {
+        for name in [
+            "settlement_claim_guard",
+            "profiled_result_origin_valid",
+            "guard_central_global_mail",
+        ] {
             let mut expected = None;
             for (version, sql) in super::super::MIGRATIONS {
                 if let Some(body) = aq_profiled_state::sql_function_body(sql, name) {

@@ -80,6 +80,7 @@ async fn fleet_performance_upgrade_attests_the_completion_clock_and_rejects_drif
     for mutation in [
         "ALTER TABLE profiled_task_completions DISABLE TRIGGER performance_pilot_completion_clock",
         "CREATE OR REPLACE FUNCTION performance_pilot_completion_clock() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE OR REPLACE FUNCTION guard_central_global_mail() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN OLD; END'",
     ] {
         let mut tx = pool.begin().await.unwrap();
         sqlx::raw_sql(mutation).execute(&mut *tx).await.unwrap();
