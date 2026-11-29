@@ -402,7 +402,13 @@ impl Controller {
                 } else if state.login_stale {
                     session.stop().await?;
                     return self
-                        .restart(state, &limits, now, "Codex login superseded", false)
+                        .restart(
+                            state,
+                            &limits,
+                            now,
+                            "Codex login superseded",
+                            RestartMode::Resume,
+                        )
                         .await;
                 } else if state.profile["harness"] == "claude"
                     && self.login_digest(&state.profile)? != state.login

@@ -747,7 +747,6 @@ async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
     f.stop(&mut c, 1003).await;
 }
 
-<<<<<<< HEAD
 /// Long-running supervisors P5: the server's versioned login store as the
 /// controller sees it (`/v1/supervisor/login`), in process. A write-back on a
 /// version that is no longer the newest is refused with `409`, as the server
@@ -936,7 +935,8 @@ async fn a_newer_stored_codex_login_resumes_the_cli_on_it_at_the_next_idle_point
     assert_eq!(store.lock().unwrap().posts, [1]);
     assert_eq!(store.lock().unwrap().login, refreshed);
     f.stop(&mut c, 1005).await;
-=======
+}
+
 #[tokio::test]
 async fn requested_restarts_prove_stop_resume_or_start_fresh_and_replay_once() {
     let f = Fixture::new("claude").await;
@@ -1054,5 +1054,4 @@ async fn inspect_terminal_snapshot_is_bounded_and_redacted() {
         tokio::task::yield_now().await;
     }
     f.stop(&mut c, 1002).await;
->>>>>>> refs/remotes/central/main
 }
