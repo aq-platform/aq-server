@@ -153,7 +153,12 @@ fn arguments(
     Ok(args)
 }
 
-fn broker_config(home: &Path, credential: &Path, origin: &str, actions: &Path) -> Result<String> {
+pub(crate) fn broker_config(
+    home: &Path,
+    credential: &Path,
+    origin: &str,
+    actions: &Path,
+) -> Result<String> {
     // Claude supplies its own environment to stdio MCP subprocesses. Start
     // the AQ client with an explicit environment so its broker and its git
     // operations never inherit the provider login.

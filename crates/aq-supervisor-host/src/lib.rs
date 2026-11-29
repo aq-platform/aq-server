@@ -11,7 +11,14 @@ mod journal;
 pub mod mcp;
 #[cfg(feature = "supervisor_full_access")]
 pub mod repo;
+#[cfg(not(feature = "long_running_supervisors"))]
 pub mod service;
+#[cfg(feature = "long_running_supervisors")]
+#[path = "session/service.rs"]
+pub mod service;
+mod service_config;
+#[cfg(feature = "long_running_supervisors")]
+pub mod session;
 pub mod subscription;
 pub mod tool;
 mod verifier;

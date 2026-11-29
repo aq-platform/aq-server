@@ -120,6 +120,15 @@ class Fleet:
         return self.query('SELECT conversation_id FROM supervisor_controls WHERE enabled ORDER BY conversation_id')
 
     def stopped_at(self, scope):
+        sessions = self.query("SELECT to_regclass('supervisor_sessions') IS NOT NULL") == ['t']
+        if sessions:
+            rows = self.query(
+                "SELECT r.heartbeat_at_ms FROM supervisor_controls c JOIN supervisor_sessions r USING(conversation_id) "
+                f"WHERE NOT c.enabled AND c.conversation_id = '{scope}' "
+                "AND r.phase = 'stopped' AND r.heartbeat_at_ms >= c.updated_at_ms"
+            )
+            if rows:
+                return int(rows[0])
         rows = self.query(
             "SELECT r.observed_at_ms FROM supervisor_controls c JOIN supervisor_service_reports r USING(conversation_id) "
             f"WHERE NOT c.enabled AND c.conversation_id = '{scope}' "
@@ -234,7 +243,7 @@ class Fleet:
             self.require_owned(record, name, scope)
             self.require_stopped(scope)
             if record['State']['Running']:
-                run(['docker', 'stop', '--timeout', '30', record['Id']])
+                run(['docker', 'stop', '--timeout', '60', record['Id']])
                 record = self.container(name)
             if record['State']['Status'] != 'exited' or record['State']['ExitCode'] != 0:
                 raise ValueError('retained controller needs a clean exit before upgrade')
@@ -267,8 +276,8 @@ class Fleet:
         run(['docker', 'volume', 'create', '--label', SCOPE_LABEL + '=' + scope, volume])
         cmd = ['docker', 'create', '--name', name, '--label', SCOPE_LABEL + '=' + scope,
                '--network', self.cfg['network'], '--read-only', '--tmpfs', '/tmp:rw,mode=1777',
-               '--tmpfs', '/native-homes:rw,mode=0711', '--cpus', '0.5', '--memory', '2g', '--memory-swap', '2g',
-               '--pids-limit', '512', '--stop-timeout', '30', '--restart', 'unless-stopped', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
+               '--mount', 'type=volume,src=' + name + '-homes,dst=/native-homes', '--cpus', '0.5', '--memory', '2g', '--memory-swap', '2g',
+               '--pids-limit', '512', '--stop-timeout', '60', '--restart', 'unless-stopped', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
                '--mount', 'type=volume,src=' + volume + ',dst=/state',
                '--mount', 'type=volume,src=' + name + '-workspace,dst=/workspace',
                '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
