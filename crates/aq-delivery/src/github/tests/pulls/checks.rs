@@ -249,3 +249,62 @@ async fn check_runs_are_read_across_pages() {
     assert_eq!(seen[5].query.as_deref(), Some("per_page=100&page=2"));
     assert_eq!(seen.len(), 7);
 }
+
+/// Museum: branch protection permits ci, while optional smoke breaks main.
+#[cfg(feature = "long_running_supervisors")]
+#[tokio::test]
+async fn default_branch_checks_include_optional_runs_and_commit_statuses() {
+    for (smoke, status, expected, failed) in [
+        (
+            Some("failure"),
+            "success",
+            ChecksState::Failed,
+            vec!["smoke"],
+        ),
+        (Some("success"), "success", ChecksState::Passed, vec![]),
+        (None, "success", ChecksState::Pending, vec![]),
+        (
+            Some("success"),
+            "failure",
+            ChecksState::Failed,
+            vec!["deploy"],
+        ),
+    ] {
+        let (app, mock) = ready().await;
+        mock.reply(
+            200,
+            vec![],
+            json!({"commit": {"sha": head()}, "protected": true,
+            "protection": {"required_status_checks": {"contexts": ["ci"]}}}),
+        );
+        mock.reply(
+            200,
+            vec![],
+            runs(&[
+                ("ci", "completed", Some("success")),
+                (
+                    "smoke",
+                    if smoke.is_some() {
+                        "completed"
+                    } else {
+                        "queued"
+                    },
+                    smoke,
+                ),
+            ]),
+        );
+        mock.reply(200, vec![], statuses(&[("deploy", status)]));
+        let read = app.default_branch_checks(&repo(), "main").await.unwrap();
+        assert_eq!(read.head, head());
+        assert_eq!(read.state, expected);
+        assert_eq!(read.failing, failed);
+        assert_eq!(
+            requests(&mock),
+            [
+                req("GET", "/branches/main"),
+                req("GET", &format!("/commits/{}/check-runs", head())),
+                req("GET", &format!("/commits/{}/status", head())),
+            ]
+        );
+    }
+}

@@ -196,6 +196,29 @@ impl<'a> Session<'a> {
 
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
+    #[cfg(feature = "long_running_supervisors")]
+    async fn default_branch_checks(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        let s = Session::new(self, repo).await?;
+        let branch = short_branch(branch)?;
+        let value: Value = s
+            .call(ApiRequest::new(Method::GET, &format!("/branches/{branch}")))
+            .await?;
+        let head = value["commit"]["sha"]
+            .as_str()
+            .ok_or_else(|| GitHubApiError::Protocol("branch without a head".into()))?;
+        commit_sha(head)?;
+        let reported = s.reported_checks(head).await?;
+        let (state, failing) = checks::evaluate(&BTreeMap::new(), &reported);
+        Ok(crate::default_branch_checks::HeadChecks {
+            head: head.to_owned(),
+            state,
+            failing,
+        })
+    }
     async fn open_or_find(
         &self,
         repo: &GitHubRepository,
