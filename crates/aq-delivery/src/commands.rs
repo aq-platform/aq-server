@@ -543,9 +543,11 @@ impl Delivery {
             }),
             Err(GitHubApiError::NotFound) => done(Completion::refused("no_pull_request")),
             // On replay the adapter reads the PR and checks its head before any PUT.
+            // A rate limit is transient: it retries (paced) instead of a final `unreachable`.
             Err(
                 error @ (GitHubApiError::Transport(_)
                 | GitHubApiError::Protocol(_)
+                | GitHubApiError::Retryable { .. }
                 | GitHubApiError::Status {
                     status: 500..=599, ..
                 }),

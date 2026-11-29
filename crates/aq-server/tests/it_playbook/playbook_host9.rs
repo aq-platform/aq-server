@@ -3088,6 +3088,50 @@ mod delivery {
             (attempt, task, result, branch)
         }
 
+        /// The successful result's recorded PR 7, its published head a and a passed check wait.
+        async fn seed_held_pull_request(h: &D, (attempt, task, result): (Uuid, Uuid, Uuid)) {
+            let pool = h.pool().await;
+            let head = oid('a');
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role=replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id)
+                         SELECT $1,$2,node_id,$3,$4,encode(sha256($4),'hex'),$4,$3 FROM execution_attempts WHERE attempt_id=$2")
+                .bind(result).bind(attempt).bind(Uuid::new_v4()).bind(br#"{"outcome":"success"}"#.as_slice())
+                .execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,7,'https://example.test/pr/7','open','unknown','failed','[]',$2)")
+                .bind(task).bind(h.clock()).execute(&mut *tx).await.unwrap();
+            let request = json!({
+                "result_ready":{"task_id":task,"project_id":h.scope.project_id,"attempt_id":attempt,"result_id":result},
+                "result_head":head,
+                "check_target":{
+                    "git":{"repository_id":Uuid::from_u128(1),"binding_generation":1},
+                    "github":{"owner":"Acme","name":"widgets"},
+                    "default_branch":"main"
+                },
+                "pull_request":7,"required":["lint"]
+            });
+            for (command, status, request, output) in [
+                (
+                    "branch.publish",
+                    "published",
+                    json!({}),
+                    json!({"head":head}),
+                ),
+                ("pull_request.await_checks", "passed", request, json!({})),
+            ] {
+                let op = Uuid::new_v4();
+                sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                             VALUES($1,$2,1,$3,$4,$5,3,$6,$7,$8,$9,$9)")
+                    .bind(op).bind(h.service.namespace.namespace_id).bind(op.to_string())
+                    .bind(command).bind(task.to_string()).bind(request).bind(status).bind(output)
+                    .bind(h.clock()).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+
         #[tokio::test]
         async fn a_publication_hold_rejoins_delivery_only_after_scoped_recovery_receipt() {
             let (h, forge) = harness().await;
@@ -3162,45 +3206,7 @@ mod delivery {
             let (h, forge) = harness().await;
             let (attempt, task, result, _) = seed_recoverable_hold(&h, "returns_exhausted").await;
             let pool = h.pool().await;
-            let head = oid('a');
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SET LOCAL session_replication_role=replica")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            sqlx::query("INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id)
-                         SELECT $1,$2,node_id,$3,$4,encode(sha256($4),'hex'),$4,$3 FROM execution_attempts WHERE attempt_id=$2")
-                .bind(result).bind(attempt).bind(Uuid::new_v4()).bind(br#"{"outcome":"success"}"#.as_slice())
-                .execute(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,7,'https://example.test/pr/7','open','unknown','failed','[]',$2)")
-                .bind(task).bind(h.clock()).execute(&mut *tx).await.unwrap();
-            let request = json!({
-                "result_ready":{"task_id":task,"project_id":h.scope.project_id,"attempt_id":attempt,"result_id":result},
-                "result_head":head,
-                "check_target":{
-                    "git":{"repository_id":Uuid::from_u128(1),"binding_generation":1},
-                    "github":{"owner":"Acme","name":"widgets"},
-                    "default_branch":"main"
-                },
-                "pull_request":7,"required":["lint"]
-            });
-            for (command, status, request, output) in [
-                (
-                    "branch.publish",
-                    "published",
-                    json!({}),
-                    json!({"head":head}),
-                ),
-                ("pull_request.await_checks", "passed", request, json!({})),
-            ] {
-                let op = Uuid::new_v4();
-                sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
-                             VALUES($1,$2,1,$3,$4,$5,3,$6,$7,$8,$9,$9)")
-                    .bind(op).bind(h.service.namespace.namespace_id).bind(op.to_string())
-                    .bind(command).bind(task.to_string()).bind(request).bind(status).bind(output)
-                    .bind(h.clock()).execute(&mut *tx).await.unwrap();
-            }
-            tx.commit().await.unwrap();
+            seed_held_pull_request(&h, (attempt, task, result)).await;
 
             *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
             *forge.mergeability.lock().unwrap() = Mergeability::Clean;
@@ -3235,6 +3241,118 @@ mod delivery {
                 0,
                 "the existing event owns the delivery check"
             );
+        }
+        /// Live 2026-11-29 (#347, #341): a merge refused during a GitHub rate limit held the
+        /// result `not_mergeable`, then the merge queue merged the PR, and the task stayed held
+        /// until the owner settled it by hand. Now the hold rejoins delivery once the forge shows
+        /// the merge at the result head. The playbook's replayed steps then record that merge's
+        /// evidence, which dependents' ancestry needs, and complete the task without the owner.
+        #[tokio::test]
+        async fn a_not_mergeable_hold_completes_once_its_pull_request_merged_elsewhere() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "not_mergeable").await;
+            let pool = h.pool().await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let decided: i64 = sqlx::query_scalar(
+                "SELECT decided_at_ms FROM delivery_decisions WHERE result_id=$1",
+            )
+            .bind(result)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            *forge.mergeability.lock().unwrap() = Mergeability::Blocked;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "an open, blocked PR stays held");
+            let seen: i64 = sqlx::query_scalar(
+                "SELECT updated_at_ms FROM delivery_pull_requests WHERE task_id=$1",
+            )
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(
+                seen > decided,
+                "the probe records the PR as seen open since the hold"
+            );
+            assert_eq!(
+                aq_delivery::git_grant::held_report(&pool, task)
+                    .await
+                    .unwrap(),
+                Some(result),
+                "an owner retry of an unmerged hold can reconcile it"
+            );
+
+            // The merge queue merges it at the result head.
+            *forge.pr_state.lock().unwrap() = PullRequestState::Merged;
+            *forge.merge_sha.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                    "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+
+            // The playbook's replay of the rejoined result, step by step. Its publication of a
+            // merged PR's head is `a_tracked_closed_or_merged_pr_is_never_recreated`'s.
+            h.port.latest.lock().unwrap().insert(
+                task,
+                Latest {
+                    workspace_id: h.scope.workspace_id,
+                    project_id: h.scope.project_id,
+                    attempt_id: attempt,
+                    result_id: result,
+                    outcome: "success".into(),
+                    changed: true,
+                    head: oid('a'),
+                    base: oid('c'),
+                    conclusion: String::new(),
+                },
+            );
+            h.port.known.lock().unwrap().insert((task, result));
+            let checks = json!({"task": task, "deadline_ms": 1000});
+            let merge = json!({"task": task, "method": "merge", "expected_head_sha": oid('a')});
+            for (i, (command, input, outcome)) in [
+                ("pull_request.await_checks", checks, "passed"),
+                ("pull_request.merge", merge, "merged"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                h.accepted(command, input).await;
+                assert_eq!(h.pass().await, 1, "{command}");
+                assert_eq!(h.completions().await[i].1["outcome"], outcome, "{command}");
+            }
+            let evidence: (Uuid, Uuid, String, String, String) = sqlx::query_as(
+                "SELECT attempt_id,result_id,expected_head_sha,merge_sha,target#>>'{git,repository_id}' FROM delivery_merge_evidence WHERE task_id=$1",
+            )
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                evidence,
+                (
+                    attempt,
+                    result,
+                    oid('a'),
+                    oid('e'),
+                    Uuid::from_u128(1).to_string()
+                )
+            );
+            let input = json!({"task": task.to_string(), "result_id": result.to_string()});
+            assert_eq!(
+                h.run("complete", "work.complete", input).await.outcome,
+                "completed"
+            );
+            let decision: String =
+                sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+                    .bind(result)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(decision, "completed");
         }
         /// A disposable Host10 producer with its real operation/evidence store.
         /// Only central Git and the forge response are scripted.
