@@ -31,13 +31,16 @@ async fn caller(
     let at = stamp(state)?;
     let principal =
         authenticate_in_transaction(&service.pool, tx, bearer(headers)?, "messaging", at).await?;
-    let conversation: Uuid = sqlx::query_scalar(
-        "SELECT conversation_id FROM central_supervisor_actors WHERE actor_id=$1",
-    )
-    .bind(principal.actor_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
+    let identity = if principal.generation == 0 {
+        "SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1"
+    } else {
+        "SELECT conversation_id FROM central_supervisor_actors WHERE actor_id=$1"
+    };
+    let conversation: Uuid = sqlx::query_scalar(identity)
+        .bind(principal.actor_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
     Ok((principal, conversation))
 }
 
@@ -362,6 +365,87 @@ pub(super) async fn post(
     )
     .await
     .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(response))
+}
+
+/// Supervisor coordination stays in the target's inbox. A global supervisor
+/// delegates across projects; a project supervisor replies to global or itself.
+pub(super) async fn send(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<Service>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>> {
+    let request: super::super::Send = parse(&bytes)?;
+    if request.message_id.is_nil()
+        || request.thread_id.is_nil()
+        || request.body.trim().is_empty()
+        || request.body.len() > 16384
+        || request.body.contains('\0')
+    {
+        return Err(invalid());
+    }
+    let at = stamp(&state)?;
+    let mut tx = service.tx().await?;
+    let (principal, conversation) = caller(&state, &mut tx, &service, &headers).await?;
+    let mut sender = author(&principal);
+    sender["conversation_id"] = json!(conversation);
+    let Recipient::GlobalSupervisor { conversation_id } = request.recipient else {
+        if principal
+            .project_id
+            .is_some_and(|id| !request.recipient.scope().is_ok_and(|(_, p, _)| p == id))
+        {
+            return Err(missing());
+        }
+        let response = super::super::send(&mut tx, request, sender, at)
+            .await
+            .map_err(|_| invalid())?;
+        tx.commit().await.map_err(db)?;
+        return Ok(Json(response));
+    };
+    if request.thread_id != conversation_id {
+        return Err(invalid());
+    }
+    let target = aq_supervisor_control::project(&mut tx, conversation_id)
+        .await
+        .map_err(db)?;
+    if principal
+        .project_id
+        .is_some_and(|project| target.is_some_and(|id| id != project))
+    {
+        return Err(missing());
+    }
+    let payload = digest(&json!({"kind":"supervisor_mail","request":&request,"sender":&sender}))
+        .map_err(|_| unavailable())?;
+    let actor = sender_key(&sender).map_err(|_| unavailable())?;
+    if let Some(old) = replay(&mut tx, &actor, request.operation_id, &payload)
+        .await
+        .map_err(|_| conflict())?
+    {
+        tx.commit().await.map_err(db)?;
+        return Ok(Json(old));
+    }
+    let (thread, recipient, mailbox_key) = super::inbox_of(&mut tx, conversation_id).await?;
+    let cursor = append(
+        &mut tx,
+        Mail {
+            message_id: request.message_id,
+            thread_id: thread,
+            recipient,
+            mailbox_key,
+            body: &request.body,
+        },
+        &sender,
+        &payload,
+        at,
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"thread_id":thread,"recipient":request.recipient,"cursor":cursor.to_string(),"disposition":"queued"});
+    receipt(&mut tx, &actor, request.operation_id, &payload, &response)
+        .await
+        .map_err(|_| unavailable())?;
     tx.commit().await.map_err(db)?;
     Ok(Json(response))
 }

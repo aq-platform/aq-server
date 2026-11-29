@@ -1,5 +1,6 @@
 //! One durable interactive session per supervisor. Every reconciliation pass has
 //! an explicit clock; recoverable errors leave the process and phase intact.
+mod global_tools;
 mod goal;
 pub mod launch;
 mod proof;
@@ -9,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use aq_manual_session::Session;
 use aq_role_settings::supervisor::SupervisorLimits;
 use aq_session_protocol::Digest;
+use global_tools::RestartMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -26,6 +28,7 @@ struct Control {
     profile: Value,
     project: Option<Uuid>,
     label: String,
+    restart_request: Option<aq_supervisor_control::global_tools::RestartRequest>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +52,8 @@ struct State {
     first_input: Uuid,
     stop_input: Uuid,
     reason: Option<String>,
+    #[serde(default)]
+    last_restart_request: Option<Uuid>,
 }
 pub struct Controller {
     config: ServiceConfig,
@@ -96,7 +101,7 @@ impl Controller {
         self.config.homes.join(state.home.to_string())
     }
     async fn control(&self) -> Result<Control> {
-        let row = sqlx::query("SELECT c.enabled,c.revision,c.profile,i.project_id,COALESCE(p.label,'Global supervisor') AS label FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) WHERE c.conversation_id=$1")
+        let row = sqlx::query("SELECT c.enabled,c.revision,c.profile,c.restart_request,i.project_id,COALESCE(p.label,'Global supervisor') AS label FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) WHERE c.conversation_id=$1")
             .bind(self.config.conversation_id).fetch_one(&self.pool).await?;
         Ok(Control {
             conversation: self.config.conversation_id,
@@ -107,6 +112,10 @@ impl Controller {
                 .unwrap_or(Value::Null),
             project: row.get("project_id"),
             label: row.get("label"),
+            restart_request: row
+                .get::<Option<Value>, _>("restart_request")
+                .map(serde_json::from_value)
+                .transpose()?,
         })
     }
     fn retain(&mut self, state: &State) -> Result<()> {
@@ -203,6 +212,7 @@ impl Controller {
             first_input: Uuid::new_v4(),
             stop_input: Uuid::new_v4(),
             reason: None,
+            last_restart_request: None,
         };
         let home = self.home(&state);
         std::fs::create_dir_all(&home)?;
@@ -243,6 +253,11 @@ impl Controller {
                 return self.begin_admitted(&control, &limits, now).await;
             }
         };
+        if let Some(request) = &control.restart_request
+            && state.last_restart_request != Some(request.operation_id)
+        {
+            return self.requested_restart(state, request, &limits, now).await;
+        }
         self.record(&state, now).await?;
         if state.phase == "crashlooping" {
             return Ok(());
@@ -258,7 +273,13 @@ impl Controller {
                 }
                 session.stop().await?;
                 return self
-                    .restart(state, &limits, now, &format!("CLI exited ({code})"), true)
+                    .restart(
+                        state,
+                        &limits,
+                        now,
+                        &format!("CLI exited ({code})"),
+                        RestartMode::Crash,
+                    )
                     .await;
             }
             let idle = session.is_idle().await?;
@@ -276,7 +297,13 @@ impl Controller {
                 {
                     session.stop().await?;
                     return self
-                        .restart(state, &limits, now, "Claude login changed", false)
+                        .restart(
+                            state,
+                            &limits,
+                            now,
+                            "Claude login changed",
+                            RestartMode::Resume,
+                        )
                         .await;
                 }
             } else {
@@ -287,12 +314,20 @@ impl Controller {
             state.phase = "running".into();
         } else if state.phase == "running" {
             return self
-                .restart(state, &limits, now, "container or CLI stopped", true)
+                .restart(
+                    state,
+                    &limits,
+                    now,
+                    "container or CLI stopped",
+                    RestartMode::Crash,
+                )
                 .await;
         } else {
             self.launch(&mut state, &limits, now).await?;
         }
-        self.record(&state, now).await
+        self.record(&state, now).await?;
+        self.publish_terminal(&state, &limits, now).await?;
+        self.acknowledge_restart(&state).await
     }
     async fn begin_admitted(
         &mut self,
@@ -358,8 +393,9 @@ impl Controller {
         limits: &SupervisorLimits,
         now: u64,
         reason: &str,
-        crashed: bool,
+        mode: RestartMode,
     ) -> Result<()> {
+        let crashed = matches!(mode, RestartMode::Crash);
         self.kill_native()?;
         ensure!(self.stop_proven().await?, "native stop proof pending");
         if crashed {
@@ -377,11 +413,13 @@ impl Controller {
         // A resume that exits before reaching idle gets one fresh fallback.
         let failed_resume =
             crashed && state.resume && state.idle_since.is_none() && state.resume_fallback;
-        state.resume = !failed_resume;
+        state.resume = !failed_resume && !matches!(mode, RestartMode::Fresh);
         state.resume_fallback = state.resume;
-        if failed_resume {
+        if failed_resume || matches!(mode, RestartMode::Fresh) {
             state.cli_id = Uuid::new_v4().to_string();
-            state.reason = Some("resume failed; starting fresh".into());
+            if failed_resume {
+                state.reason = Some("resume failed; starting fresh".into());
+            }
         }
         state.instance = Uuid::new_v4();
         state.first_input = Uuid::new_v4();

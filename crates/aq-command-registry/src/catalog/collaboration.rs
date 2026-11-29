@@ -2,6 +2,38 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    #[cfg(feature = "long_running_supervisors")]
+    read(
+        "supervisor.inspect",
+        "supervisor.control",
+        TargetRule::Own,
+        "Read a supervisor's session, unread inbox, notes, recent actions and terminal tail (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/inspect",
+        &[("id", "conversation_id")],
+    ))),
+    #[cfg(feature = "long_running_supervisors")]
+    owner_write(
+        "supervisor.nudge",
+        "supervisor.control",
+        "Send a nudge to a supervisor's internal inbox (global supervisor and owner)",
+        post_route(
+            "/api/supervisors/{id}/nudge",
+            &[("id", "conversation_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","body"],"properties":{"conversation_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"body":{"type":"string","minLength":1,"maxLength":16384}}}"#,
+        ),
+    ),
+    #[cfg(feature = "long_running_supervisors")]
+    owner_write(
+        "supervisor.restart",
+        "supervisor.control",
+        "Request a proven stop and restart; resume context unless fresh is true (global supervisor and owner)",
+        post_route(
+            "/api/supervisors/{id}/restart",
+            &[("id", "conversation_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","fresh"],"properties":{"conversation_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"fresh":{"type":"boolean"}}}"#,
+        ),
+    ),
     // A project supervisor reaches it for its own project only: the path
     // names the project (aq-supervisor-control `owner::names_only`).
     owner_write(

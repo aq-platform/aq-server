@@ -163,6 +163,7 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         );
     #[cfg(feature = "long_running_supervisors")]
     let router = router
+        .route("/v1/supervisor/messages/send", post(inbox::send))
         .route("/v1/supervisor/inbox", post(inbox::list))
         .route("/v1/supervisor/inbox/body", post(inbox::body))
         .route("/v1/supervisor/inbox/ack", post(inbox::ack))

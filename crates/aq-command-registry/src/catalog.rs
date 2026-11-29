@@ -202,6 +202,7 @@ pub fn catalog() -> Vec<CommandSpec> {
 fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 1] {
     for c in commands.iter_mut() {
         let path = match c.name {
+            "message.send" => "/v1/supervisor/messages/send",
             "message.inbox" => "/v1/supervisor/inbox",
             "message.body" => "/v1/supervisor/inbox/body",
             "message.ack" => "/v1/supervisor/inbox/ack",

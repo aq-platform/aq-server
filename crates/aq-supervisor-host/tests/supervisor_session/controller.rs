@@ -562,3 +562,106 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     assert!(!args.lines().last().unwrap().contains("--resume"));
     f.stop(&mut c, 1004).await;
 }
+
+#[tokio::test]
+async fn requested_restarts_prove_stop_resume_or_start_fresh_and_replay_once() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let original = f.state()["cli_id"].clone();
+    for (now, fresh) in [(1002, false), (1004, true)] {
+        // Explicit restart works while busy, unlike idle-only context renewal.
+        std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
+        f.input("busy").await;
+        f.wait_input("busy").await;
+        let old_instance = f.state()["instance"].clone();
+        let operation = Uuid::new_v4();
+        let request = json!({"operation_id":operation,"fresh":fresh,"requested_by":Uuid::new_v4(),"requested_at_ms":now});
+        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+            .bind(f.config.conversation_id)
+            .bind(&request)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        c.step(now).await.unwrap();
+        let marker = format!("after restart {now}");
+        f.input(&marker).await;
+        f.wait_input(&marker).await;
+        assert_ne!(f.state()["instance"], old_instance);
+        assert_eq!(f.state()["consecutive"], 0);
+        if fresh {
+            assert_ne!(f.state()["cli_id"], original);
+        } else {
+            assert_eq!(f.state()["cli_id"], original);
+        }
+        let pending: Option<Value> = sqlx::query_scalar(
+            "SELECT restart_request FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(pending.is_none());
+        let instance = f.state()["instance"].clone();
+        // Recreate a crash between launch and acknowledgement, then adopt.
+        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+            .bind(f.config.conversation_id)
+            .bind(request)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        drop(c);
+        c = f.controller();
+        c.step(now + 1).await.unwrap();
+        assert_eq!(
+            f.state()["instance"],
+            instance,
+            "handled request survives adoption"
+        );
+        let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
+        assert_eq!(args.lines().last().unwrap().contains("--resume"), !fresh);
+        std::fs::remove_file(f.config.workspace.join("no-idle")).unwrap();
+    }
+    assert_eq!(f.state()["restarts"], 2);
+    f.stop(&mut c, 1006).await;
+}
+
+#[tokio::test]
+async fn inspect_terminal_snapshot_is_bounded_and_redacted() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    // Construct synthetic secret material only at runtime.
+    let secret = format!("{}{}", "sk-ant-", Uuid::new_v4().simple());
+    let line = format!("PRINT fixture output Authorization: Bearer {secret}");
+    f.input(&line).await;
+    f.wait_input(&line).await;
+    f.wait_idle().await;
+    // Wait for tmux to consume the fixture's stdout, independently of the hook.
+    loop {
+        c.step(1001).await.unwrap();
+        let (tail, at): (String, Option<i64>) = sqlx::query_as(
+            "SELECT terminal_tail,terminal_at_ms FROM supervisor_sessions WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if tail.contains("fixture output") {
+            assert_eq!(at, Some(1001));
+            assert!(!tail.contains(&secret));
+            assert!(tail.contains("[redacted]"));
+            assert!(
+                tail.len()
+                    <= aq_role_settings::supervisor::SupervisorLimits::default()
+                        .inspect_terminal_max_bytes as usize
+            );
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    f.stop(&mut c, 1002).await;
+}

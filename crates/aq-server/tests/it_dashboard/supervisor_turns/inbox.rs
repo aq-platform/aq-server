@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 /// A supervisor with a running session and a credential: the global one, or
 /// the project supervisor of `project`.
-async fn running(project: Option<Uuid>) -> (Fixture, String) {
+pub(super) async fn running(project: Option<Uuid>) -> (Fixture, String) {
     let mut f = Fixture::new(aq_server::STATE_FORMAT_VERSION).await;
     if let Some(project) = project {
         sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
@@ -32,7 +32,7 @@ async fn running(project: Option<Uuid>) -> (Fixture, String) {
     (f, token)
 }
 
-async fn inbox_thread(f: &Fixture, conversation: Uuid) -> Uuid {
+pub(super) async fn inbox_thread(f: &Fixture, conversation: Uuid) -> Uuid {
     sqlx::query_scalar("SELECT inbox_id FROM supervisor_conversation_ids WHERE conversation_id=$1")
         .bind(conversation)
         .fetch_one(&f.pool)
@@ -41,7 +41,7 @@ async fn inbox_thread(f: &Fixture, conversation: Uuid) -> Uuid {
 }
 
 /// Mail in a supervisor's inbox, as the server stores it, created at `at`.
-async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: i64) -> Uuid {
+pub(super) async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: i64) -> Uuid {
     let inbox = inbox_thread(f, conversation).await;
     let key: String = sqlx::query_scalar("SELECT encode(sha256(convert_to('{\"inbox_id\":\"'||$1::text||'\",\"kind\":\"supervisor_inbox\"}','UTF8')),'hex')")
         .bind(inbox)
