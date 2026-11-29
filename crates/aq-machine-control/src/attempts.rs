@@ -27,7 +27,7 @@ macro_rules! counts {
     ($since:literal) => {
         counts!($since, "")
     };
-    ($since:literal, $fresh:literal) => {
+    ($since:literal, $fresh:expr) => {
         concat!("SELECT count(*)::BIGINT AS history,count(*) FILTER(WHERE NOT (NOT a.holds_task AND profiled_never_granted_valid(a.attempt_id))", $fresh, ")::BIGINT AS started,count(c.attempt_id) FILTER(WHERE c.closed_at_ms>", $since, ")::BIGINT AS never_granted FROM execution_attempts a LEFT JOIN profiled_never_granted_closures c ON c.attempt_id=a.attempt_id WHERE a.task_id=$1")
     };
 }
@@ -37,10 +37,11 @@ const COUNTS_151: &str = counts!(
     "COALESCE((SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=$1),0)"
 );
 /// From migration 157: an owner's fresh start (`crate::fresh`) leaves the attempts it released
-/// out of the started count and starts the never-granted count again, as an override does.
+/// out of the started count and starts the never-granted count again, as an override does. An
+/// owner's disposition leaves its ended lineage out too (`crate::current_lineage_sql`).
 const COUNTS_157: &str = counts!(
     "GREATEST(COALESCE((SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=$1),0),COALESCE((SELECT max(f.recorded_at_ms) FROM task_fresh_starts f WHERE f.task_id=$1),0))",
-    " AND NOT EXISTS(SELECT 1 FROM task_fresh_starts f WHERE f.attempt_id=a.attempt_id)"
+    crate::current_lineage_sql!()
 );
 /// The counts of `task`, with the bound from Settings `max_never_granted_offers`.
 pub async fn counts(

@@ -10,7 +10,7 @@ macro_rules! priors {
     ($exempt:literal, $forgiven:literal) => {
         priors!($exempt, $forgiven, "")
     };
-    ($exempt:literal, $forgiven:literal, $fresh:literal) => {
+    ($exempt:literal, $forgiven:literal, $fresh:expr) => {
         concat!("SELECT a.attempt_id,a.holds_task,h.state AS hot,", $exempt, " AS exempt,", $forgiven, " AS forgiven,\
  (SELECT (convert_from(rr.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT FROM profiled_result_heads rh JOIN profiled_result_reports rr ON (rr.attempt_id,rr.report_id)=(rh.attempt_id,rh.report_id) WHERE rh.attempt_id=a.attempt_id AND ",
  aq_machine_control::platform_interruption_sql!("rr.report_bytes"), ") AS platform_interrupted_at_ms,\
@@ -40,11 +40,12 @@ pub const PRIORS_151: &str = priors!(
     "COALESCE((l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT<=(SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=a.task_id),FALSE)"
 );
 /// From migration 157: an owner's fresh start (`aq_machine_control::fresh`) leaves the attempts
-/// it released out of the history, so the task's next attempt is a first attempt.
+/// it released out of the history, so the task's next attempt is a first attempt. So does an
+/// owner's disposition for its ended lineage (`aq_machine_control::current_lineage_sql`).
 pub const PRIORS_157: &str = priors!(
     "EXISTS(SELECT 1 FROM attempt_handoffs x WHERE x.attempt_id=a.attempt_id AND x.reason IN ('owner_stop','service_stop','workspace_expansion')) OR EXISTS(SELECT 1 FROM lost_attempt_releases l WHERE l.attempt_id=a.attempt_id AND NOT l.charged)",
     "COALESCE((l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT<=(SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=a.task_id),FALSE)",
-    " AND NOT EXISTS(SELECT 1 FROM task_fresh_starts f WHERE f.attempt_id=a.attempt_id)"
+    aq_machine_control::current_lineage_sql!()
 );
 
 fn decode(

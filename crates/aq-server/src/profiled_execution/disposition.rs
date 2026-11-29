@@ -1,5 +1,8 @@
 //! Explicit owner abandonment of stopped, unsettled attempts. This is a terminal
-//! server disposition, not successful Graph completion or source/effect release.
+//! server disposition of the attempt, not successful Graph completion or source/effect release.
+//! It ends the attempt's lineage (`aq_machine_control::current_lineage_sql`): the attempt is
+//! never replaced and its retained work is never reused, and an active task's next attempt is a
+//! first attempt of a new lineage on the project's current source.
 use super::settlement::actor::ActorPin;
 use crate::{AppState, admin_api::ApiJson, authz::RequireOwner, error::AppError, store::User};
 use axum::{
@@ -30,33 +33,6 @@ pub struct Receipt {
     pub reason: String,
     pub stop_receipt_digest: String,
     pub recorded_at_ms: i64,
-}
-
-/// First store format carrying `profiled_stopped_dispositions` (migration 66).
-pub const DISPOSITION_FORMAT: u32 = 66;
-
-/// Whether the owner terminally disposed this task. A store held at an earlier
-/// migration prefix has no disposition table and so records no disposition,
-/// instead of failing every poll and replacement assessment that reads it.
-pub(crate) async fn task_disposed(
-    conn: &mut sqlx::PgConnection,
-    task: Uuid,
-) -> Result<bool, AppError> {
-    let version: String =
-        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db)?;
-    if version.parse::<u32>().map_err(|_| AppError::Internal)? < DISPOSITION_FORMAT {
-        return Ok(false);
-    }
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE task_id=$1)",
-    )
-    .bind(task)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db)
 }
 
 fn db(error: sqlx::Error) -> AppError {

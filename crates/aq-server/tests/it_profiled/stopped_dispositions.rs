@@ -108,7 +108,8 @@ async fn owner_disposes_stopped_unsettled_attempt_and_preserves_unresolved_evide
         replacement::assess_task(&f.state, task, common::profiled::NOW)
             .await
             .unwrap(),
-        replacement::Assessment::Blocked("task_terminally_disposed")
+        replacement::Assessment::Fresh,
+        "the disposition ends the attempt's lineage: the next attempt is a first attempt"
     );
     assert_eq!(
         json!(stopped::record(&f.state, &auth, &stop).await.unwrap()),
