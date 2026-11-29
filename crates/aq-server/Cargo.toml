@@ -103,7 +103,7 @@ project_environments = ["aq-agent-grants/project_environments", "aq-playbook-aut
 # Supervisors get full access (owner scope), off by default.
 supervisor_full_access = ["aq-command-registry/supervisor_full_access", "aq-supervisor-control/supervisor_full_access", "aq-internal-work/supervisor_full_access"]
 # Long-running supervisors (owner decisions 2026-11-28); a compile-time flag, never a Setting. Off by default.
-long_running_supervisors = ["supervisor_full_access", "aq-swarm-settings/long_running_supervisors", "aq-role-settings/long_running_supervisors", "aq-command-registry/long_running_supervisors", "aq-playbook-domain/long_running_supervisors", "aq-delivery/long_running_supervisors", "aq-supervisor-control/long_running_supervisors"]
+long_running_supervisors = ["aq-manual-sessions/long_running_supervisors", "aq-notifications/long_running_supervisors", "supervisor_full_access", "aq-swarm-settings/long_running_supervisors", "aq-role-settings/long_running_supervisors", "aq-command-registry/long_running_supervisors", "aq-playbook-domain/long_running_supervisors", "aq-delivery/long_running_supervisors", "aq-supervisor-control/long_running_supervisors"]
 test-support = ["aq-notifications/test-support", "aq-delivery/test-support"]
 # Instrumented disposable recovery fixture only; absent from release builds.
 recovery-test-support = ["test-support"]

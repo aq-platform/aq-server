@@ -1,5 +1,7 @@
 //! Real tmux and PostgreSQL; all policy clocks are explicit and waits observe
 //! durable conditions. The test identity does not exercise the production UID.
+#[path = "controller/stream.rs"]
+mod stream;
 use aq_session_protocol::Digest;
 use aq_supervisor_host::{
     service::{NativeInstallation, ServiceConfig},

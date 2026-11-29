@@ -72,7 +72,7 @@ impl Worker {
         if matches!(frame, Message::Close(_)) {
             return false;
         }
-        let output = viewer.output(frame, self.service.subject == Subject::Attempt);
+        let output = viewer.output(frame, self.service.subject.fixed());
         if output.is_some_and(|message| viewer.tx.try_send(message).is_err()) {
             let connection = viewer.connection;
             let generation = viewer.generation;
