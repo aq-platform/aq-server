@@ -56,7 +56,8 @@ async fn authorize(
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
         let held = replacement::retry_hold(state, task, now(state)?, revision.revision).await?;
-        if let Some((code, message)) = aq_machine_control::fresh::refusal(p.fresh, held) {
+        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        if let Some((code, message)) = aq_machine_control::fresh::refusal(fresh, held) {
             let status = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
             return Err(ApiError::new(status, code, "").with_message(&message));
         }
@@ -64,6 +65,39 @@ async fn authorize(
     Ok(Scope::Project {
         project_id: p.project_id,
     })
+}
+/// A fresh retry of a task not held by the binding change, whose latest attempt's replacement
+/// leaves its retained base for the moving ref ([`replacement::fresh_base`]): it is then a plain
+/// retry, and that replacement starts on the project's current source.
+async fn stale_base(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+    held: Option<&str>,
+) -> std::result::Result<bool, AppError> {
+    if held == Some(aq_machine_control::fresh::HOLD) {
+        return Ok(false);
+    }
+    let workspace = crate::project_bindings::current(state, project)
+        .await?
+        .binding
+        .graph_workspace_id;
+    let rt = super::runtime(state)?;
+    let raw = current(rt, workspace, task, "task").await?;
+    let revision = aq_admission::TaskRevision {
+        workspace_id: workspace,
+        task_id: task,
+        version: raw["version"].as_u64().ok_or_else(unavailable)?,
+        content_revision: raw["content_revision"].as_u64().ok_or_else(unavailable)?,
+    };
+    let context = rt.scheduling_context_latest(&revision, state.clock.as_ref());
+    let context = context.await.map_err(|_| unavailable())?;
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let latest = holds::latest_attempt(&mut conn, task).await;
+    match latest.map_err(|_| AppError::Internal)? {
+        Some(attempt) => replacement::fresh_base(state, task, attempt, &context.context).await,
+        None => Ok(false),
+    }
 }
 fn now(state: &AppState) -> std::result::Result<u64, AppError> {
     u64::try_from((state.clock)().timestamp_millis())
@@ -400,7 +434,9 @@ async fn execute(
         let now = now(state)?;
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
-        if !p.fresh
+        let held = assessment.blocked();
+        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        if !fresh
             && matches!(
                 assessment,
                 replacement::Assessment::Blocked(
@@ -419,7 +455,7 @@ async fn execute(
             .await?;
             assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
         }
-        if p.fresh {
+        if fresh {
             return fresh_start(
                 state,
                 user,

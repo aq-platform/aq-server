@@ -1,4 +1,6 @@
-use crate::common::native_offer::{Case, assembled, poll, poll_offered, setup};
+use crate::common::native_offer::{
+    Case, assembled, fail, fail_and_release, poll, poll_offered, setup,
+};
 use aq_admission::{
     Label, SourceSelection,
     control::{ControlReply, decode_reply},
@@ -134,7 +136,8 @@ impl Fixture {
                 graph_url: format!("http://{addr}"),
                 graph_token_file: case.env.env._dir.path().join("graph-token"),
                 credential_ttl_ms: 10000,
-                mutation_actor_id: None,
+                // Owner task actions need the configured Graph mutation identity.
+                mutation_actor_id: Some("synthetic-owner-actions".into()),
             })
             .await
             .unwrap(),
@@ -344,6 +347,46 @@ impl Fixture {
             .fetch_optional(&self.case.env.env.pool)
             .await
             .unwrap()
+    }
+
+    /// The task's grant: its base, lease and whether the node merges main first.
+    async fn grant(&self, offer: &NativeOffer) -> (String, Option<String>, bool) {
+        sqlx::query_as(
+            "SELECT base,lease,update_from_main FROM delivery_git_grants WHERE attempt_id=$1",
+        )
+        .bind(offer.offered.lifecycle_binding.attempt_id)
+        .fetch_one(&self.case.env.env.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The task's branch in central aq-git (the fake's bare repository), at a commit of its
+    /// own; returns that commit.
+    fn task_branch(&self) -> String {
+        let state = &self.case.env.env.state;
+        let root = &state.source_retention.as_ref().unwrap().config.git_root;
+        let repository = self.case.env.frozen.project.binding.repository_id;
+        let bare = root
+            .join("git-http-repositories")
+            .join(repository.to_string());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&bare)
+                .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&["init", "--bare", "--quiet"]);
+        let tree = git(&["hash-object", "-t", "tree", "-w", "/dev/null"]);
+        let commit = git(&["commit-tree", &tree, "-m", "previous lineage work"]);
+        let task = self.case.env.lineage.task_id;
+        git(&["update-ref", &format!("refs/heads/aq/{task}"), &commit]);
+        commit
     }
 
     fn unenroll_tasks(&mut self) {
@@ -636,4 +679,149 @@ async fn settings_can_stop_requiring_landed_results() {
         f.case.env.lineage.task_id
     );
     assert!(f.refusal().await.is_none());
+}
+
+/// The task's first attempt ran on a base before its blockers' merges, and its attempt failed.
+/// Then the merges land and main moves on.
+async fn failed_before_the_merges(f: &Fixture) -> NativeOffer {
+    let first = f.offer().await;
+    assert_eq!(
+        first.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+    assert_eq!(f.granted_base(&first).await.as_deref(), Some(OLD));
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    first
+}
+
+/// A replacement whose retained base lacks a satisfied blocker's merge observes the moving ref
+/// as a new offer does: a new export of a base with the merge, and its task branch (the
+/// predecessor's work) merges main before the agent starts.
+#[tokio::test]
+async fn a_replacement_after_a_blocker_merge_gets_a_base_containing_the_merge() {
+    use aq_server::profiled_execution::replacement::{self, Assessment};
+    let f = Fixture::new(true, false).await;
+    let first = failed_before_the_merges(&f).await;
+    let predecessor = first.offered.lifecycle_binding.attempt_id;
+    fail_and_release(&f.case, predecessor).await;
+    let branch = f.task_branch();
+    let state = &f.case.env.env.state;
+    let now = (state.clock)().timestamp_millis() as u64;
+    let task = f.case.env.lineage.task_id;
+    let Assessment::Replace(r) = replacement::assess_task(state, task, now).await.unwrap() else {
+        panic!("the failed attempt is replaced");
+    };
+    assert_eq!(r.predecessor, predecessor);
+    let second = f.offer().await;
+    assert_eq!(second.offered.lifecycle_binding.task_id, task);
+    assert_eq!(f.grant(&second).await, (NEW.into(), Some(branch), true));
+    let bases: Vec<_> = f
+        .operations("artifact.export")
+        .iter()
+        .map(|p| p["base"].clone())
+        .collect();
+    assert_eq!(
+        bases,
+        [oid(OLD), oid(NEW)],
+        "a new export of the moving ref"
+    );
+    // The retained base was checked first and lacks a merge (the check stops at the first).
+    let checked = f.operations("contains");
+    assert!(
+        checked.iter().any(|c| c["descendant"] == oid(OLD)),
+        "{checked:?}"
+    );
+}
+
+/// A replacement whose retained base already contains every blocker merge keeps it: the exact
+/// retained export, and its task branch as it is.
+#[tokio::test]
+async fn a_replacement_whose_base_contains_every_blocker_merge_keeps_its_retained_base() {
+    let f = Fixture::new(true, false).await;
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    let first = f.offer().await;
+    assert_eq!(f.granted_base(&first).await.as_deref(), Some(NEW));
+    fail_and_release(&f.case, first.offered.lifecycle_binding.attempt_id).await;
+    let branch = f.task_branch();
+    let second = f.offer().await;
+    assert_eq!(
+        second.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+    assert_eq!(f.grant(&second).await, (NEW.into(), Some(branch), false));
+    assert_eq!(
+        f.operations("artifact.export").len(),
+        1,
+        "the retained export is reused"
+    );
+}
+
+/// An owner's disposition ends the attempt's lineage: the active task is offered again as a
+/// first attempt on the moving ref, and the disposed attempt is never replaced.
+#[tokio::test]
+async fn abandon_then_reschedule_offers_a_new_attempt_on_the_moving_ref() {
+    use aq_server::profiled_execution::replacement::{self, Assessment};
+    let f = Fixture::new(true, false).await;
+    let first = failed_before_the_merges(&f).await;
+    let disposed = first.offered.lifecycle_binding.attempt_id;
+    fail(&f.case, disposed).await;
+    let (pool, task) = (&f.case.env.env.pool, f.case.env.lineage.task_id);
+    // Synthetic disposition (guards bypassed): `stopped_dispositions` covers the owner route.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_stopped_dispositions(attempt_id,task_id,operation_id,actor_id,receipt) VALUES($1,$2,$3,$4,'{}')")
+        .bind(disposed).bind(task).bind(Uuid::new_v4()).bind(f.case.env.actor)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(disposed)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let state = &f.case.env.env.state;
+    let now = (state.clock)().timestamp_millis() as u64;
+    assert_eq!(
+        replacement::assess_task(state, task, now).await.unwrap(),
+        Assessment::Fresh
+    );
+    let branch = f.task_branch();
+    let second = f.offer().await;
+    assert_eq!(second.offered.lifecycle_binding.task_id, task);
+    assert_ne!(second.offered.lifecycle_binding.attempt_id, disposed);
+    assert_eq!(f.grant(&second).await, (NEW.into(), Some(branch), true));
+    let released: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(released, 0, "the disposed attempt is not replaced");
+}
+
+/// `task.retry` with `fresh` is accepted for a task whose last base lacks a blocker's merge: it
+/// releases the attempt, and its replacement starts from a base with the merge.
+#[tokio::test]
+async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
+    let f = Fixture::new(true, false).await;
+    let first = failed_before_the_merges(&f).await;
+    let predecessor = first.offered.lifecycle_binding.attempt_id;
+    fail(&f.case, predecessor).await;
+    let (status, body) =
+        super::holds::retry_with(&f.case, Uuid::new_v4(), Some("P6 merged"), true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    let holding: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(predecessor)
+            .fetch_one(&f.case.env.env.pool)
+            .await
+            .unwrap();
+    assert!(!holding, "the retry released the predecessor");
+    let second = f.offer().await;
+    assert_eq!(f.granted_base(&second).await.as_deref(), Some(NEW));
 }
