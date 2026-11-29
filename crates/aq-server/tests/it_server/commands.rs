@@ -115,11 +115,12 @@ fn registry_agent_path(name: &str) -> String {
 // The source scan sees these router calls even when their cfg-gated
 // statement is not compiled. Keep them out of the mounted inventory in
 // that build; with the feature they must be classified by the registry.
-const SUPERVISOR_INBOX_ROUTES: [(&str, &str); 4] = [
+const SUPERVISOR_INBOX_ROUTES: [(&str, &str); 5] = [
     ("message.inbox", "/v1/supervisor/inbox"),
     ("message.body", "/v1/supervisor/inbox/body"),
     ("message.ack", "/v1/supervisor/inbox/ack"),
     ("supervisor.post", "/v1/supervisor/post"),
+    ("supervisor.renew", "/v1/supervisor/renew"),
 ];
 
 fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {

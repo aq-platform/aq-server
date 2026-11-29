@@ -380,3 +380,55 @@ async fn nudge_accepts_a_mailbox_sized_body_with_json_escaping() {
     .await;
     assert_eq!(result.0, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn a_supervisor_renews_itself_and_no_other() {
+    let (f, token) = running(None).await;
+    let other = project(&f, "Other").await;
+    sqlx::query("UPDATE supervisor_controls SET enabled=true,approved_by=$2,profile='{}' WHERE conversation_id=ANY($1)")
+        .bind(vec![f.conversation, other])
+        .bind(f.user.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let pending = |conversation: Uuid| {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT restart_request FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(conversation)
+        .fetch_one(&f.pool)
+    };
+    // The request cannot name another supervisor; the credential names the caller.
+    let (status, _) = f
+        .post(
+            "/v1/supervisor/renew",
+            Some(&token),
+            json!({"operation_id":Uuid::new_v4(),"conversation_id":other}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let renew = json!({"operation_id":Uuid::new_v4()});
+    let result = f
+        .post("/v1/supervisor/renew", Some(&token), renew.clone())
+        .await;
+    assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+    assert_eq!(
+        f.post("/v1/supervisor/renew", Some(&token), renew.clone())
+            .await,
+        result,
+        "replay is exact"
+    );
+    let own = pending(f.conversation).await.unwrap().unwrap();
+    assert_eq!(own["operation_id"], renew["operation_id"]);
+    assert_eq!((&own["renew"], &own["fresh"]), (&json!(true), &json!(true)));
+    assert!(pending(other).await.unwrap().is_none());
+    // A second request waits until the controller has taken the first.
+    let (status, _) = f
+        .post(
+            "/v1/supervisor/renew",
+            Some(&token),
+            json!({"operation_id":Uuid::new_v4()}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
