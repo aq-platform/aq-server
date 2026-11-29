@@ -599,6 +599,12 @@ async fn offers(
         .map_err(db)?;
     fairness::report_disabled(&ids, &off);
     candidates.retain(|c| !off.contains(&c.project_id));
+    // A paused project admits no new attempt: skipped like a disabled one.
+    #[cfg(feature = "long_running_supervisors")]
+    {
+        let held = crate::project_bindings::pause::paused_among(&state.store.pool, &ids).await?;
+        candidates.retain(|c| !held.contains(&c.project_id));
+    }
     let graph = state.agent_access.as_ref().ok_or_else(|| refused())?;
     let polled_at = now(state)?;
     let recorded = on_heap(|| fairness::recorded(&state.store.pool))

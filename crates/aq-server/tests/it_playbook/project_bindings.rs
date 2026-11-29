@@ -47,6 +47,137 @@ async fn missing_intelligence_registry_refuses_new_selection_and_offer_fence_exp
         "{error:?}"
     );
 }
+/// `project.pause` and `project.resume`: a paused project admits no new attempt,
+/// a running attempt (a decision already offered) is fenced as before, a binding
+/// replacement leaves the pause alone, and a retry of either call replays.
+#[cfg(feature = "long_running_supervisors")]
+#[tokio::test]
+async fn a_paused_project_refuses_new_admission_keeps_running_attempts_and_resume_lifts_it() {
+    use aq_server::intelligence::resolver::{self, ResolveRequest};
+    let f = selection_fixture().await;
+    let (app, project) = (&f.env.app, Uuid::from_u128(1));
+    let eligibility = || async {
+        let uri = format!("{}/eligibility", path());
+        call(app, &uri, Some(admission(&f.env)), "owner@localhost").await
+    };
+    let paused = || async {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT paused FROM project_execution_bindings WHERE project_id=$1",
+        )
+        .bind(project)
+        .fetch_one(&f.env.pool)
+        .await
+        .unwrap()
+    };
+    let decision = resolver::resolve_trusted(
+        &f.env.state,
+        f.actor,
+        ResolveRequest {
+            operation_id: Uuid::new_v4(),
+            lineage: f.lineage.clone(),
+            project: f.frozen.clone(),
+            launches: vec![common::roles::prepared_launch()],
+            replacement: None,
+            record_refused: true,
+            route: None,
+        },
+        &f.snapshot,
+    )
+    .await
+    .unwrap();
+    assert_eq!(eligibility().await.1["eligible"], true);
+    assert_eq!(paused().await, None);
+
+    let (pause_path, resume_path) = (format!("{}/pause", path()), format!("{}/resume", path()));
+    let pause = json!({"operation_id":Uuid::new_v4(),"reason":"main is red"});
+    let first = call(app, &pause_path, Some(pause.clone()), "owner@localhost").await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(first.1["disposition"], "paused");
+    assert_eq!(first.1["paused"]["reason"], "main is red");
+    assert!(first.1["paused"]["by"].is_string() && first.1["paused"]["at_ms"].is_i64());
+    assert_eq!(
+        call(app, &pause_path, Some(pause), "owner@localhost")
+            .await
+            .1,
+        first.1,
+        "a retried pause replays"
+    );
+    let again = json!({"operation_id":Uuid::new_v4(),"reason":"another reason"});
+    let again = call(app, &pause_path, Some(again), "owner@localhost").await;
+    assert_eq!(again.1["disposition"], "already_paused");
+    assert_eq!(
+        again.1["paused"], first.1["paused"],
+        "the first pause stays"
+    );
+    for bad in [
+        json!({"operation_id":Uuid::new_v4(),"reason":"  "}),
+        json!({"operation_id":Uuid::new_v4()}),
+    ] {
+        let refused = call(app, &pause_path, Some(bad), "owner@localhost").await;
+        assert!(refused.0.is_client_error(), "{}", refused.1);
+    }
+
+    // A new admission is refused, and says why.
+    let refused = eligibility().await.1;
+    assert_eq!(refused["eligible"], false, "{refused}");
+    assert!(
+        refused["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("project_paused")),
+        "{refused}"
+    );
+    // A running attempt continues: its offer fence still passes.
+    let mut tx = f.env.pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    resolver::fence_for_offer(&f.env.state, &mut tx, &decision)
+        .await
+        .unwrap();
+    drop(tx);
+    // The pause is not a binding revision, and a replacement keeps it.
+    let record = call(app, &path(), None, "owner@localhost").await.1;
+    assert_eq!(record["revision"], 1);
+    let replace =
+        json!({"operation_id":Uuid::new_v4(),"expected_revision":1,"binding":record["binding"]});
+    let replaced = call(app, &path(), Some(replace), "owner@localhost").await;
+    assert_eq!(replaced.0, StatusCode::OK, "{}", replaced.1);
+    assert_eq!(paused().await, Some(first.1["paused"].clone()));
+
+    let resume = json!({"operation_id":Uuid::new_v4()});
+    let resumed = call(app, &resume_path, Some(resume.clone()), "owner@localhost").await;
+    assert_eq!(resumed.0, StatusCode::OK, "{}", resumed.1);
+    assert_eq!(resumed.1["disposition"], "resumed");
+    assert_eq!(
+        call(app, &resume_path, Some(resume), "owner@localhost")
+            .await
+            .1,
+        resumed.1
+    );
+    assert_eq!(paused().await, None);
+    let idle = json!({"operation_id":Uuid::new_v4()});
+    let idle = call(app, &resume_path, Some(idle), "owner@localhost").await;
+    assert_eq!(idle.1["disposition"], "not_paused");
+    // The revision moved with the replacement; the same launch at the new one is eligible.
+    let mut request = admission(&f.env);
+    request["expected_project_revision"] = 2.into();
+    let uri = format!("{}/eligibility", path());
+    let lifted = call(app, &uri, Some(request), "owner@localhost").await.1;
+    assert_eq!(lifted["eligible"], true, "{lifted}");
+    let gone = Uuid::new_v4();
+    let missing = format!("/api/projects/{gone}/pause");
+    let unknown = call(
+        app,
+        &missing,
+        Some(json!({"operation_id":Uuid::new_v4(),"reason":"x"})),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+}
+
 /// 1,024 retained decisions: unlinked and recent (pending, hence live), or linked to
 /// finished runs (settled).
 async fn fill_decisions(f: &SelectionFixture, live: bool) {

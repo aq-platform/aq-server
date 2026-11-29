@@ -18,7 +18,10 @@ fn actions() -> serde_json::Value {
 /// `needs` (checked by [`the_project_environments_contract_adds_needs`]).
 #[cfg(not(feature = "project_environments"))]
 // commands.json documents the default build.
-#[cfg(not(feature = "supervisor_full_access"))]
+#[cfg(not(any(
+    feature = "supervisor_full_access",
+    feature = "long_running_supervisors"
+)))]
 #[test]
 fn commands_json_is_generated_from_the_registry() {
     let path =
