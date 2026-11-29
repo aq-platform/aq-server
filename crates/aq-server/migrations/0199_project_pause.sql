@@ -4,4 +4,4 @@
 -- merge, running attempts continue, and a binding replacement leaves it alone.
 ALTER TABLE project_execution_bindings ADD COLUMN paused JSONB;
 
-UPDATE meta SET value='198' WHERE key='state_format_version';
+UPDATE meta SET value='199' WHERE key='state_format_version';
