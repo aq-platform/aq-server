@@ -56,6 +56,8 @@ impl Forge {
             dir.path(),
             &["init", "--quiet", "--bare", "-b", "main", "forge.git"],
         );
+        // Production forges serve partial clones: the scratch clone is blobless.
+        git(&bare, &["config", "uploadpack.allowFilter", "true"]);
         git(&work, &["init", "--quiet", "-b", "main"]);
         let forge = Self {
             _dir: dir,
@@ -76,6 +78,7 @@ impl Forge {
         forge.write(&format!("{MIGRATIONS}/0001_one.sql"), &migration(1));
         forge.write(&format!("{MIGRATIONS}/0002_two.sql"), &migration(2));
         forge.write("src/lib.rs", "// shared\nfn base() {}\n");
+        forge.write("docs/notes.md", "# Notes\n");
         forge.commit("base");
         forge.push("main");
         forge
@@ -139,6 +142,22 @@ impl Forge {
         self.push("main");
         git(&self.work, &["rev-parse", "HEAD"])
     }
+    /// Two results add migration 3 and the first is on main: the second's head.
+    fn clash(&self) -> String {
+        self.branch_adding(BRANCH_A, 3, "first");
+        let b = self.branch_adding(BRANCH_B, 3, "second");
+        self.merge_into_main(BRANCH_A);
+        b
+    }
+    /// Renumbers `BRANCH_B` at `head`, which fails and pushes nothing.
+    async fn failed(&self, head: &str) -> (&'static str, String) {
+        let done = self.renumber(BRANCH_B, &[head], Uuid::new_v4()).await;
+        assert_eq!(self.head(BRANCH_B), head, "nothing pushed");
+        let Renumbered::Failed { reason, output } = done else {
+            panic!("{done:?}");
+        };
+        (reason, output)
+    }
     fn head(&self, branch: &str) -> String {
         git(&self.bare, &["rev-parse", branch])
     }
@@ -159,6 +178,7 @@ impl Forge {
             at_s: 1_800_000_000,
             scratch: &self.scratch,
             timeout: Duration::from_secs(120),
+            output_bytes: 4096,
         })
         .await
         .unwrap()
@@ -201,7 +221,17 @@ impl Forge {
 async fn the_second_result_adding_the_same_number_is_renumbered_after_main() {
     let forge = Forge::new(true);
     let a = forge.branch_adding(BRANCH_A, 3, "first");
-    let b = forge.branch_adding(BRANCH_B, 3, "second");
+    forge.branch_adding(BRANCH_B, 3, "second");
+    // Live 2026-11-29: the branch also edits files main has, so the script's
+    // diff against main needs blobs the blobless clone had not fetched (more
+    // than one: git 2.56's `diff --quiet` fetches the first it compares).
+    forge.write(
+        "src/lib.rs",
+        "// shared\nfn base() {}\n// second needs migration 3\n",
+    );
+    forge.write("docs/notes.md", "# Notes\n\nSecond adds migration 3.\n");
+    let b = forge.commit("second edits lib.rs");
+    forge.push(BRANCH_B);
     // Before the first merges there is nothing to renumber.
     let operation = Uuid::new_v4();
     let main = forge.head("main");
@@ -245,6 +275,8 @@ async fn the_second_result_adding_the_same_number_is_renumbered_after_main() {
     assert!(show(&format!("{MIGRATIONS}/0004_second.sql")).contains("value='4'"));
     assert!(show("src/second.rs").contains("pub const FORMAT: u32 = 4;"));
     assert!(show("src/first.rs").contains("pub const FORMAT: u32 = 3;"));
+    assert!(show("src/lib.rs").contains("second needs migration 4"));
+    assert!(show("docs/notes.md").contains("adds migration 4"));
     // The head merges main into the result and carries the operation.
     let parents = git(
         &forge.bare,
@@ -315,17 +347,61 @@ async fn a_moved_or_missing_branch_or_no_tool_on_main_pushes_nothing() {
         Renumbered::NoBranch
     );
     assert_eq!(forge.head(BRANCH_B), head);
+}
 
-    let bare = Forge::new(false);
-    let a = bare.branch_adding(BRANCH_A, 3, "first");
-    let b = bare.branch_adding(BRANCH_B, 3, "second");
-    bare.merge_into_main(BRANCH_A);
-    let _ = a;
-    assert_eq!(
-        bare.renumber(BRANCH_B, &[&b], Uuid::new_v4()).await,
-        Renumbered::Failed("no_tool")
+/// Live 2026-11-29: a failure answered `not_mergeable {}` and said nothing.
+/// Each way one fails names its reason and carries the end of what failed,
+/// and nothing is pushed.
+#[tokio::test]
+async fn each_failure_names_its_reason_and_what_failed() {
+    // Main has no tool.
+    let forge = Forge::new(false);
+    let b = forge.clash();
+    let (reason, output) = forge.failed(&b).await;
+    assert_eq!(reason, "no_tool");
+    assert!(output.contains(RENUMBER_SCRIPT), "{output}");
+    // Main's tool, or its catalog after it, fails.
+    for (script, text, reason, said) in [
+        (
+            RENUMBER_SCRIPT,
+            "import sys\nprint('renumber broke', file=sys.stderr)\nsys.exit(2)\n",
+            "renumber_failed",
+            "renumber broke",
+        ),
+        (
+            CATALOG_SCRIPT,
+            "def state_format(root):\n    return 4\nif __name__ == '__main__':\n    raise SystemExit('catalog broke')\n",
+            "catalog_failed",
+            "catalog broke",
+        ),
+    ] {
+        let forge = Forge::new(true);
+        let b = forge.clash();
+        forge.write(script, text);
+        forge.commit("break a tool");
+        forge.push("main");
+        assert_eq!(forge.failed(&b).await, (reason, said.to_owned()));
+    }
+    // Main does not merge, without a conflict: an unrelated history.
+    let forge = Forge::new(true);
+    git(
+        &forge.work,
+        &["checkout", "--quiet", "--orphan", "unrelated"],
     );
-    assert_eq!(bare.head(BRANCH_B), b);
+    forge.write(&format!("{MIGRATIONS}/0003_unrelated.sql"), &migration(3));
+    let head = forge.commit("unrelated");
+    forge.push(BRANCH_B);
+    let (reason, output) = forge.failed(&head).await;
+    assert_eq!(reason, "merge_failed");
+    assert!(output.contains("unrelated histories"), "{output}");
+}
+
+/// The kept output is the end of it, bounded, at a character boundary.
+#[test]
+fn the_kept_output_is_its_bounded_end() {
+    assert_eq!(tail("  aé the end \n", 9), "the end");
+    assert_eq!(tail("aé", 1), "");
+    assert_eq!(tail("whole", 0), "");
 }
 
 /// The credential is only ever handed to git, never printed.

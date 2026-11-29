@@ -188,7 +188,12 @@ impl DeliveryRuns<'_> {
             ),
             _ => None,
         };
-        let limits = if matches!(name, "pull_request.await_checks" | "pull_request.merge") {
+        let limits = if matches!(
+            name,
+            "pull_request.await_checks"
+                | "pull_request.merge"
+                | aq_playbook_host::RENUMBER_MIGRATIONS
+        ) {
             let (limits, _) = aq_role_settings::delivery_limits(self.pool)
                 .await
                 .map_err(|_| Error::Unknown)?;

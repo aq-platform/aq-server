@@ -37,7 +37,8 @@ pub struct DeliveryLimits {
     #[serde(default = "require_landed_results")]
     pub require_landed_results: bool,
     /// The most bytes of failed-job log the host keeps for a failed required
-    /// check, read through the GitHub App and redacted.
+    /// check, read through the GitHub App and redacted; also the most bytes of
+    /// a failed `branch.renumber_migrations` step's output kept with it.
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,

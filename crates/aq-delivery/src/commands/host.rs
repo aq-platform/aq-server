@@ -214,6 +214,7 @@ pub async fn frozen_request(
                 json!(accepted_head(pool, Some(task), accepting.head).await?);
             request["pull_request"] = json!(known.as_ref().map(number));
             request["renumber_target"] = serde_json::to_value(&accepting.target)?;
+            request["check_log_bytes"] = json!(accepting.check_log_bytes.unwrap_or(0));
         }
         _ => {}
     }

@@ -22,6 +22,9 @@ pub struct RenumberScope<'a> {
     /// last publication left (its lease) and the head a recorded refresh made.
     pub accepted: Vec<&'a str>,
     pub now_ms: i64,
+    /// Settings `delivery-limits.check_log_bytes`, frozen with the request:
+    /// the most bytes of a failed step's output kept with the operation.
+    pub output_bytes: u64,
 }
 
 impl Delivery {
@@ -36,6 +39,7 @@ impl Delivery {
             branch,
             accepted,
             now_ms,
+            output_bytes,
         } = scope;
         let remote = match self.github.git_remote(&branch.target.github).await {
             Ok(remote) => remote,
@@ -52,6 +56,7 @@ impl Delivery {
             at_s: now_ms.div_euclid(1000),
             scratch: Path::new(&scratch),
             timeout: RENUMBER_TIMEOUT,
+            output_bytes: usize::try_from(output_bytes).unwrap_or(usize::MAX),
         };
         let done = match renumber(&job).await {
             Ok(done) => done,
@@ -59,6 +64,7 @@ impl Delivery {
                 tracing::warn!(operation = %branch.operation, %error, "renumbering did not finish");
                 return Run::done(Step::Done(Completion {
                     diagnostic: Some("renumber_unfinished"),
+                    detail: Some(error.0),
                     ..Completion::refused("unreachable")
                 }));
             }
@@ -75,9 +81,10 @@ impl Delivery {
             ),
             Renumbered::Current { .. } => (Completion::new("passed", json!({})), None),
             Renumbered::Conflict { .. } => (Completion::new("conflict", json!({})), None),
-            Renumbered::Failed(reason) => (
+            Renumbered::Failed { reason, output } => (
                 Completion {
                     diagnostic: Some(reason),
+                    detail: Some(output),
                     ..Completion::new("not_mergeable", json!({}))
                 },
                 None,
