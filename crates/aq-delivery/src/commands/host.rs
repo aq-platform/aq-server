@@ -786,6 +786,26 @@ impl MergeStep<'_> {
             head,
             sha,
         } = evidence;
+        let result = request_uuid(request, "result_id");
+        // A replayed merge of a result's already merged pull request (a held
+        // result brought back into delivery) records nothing again: the
+        // result's merge is recorded once, by the operation that saw it first.
+        if result.is_some() {
+            let recorded: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence \
+                 WHERE result_id=$1 AND task_id=$2 AND pull_request=$3 AND merge_sha=$4 AND operation_id<>$5)",
+            )
+            .bind(result)
+            .bind(self.task)
+            .bind(number)
+            .bind(&sha)
+            .bind(operation)
+            .fetch_one(pool)
+            .await?;
+            if recorded {
+                return Ok(true);
+            }
+        }
         // Commit the merge before the separately retryable branch deletion.
         let inserted = sqlx::query(
             "INSERT INTO delivery_merge_evidence(\
@@ -797,7 +817,7 @@ impl MergeStep<'_> {
         .bind(self.project)
         .bind(self.task)
         .bind(request_uuid(request, "attempt_id"))
-        .bind(request_uuid(request, "result_id"))
+        .bind(result)
         .bind(number)
         .bind(current)
         .bind(target.main_ref())

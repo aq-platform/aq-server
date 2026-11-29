@@ -28,6 +28,11 @@ struct GraphRecovery {
     has_receipt: AtomicBool,
     lookups: Mutex<Vec<Value>>,
     active: Mutex<Value>,
+    /// The task context Graph serves now; an owner's edit changes it.
+    context: Mutex<Value>,
+    /// Whether a write applies only at the served task's current version
+    /// (Graph's compare-and-set), answering 409 otherwise.
+    cas: AtomicBool,
 }
 
 pub(crate) struct AutoEnv {
