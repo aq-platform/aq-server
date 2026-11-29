@@ -4,6 +4,7 @@ pub mod config {
     pub use aq_intelligence_config::*;
 }
 pub(crate) mod availability_action;
+mod availability_settlement;
 mod feedback;
 mod observations;
 use observations::observe;
