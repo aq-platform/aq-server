@@ -14,6 +14,80 @@ struct Fixture {
     root: tempfile::TempDir,
     pool: sqlx::PgPool,
     config: ServiceConfig,
+    /// The server's versioned login store, for a Codex supervisor.
+    login: Option<Logins>,
+}
+
+/// A fake of the server's versioned login store behind `/v1/supervisor/login`.
+#[derive(Default)]
+struct LoginStore {
+    version: i64,
+    bytes: Vec<u8>,
+    leases: usize,
+    /// Each write-back: its base version and bytes.
+    posts: Vec<(i64, Vec<u8>)>,
+}
+type Logins = std::sync::Arc<std::sync::Mutex<LoginStore>>;
+
+async fn login_server(store: Logins) -> String {
+    use axum::{
+        Json,
+        body::Bytes,
+        extract::{Query, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    fn session(headers: &HeaderMap) -> bool {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer aqsv1_"))
+    }
+    let lease = |State(s): State<Logins>, headers: HeaderMap| async move {
+        if !session(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let mut s = s.lock().unwrap();
+        s.leases += 1;
+        (
+            [("aq-material-version", s.version.to_string())],
+            s.bytes.clone(),
+        )
+            .into_response()
+    };
+    let refresh = |State(s): State<Logins>,
+                   headers: HeaderMap,
+                   Query(q): Query<std::collections::HashMap<String, String>>,
+                   body: Bytes| async move {
+        if !session(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let mut s = s.lock().unwrap();
+        let base: i64 = q["base_version"].parse().unwrap();
+        s.posts.push((base, body.to_vec()));
+        if base != s.version {
+            let current = json!({"accepted":false,"version":s.version,"replayed":false});
+            return (StatusCode::CONFLICT, Json(current)).into_response();
+        }
+        s.version += 1;
+        s.bytes = body.to_vec();
+        Json(json!({"accepted":true,"version":s.version,"replayed":false})).into_response()
+    };
+    let app = axum::Router::new()
+        .route("/v1/supervisor/login", post(lease))
+        .route("/v1/supervisor/login/refresh", post(refresh))
+        .with_state(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+/// Runtime construction keeps even synthetic authentication material out of
+/// source literals.
+fn chatgpt_login() -> Vec<u8> {
+    json!({"auth_mode":"chatgpt","tokens":{"id_token":Uuid::new_v4().to_string(),"access_token":Uuid::new_v4().to_string(),"refresh_token":Uuid::new_v4().to_string(),"account_id":"fixture"}}).to_string().into_bytes()
 }
 impl Fixture {
     async fn new(harness: &str) -> Self {
@@ -72,15 +146,21 @@ impl Fixture {
         std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o700)).unwrap();
         let digest = Digest::of(&std::fs::read(&native).unwrap());
         let secret = root.path().join("login");
-        // Runtime construction keeps even synthetic authentication material out
-        // of source literals. Claude accepts an arbitrary one-line fixture token.
-        let login = if harness == "claude" {
-            Uuid::new_v4().to_string()
-        } else {
-            json!({"auth_mode":"chatgpt","tokens":{"id_token":Uuid::new_v4().to_string(),"access_token":Uuid::new_v4().to_string(),"refresh_token":Uuid::new_v4().to_string(),"account_id":"fixture"}}).to_string()
-        };
-        std::fs::write(&secret, login).unwrap();
+        // Claude accepts an arbitrary one-line fixture token; a Codex login is
+        // leased from the server's store, not a file.
+        std::fs::write(&secret, Uuid::new_v4().to_string()).unwrap();
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let login = (harness == "codex").then(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(LoginStore {
+                version: 3,
+                bytes: chatgpt_login(),
+                ..Default::default()
+            }))
+        });
+        let server_origin = match &login {
+            Some(store) => login_server(store.clone()).await,
+            None => "http://127.0.0.1:1".into(),
+        };
         let config = ServiceConfig {
             database_url: "postgres://unused/test".into(),
             conversation_id: id,
@@ -94,13 +174,13 @@ impl Fixture {
             native: (harness == "codex").then(|| native.clone()),
             native_digest: (harness == "codex").then(|| digest.clone()),
             image_digest: format!("sha256:{}", Digest::of(b"fixture").as_str()),
-            secret_file: (harness == "codex").then(|| secret.clone()),
+            secret_file: None,
             claude: (harness == "claude").then_some(NativeInstallation {
                 native,
                 native_digest: digest,
                 secret_file: secret,
             }),
-            server_origin: "http://127.0.0.1:1".into(),
+            server_origin,
             automatic_turn_retries: 1,
         };
         Self {
@@ -108,6 +188,7 @@ impl Fixture {
             root,
             pool,
             config,
+            login,
         }
     }
     fn controller(&self) -> Controller {
@@ -561,4 +642,65 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     assert!(args.lines().last().unwrap().contains("--session-id"));
     assert!(!args.lines().last().unwrap().contains("--resume"));
     f.stop(&mut c, 1004).await;
+}
+
+#[tokio::test]
+async fn codex_login_is_leased_written_back_once_and_renewed_at_idle() {
+    let f = Fixture::new("codex").await;
+    let store = f.login.clone().unwrap();
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let auth = f.home().join("auth.json");
+    let leased = store.lock().unwrap().bytes.clone();
+    assert_eq!(std::fs::read(&auth).unwrap(), leased);
+    assert_eq!(store.lock().unwrap().leases, 1);
+    // Codex refreshes its private copy: posted once, based on the leased version.
+    let refreshed = chatgpt_login();
+    std::fs::write(&auth, &refreshed).unwrap();
+    c.step(1002).await.unwrap();
+    c.step(1003).await.unwrap();
+    assert_eq!(store.lock().unwrap().posts, vec![(3, refreshed)]);
+    assert_eq!(store.lock().unwrap().version, 4);
+    // A task attempt of the same login stores a newer version while the
+    // supervisor is busy and refreshes its own copy: the write-back is a 409.
+    let newest = chatgpt_login();
+    {
+        let mut s = store.lock().unwrap();
+        s.version = 9;
+        s.bytes = newest.clone();
+    }
+    std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
+    f.input("busy").await;
+    f.wait_input("busy").await;
+    let pid = std::fs::read_to_string(f.home().join("pid")).unwrap();
+    let lost = chatgpt_login();
+    std::fs::write(&auth, &lost).unwrap();
+    c.step(1004).await.unwrap();
+    c.step(1005).await.unwrap();
+    assert_eq!(store.lock().unwrap().posts.len(), 2);
+    assert_eq!(store.lock().unwrap().posts[1], (4, lost));
+    assert_eq!(f.state()["codex_login"]["superseded"], true);
+    assert_eq!(
+        std::fs::read_to_string(f.home().join("pid")).unwrap(),
+        pid,
+        "no restart while the CLI is busy"
+    );
+    // At the next idle point the CLI resumes on the store's newest login.
+    std::fs::remove_file(f.config.workspace.join("no-idle")).unwrap();
+    f.input("done").await;
+    f.wait_idle().await;
+    c.step(1006).await.unwrap();
+    f.wait_idle().await;
+    let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
+    assert!(args.lines().last().unwrap().contains(" resume "));
+    assert_ne!(std::fs::read_to_string(f.home().join("pid")).unwrap(), pid);
+    assert_eq!(std::fs::read(&auth).unwrap(), newest);
+    assert_eq!(f.state()["codex_login"]["version"], 9);
+    assert_eq!(f.state()["codex_login"]["superseded"], false);
+    assert_eq!(store.lock().unwrap().leases, 2);
+    f.stop(&mut c, 1007).await;
+    assert_eq!(store.lock().unwrap().posts.len(), 2, "nothing new to post");
+    assert!(!auth.exists(), "stop removes the private copy");
 }

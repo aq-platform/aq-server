@@ -2,6 +2,7 @@
 //! an explicit clock; recoverable errors leave the process and phase intact.
 mod goal;
 pub mod launch;
+mod login;
 mod proof;
 mod tmux;
 use crate::{service::ServiceConfig, service_config::clean_homes};
@@ -49,6 +50,12 @@ struct State {
     first_input: Uuid,
     stop_input: Uuid,
     reason: Option<String>,
+    /// A Codex session's leased login (`login.rs`).
+    #[serde(default)]
+    codex_login: login::Login,
+}
+fn codex(state: &State) -> bool {
+    state.profile["harness"] == "codex"
 }
 pub struct Controller {
     config: ServiceConfig,
@@ -203,6 +210,7 @@ impl Controller {
             first_input: Uuid::new_v4(),
             stop_input: Uuid::new_v4(),
             reason: None,
+            codex_login: login::Login::default(),
         };
         let home = self.home(&state);
         std::fs::create_dir_all(&home)?;
@@ -261,6 +269,13 @@ impl Controller {
                     .restart(state, &limits, now, &format!("CLI exited ({code})"), true)
                     .await;
             }
+            // Renew first: the write-back authenticates with the credential.
+            self.renew(&mut state, &limits, now).await?;
+            if codex(&state)
+                && self.write_back_login(&mut state).await? == login::WriteBack::Refused
+            {
+                anyhow::bail!("supervisor login write-back refused");
+            }
             let idle = session.is_idle().await?;
             if idle {
                 state.idle_since.get_or_insert(now);
@@ -279,10 +294,15 @@ impl Controller {
                         .restart(state, &limits, now, "Claude login changed", false)
                         .await;
                 }
+                if state.codex_login.superseded {
+                    session.stop().await?;
+                    return self
+                        .restart(state, &limits, now, "Codex login superseded", false)
+                        .await;
+                }
             } else {
                 state.idle_since = None;
             }
-            self.renew(&mut state, &limits, now).await?;
             self.initial_input(&session, &state).await?;
             state.phase = "running".into();
         } else if state.phase == "running" {
@@ -336,6 +356,11 @@ impl Controller {
             Some(self.identity.run_as),
         )?;
         self.renew(state, limits, now).await?;
+        if codex(state) {
+            // Keep a refresh the previous CLI made, then start on the newest.
+            self.write_back_login(state).await?;
+            self.lease_login(state).await?;
+        }
         let script = self.prepare_launch(state)?;
         let session = self.start_tmux(state, &script).await?;
         self.initial_input(&session, state).await?;
@@ -438,6 +463,11 @@ impl Controller {
         self.kill_native()?;
         if !self.stop_proven().await? {
             return Ok(false);
+        }
+        // The stopped CLI's last refresh reaches the store before its copy is
+        // removed. A refused session (expired credential) has nothing to keep.
+        if codex(&state) {
+            self.write_back_login(&mut state).await?;
         }
         aq_supervisor_control::session::revoke(&self.pool, state.conversation, now)
             .await

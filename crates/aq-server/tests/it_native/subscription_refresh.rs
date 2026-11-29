@@ -1022,3 +1022,147 @@ async fn stale_codex_login_is_a_missing_credential_for_selection_and_a_provider_
     assert!(masked(&c, None, later).await[0].provisionable);
     assert!(provider().await.get("attention").is_none());
 }
+
+/// Long-running supervisors P5: a supervisor session leases and writes back
+/// the same login lineage as a task attempt of that login, authenticated by
+/// its session credential only.
+#[cfg(feature = "long_running_supervisors")]
+mod supervisor_login {
+    use super::*;
+
+    /// The global supervisor, enabled by the fixture's owner, with a Codex
+    /// session in `phase` and its session credential.
+    async fn supervisor(c: &Case, phase: &str) -> (Uuid, String) {
+        let pool = c.f.db.pool().await;
+        let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=true,approved_by=$1 FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id IS NULL RETURNING c.conversation_id")
+            .bind(c.f.actor).fetch_one(&pool).await.unwrap();
+        let instance = Uuid::new_v4();
+        sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms) VALUES($1,$2,'running','codex','openai','gpt-6','high',$3,1,1)")
+            .bind(conversation).bind(instance).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+        let token = aq_supervisor_control::session::issue_credential(
+            &pool,
+            conversation,
+            instance,
+            60_000,
+            NOW,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("session credential"));
+        phase_of(c, conversation, phase).await;
+        (conversation, token)
+    }
+    async fn phase_of(c: &Case, conversation: Uuid, phase: &str) {
+        sqlx::query("UPDATE supervisor_sessions SET phase=$2 WHERE conversation_id=$1")
+            .bind(conversation)
+            .bind(phase)
+            .execute(&c.f.db.pool().await)
+            .await
+            .unwrap();
+    }
+    async fn lease(c: &Case, token: Option<&str>) -> (StatusCode, Option<String>, Vec<u8>) {
+        session_post(c, "/v1/supervisor/login".into(), token, b"").await
+    }
+    async fn write_back(c: &Case, token: &str, base: i64, bytes: &[u8]) -> (StatusCode, Value) {
+        let path = format!("/v1/supervisor/login/refresh?base_version={base}");
+        let (status, _, body) = session_post(c, path, Some(token), bytes).await;
+        (status, accepted(&body))
+    }
+    fn lost(version: i64) -> Value {
+        json!({"accepted": false, "version": version, "replayed": false})
+    }
+
+    #[tokio::test]
+    async fn supervisor_and_task_attempt_share_the_newest_login() {
+        let stored = codex_login("acct", NOW as i64);
+        let c = codex(&stored).await;
+        let (_, token) = supervisor(&c, "running").await;
+        let (status, version, body) = lease(&c, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            (version.as_deref(), body.as_slice()),
+            (Some("0"), stored.as_slice())
+        );
+        // The supervisor's refresh is version 1.
+        let first = codex_login("acct", NOW as i64 + 5);
+        assert_eq!(
+            write_back(&c, &token, 0, &first).await,
+            (StatusCode::OK, ok(1, false))
+        );
+        // The same bytes again (a lost answer) are version 1 already.
+        assert_eq!(
+            write_back(&c, &token, 0, &first).await,
+            (StatusCode::OK, ok(1, true))
+        );
+        // A task attempt still holding version 0 learns that version 1 won.
+        let attempt = codex_login("acct", NOW as i64 + 7);
+        let (status, body) = refresh(&c, &based(&c, 0, &attempt), &attempt).await;
+        assert_eq!((status, accepted(&body)), (StatusCode::CONFLICT, lost(1)));
+        // The attempt refreshes version 1 and stores version 2.
+        let second = codex_login("acct", NOW as i64 + 9);
+        let (status, _) = refresh(&c, &based(&c, 1, &second), &second).await;
+        assert_eq!(status, StatusCode::OK);
+        // The supervisor, on a stale base, gets a 409 naming version 2 and the
+        // store keeps it; its next lease is that newest version.
+        let stale = codex_login("acct", NOW as i64 + 11);
+        assert_eq!(
+            write_back(&c, &token, 1, &stale).await,
+            (StatusCode::CONFLICT, lost(2))
+        );
+        assert_eq!(rows(&c).await.len(), 2);
+        let (status, version, body) = lease(&c, Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (version.as_deref(), body.as_slice()),
+            (Some("2"), second.as_slice())
+        );
+        assert_eq!(
+            newest(&c).await,
+            Some(Digest::of(&second).as_str().to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_login_needs_a_live_session_credential() {
+        let stored = codex_login("acct", NOW as i64);
+        let c = codex(&stored).await;
+        let (conversation, token) = supervisor(&c, "running").await;
+        let later = codex_login("acct", NOW as i64 + 5);
+        // No credential, a node's credential, and an unknown supervisor token.
+        let unknown = format!("aqsv1_{}", "0".repeat(64));
+        for refused in [None, Some(c.f.credential.as_str()), Some(unknown.as_str())] {
+            let (status, version, body) = lease(&c, refused).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(version.is_none() && !body.windows(4).any(|w| w == b"acct"));
+            if let Some(refused) = refused {
+                assert_eq!(
+                    write_back(&c, refused, 0, &later).await.0,
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+        // Stopping: no lease, but the stopped CLI's last refresh is kept.
+        phase_of(&c, conversation, "stopping").await;
+        assert_eq!(lease(&c, Some(&token)).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            write_back(&c, &token, 0, &later).await,
+            (StatusCode::OK, ok(1, false))
+        );
+        // Stopped, or a revoked credential: neither.
+        for phase in ["stopped", "crashlooping"] {
+            phase_of(&c, conversation, phase).await;
+            assert_eq!(lease(&c, Some(&token)).await.0, StatusCode::UNAUTHORIZED);
+            let next = codex_login("acct", NOW as i64 + 9);
+            assert_eq!(
+                write_back(&c, &token, 1, &next).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        phase_of(&c, conversation, "running").await;
+        assert_eq!(lease(&c, Some(&token)).await.0, StatusCode::OK);
+        aq_supervisor_control::session::revoke(&c.f.db.pool().await, conversation, NOW)
+            .await
+            .unwrap_or_else(|_| panic!("revoke"));
+        assert_eq!(lease(&c, Some(&token)).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(rows(&c).await.len(), 1);
+    }
+}

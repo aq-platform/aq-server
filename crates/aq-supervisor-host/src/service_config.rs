@@ -4,6 +4,7 @@ use aq_session_protocol::Digest;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+#[cfg(not(feature = "long_running_supervisors"))]
 type NativePaths<'a> = (&'a Path, &'a Digest, &'a Path);
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,8 +63,13 @@ impl ServiceConfig {
             codex.is_some() || c.claude.is_some(),
             "at least one supervisor harness must be installed"
         );
+        #[cfg(not(feature = "long_running_supervisors"))]
         if let Some((native, _, secret)) = codex {
             validate_native_paths(native, secret, &c.workspace)?;
+        }
+        #[cfg(feature = "long_running_supervisors")]
+        if let Some((native, _)) = codex {
+            ensure!(native.is_absolute(), "absolute supervisor native path");
         }
         if let Some(claude) = &c.claude {
             validate_native_paths(&claude.native, &claude.secret_file, &c.workspace)?;
@@ -78,6 +84,7 @@ impl ServiceConfig {
         );
         Ok(c)
     }
+    #[cfg(not(feature = "long_running_supervisors"))]
     pub(crate) fn codex(&self) -> Result<Option<NativePaths<'_>>> {
         match (
             self.native.as_deref(),
@@ -87,6 +94,20 @@ impl ServiceConfig {
             (Some(native), Some(digest), Some(secret)) => Ok(Some((native, digest, secret))),
             (None, None, None) => Ok(None),
             _ => anyhow::bail!("Codex installation requires native, native_digest and secret_file"),
+        }
+    }
+    /// A long-running Codex supervisor leases its login from the server's
+    /// versioned login store (`session/login.rs`), so no login file is configured.
+    #[cfg(feature = "long_running_supervisors")]
+    pub(crate) fn codex(&self) -> Result<Option<(&Path, &Digest)>> {
+        ensure!(
+            self.secret_file.is_none(),
+            "a Codex supervisor leases its login from the server; remove secret_file"
+        );
+        match (self.native.as_deref(), self.native_digest.as_ref()) {
+            (Some(native), Some(digest)) => Ok(Some((native, digest))),
+            (None, None) => Ok(None),
+            _ => anyhow::bail!("Codex installation requires native and native_digest"),
         }
     }
 

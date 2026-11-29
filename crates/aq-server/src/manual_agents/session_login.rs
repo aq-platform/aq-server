@@ -8,6 +8,11 @@
 //! `POST /v1/worker/manual-agents/{id}/login/refresh?base_version=N` stores the
 //! body as version N+1 while N is current (origin `refresh`) and otherwise
 //! answers `409` with the current version, exactly like an attempt's write-back.
+//!
+//! With `long_running_supervisors`, `POST /v1/supervisor/login` and
+//! `POST /v1/supervisor/login/refresh?base_version=N` serve a supervisor
+//! session the same lease and write-back, authenticated by its session
+//! credential, from the same lineage a task attempt of that login uses.
 use crate::{
     AppState,
     error::{AppError, db},
@@ -44,6 +49,7 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/worker/manual-agents/{id}/login", post(lease))
         .route("/v1/worker/manual-agents/{id}/login/refresh", post(refresh))
+        .merge(supervisor::routes())
         .layer(DefaultBodyLimit::max(MAX_BYTES))
         .with_state(state)
 }
@@ -71,11 +77,7 @@ async fn held(
         return Err(AppError::Forbidden("An enrolled worker is required".into()));
     }
     let registry = state.config.intelligence.clone().ok_or_else(refused)?;
-    let mut tx = state.store.pool.begin().await.map_err(db)?;
-    sqlx::query("SET LOCAL lock_timeout='2s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+    let mut tx = begin(state).await?;
     lock_current_node(&mut tx, &auth).await?;
     let session: Option<(Option<String>, String, bool)> = sqlx::query_as(
         "SELECT spec->>'provider',status,desired_running FROM manual_agent_sessions WHERE id=$1 AND node_id=$2 AND stopped_at_ms IS NULL FOR SHARE",
@@ -91,14 +93,37 @@ async fn held(
     if !live(&status, desired) {
         return Err(refused());
     }
+    let node = auth.id();
+    lineage(state, tx, registry, provider, |r, p| {
+        r.subscription_for(node, p).map(|(index, _)| index)
+    })
+    .await
+}
+
+/// A transaction that waits for row locks no longer than two seconds.
+async fn begin(state: &AppState) -> Result<Transaction<'static, Postgres>, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    sqlx::query("SET LOCAL lock_timeout='2s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    Ok(tx)
+}
+
+/// The lineage of the login `pick` chooses for `provider`, locked in `tx`
+/// after the registry is fenced.
+async fn lineage(
+    state: &AppState,
+    mut tx: Transaction<'static, Postgres>,
+    registry: Arc<LoadedRegistry>,
+    provider: String,
+    pick: impl FnOnce(&LoadedRegistry, &str) -> Option<usize>,
+) -> Result<Held, AppError> {
     crate::intelligence::fence_current_registry(state, &mut tx).await?;
-    let (index, credential) = registry
-        .subscription_for(auth.id(), &provider)
-        .ok_or_else(|| {
-            AppError::Conflict(
-                "No permitted server subscription is available for this provider".into(),
-            )
-        })?;
+    let index = pick(&registry, &provider).ok_or_else(|| {
+        AppError::Conflict("No permitted server subscription is available for this provider".into())
+    })?;
+    let credential = &registry.credentials[index];
     let base = registry.fingerprints[index].clone().ok_or_else(refused)?;
     let lineage = lineage_locked(
         &mut tx,
@@ -121,10 +146,16 @@ async fn lease(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, AppError> {
-    let mut held = held(&state, &headers, id, |status, desired| {
+    let held = held(&state, &headers, id, |status, desired| {
         desired && status != "pending"
     })
     .await?;
+    lease_of(&state, held).await
+}
+
+/// The newest stored login of the held lineage, as one octet-stream response
+/// with its `aq-material-version`.
+async fn lease_of(state: &AppState, mut held: Held) -> Result<Response, AppError> {
     let source = match (head(&held.lineage), &held.registry.config.material_store) {
         (Some(entry), Some(dir)) => Some(HeadSource::of(entry, dir)),
         (Some(_), None) => return Err(refused()),
@@ -170,15 +201,32 @@ async fn refresh(
     (Path(id), Query(Based { base_version })): (Path<Uuid>, Query<Based>),
     body: Bytes,
 ) -> Result<Response, AppError> {
+    let bytes = login_body(body)?;
+    let held = held(&state, &headers, id, |status, _| {
+        matches!(status, "running" | "stopping")
+    })
+    .await?;
+    refresh_of(&state, held, base_version, bytes).await
+}
+
+/// A write-back body, copied once into memory that is cleared on drop.
+fn login_body(body: Bytes) -> Result<Arc<Zeroizing<Vec<u8>>>, AppError> {
     let bytes = Arc::new(Zeroizing::new(body.to_vec()));
     drop(body);
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(refused());
     }
-    let mut held = held(&state, &headers, id, |status, _| {
-        matches!(status, "running" | "stopping")
-    })
-    .await?;
+    Ok(bytes)
+}
+
+/// Stores `bytes` as the next version of the held lineage while `base_version`
+/// is current; otherwise `409` with the current version.
+async fn refresh_of(
+    state: &AppState,
+    mut held: Held,
+    base_version: i64,
+    bytes: Arc<Zeroizing<Vec<u8>>>,
+) -> Result<Response, AppError> {
     // Only a Codex login rotates; a Claude token is never written back.
     let dir = held.registry.config.material_store.clone();
     let Some(dir) = dir.filter(|_| held.provider == codex::PROVIDER) else {
@@ -228,4 +276,62 @@ async fn refresh(
         StatusCode::CONFLICT
     };
     Ok((status, Json(outcome)).into_response())
+}
+
+/// The supervisor session's own lease and write-back (long-running supervisors).
+#[cfg(feature = "long_running_supervisors")]
+mod supervisor {
+    use super::*;
+    use crate::agent_access::supervisor_conversation::reply;
+
+    pub(super) fn routes() -> Router<AppState> {
+        Router::new()
+            .route("/v1/supervisor/login", post(lease))
+            .route("/v1/supervisor/login/refresh", post(refresh))
+    }
+
+    /// The lineage of the server login of the session's provider, held for
+    /// the session that `headers`' session credential names.
+    async fn held(
+        state: &AppState,
+        headers: &HeaderMap,
+        write_back: bool,
+    ) -> Result<Held, AppError> {
+        let bearer = reply::bearer(headers)?;
+        let registry = state.config.intelligence.clone().ok_or_else(refused)?;
+        let mut tx = begin(state).await?;
+        let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| refused())?;
+        let holder = aq_supervisor_control::login::holder(&mut tx, bearer, now, write_back)
+            .await
+            .map_err(reply::authority_error)?;
+        lineage(state, tx, registry, holder.provider, |r, p| {
+            r.supervisor_subscription(p).map(|(index, _)| index)
+        })
+        .await
+    }
+
+    async fn lease(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+    ) -> Result<Response, AppError> {
+        let held = held(&state, &headers, false).await?;
+        lease_of(&state, held).await
+    }
+
+    async fn refresh(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+        Query(Based { base_version }): Query<Based>,
+        body: Bytes,
+    ) -> Result<Response, AppError> {
+        let bytes = login_body(body)?;
+        let held = held(&state, &headers, true).await?;
+        refresh_of(&state, held, base_version, bytes).await
+    }
+}
+#[cfg(not(feature = "long_running_supervisors"))]
+mod supervisor {
+    pub(super) fn routes() -> axum::Router<crate::AppState> {
+        axum::Router::new()
+    }
 }

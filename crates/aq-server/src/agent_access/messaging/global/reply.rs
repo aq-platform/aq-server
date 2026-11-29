@@ -12,13 +12,13 @@ pub(super) fn rejected() -> AppError {
     AppError::Unauthenticated("supervisor credential rejected".into())
 }
 /// The supervisor bearer of a machine request.
-pub(super) fn bearer(headers: &HeaderMap) -> Result<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Result<&str> {
     let value = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
     value
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(rejected)
 }
-fn authority_error(error: aq_manual_sessions::Error) -> AppError {
+pub(crate) fn authority_error(error: aq_manual_sessions::Error) -> AppError {
     let aq_manual_sessions::Error(status, message) = error;
     match status {
         axum::http::StatusCode::UNAUTHORIZED => AppError::Unauthenticated(message.into()),

@@ -221,6 +221,23 @@ impl LoadedRegistry {
         node: Uuid,
         provider: &str,
     ) -> Option<(usize, &aq_selection::AuthorizedCredential)> {
+        self.subscription_where(provider, |cfg| cfg.allows(node))
+    }
+    /// The same eligible server login for a server-side supervisor session,
+    /// which runs in the server's own fleet and so is on no node allowlist.
+    /// Leasing it from the one versioned store is what keeps a supervisor and
+    /// the task attempts of that login on the same newest version.
+    pub fn supervisor_subscription(
+        &self,
+        provider: &str,
+    ) -> Option<(usize, &aq_selection::AuthorizedCredential)> {
+        self.subscription_where(provider, |_| true)
+    }
+    fn subscription_where(
+        &self,
+        provider: &str,
+        allows: impl Fn(&crate::CredentialConfig) -> bool,
+    ) -> Option<(usize, &aq_selection::AuthorizedCredential)> {
         self.credentials.iter().enumerate().find(|(i, c)| {
             let cfg = &self.config.credentials[*i];
             c.enabled
@@ -228,7 +245,7 @@ impl LoadedRegistry {
                 && c.provider == provider
                 && c.material_owner.is_some()
                 && cfg.kind == aq_selection::CredentialKind::SubscriptionLogin
-                && cfg.allows(node)
+                && allows(cfg)
                 && aq_selection::credential_backend_policy(
                     &cfg.allowed_backends,
                     Some(aq_selection::BackendKind::DockerLocal),

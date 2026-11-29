@@ -63,6 +63,16 @@ before startup. Every Codex-capable supervisor mounts a shared login volume
 rotates the ChatGPT refresh token, so separate copies lock each other out; with
 one file, validated refreshes are copied back under the host's lock on `/login`
 and every turn starts from the newest. Host authentication is never rewritten.
+With an image built with `long_running_supervisors`, set `codex_login_lease:
+true` at the top level instead, and give Codex only `native` and
+`native_digest` (no `secret_file`, no `subscription_file`). Each controller then
+leases the newest Codex login from the server's versioned login store
+(`/v1/supervisor/login`) with its session credential and writes refreshes back
+with `base_version`. There is no shared login volume. A retained controller that
+still mounts `/login` needs an explicit upgrade. The server serves the login
+from the first enabled, provisionable `openai` subscription login in the
+intelligence registry. Node allowlists do not apply, because supervisors run in
+the server's own fleet. P12 removes the flag and the shared volume.
 Native processes use UID 10001. Lifecycle, admission and database material
 remain root-only.
 

@@ -29,9 +29,13 @@ class FleetTest(unittest.TestCase):
         self.calls.append((args, data))
         return b''
 
-    def fleet(self, codex=True, claude=True):
+    def fleet(self, codex=True, claude=True, lease=False):
         cfg = {'image': IMAGE, 'prefix': PREFIX, 'network': 'supervisors', 'service': {}}
-        if codex:
+        if lease:
+            cfg['codex_login_lease'] = True
+            if codex:
+                cfg['service'].update({k: v for k, v in CODEX.items() if k != 'secret_file'})
+        elif codex:
             cfg['subscription_file'] = '/fixture/auth.json'
             cfg['service'].update(CODEX)
         if claude:
@@ -64,6 +68,47 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(service.get('native'), CODEX['native'] if codex else None)
                 self.assertEqual(service['conversation_id'], SCOPE)
                 self.assertEqual(service['image_digest'], IMAGE)
+
+    def test_leased_codex_login_has_no_fleet_volume_seed_or_login_file(self):
+        for claude in [False, True]:
+            with self.subTest(claude=claude):
+                self.calls.clear()
+                fleet = self.fleet(claude=claude, lease=True)
+                self.assertTrue(fleet.codex)
+                self.assertIsNone(fleet.login_volume)
+                with (patch.object(fleet, 'container', return_value={}),
+                      patch.object(fleet, 'seed_login') as seed):
+                    fleet.create(PREFIX + SCOPE, SCOPE)
+                cmd = next(args for args, _ in self.calls if args[:2] == ['docker', 'create'])
+                self.assertFalse(any('dst=/login' in arg for arg in cmd))
+                self.assertFalse(any(args[:2] == ['docker', 'volume'] and args[-1].endswith('login')
+                                     for args, _ in self.calls))
+                seed.assert_not_called()
+                payload = next(data for args, data in self.calls if args[:2] == ['docker', 'cp'])
+                with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+                    service = json.load(tar.extractfile('service.json'))
+                self.assertEqual(service['native'], CODEX['native'])
+                self.assertNotIn('secret_file', service)
+                # A retained controller that still mounts the fleet login needs an upgrade.
+                record = {'Image': IMAGE}
+                self.assertTrue(fleet.matches_deployment(record, self.claude_mount(fleet)))
+                stale = dict(self.claude_mount(fleet), **{'/login': {'Name': PREFIX + 'login', 'Type': 'volume', 'RW': True}})
+                self.assertFalse(fleet.matches_deployment(record, stale))
+        base = {'image': IMAGE, 'prefix': PREFIX, 'network': 'supervisors', 'codex_login_lease': True}
+        for refused in [{'service': dict(CODEX)},
+                        {'service': {'native': CODEX['native']}},
+                        {'service': {k: v for k, v in CODEX.items() if k != 'secret_file'},
+                         'subscription_file': '/fixture/auth.json'},
+                        {'service': {}}]:
+            with self.subTest(refused=refused), self.assertRaises(ValueError):
+                Fleet(dict(base, **refused))
+        with self.assertRaises(ValueError):
+            Fleet(dict(base, codex_login_lease='yes', service={}))
+
+    def claude_mount(self, fleet):
+        if fleet.claude_dir is None:
+            return {}
+        return {'/claude-login': {'Type': 'bind', 'RW': False, 'Source': str(fleet.claude_dir)}}
 
     def test_shared_codex_login_survives_existing_auth_or_failed_probe(self):
         fleet = self.fleet(claude=False)

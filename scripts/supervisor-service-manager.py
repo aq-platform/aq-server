@@ -70,10 +70,23 @@ class Fleet:
         # directory serializes copy-backs and each turn starts from the newest.
         # shortcut: two turns refreshing in the same seconds can still collide;
         # upgrade to refreshing under the lock if that is seen.
-        codex = ('native', 'native_digest', 'secret_file')
+        # With `codex_login_lease` (long-running supervisors; P12 deletes the
+        # flag and the shared volume) each controller leases its Codex login
+        # from the server's versioned login store instead, so there is no
+        # fleet login volume, no seeded file and no lock.
+        self.codex_lease = cfg.get('codex_login_lease', False)
+        if not isinstance(self.codex_lease, bool):
+            raise ValueError('codex_login_lease must be true or false')
+        codex = ('native', 'native_digest') if self.codex_lease else ('native', 'native_digest', 'secret_file')
         configured = [key for key in codex if cfg['service'].get(key) is not None]
         self.login_volume = None
-        if configured:
+        self.codex = bool(configured)
+        if self.codex_lease:
+            if cfg['service'].get('secret_file') is not None or 'subscription_file' in cfg:
+                raise ValueError('a leased Codex login has no login file')
+            if configured and len(configured) != len(codex):
+                raise ValueError('complete Codex configuration required')
+        elif configured:
             if len(configured) != len(codex) or cfg['service']['secret_file'] != '/login/auth.json':
                 raise ValueError('complete Codex configuration and shared supervisor login required')
             self.login_volume = self.prefix + 'login'
@@ -95,7 +108,7 @@ class Fleet:
             self.validate_claude_login()
         elif 'claude_subscription_dir' in cfg:
             raise ValueError('Claude subscription directory requires service.claude')
-        if self.login_volume is None and self.claude_dir is None:
+        if not self.codex and self.claude_dir is None:
             raise ValueError('at least one supervisor harness is required')
 
     def validate_claude_login(self):
