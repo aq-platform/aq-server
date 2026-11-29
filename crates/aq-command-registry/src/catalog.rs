@@ -132,12 +132,11 @@ pub fn catalog() -> Vec<CommandSpec> {
             ..owner
         });
     }
-<<<<<<< HEAD
     #[cfg(feature = "long_running_supervisors")]
     {
         let post = supervisor_inbox(&mut commands);
         commands.extend(post);
-=======
+    }
     // Global only: a project supervisor reaches this bridge path and the bridge
     // refuses it (the request names no project of its own).
     #[cfg(feature = "long_running_supervisors")]
@@ -149,7 +148,6 @@ pub fn catalog() -> Vec<CommandSpec> {
             path: "/v1/supervisor/owner/api/platform/diagnostics",
             ..owner
         });
->>>>>>> refs/remotes/central/main
     }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());

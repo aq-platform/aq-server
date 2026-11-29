@@ -25,10 +25,11 @@ pub(super) fn function_body(name: &str, version: u32) -> Result<&'static str> {
     // A turn that stopped without a reply holds its mail until it is released.
     let released = include_str!("../../migrations/0137_release_stopped_turn.sql");
     // Rolling retention may delete the oldest supervisor mail.
-    let rolling = include_str!("../../migrations/0197_supervisor_inbox.sql");
+    let rolling = include_str!("../../migrations/0198_supervisor_inbox.sql");
+    const ROLLING_FORMAT: u32 = 198;
     let marker = format!("FUNCTION {name}(");
     let source = [
-        (197, rolling),
+        (ROLLING_FORMAT, rolling),
         (137, released),
         (136, stopped),
         (119, internal),

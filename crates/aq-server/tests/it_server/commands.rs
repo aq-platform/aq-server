@@ -19,10 +19,7 @@ fn actions() -> serde_json::Value {
 #[cfg(not(feature = "project_environments"))]
 // commands.json documents the default build.
 #[cfg(not(feature = "supervisor_full_access"))]
-<<<<<<< HEAD
 // and so does not add the inbox commands of `long_running_supervisors`.
-=======
->>>>>>> refs/remotes/central/main
 #[cfg(not(feature = "long_running_supervisors"))]
 #[test]
 fn commands_json_is_generated_from_the_registry() {
@@ -243,7 +240,6 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
 }
 
 #[test]
-<<<<<<< HEAD
 fn supervisor_inbox_routes_follow_the_build_feature() {
     let registry = aq_server::commands::registry();
     let mounted = mounted();
@@ -259,7 +255,9 @@ fn supervisor_inbox_routes_follow_the_build_feature() {
             assert!(routes::classify(registry, path).is_none(), "{path}");
         }
     }
-=======
+}
+
+#[test]
 fn platform_diagnostics_route_and_command_follow_the_feature() {
     let enabled = cfg!(feature = "long_running_supervisors");
     assert_eq!(mounted().contains_key("/api/platform/diagnostics"), enabled);
@@ -269,7 +267,6 @@ fn platform_diagnostics_route_and_command_follow_the_feature() {
             .is_some(),
         enabled
     );
->>>>>>> refs/remotes/central/main
 }
 
 fn parse_source_routes(
