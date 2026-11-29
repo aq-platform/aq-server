@@ -237,3 +237,131 @@ async fn a_quiet_project_is_told_once_that_its_findings_cleared_and_then_nothing
     );
     assert_eq!(inbox(&pool, conversation).await.len(), 2);
 }
+
+#[tokio::test]
+async fn museum_optional_smoke_red_is_in_the_first_digest() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let task = Uuid::new_v4();
+    use aq_delivery::{
+        ChecksState,
+        default_branch_checks::{HeadChecks, record},
+    };
+    sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms) VALUES($1,$2,$3,1,'{}','refs/heads/main',repeat('c',40),repeat('b',40),$4)")
+        .bind(Uuid::new_v4()).bind(project).bind(task).bind(NOW - 25 * MINUTE)
+        .execute(&pool).await.unwrap();
+    for (head, state, at, failing) in [
+        (
+            "a".repeat(40),
+            ChecksState::Passed,
+            NOW - 30 * MINUTE,
+            vec![],
+        ),
+        (
+            "b".repeat(40),
+            ChecksState::Failed,
+            NOW - 25 * MINUTE,
+            vec!["smoke".to_owned()],
+        ),
+    ] {
+        record(
+            &pool,
+            project,
+            &HeadChecks {
+                head,
+                state,
+                failing,
+            },
+            at,
+        )
+        .await
+        .unwrap();
+    }
+    // Re-reading the same red head updates the read time, preserving when
+    // it first went red and the recorded merge that introduced it.
+    let red = HeadChecks {
+        head: "b".repeat(40),
+        state: ChecksState::Failed,
+        failing: vec!["smoke".into()],
+    };
+    record(&pool, project, &red, NOW - MINUTE).await.unwrap();
+    let observed: (i64, Option<i64>, Option<Uuid>) = sqlx::query_as(
+        "SELECT observed_at_ms,red_since_ms,merged_by_task FROM default_branch_checks WHERE project_id=$1 AND head=$2")
+        .bind(project).bind(&red.head).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        observed,
+        (NOW - MINUTE, Some(NOW - 25 * MINUTE), Some(task))
+    );
+    assert_eq!(tick(&pool, NOW).await.delivered, 1);
+    let mail = inbox(&pool, conversation).await;
+    assert_eq!(mail.len(), 1);
+    let body = &mail[0].1;
+    assert!(body.contains("default branch red since"), "{body}");
+    assert!(body.contains("failing checks: smoke"), "{body}");
+    assert!(
+        body.contains(&format!("since merge {} (task {task})", "b".repeat(40))),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("last green head {}", "a".repeat(40))),
+        "{body}"
+    );
+    assert_eq!(conversation_mail(&pool, conversation).await, 0);
+}
+
+#[tokio::test]
+async fn default_branch_observations_roll_per_project_under_mail_retention() {
+    use aq_delivery::{
+        ChecksState,
+        default_branch_checks::{HeadChecks, record},
+    };
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    sqlx::query(
+        "UPDATE role_settings SET supervisor=Jsonb_build_object('mail_retained_messages',2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let project = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let mut read = HeadChecks {
+        head: "a".repeat(40),
+        state: ChecksState::Pending,
+        failing: vec![],
+    };
+    record(&pool, other, &read, NOW - 10).await.unwrap();
+    for (n, head) in ["a", "b", "c"].into_iter().enumerate() {
+        read.head = head.repeat(40);
+        record(&pool, project, &read, NOW + n as i64).await.unwrap();
+    }
+    let retained: Vec<String> = sqlx::query_scalar(
+        "SELECT head FROM default_branch_checks WHERE project_id=$1 ORDER BY observed_at_ms",
+    )
+    .bind(project)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, ["b".repeat(40), "c".repeat(40)]);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM default_branch_checks WHERE project_id=$1")
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    read.state = ChecksState::Passed;
+    record(&pool, project, &read, NOW + 3).await.unwrap();
+    let state: (String, Option<i64>) = sqlx::query_as(
+        "SELECT state,red_since_ms FROM default_branch_checks WHERE project_id=$1 AND head=$2",
+    )
+    .bind(project)
+    .bind(&read.head)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("green".into(), None));
+}

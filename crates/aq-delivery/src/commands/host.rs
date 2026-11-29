@@ -680,6 +680,13 @@ impl MergeStep<'_> {
         {
             return Ok(step);
         }
+        #[cfg(feature = "long_running_supervisors")]
+        if let Err(error) = delivery
+            .observe_default_branch(pool, self.project, target, self.now_ms)
+            .await
+        {
+            tracing::warn!(project = %self.project, %error, "post-merge default branch checks deferred");
+        }
         Ok(Some(
             delivery
                 .finish_merge(

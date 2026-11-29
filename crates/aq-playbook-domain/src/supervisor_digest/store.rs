@@ -356,8 +356,22 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         })
         .fetch_all(&mut *db)
         .await?;
+    let default_branch_checks = sqlx::query(
+        "SELECT project_id,head,observed_at_ms,state,failing,merged_by_task,red_since_ms FROM default_branch_checks ORDER BY project_id,observed_at_ms,head",
+    ).try_map(|row: PgRow| {
+        Ok(aq_delivery::default_branch_checks::Observation {
+            project_id: row.try_get("project_id")?,
+            head: row.try_get("head")?,
+            observed_at_ms: row.try_get("observed_at_ms")?,
+            state: row.try_get("state")?,
+            failing: row.try_get("failing")?,
+            merged_by_task: row.try_get("merged_by_task")?,
+            red_since_ms: row.try_get("red_since_ms")?,
+        })
+    }).fetch_all(&mut *db).await?;
     tx.commit().await?;
     Ok(Sources {
+        default_branch_checks,
         active,
         failures,
         running,
