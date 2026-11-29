@@ -42,6 +42,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1}}}"#,
         ),
     ),
+    #[cfg(feature = "long_running_supervisors")]
+    owner_write(
+        "project.pause",
+        "project.admin",
+        "Pause a project: it admits no new attempt and runs no delivery merge until it is resumed; running attempts continue",
+        post_route(
+            "/api/projects/{id}/pause",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is paused; the owner and the digest show it"}}}"#,
+        ),
+    ),
+    #[cfg(feature = "long_running_supervisors")]
+    owner_write(
+        "project.resume",
+        "project.admin",
+        "Resume a paused project: new attempts and delivery merges run again",
+        post_route(
+            "/api/projects/{id}/resume",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"}}}"#,
+        ),
+    ),
     owner_write(
         "project.onboard",
         "project.admin",
