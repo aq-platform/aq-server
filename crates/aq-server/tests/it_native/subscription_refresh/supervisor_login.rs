@@ -9,10 +9,10 @@ const TTL_MS: u64 = 3_600_000;
 /// A running global Codex supervisor session and its session credential.
 async fn supervisor(c: &Case) -> (Uuid, String) {
     let pool = c.f.db.pool().await;
-    let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=true,approved_by=$1,revision=1 FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id IS NULL RETURNING c.conversation_id")
+    let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=true,approved_by=$1,revision=1,profile='{\"harness\":\"codex\",\"provider\":\"openai\",\"model\":\"gpt-6\",\"reasoning\":\"high\"}' FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id IS NULL RETURNING c.conversation_id")
         .bind(c.f.actor).fetch_one(&pool).await.unwrap();
     let instance = Uuid::new_v4();
-    sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms) VALUES($1,$2,'running','codex','openai','gpt-6','high',$3,1,1)")
+    sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms) VALUES($1,$2,'running','codex','openai','gpt-6','high',$3,1,1) ON CONFLICT(conversation_id) DO UPDATE SET instance_id=EXCLUDED.instance_id,phase=EXCLUDED.phase,harness=EXCLUDED.harness,provider=EXCLUDED.provider")
         .bind(conversation).bind(instance).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
     let token = issue_session_credential(&pool, conversation, instance, TTL_MS, NOW)
         .await
@@ -154,12 +154,8 @@ async fn the_supervisor_login_needs_a_session_credential_of_a_codex_supervisor()
         supervisor_lease(&c, Some(&token)).await.0,
         StatusCode::UNAUTHORIZED
     );
-    session_update(
-        &c,
-        conversation,
-        "DELETE FROM supervisor_sessions WHERE conversation_id=$1",
-    )
-    .await;
+    // Replace the instance without deleting the session referenced by its
+    // retained credentials.
     let (conversation, token) = supervisor(&c).await;
     // A Claude supervisor keeps its token file: no lease and no write-back.
     session_update(&c, conversation, "UPDATE supervisor_sessions SET harness='claude',provider='anthropic' WHERE conversation_id=$1").await;
