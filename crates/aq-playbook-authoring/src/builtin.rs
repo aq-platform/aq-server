@@ -60,14 +60,15 @@ pub fn routing() -> SourceRecord {
 /// 2.3.0, the task's acceptance criteria, the result's conclusion and the head
 /// whose checks failed) and
 /// settles it with the delivery commands of catalog 2.3.0: publish,
-/// open a pull request, wait for checks, merge, complete, return or hold. It
+/// open a pull request, wait for checks, merge, complete, return or hold, and
+/// with catalog 2.10.0's `branch.renumber_migrations`. It
 /// may ask a structured judgment (`judgment.assess`), for example whether a
 /// result that changed nothing meets the task; whether and when to ask is the
 /// document's. Its judgments run as playbook calls, bounded by the budget the
 /// playbook gives and internal work's caps.
 /// Its scope is `project`, the only scope the catalog's contracts have; that
 /// one document serves every project is the namespace's `installation_routing`
-/// (see `routing()`). It is authored against catalog 2.9.0
+/// (see `routing()`). It is authored against catalog 2.10.0
 /// ([`crate::request::pinned_catalog`]). The document is the only thing it
 /// reads besides the task: Settings offers no fact provider to it, and the
 /// numbers it uses (returns allowed, check wait) are the document's own words.
@@ -93,6 +94,8 @@ pub fn delivery(environments: bool) -> SourceRecord {
         "pull_request.await_checks",
         "pull_request.merge",
         "pull_request.close",
+        // Catalog 2.10.0 (task e8fd200b).
+        "branch.renumber_migrations",
     ]);
     #[allow(unused_mut)]
     let mut events = names(&["aq.work.result_ready"]);
@@ -175,6 +178,7 @@ mod tests {
             commands,
             [
                 "branch.publish",
+                "branch.renumber_migrations",
                 "judgment.assess",
                 "main.sync",
                 "pull_request.await_checks",
@@ -197,17 +201,22 @@ mod tests {
         assert!(!record.capabilities.contains("work.route"));
         assert_eq!(record.judgment_purpose, Purpose::PlaybookCall);
         assert!(record.facts.is_empty());
-        // It is authored against catalog 2.9.0: 2.3.0 with the work.read whose
-        // facts add the acceptance criteria, the result's conclusion and the
-        // head whose checks failed.
+        // It is authored against catalog 2.10.0: 2.3.0 with the work.read
+        // whose facts add the acceptance criteria, the result's conclusion and
+        // the head whose checks failed (2.9.0), and the renumbering command.
         let catalog = crate::request::pinned_catalog(&record).unwrap();
         assert_eq!(catalog.commands["work.read"].version, "2.9.0");
+        assert_eq!(
+            catalog.commands["branch.renumber_migrations"].version,
+            "1.0.0"
+        );
         assert!(catalog.events.contains_key("aq.work.result_ready"));
         let v2_3: aq_playbooks_model::Registry =
             serde_json::from_str(docs::CATALOG_2_3_REGISTRY).unwrap();
         for (name, contract) in &v2_3.commands {
             assert_eq!(name == "work.read", &catalog.commands[name] != contract);
         }
+        assert_eq!(catalog.events, v2_3.events);
         let workspace = crate::request::workspace_files(
             &record,
             crate::request::WorkspaceSource {
@@ -433,8 +442,233 @@ mod tests {
         assert_eq!(saved.artifact.content.playbook.id.as_str(), "aq.delivery");
     }
 
+    /// Task e8fd200b: the migration renumber rule's `draft.json` steps, as
+    /// `docs/implementation/delivery-migration-renumber-rule.md` gives them,
+    /// spliced into the published delivery example with its two edge changes,
+    /// pass the authoring check and seal against the delivery record's
+    /// catalog 2.10.0 (2.9.0 has no `branch.renumber_migrations`), and the
+    /// document's six cases run as written.
+    #[test]
+    fn the_migration_renumber_rule_checks_on_catalog_2_10_0() {
+        use serde_json::{Value, json};
+        let root = env!("CARGO_MANIFEST_DIR");
+        let doc = std::fs::read_to_string(format!(
+            "{root}/../../docs/implementation/delivery-migration-renumber-rule.md"
+        ))
+        .unwrap();
+        let fenced = |open: &str, close: &str| {
+            let at = doc.find(open).unwrap() + open.len();
+            doc[at..at + doc[at..].find(close).unwrap()].to_owned()
+        };
+        let steps: serde_json::Map<String, Value> =
+            serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
+        let rule = fenced("\n````markdown\n", "\n````\n");
+        assert!(rule.contains("branch.renumber_migrations") && rule.contains("merge_conflict"));
+        const DIR: &str = "../../vendor/aq-playbooks-c6c3f18/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
+        let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
+        // The two changes the document names.
+        assert_eq!(draft["steps"]["passed"]["edges"]["false"], "may_return");
+        draft["steps"]["passed"]["edges"]["false"] = json!("renumber_checks");
+        assert_eq!(
+            draft["steps"]["await_merge"]["edges"]["completed"],
+            "complete"
+        );
+        draft["steps"]["await_merge"]["edges"]["completed"] = json!("merged_or_renumber");
+        draft["steps"]["await_merge"]["op"]["accepted_outcomes"] = json!(["merged", "conflict"]);
+        draft["steps"]
+            .as_object_mut()
+            .unwrap()
+            .extend(steps.clone());
+        let record = delivery(false);
+        let catalog = crate::request::pinned_catalog(&record).unwrap();
+        assert_eq!(
+            catalog.commands["branch.renumber_migrations"].version,
+            "1.0.0"
+        );
+        let markdown = format!("{}\n{rule}\n", read("source.md"));
+        let facts: std::collections::BTreeMap<String, Value> =
+            serde_json::from_str(&read("facts.json")).unwrap();
+        let workspace = |catalog: &aq_playbooks_model::Registry| draft::Workspace {
+            markdown: markdown.clone(),
+            record: crate::request::engine_record(&record, "settings-1"),
+            catalog: crate::request::catalog_for(&record, catalog).unwrap(),
+            facts: facts.clone(),
+            draft: draft.clone(),
+        };
+        let faults = draft::check(&workspace(&catalog));
+        assert!(faults.is_empty(), "{faults:?}");
+        draft::seal(&workspace(&catalog)).unwrap_or_else(|f| panic!("{f:?}"));
+        // Catalog 2.9.0 has no such command: the record cannot be authored on it.
+        let v2_9 = crate::request::catalog_2_9().unwrap();
+        let refused = crate::request::catalog_for(&record, &v2_9).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("branch.renumber_migrations"),
+            "{refused:?}"
+        );
+
+        let head = format!("4fb76495{}", "0".repeat(32));
+        let renumbered = format!("5a1c0000{}", "0".repeat(32));
+        let task = json!({"task": "task-1"});
+        let call = |command: &str, input: Value| json!({"command": command, "input": input});
+        let answer = |outcome: &str, output: Value| json!({"outcome": outcome, "output": output});
+        let observed = json!([{"outcome": "observed", "output": {
+            "reference": "task-1@3", "subject": {"id": "task-1", "revision": 3},
+            "facts": {"kind": "", "title": "Add a column", "description": "Add it.",
+                "origin": "owner", "level_hint": "", "charged_failures": 0,
+                "ended_attempts": 0, "route": "router", "outcome": "success",
+                "changed": true, "branch": "aq/task-1", "head": head, "base": "a1",
+                "main_head": "a1", "returns": 0, "pull_request": null,
+                "acceptance_criteria": "It migrates.", "conclusion": "Outcome: done",
+                "failed_checks_head": ""}}}]);
+        let checks = call(
+            "pull_request.await_checks",
+            json!({"task": "task-1", "deadline_ms": 1_800_000}),
+        );
+        let merge = call(
+            "pull_request.merge",
+            json!({"task": "task-1", "method": "squash", "expected_head_sha": head}),
+        );
+        let renumber = call("branch.renumber_migrations", task.clone());
+        let before = [
+            call(
+                "work.read",
+                json!({"subject": {"id": "task-1", "revision": 3}}),
+            ),
+            call("branch.publish", task.clone()),
+            call("pull_request.open", task.clone()),
+            checks.clone(),
+        ];
+        let complete = call(
+            "work.complete",
+            json!({"task": "task-1", "result_id": "result-1"}),
+        );
+        let returned = |reason: &str| {
+            call(
+                "work.return",
+                json!({"task": "task-1", "result_id": "result-1", "reason": reason,
+                    "update_from_main": true}),
+            )
+        };
+        let case = |name: &str, answers: Value, outcome: &str, after: Vec<Value>| {
+            let mut returns = json!({
+                "work.read": observed,
+                "branch.publish": [answer("published", json!({"head": head}))],
+                "pull_request.open": [answer("opened",
+                    json!({"number": 134, "url": "https://example.test/pr/134"}))],
+            });
+            let last = match outcome {
+                "delivered" => ("work.complete", answer("completed", json!({}))),
+                _ => ("work.return", answer("returned", json!({}))),
+            };
+            returns[last.0] = json!([last.1]);
+            returns
+                .as_object_mut()
+                .unwrap()
+                .extend(answers.as_object().unwrap().clone());
+            let calls: Vec<Value> = before.iter().cloned().chain(after).collect();
+            serde_json::from_value::<aq_playbooks_simulation::cases::Case>(json!({
+                "name": name, "situation": name,
+                "start": {"kind": "event", "event": "aq.work.result_ready", "payload": {
+                    "task_id": "task-1", "project_id": "project-1", "attempt_id": "attempt-1",
+                    "result_id": "result-1", "version": 3}},
+                "returns": returns, "expect": {"outcome": outcome, "calls": calls}}))
+            .unwrap()
+        };
+        let passed = || answer("passed", json!({}));
+        let failed = || answer("failed", json!({"names": ["fmt and clippy"]}));
+        let published = answer("published", json!({"head": renumbered}));
+        let cases = vec![
+            case(
+                "the_second_of_two_results_adding_the_same_migration_is_renumbered_and_merged",
+                json!({"pull_request.await_checks": [passed(), passed()],
+                    "pull_request.merge": [answer("conflict", json!({})), answer("merged", json!({}))],
+                    "branch.renumber_migrations": [published.clone()]}),
+                "delivered",
+                vec![
+                    merge.clone(),
+                    renumber.clone(),
+                    checks.clone(),
+                    merge.clone(),
+                    complete.clone(),
+                ],
+            ),
+            case(
+                "checks_failed_by_the_clash_are_renumbered_and_merged",
+                json!({"pull_request.await_checks": [failed(), passed()],
+                    "pull_request.merge": [answer("merged", json!({}))],
+                    "branch.renumber_migrations": [published.clone()]}),
+                "delivered",
+                vec![renumber.clone(), checks.clone(), merge.clone(), complete],
+            ),
+            case(
+                "a_real_content_conflict_is_still_returned",
+                json!({"pull_request.await_checks": [passed()],
+                    "pull_request.merge": [answer("conflict", json!({}))],
+                    "branch.renumber_migrations": [answer("conflict", json!({}))]}),
+                "returned",
+                vec![merge.clone(), renumber.clone(), returned("merge_conflict")],
+            ),
+            case(
+                "a_renumbered_head_whose_checks_fail_is_returned_for_failed_checks",
+                json!({"pull_request.await_checks": [passed(), failed()],
+                    "pull_request.merge": [answer("conflict", json!({}))],
+                    "branch.renumber_migrations": [published.clone()]}),
+                "returned",
+                vec![
+                    merge.clone(),
+                    renumber.clone(),
+                    checks.clone(),
+                    returned("checks_failed"),
+                ],
+            ),
+            case(
+                "a_second_merge_conflict_after_renumbering_is_returned",
+                json!({"pull_request.await_checks": [passed(), passed()],
+                    "pull_request.merge": [answer("conflict", json!({})), answer("conflict", json!({}))],
+                    "branch.renumber_migrations": [published.clone()]}),
+                "returned",
+                vec![
+                    merge.clone(),
+                    renumber.clone(),
+                    checks.clone(),
+                    merge.clone(),
+                    returned("merge_conflict"),
+                ],
+            ),
+            case(
+                "failed_checks_renumbering_cannot_help_are_returned_as_before",
+                json!({"pull_request.await_checks": [failed()],
+                    "branch.renumber_migrations": [passed()]}),
+                "returned",
+                vec![renumber, returned("checks_failed")],
+            ),
+        ];
+        let inputs = crate::Inputs {
+            grant_capabilities: record.capabilities.clone(),
+            catalog,
+            record: record.clone(),
+            markdown: markdown.clone(),
+            facts: facts.clone(),
+            facts_version: "settings-1".into(),
+            previous: None,
+            previous_cases: vec![],
+        };
+        let saved = crate::check_saved(&draft, &cases, &inputs, &Default::default())
+            .unwrap_or_else(|refusal| panic!("{refusal:?}"));
+        assert_eq!(saved.artifact.content.playbook.id.as_str(), "aq.delivery");
+        assert!(
+            saved
+                .artifact
+                .content
+                .playbook
+                .required_capabilities
+                .contains("branch.renumber_migrations")
+        );
+    }
+
     /// Spec 0017: catalog 2.5.0 adds the environment commands and the base
-    /// event, and keeps every 2.9.0 contract the record used.
+    /// event, and keeps every 2.10.0 contract the record used.
     #[cfg(feature = "project_environments")]
     #[test]
     fn the_delivery_record_builds_and_admits_environments_on_catalog_2_5_0() {
@@ -444,6 +678,7 @@ mod tests {
             commands,
             [
                 "branch.publish",
+                "branch.renumber_migrations",
                 "environment.admit",
                 "environment.build",
                 "judgment.assess",
@@ -469,12 +704,12 @@ mod tests {
         }
         assert!(!record.capabilities.contains("work.route"));
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        let v2_9: aq_playbooks_model::Registry =
-            serde_json::from_str(crate::request::CATALOG_2_9_REGISTRY).unwrap();
+        let v2_10: aq_playbooks_model::Registry =
+            serde_json::from_str(crate::request::CATALOG_2_10_REGISTRY).unwrap();
         let v2_5: aq_playbooks_model::Registry =
             serde_json::from_str(crate::request::CATALOG_2_5_REGISTRY).unwrap();
         for name in &record.commands {
-            let expected = v2_9.commands.get(name).unwrap_or(&v2_5.commands[name]);
+            let expected = (v2_10.commands.get(name)).unwrap_or_else(|| &v2_5.commands[name]);
             assert_eq!(&catalog.commands[name], expected, "{name}");
         }
         let kept = crate::request::catalog_for(&record, &catalog).unwrap();

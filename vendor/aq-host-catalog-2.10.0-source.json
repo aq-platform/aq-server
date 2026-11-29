@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "source_repository": "aq-playbooks",
+  "source_revision": "unpublished",
+  "publication_profile": "Exact AQ host catalog 2.10.0 data bundle. The delivery lineage of 2.9.0 with the command branch.renumber_migrations 1.0.0 (task e8fd200b): the host merges the default branch into the task branch, renumbers its migrations with the default branch's scripts/renumber-migrations.py and pushes it, so a migration-number clash between parallel results is not a return; supersedes 2.9.0.",
+  "catalog_version": "2.10.0",
+  "catalog_fingerprint": "sha256:219dcb01fe2f92fcef96209b1e9a5b6e70f10be88381bfdde6b705267091ddc6",
+  "vendor_root": "vendor/aq-host-catalog-2.10.0",
+  "files": [
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "bytes": 1560,
+      "sha256": "418ae670edaf81251064497a317e85a644d2d747e0ba890ed84f14044fa981b2"
+    },
+    {
+      "path": "fixtures.json",
+      "mode": "100644",
+      "bytes": 6336,
+      "sha256": "1a41fe1d77f0c43102e372f31d974134e4e690d8ac8139aea6a9048c2750d94f"
+    },
+    {
+      "path": "manifest.json",
+      "mode": "100644",
+      "bytes": 787,
+      "sha256": "3c456ab34e138b590dbab1035547e037d5a2254852847ab3caaeab60cd955ef3"
+    },
+    {
+      "path": "notes.json",
+      "mode": "100644",
+      "bytes": 43917,
+      "sha256": "f74ba9d3233b1916745fcab0df5955d66796a36c5aa94b4faf5b17760a6f6a8a"
+    },
+    {
+      "path": "registry.json",
+      "mode": "100644",
+      "bytes": 321711,
+      "sha256": "02de39b518bebb8de1be336092627360a9525b8419386009987b11ec0aa1133f"
+    }
+  ]
+}

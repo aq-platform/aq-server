@@ -127,7 +127,11 @@ branch wrote it (`value='N'`, `supported >= N`, `COUNTS_N`, `PRIORS_N`,
 `*_FORMAT N`, `const FORMAT: u32 = N;`, `migration N`). `--check` only reports and exits 1 when
 renumbering is needed. Its test is `python3 scripts/test-renumber-migrations.py`.
 CI ran against an older main, so run `python3 scripts/renumber-migrations.py --check`
-again right before merging (after `git fetch`).
+again right before merging (after `git fetch`). For delivered task results the
+host can do this itself: host catalog 2.10.0's `branch.renumber_migrations`
+merges main into the task branch, runs main's copy of the script, commits and
+re-publishes, when the delivery playbook asks for it
+([`docs/implementation/delivery-migration-renumber-rule.md`](docs/implementation/delivery-migration-renumber-rule.md)).
 
 ### Budgets
 

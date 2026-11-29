@@ -57,7 +57,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp "target/$CARGO_PROFILE/aq-server" /out/
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 libexpat1 libssl3 zlib1g \
+# python3: delivery's branch.renumber_migrations runs the default branch's
+# scripts/renumber-migrations.py and scripts/migration_catalog.py of the
+# delivered repository in a scratch clone (task e8fd200b).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 libexpat1 libssl3 zlib1g python3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 aq && useradd --uid 10001 --gid aq --create-home --home-dir /home/aq aq
 
