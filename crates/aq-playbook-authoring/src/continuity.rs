@@ -130,7 +130,7 @@ pub(crate) async fn activate<S: Server>(
     }
     let retained = storage::load(pool, current.id).await?;
     let inputs = retained.inputs(s, record).await?;
-    let checked = Checked::new(s.config(), &target.no_result, retained, inputs).await?;
+    let checked = Checked::new(s.config().await?, &target.no_result, retained, inputs).await?;
     if checked.candidate.artifact.digest != request.to_artifact {
         return Err(Error::Conflict(
             "The checked routing artifact did not match the expected Host10 digest".into(),

@@ -29,7 +29,7 @@ async fn facts_restarts(pool: &PgPool, source: &str) -> Result<usize> {
 /// A save: checked by the server, installed, recorded as active, activated.
 pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -> Result<()> {
     let pool: &PgPool = s.as_ref();
-    let (source, config) = (run.source_id.as_str(), s.config());
+    let (source, config) = (run.source_id.as_str(), s.config().await?);
     if !now.facts_are(run) {
         return restart_for_facts(s, run, config.facts_restarts as usize).await;
     }
@@ -157,14 +157,34 @@ async fn check(
     inputs: save::Inputs,
 ) -> std::result::Result<save::Saved, save::Refusal> {
     let deadline = Duration::from_millis(config.check_deadline_ms);
-    let check =
-        tokio::task::spawn_blocking(move || save::check_saved(&draft, &cases, &inputs, &config));
-    match tokio::time::timeout(deadline, check).await {
+    bounded(deadline, move || {
+        save::check_saved(&draft, &cases, &inputs, &config)
+    })
+    .await
+}
+
+/// Runs the server's check of a save on a blocking thread and gives up on it
+/// after `deadline`. A check that panics and one that is still running are
+/// different refusals: the second one is cured by raising `check_deadline_ms`.
+async fn bounded(
+    deadline: Duration,
+    check: impl FnOnce() -> std::result::Result<save::Saved, save::Refusal> + Send + 'static,
+) -> std::result::Result<save::Saved, save::Refusal> {
+    let running = tokio::task::spawn_blocking(check);
+    match tokio::time::timeout(deadline, running).await {
         Ok(Ok(checked)) => checked,
-        Ok(Err(_)) | Err(_) => Err(save::Refusal::new(
-            "The server's check of the saved playbook did not finish in time.",
-            "check deadline or panic",
+        Ok(Err(_)) => Err(save::Refusal::new(
+            "The server's check of the saved playbook failed unexpectedly.",
+            "check panicked",
         )),
+        Err(_) => {
+            let owner = format!(
+                "The server's check of the saved playbook did not finish within {} ms. \
+                 Raise check_deadline_ms in the authoring limits and author again.",
+                deadline.as_millis()
+            );
+            Err(save::Refusal::new(&owner, "check deadline"))
+        }
     }
 }
 
@@ -196,5 +216,57 @@ impl SavedRun {
             case_files: Some(case_files),
             ..Finished::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        runtime.unwrap().block_on(future)
+    }
+
+    #[test]
+    fn a_check_that_panics_is_not_refused_as_a_deadline() {
+        let refused = block_on(bounded(Duration::from_secs(3600), || panic!("fixture")));
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.detail, "check panicked");
+        assert!(refused.owner.contains("failed unexpectedly"), "{refused:?}");
+        assert!(!refused.owner.contains("check_deadline_ms"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_check_still_running_at_the_deadline_names_the_setting_to_raise() {
+        // The check cannot finish before it is released, which is after the
+        // refusal: the runtime waits for blocking work when it is dropped.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let refused = block_on(async move {
+            let refused = bounded(Duration::from_millis(5), move || {
+                let _ = held.recv();
+                Err(save::Refusal::new("finished", "finished"))
+            })
+            .await;
+            drop(release);
+            refused
+        });
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.detail, "check deadline");
+        assert!(
+            refused.owner.contains("did not finish within 5 ms"),
+            "{refused:?}"
+        );
+        assert!(refused.owner.contains("check_deadline_ms"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_check_that_finishes_gives_its_own_answer() {
+        let refused = block_on(bounded(Duration::from_secs(3600), || {
+            Err(save::Refusal::new("its own", "its own detail"))
+        }));
+        assert_eq!(refused.unwrap_err().detail, "its own detail");
     }
 }
