@@ -213,6 +213,12 @@ pub fn native(path: &Path) -> Result<()> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .env("TERM", "xterm-256color")
+        .env("AQ_SUPERVISOR_ORIGIN", &settings.server_origin)
+        .env("AQ_SUPERVISOR_CREDENTIAL_FILE", &credential)
+        .env(
+            "AQ_SUPERVISOR_ACTIONS_FILE",
+            launch.home.join("action-receipts"),
+        )
         .env("AQ_SUPERVISOR_IDLE_SCRIPT", launch.home.join("idle.sh"))
         .env("AQ_SUPERVISOR_STOP_FILE", launch.home.join("stop.json"));
     if claude {

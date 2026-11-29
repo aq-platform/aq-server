@@ -1,7 +1,11 @@
 //! One durable interactive session per supervisor. Every reconciliation pass has
 //! an explicit clock; recoverable errors leave the process and phase intact.
 mod context;
+<<<<<<< HEAD
 mod global_tools;
+=======
+mod deliver;
+>>>>>>> refs/remotes/central/main
 mod goal;
 pub mod launch;
 mod notes;
@@ -101,6 +105,7 @@ pub struct Controller {
     state: Option<State>,
     launcher: PathBuf,
     identity: crate::subscription::Identity,
+    delivery: Option<deliver::Delivery>,
 }
 impl Controller {
     pub fn new(config: ServiceConfig, pool: PgPool) -> Result<Self> {
@@ -124,6 +129,7 @@ impl Controller {
             state,
             launcher: std::env::current_exe()?,
             identity: crate::subscription::Identity::NATIVE,
+            delivery: None,
         })
     }
     /// Integration fixtures point at the built host binary, never a different runtime.
@@ -394,6 +400,7 @@ impl Controller {
             }
             self.renew(&mut state, &limits, now).await?;
             self.initial_input(&session, &state).await?;
+            self.deliver(&session, &state, &limits, now).await?;
             state.phase = "running".into();
         } else if state.phase == "running" {
             return self

@@ -1,0 +1,355 @@
+//! P4 uses the P3 CLI and tmux fixture; Stop events and policy clocks are explicit.
+use super::*;
+
+impl Fixture {
+    async fn mail(&self, owner: bool) -> Uuid {
+        let conversation = self.config.conversation_id;
+        let thread = if owner {
+            conversation
+        } else {
+            sqlx::query_scalar(
+                "SELECT inbox_id FROM supervisor_conversation_ids WHERE conversation_id=$1",
+            )
+            .bind(conversation)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+        };
+        let recipient = if owner {
+            aq_supervisor_control::wire::recipient(conversation)
+        } else {
+            aq_supervisor_control::wire::inbox_recipient(thread)
+        };
+        let key = Digest::of(&serde_json::to_vec(&recipient).unwrap())
+            .as_str()
+            .to_owned();
+        let sender = if owner {
+            let user: Uuid = sqlx::query_scalar(
+                "SELECT approved_by FROM supervisor_controls WHERE conversation_id=$1",
+            )
+            .bind(conversation)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            aq_supervisor_control::wire::author(user)
+        } else {
+            json!({"kind":"system","component":"internal_work"})
+        };
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO mailbox_heads(mailbox_key) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let cursor: i64 = sqlx::query_scalar("UPDATE mailbox_heads SET next_cursor=next_cursor+1 WHERE mailbox_key=$1 RETURNING next_cursor-1")
+            .bind(&key).fetch_one(&mut *tx).await.unwrap();
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,'fixture mail',1000)")
+            .bind(id).bind(key).bind(cursor).bind(thread).bind(sender).bind(recipient)
+            .bind(Digest::of(id.as_bytes()).as_str()).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+    fn input_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home().join("inputs.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+    async fn wait_lines(&self, count: usize) {
+        loop {
+            if self.input_lines().len() >= count {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    fn idle_point(&self) {
+        let marker = self.home().join("stop.json");
+        let temporary = marker.with_extension("test-stop");
+        std::fs::write(
+            &temporary,
+            b"{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"ready\"}",
+        )
+        .unwrap();
+        std::fs::rename(temporary, marker).unwrap();
+    }
+}
+fn owner_pointer(id: Uuid) -> String {
+    format!("Mail {id} from owner. Read it: aq message body {id}")
+}
+
+#[tokio::test]
+async fn owner_mail_is_one_pointer_without_a_new_process() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let pid = c.pane_pid().await.unwrap();
+    let id = f.mail(true).await;
+    c.step(1001).await.unwrap();
+    f.wait_input(&owner_pointer(id)).await;
+    f.wait_idle().await;
+    drop(c);
+    let mut c = f.controller();
+    c.step(1002).await.unwrap();
+    assert_eq!(c.pane_pid().await.unwrap(), pid);
+    assert_eq!(f.input_lines().len(), 2);
+    let cursor: i64 = sqlx::query_scalar(
+        "SELECT delivered_cursor FROM supervisor_sessions WHERE conversation_id=$1",
+    )
+    .bind(f.config.conversation_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(cursor, 1);
+    assert!(f.config.root.join(format!("session/input-{id}")).exists());
+    f.stop(&mut c, 1003).await;
+}
+
+#[tokio::test]
+async fn busy_mail_coalesces_and_names_owner_mail_first() {
+    let f = Fixture::new("codex").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
+    f.input("busy").await;
+    f.wait_input("busy").await;
+    f.mail(false).await;
+    f.mail(true).await;
+    f.mail(false).await;
+    c.step(1001).await.unwrap();
+    assert_eq!(f.input_lines().len(), 2);
+    let pid = c.pane_pid().await.unwrap();
+    f.idle_point();
+    c.step(1002).await.unwrap();
+    f.wait_input("3 new messages (1 owner). Run aq message inbox.")
+        .await;
+    assert_eq!(f.input_lines().len(), 3);
+    assert_eq!(c.pane_pid().await.unwrap(), pid);
+    let rows =
+        aq_supervisor_control::read::session_mail(&f.pool, f.config.conversation_id, 0, 0, &[])
+            .await
+            .unwrap();
+    assert!(rows[0].owner);
+    assert!(!rows[1].owner);
+    f.stop(&mut c, 1003).await;
+}
+
+#[tokio::test]
+async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
+    for pasted in [false, true] {
+        let f = Fixture::new("claude").await;
+        let mut c = f.controller();
+        c.step(1000).await.unwrap();
+        f.wait_idle().await;
+        let id = f.mail(true).await;
+        sqlx::raw_sql("CREATE FUNCTION refuse_cursor() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN IF NEW.delivered_cursor>OLD.delivered_cursor THEN RAISE EXCEPTION 'fixture cursor failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER refuse_cursor BEFORE UPDATE ON supervisor_sessions FOR EACH ROW EXECUTE FUNCTION refuse_cursor();")
+            .execute(&f.pool).await.unwrap();
+        assert!(c.step(1001).await.is_err());
+        assert!(f.config.root.join(format!("session/input-{id}")).exists());
+        if pasted {
+            // The same journal is also safe if the controller died after Enter.
+            f.input(&owner_pointer(id)).await;
+            f.wait_input(&owner_pointer(id)).await;
+            f.wait_idle().await;
+        }
+        drop(c);
+        sqlx::query("DROP TRIGGER refuse_cursor ON supervisor_sessions")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut c = f.controller();
+        for now in 1002..1005 {
+            c.step(now).await.unwrap();
+        }
+        assert_eq!(
+            f.input_lines()
+                .iter()
+                .filter(|l| **l == owner_pointer(id))
+                .count(),
+            usize::from(pasted)
+        );
+        let cursor: i64 = sqlx::query_scalar(
+            "SELECT delivered_cursor FROM supervisor_sessions WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(cursor, 1);
+        f.stop(&mut c, 1006).await;
+    }
+}
+
+#[tokio::test]
+async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
+    let f = Fixture::new("claude").await;
+    f.limits(|l| l.redeliver_after_idle_count = 2).await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let id = f.mail(true).await;
+    c.step(1001).await.unwrap();
+    f.wait_input(&owner_pointer(id)).await;
+    f.wait_idle().await;
+    for now in 1002..1008 {
+        c.step(now).await.unwrap();
+    }
+    assert_eq!(
+        f.input_lines().len(),
+        2,
+        "polls at the same Stop do not count"
+    );
+    f.idle_point();
+    c.step(1008).await.unwrap();
+    f.wait_lines(3).await;
+    f.wait_idle().await;
+    assert_eq!(f.input_lines()[2], owner_pointer(id));
+    sqlx::query("INSERT INTO supervisor_inbox_receipts VALUES($1,'received',1009)")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for now in 1009..1012 {
+        f.idle_point();
+        c.step(now).await.unwrap();
+    }
+    assert_eq!(f.input_lines().len(), 3);
+    f.stop(&mut c, 1012).await;
+}
+
+#[tokio::test]
+async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
+    let f = Fixture::new("claude").await;
+    f.limits(|l| {
+        l.inputs_per_hour = 1;
+        l.digest_interval_ms = 100;
+        l.redeliver_after_idle_count = 1000;
+    })
+    .await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let first = f.mail(true).await;
+    c.step(2000).await.unwrap();
+    f.wait_input(&owner_pointer(first)).await;
+    f.wait_idle().await;
+    f.mail(false).await;
+    c.step(2001).await.unwrap();
+    f.mail(true).await;
+    c.step(2002).await.unwrap();
+    assert_eq!(f.input_lines().len(), 2);
+    drop(c);
+    let mut c = f.controller();
+    c.step(2099).await.unwrap();
+    assert_eq!(f.input_lines().len(), 2);
+    c.step(2100).await.unwrap();
+    f.wait_input("2 new messages (1 owner). Run aq message inbox.")
+        .await;
+    f.wait_idle().await;
+    assert_eq!(f.input_lines().len(), 3);
+    f.limits(|l| l.digest_interval_ms = 7_200_000).await;
+    let next = f.mail(true).await;
+    c.step(3_602_100).await.unwrap();
+    f.wait_input(&owner_pointer(next)).await;
+    assert_eq!(
+        f.input_lines().len(),
+        4,
+        "the hour rolls even with a longer digest interval"
+    );
+    f.stop(&mut c, 3_602_101).await;
+}
+
+#[tokio::test]
+async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
+    use aq_server::{AppState, agent_access::supervisor_conversation as conversation};
+    use chrono::TimeZone;
+    use std::sync::Arc;
+
+    let mut f = Fixture::new("claude").await;
+    let config: aq_server::config::Config = toml::from_str("format_version=1\nenvironment='development'\n[server]\nadmin_bind='127.0.0.1:0'\nworker_bind='127.0.0.1:0'\npublic_origin='http://127.0.0.1:8080'\n[auth]\nmode='dev'\ndev_email='session-owner@localhost'\n[bootstrap]\nenabled=false\n").unwrap();
+    sqlx::query(
+        "UPDATE users SET issuer='dev',subject=email WHERE email='session-owner@localhost'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let state = AppState {
+        internal_work: Default::default(),
+        store: f._db.store().await,
+        identity: aq_server::identity::verifier_from_config(&config.auth, reqwest::Client::new()),
+        config: Arc::new(config),
+        clock: Arc::new(|| chrono::Utc.timestamp_millis_opt(1000).unwrap()),
+        agent_access: None,
+        source_retention: None,
+    };
+    let inner = conversation::routes(&state)
+        .merge(conversation::supervisor_routes(&state))
+        .with_state(state.clone());
+    let app = aq_server::commands::mount(inner, state, aq_server::commands::Listener::Machine);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.config.server_origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_aq-supervisor-host"),
+        f.config.workspace.join("broker"),
+    )
+    .unwrap();
+    std::fs::write(f.config.workspace.join("respond-to-mail"), "").unwrap();
+    std::fs::write(
+        f.config.workspace.join("mailbox.json"),
+        aq_supervisor_control::wire::recipient(f.config.conversation_id).to_string(),
+    )
+    .unwrap();
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let pid = c.pane_pid().await.unwrap();
+    let client = reqwest::Client::new();
+    let path = format!(
+        "{}/api/human/conversations/{}/messages",
+        f.config.server_origin, f.config.conversation_id
+    );
+    let id = Uuid::new_v4();
+    let response = client.post(&path).header("x-aq-request", "1")
+        .json(&json!({"operation_id":Uuid::new_v4(),"message_id":id,"expected_conversation_revision":"1","body":"Please reply.","context":[],"attachments":[]}))
+        .send().await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    c.step(1001).await.unwrap();
+    f.wait_input(&owner_pointer(id)).await;
+    // The fixture writes Stop only after both broker commands have finished.
+    f.wait_idle().await;
+    let read: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("read.json")).unwrap()).unwrap();
+    assert_eq!(read["body"], "Please reply.", "{read}");
+    let history: Value = client
+        .get(&path)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(history["items"][0]["body"], "Please reply.", "{history}");
+    assert_eq!(
+        history["items"][1]["body"], "Fixture reply to the owner.",
+        "{history}"
+    );
+    let receipt: String =
+        sqlx::query_scalar("SELECT disposition FROM supervisor_inbox_receipts WHERE message_id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(receipt, "read");
+    assert_eq!(c.pane_pid().await.unwrap(), pid);
+    assert_eq!(f.input_lines().len(), 2);
+    f.stop(&mut c, 1002).await;
+    server.abort();
+    let _ = server.await;
+}

@@ -564,6 +564,8 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     f.stop(&mut c, 1004).await;
 }
 
+#[path = "deliver.rs"]
+mod deliver;
 const RENEWED_AFTER_FAILED_RESUME: &str =
     "Renewed (resume failed). Read notes.md, run aq message inbox, read the latest digest.";
 

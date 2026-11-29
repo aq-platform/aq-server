@@ -24,7 +24,20 @@ while IFS= read -r line; do
     case "$line" in
         /exit) exit 0 ;;
         CRASH) exit 23 ;;
+<<<<<<< HEAD
         PRINT\ *) printf '%s\n' "${line#PRINT }" ;;
+=======
+        Mail\ *)
+            if [[ -f "$PWD/respond-to-mail" ]]; then
+                read -r _ message _ <<< "$line"
+                recipient=$(cat "$PWD/mailbox.json")
+                printf '{"params":{"recipient":%s,"message_id":"%s","offset":"0","max_bytes":16384}}' "$recipient" "$message" |
+                    "$PWD/broker" tool message.body > "$HOME/read.json"
+                printf '{"params":{"body":"Fixture reply to the owner."}}' |
+                    "$PWD/broker" tool supervisor.post > "$HOME/post.json"
+            fi
+            ;;
+>>>>>>> refs/remotes/central/main
         aq\ *)
             read -ra words <<< "$line"
             command="${words[1]}.${words[2]}"
