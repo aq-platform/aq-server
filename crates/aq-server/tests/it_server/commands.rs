@@ -19,6 +19,7 @@ fn actions() -> serde_json::Value {
 #[cfg(not(feature = "project_environments"))]
 // commands.json documents the default build.
 #[cfg(not(feature = "supervisor_full_access"))]
+// and so does not add the inbox commands of `long_running_supervisors`.
 #[cfg(not(feature = "long_running_supervisors"))]
 #[test]
 fn commands_json_is_generated_from_the_registry() {
@@ -110,6 +111,16 @@ fn registry_agent_path(name: &str) -> String {
         .path
         .to_string()
 }
+
+// The source scan sees these router calls even when their cfg-gated
+// statement is not compiled. Keep them out of the mounted inventory in
+// that build; with the feature they must be classified by the registry.
+const SUPERVISOR_INBOX_ROUTES: [(&str, &str); 4] = [
+    ("message.inbox", "/v1/supervisor/inbox"),
+    ("message.body", "/v1/supervisor/inbox/body"),
+    ("message.ack", "/v1/supervisor/inbox/ack"),
+    ("supervisor.post", "/v1/supervisor/post"),
+];
 
 fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
     // Paths given by a constant rather than a literal.
@@ -215,11 +226,35 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             }
             let text = std::fs::read_to_string(&path).unwrap();
             for route in parse_source_routes(&path, &text, &consts) {
+                if !cfg!(feature = "long_running_supervisors")
+                    && name == "global.rs"
+                    && SUPERVISOR_INBOX_ROUTES.iter().any(|(_, p)| *p == route)
+                {
+                    continue;
+                }
                 out.entry(route).or_default().insert(name.clone());
             }
         }
     }
     out
+}
+
+#[test]
+fn supervisor_inbox_routes_follow_the_build_feature() {
+    let registry = aq_server::commands::registry();
+    let mounted = mounted();
+    for (command, path) in SUPERVISOR_INBOX_ROUTES {
+        let route = registry.get(command).and_then(|c| c.supervisor);
+        if cfg!(feature = "long_running_supervisors") {
+            assert_eq!(route.map(|r| r.path), Some(path), "{command}");
+            assert_eq!(routes::classify(registry, path), Some(Class::Command));
+            assert!(mounted.contains_key(path), "{path}");
+        } else {
+            assert_ne!(route.map(|r| r.path), Some(path), "{command}");
+            assert!(!mounted.contains_key(path), "{path}");
+            assert!(routes::classify(registry, path).is_none(), "{path}");
+        }
+    }
 }
 
 #[test]

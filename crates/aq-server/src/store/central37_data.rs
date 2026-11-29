@@ -54,6 +54,21 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, version: u32) -
     } else {
         query.to_owned()
     };
+    let query = if version >= 201 {
+        // Rolling retention may remove original mail while its idempotency
+        // receipt stays. Validate the sources of surviving queued messages;
+        // the member checks below still require every reserved message.
+        // Cursors remain monotonic even when retention removes the tail (0
+        // retained messages), so the head may be ahead of the remaining rows.
+        query
+            .replace(
+                "AND NOT EXISTS(SELECT 1 FROM queued_refs q WHERE NOT EXISTS(",
+                "AND NOT EXISTS(SELECT 1 FROM queued_links q WHERE NOT EXISTS(",
+            )
+            .replace("h.next_cursor=(SELECT", "h.next_cursor>=(SELECT")
+    } else {
+        query
+    };
     let valid: bool = sqlx::query_scalar(&query).fetch_one(&mut **tx).await?;
     if !valid {
         return Err(corrupt());

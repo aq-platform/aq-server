@@ -94,11 +94,22 @@ fn loud() -> Request {
     }
 }
 
+/// Long-running supervisors: a notice is mail in the supervisor's inbox, which
+/// its session reads; no turn reserves it, so there is no source proof.
+#[cfg(feature = "long_running_supervisors")]
+const THREAD: &str = "inbox_id";
+#[cfg(feature = "long_running_supervisors")]
+const DELIVERABLE: &str = "true";
+#[cfg(not(feature = "long_running_supervisors"))]
+const THREAD: &str = "conversation_id";
+#[cfg(not(feature = "long_running_supervisors"))]
+const DELIVERABLE: &str = "central_global_mail_source_valid(message_id)";
+
 async fn mail(pool: &PgPool, thread: Uuid) -> Vec<(Value, String, bool)> {
-    sqlx::query_as(
-        "SELECT sender,body,central_global_mail_source_valid(message_id)
-                 FROM mailbox_messages WHERE thread_id=$1",
-    )
+    sqlx::query_as(&format!(
+        "SELECT sender,body,{DELIVERABLE}
+                 FROM mailbox_messages WHERE thread_id=$1"
+    ))
     .bind(thread)
     .fetch_all(pool)
     .await
@@ -149,10 +160,10 @@ async fn failed_run_with_escalate_messages_a_supervisor_once() {
     let conversation = |project: Option<Uuid>| {
         let pool = pool.clone();
         async move {
-            let id: Uuid = sqlx::query_scalar(
-                "SELECT conversation_id FROM supervisor_conversation_ids
-                 WHERE project_id IS NOT DISTINCT FROM $1",
-            )
+            let id: Uuid = sqlx::query_scalar(&format!(
+                "SELECT {THREAD} FROM supervisor_conversation_ids
+                 WHERE project_id IS NOT DISTINCT FROM $1"
+            ))
             .bind(project)
             .fetch_one(&pool)
             .await

@@ -1,6 +1,8 @@
 //! Human global-conversation admission over AQ-11 mail, never runtime delivery.
 mod attachments;
 pub mod dispatch;
+#[cfg(feature = "long_running_supervisors")]
+mod inbox;
 mod marker;
 mod reads;
 pub mod reply;
@@ -149,7 +151,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
 /// supervisor credential only (never a worker or owner session).
 pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
     let service = Arc::new(Service::new(state));
-    Router::new()
+    let router = Router::new()
         .route("/v1/supervisor/conversation/replies", post(reply::reply))
         .route(
             "/v1/supervisor/conversation/attachments/{attachment}",
@@ -158,7 +160,14 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         .route(
             "/v1/supervisor/conversation/attachments/{attachment}/text",
             get(attachments::supervisor_download),
-        )
+        );
+    #[cfg(feature = "long_running_supervisors")]
+    let router = router
+        .route("/v1/supervisor/inbox", post(inbox::list))
+        .route("/v1/supervisor/inbox/body", post(inbox::body))
+        .route("/v1/supervisor/inbox/ack", post(inbox::ack))
+        .route("/v1/supervisor/post", post(inbox::post));
+    router
         .layer(DefaultBodyLimit::max(131072))
         .layer(Extension(service.clone()))
         .layer(middleware::from_fn_with_state(service, gate))
@@ -208,4 +217,19 @@ async fn definition(
 }
 fn key(conversation: Uuid) -> Result<String> {
     digest(&recipient(conversation)).map_err(|_| unavailable())
+}
+/// A supervisor's inbox: its thread, the recipient stored with its mail and
+/// the mailbox key. Notices, escalations and worker mail go here, not to the
+/// conversation the owner reads.
+#[cfg(feature = "long_running_supervisors")]
+pub(super) async fn inbox_of(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+) -> Result<(Uuid, Value, String)> {
+    let thread = aq_supervisor_control::inbox_id(tx, conversation)
+        .await
+        .map_err(db)?;
+    let to = aq_supervisor_control::wire::inbox_recipient(thread);
+    let mailbox_key = digest(&to).map_err(|_| unavailable())?;
+    Ok((thread, to, mailbox_key))
 }

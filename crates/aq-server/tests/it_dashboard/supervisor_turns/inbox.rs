@@ -1,0 +1,308 @@
+#![cfg(feature = "long_running_supervisors")]
+//! Long-running supervisors P2: the inbox is a thread of its own, a supervisor
+//! reads and acknowledges it with its own credential, `supervisor.post` is the
+//! only thing besides the owner's messages that the owner chat shows, and
+//! retention rolls instead of refusing mail.
+use super::Fixture;
+use aq_server::agent_access::supervisor_conversation::reply;
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// A supervisor with a running session and a credential: the global one, or
+/// the project supervisor of `project`.
+async fn running(project: Option<Uuid>) -> (Fixture, String) {
+    let mut f = Fixture::new(aq_server::STATE_FORMAT_VERSION).await;
+    if let Some(project) = project {
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
+            .bind(project)
+            .bind(json!({"name": "Inbox"}))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        f.scope_to(project).await;
+    }
+    f.send().await;
+    let r = f.reserve().await.reservation.unwrap();
+    let p = f.plan(r.id, 1).await;
+    f.start(&p).await;
+    let token = reply::issue_credential(&f.pool, f.actor, 60_000, 999_000)
+        .await
+        .unwrap();
+    (f, token)
+}
+
+async fn inbox_thread(f: &Fixture, conversation: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT inbox_id FROM supervisor_conversation_ids WHERE conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+/// Mail in a supervisor's inbox, as the server stores it, created at `at`.
+async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: i64) -> Uuid {
+    let inbox = inbox_thread(f, conversation).await;
+    let key: String = sqlx::query_scalar("SELECT encode(sha256(convert_to('{\"inbox_id\":\"'||$1::text||'\",\"kind\":\"supervisor_inbox\"}','UTF8')),'hex')")
+        .bind(inbox)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mailbox_heads(mailbox_key) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(&key)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let cursor: i64 = sqlx::query_scalar(
+        "UPDATE mailbox_heads SET next_cursor=next_cursor+1 WHERE mailbox_key=$1 RETURNING next_cursor-1",
+    )
+    .bind(&key)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        .bind(id)
+        .bind(&key)
+        .bind(cursor)
+        .bind(inbox)
+        .bind(json!({"kind":"system","component":"internal_work"}))
+        .bind(json!({"kind":"supervisor_inbox","inbox_id":inbox}))
+        .bind("a".repeat(64))
+        .bind(body)
+        .bind(at)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    id
+}
+
+fn mailbox(conversation: Uuid) -> Value {
+    json!({"kind":"global_supervisor","conversation_id":conversation})
+}
+
+async fn count(f: &Fixture, thread: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mailbox_messages WHERE thread_id=$1")
+        .bind(thread)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_supervisor_reads_and_acknowledges_its_inbox() {
+    let (f, token) = running(None).await;
+    let first = inbox_mail(&f, f.conversation, "first notice, a little long", 10).await;
+    let second = inbox_mail(&f, f.conversation, "second notice", 11).await;
+    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10});
+    let (status, page) = f
+        .post("/v1/supervisor/inbox", Some(&token), list.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let ids: Vec<&str> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["message_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [first.to_string(), second.to_string()]);
+    assert_eq!(page["messages"][0]["disposition"], "queued");
+    assert_eq!(page["has_more"], false);
+    // The body comes in bounded chunks.
+    let chunk =
+        json!({"recipient":mailbox(f.conversation),"message_id":first,"offset":"0","max_bytes":5});
+    let (status, body) = f
+        .post("/v1/supervisor/inbox/body", Some(&token), chunk)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["body"], "first");
+    assert_eq!(body["next_offset"], "5");
+    assert_eq!(body["complete"], false);
+    // An acknowledgement is recorded once and replays byte for byte.
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":first,"disposition":"read"});
+    let (status, done) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), ack.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["disposition"], "read");
+    let (status, again) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), ack.clone())
+        .await;
+    assert_eq!((status, &again), (StatusCode::OK, &done));
+    let changed = json!({"operation_id":ack["operation_id"],"recipient":mailbox(f.conversation),"message_id":second,"disposition":"read"});
+    let (status, _) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), changed)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, page) = f.post("/v1/supervisor/inbox", Some(&token), list).await;
+    assert_eq!(page["messages"][0]["disposition"], "read");
+    assert_eq!(page["messages"][1]["disposition"], "queued");
+    // A message read stays read when it is later acknowledged as received.
+    let later = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":first,"disposition":"received"});
+    let (_, kept) = f
+        .post("/v1/supervisor/inbox/ack", Some(&token), later)
+        .await;
+    assert_eq!(kept["disposition"], "read");
+    // Without the credential nothing is read.
+    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10});
+    let (status, _) = f.post("/v1/supervisor/inbox", None, list).await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_project_supervisor_cannot_read_the_global_inbox() {
+    let (f, token) = running(Some(Uuid::new_v4())).await;
+    let global: Uuid = sqlx::query_scalar(
+        "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NULL",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_ne!(global, f.conversation);
+    let secret = inbox_mail(&f, global, "for the global supervisor only", 10).await;
+    let own = inbox_mail(&f, f.conversation, "for the project supervisor", 11).await;
+    let list = json!({"recipient":mailbox(global),"after":"0","limit":10});
+    let (status, _) = f.post("/v1/supervisor/inbox", Some(&token), list).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let chunk =
+        json!({"recipient":mailbox(global),"message_id":secret,"offset":"0","max_bytes":100});
+    let (status, _) = f
+        .post("/v1/supervisor/inbox/body", Some(&token), chunk)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(global),"message_id":secret,"disposition":"read"});
+    let (status, _) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Naming its own inbox, it still cannot reach a message of the other one.
+    let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":secret,"disposition":"read"});
+    let (status, _) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let received: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_inbox_receipts")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(received, 0);
+    // Its own inbox holds its own mail.
+    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10});
+    let (status, page) = f.post("/v1/supervisor/inbox", Some(&token), list).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["messages"][0]["message_id"], json!(own));
+}
+
+#[tokio::test]
+async fn the_owner_chat_shows_owner_messages_and_posts_only() {
+    let (f, token) = running(None).await;
+    inbox_mail(&f, f.conversation, "a digest the owner does not read", 10).await;
+    let request =
+        json!({"operation_id":Uuid::new_v4(),"body":"A decision is needed on the release."});
+    let (status, receipt) = f
+        .post("/v1/supervisor/post", Some(&token), request.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["disposition"], "queued");
+    // A retry with the same operation ID posts once.
+    let (status, again) = f.post("/v1/supervisor/post", Some(&token), request).await;
+    assert_eq!((status, &again), (StatusCode::OK, &receipt));
+    let (status, history) = f.human("GET", &f.history_path(), None).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let items = history["items"].as_array().unwrap();
+    let kinds: Vec<(&str, &str)> = items
+        .iter()
+        .map(|i| {
+            (
+                i["author"]["kind"].as_str().unwrap(),
+                i["body"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("human", "next owner message"),
+            ("supervisor", "A decision is needed on the release."),
+        ]
+    );
+    assert_eq!(items[1]["message_id"], receipt["message_id"]);
+    // The post is a supervisor message of the conversation; the inbox stays apart.
+    let thread: Uuid =
+        sqlx::query_scalar("SELECT thread_id FROM mailbox_messages WHERE message_id=$1")
+            .bind(
+                receipt["message_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap(),
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(thread, f.conversation);
+}
+
+#[tokio::test]
+async fn retention_rolls_and_never_refuses_mail() {
+    let (f, token) = running(None).await;
+    let inbox = inbox_thread(&f, f.conversation).await;
+    // The limit is the Setting: the newest N of each thread stay.
+    sqlx::query("UPDATE role_settings SET supervisor='{\"mail_retained_messages\":3}'::jsonb WHERE singleton")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (limits, _) = aq_role_settings::supervisor_limits(&f.pool).await.unwrap();
+    assert_eq!(limits.mail_retained_messages, 3);
+    let mut mail = Vec::new();
+    for at in 10..16 {
+        mail.push(inbox_mail(&f, f.conversation, &format!("notice {at}"), at).await);
+    }
+    let deleted =
+        aq_server::row_retention::roll_supervisor_mail(&f.pool, limits.mail_retained_messages, 512)
+            .await
+            .unwrap();
+    assert!(deleted >= 3);
+    let kept: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT message_id FROM mailbox_messages WHERE thread_id=$1 ORDER BY created_at_ms",
+    )
+    .bind(inbox)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, mail[3..], "the newest three stay");
+    // The conversation rolls too: the owner's original messages may go.
+    let conversation_before = count(&f, f.conversation).await;
+    assert!(conversation_before >= 1);
+    for _ in 0..4 {
+        f.send().await;
+    }
+    aq_server::row_retention::roll_supervisor_mail(&f.pool, 3, 512)
+        .await
+        .unwrap();
+    assert!(
+        count(&f, f.conversation).await <= 3 + 1,
+        "reserved mail stays"
+    );
+    // A conversation at the old capacity still takes mail.
+    sqlx::query("UPDATE global_supervisor_conversation SET retained_operations=4096,retained_bytes=67108864 WHERE singleton")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.send().await;
+    let (status, receipt) = f
+        .post(
+            "/v1/supervisor/post",
+            Some(&token),
+            json!({"body":"Still room."}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    // Retention must also survive a server restart before more mail arrives.
+    let reopened = f.db.store().await;
+    drop(reopened);
+    // With no mail retained, the cursor still advances past any reserved
+    // message left behind. That is valid at startup too.
+    aq_server::row_retention::roll_supervisor_mail(&f.pool, 0, 512)
+        .await
+        .unwrap();
+    let _reopened = f.db.store().await;
+    f.send().await;
+}
