@@ -153,7 +153,7 @@ async fn whoami(state: &AppState, c: &Caller) -> Value {
             // The conversation names the inbox: `message.inbox` takes it as the recipient.
             #[cfg(feature = "long_running_supervisors")]
             if let Ok(conversation) = sqlx::query_scalar::<_, Uuid>(
-                "SELECT conversation_id FROM central_supervisor_actors WHERE actor_id=$1",
+                "SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1",
             )
             .bind(p.actor_id)
             .fetch_one(&state.store.pool)

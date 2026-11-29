@@ -1,5 +1,5 @@
 //! Long-running supervisors P2: a supervisor reads and acknowledges its own
-//! inbox (`message.inbox`, `message.body`, `message.ack`) and posts to the
+//! owner and internal mail (`message.inbox`, `message.body`, `message.ack`) and posts to the
 //! conversation the owner reads (`supervisor.post`). The credential names the
 //! supervisor, so it can reach its own inbox and no other.
 use super::super::Recipient;
@@ -31,25 +31,27 @@ async fn caller(
     let at = stamp(state)?;
     let principal =
         authenticate_in_transaction(&service.pool, tx, bearer(headers)?, "messaging", at).await?;
-    let conversation: Uuid = sqlx::query_scalar(
-        "SELECT conversation_id FROM central_supervisor_actors WHERE actor_id=$1",
-    )
-    .bind(principal.actor_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
+    let conversation: Uuid =
+        sqlx::query_scalar("SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1")
+            .bind(principal.actor_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
     Ok((principal, conversation))
 }
 
-/// The inbox mailbox key of `recipient`, when it names the caller's own inbox.
-async fn own_key(
+/// Owner and internal mailbox keys, only when `recipient` names this supervisor.
+async fn own_keys(
     tx: &mut Transaction<'_, Postgres>,
     conversation: Uuid,
     recipient: &Recipient,
-) -> Result<String> {
+) -> Result<(String, String)> {
     match recipient {
         Recipient::GlobalSupervisor { conversation_id } if *conversation_id == conversation => {
-            Ok(super::inbox_of(tx, conversation).await?.2)
+            Ok((
+                key(conversation)?,
+                super::inbox_of(tx, conversation).await?.2,
+            ))
         }
         _ => Err(missing()),
     }
@@ -59,13 +61,13 @@ async fn own_key(
 #[serde(deny_unknown_fields)]
 struct ListRequest {
     recipient: Recipient,
-    /// Exclusive mailbox cursor.
+    /// Opaque cursor covering the independent owner and internal mail streams.
     after: String,
     thread_id: Option<Uuid>,
     limit: u32,
 }
 
-/// `message.inbox`: a page of the caller's inbox, oldest first.
+/// `message.inbox`: owner mail first, then internal mail, each oldest first.
 pub(super) async fn list(
     State(state): State<AppState>,
     Extension(service): Extension<Arc<Service>>,
@@ -73,7 +75,11 @@ pub(super) async fn list(
     bytes: Bytes,
 ) -> Result<Json<Value>> {
     let request: ListRequest = parse(&bytes)?;
-    let after = cursor(&request.after)?;
+    // A decimal cursor packs both independent mailbox positions. The low
+    // half remains the original inbox cursor; owner mail is paged first.
+    let after: u128 = request.after.parse().map_err(|_| invalid())?;
+    let owner_after = i64::try_from(after >> 64).map_err(|_| invalid())?;
+    let inbox_after = i64::try_from(after & u64::MAX as u128).map_err(|_| invalid())?;
     if request.after != after.to_string()
         || !(1..=PAGE_LIMIT).contains(&request.limit)
         || request.thread_id.is_some_and(|t| t.is_nil())
@@ -82,10 +88,12 @@ pub(super) async fn list(
     }
     let mut tx = service.tx().await?;
     let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
-    let mailbox = own_key(&mut tx, conversation, &request.recipient).await?;
-    let rows = sqlx::query("SELECT m.*,r.disposition AS receipt FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts r ON r.message_id=m.message_id WHERE m.mailbox_key=$1 AND m.cursor>$2 AND ($3::uuid IS NULL OR m.thread_id=$3) ORDER BY m.cursor LIMIT $4")
+    let (owner_mailbox, mailbox) = own_keys(&mut tx, conversation, &request.recipient).await?;
+    let rows = sqlx::query("SELECT m.*,m.mailbox_key=$1 AS owner,r.disposition AS receipt FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts r ON r.message_id=m.message_id WHERE ((m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND m.cursor>$3) OR (m.mailbox_key=$2 AND m.cursor>$4)) AND ($5::uuid IS NULL OR m.thread_id=$5) ORDER BY owner DESC,m.cursor LIMIT $6")
+        .bind(&owner_mailbox)
         .bind(&mailbox)
-        .bind(after)
+        .bind(owner_after)
+        .bind(inbox_after)
         .bind(request.thread_id)
         .bind(i64::from(request.limit) + 1)
         .fetch_all(&mut *tx)
@@ -93,7 +101,7 @@ pub(super) async fn list(
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
     let mut has_more = rows.len() > request.limit as usize;
-    let mut last = after;
+    let (mut owner_last, mut inbox_last) = (owner_after, inbox_after);
     let mut messages = Vec::new();
     let mut bytes = 1024;
     for row in rows.into_iter().take(request.limit as usize) {
@@ -103,11 +111,15 @@ pub(super) async fn list(
             has_more = true;
             break;
         }
-        last = row.get("cursor");
+        if row.get::<bool, _>("owner") {
+            owner_last = row.get("cursor");
+        } else {
+            inbox_last = row.get("cursor");
+        }
         messages.push(item);
     }
     Ok(Json(
-        json!({"api_version":1,"recipient":request.recipient,"after":request.after,"next_cursor":last.to_string(),"has_more":has_more,"messages":messages}),
+        json!({"api_version":1,"recipient":request.recipient,"after":request.after,"next_cursor":((owner_last as u128) << 64 | inbox_last as u128).to_string(),"has_more":has_more,"messages":messages}),
     ))
 }
 
@@ -134,17 +146,17 @@ pub(super) async fn body(
     }
     let mut tx = service.tx().await?;
     let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
-    let mailbox = own_key(&mut tx, conversation, &request.recipient).await?;
+    let (owner_mailbox, mailbox) = own_keys(&mut tx, conversation, &request.recipient).await?;
     let row = sqlx::query(
-        "SELECT body,payload_digest,cursor FROM mailbox_messages WHERE message_id=$1 AND mailbox_key=$2",
+        "SELECT body,payload_digest,cursor FROM mailbox_messages WHERE message_id=$1 AND (mailbox_key=$2 OR (mailbox_key=$3 AND sender->>'kind'='owner'))",
     )
     .bind(request.message_id)
     .bind(&mailbox)
+    .bind(&owner_mailbox)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?
     .ok_or_else(missing)?;
-    tx.commit().await.map_err(db)?;
     let text: String = row.get("body");
     if offset > text.len() || !text.is_char_boundary(offset) {
         return Err(invalid());
@@ -158,6 +170,10 @@ pub(super) async fn body(
     if end == offset && offset < text.len() {
         return Err(invalid());
     }
+    // Only a valid, authorized body read acknowledges mail. This shares the
+    // transaction with the read, including partial UTF-8 body chunks.
+    acknowledge(&mut tx, request.message_id, "read", stamp(&state)?).await?;
+    tx.commit().await.map_err(db)?;
     Ok(Json(
         json!({"api_version":1,"message_id":request.message_id,"cursor":row.get::<i64,_>("cursor").to_string(),"payload_digest":row.get::<String,_>("payload_digest"),"offset":request.offset,"next_offset":end.to_string(),"complete":end==text.len(),"body":&text[offset..end]}),
     ))
@@ -193,7 +209,7 @@ pub(super) async fn ack(
     let at = i64::try_from(stamp(&state)?).map_err(|_| unavailable())?;
     let mut tx = service.tx().await?;
     let (principal, conversation) = caller(&state, &mut tx, &service, &headers).await?;
-    let mailbox = own_key(&mut tx, conversation, &request.recipient).await?;
+    let (owner_mailbox, mailbox) = own_keys(&mut tx, conversation, &request.recipient).await?;
     let sender = author(&principal);
     let actor = sender_key(&sender).map_err(|_| unavailable())?;
     let payload =
@@ -213,10 +229,11 @@ pub(super) async fn ack(
         return Ok(Json(old));
     }
     let cursor: i64 = sqlx::query_scalar(
-        "SELECT cursor FROM mailbox_messages WHERE message_id=$1 AND mailbox_key=$2",
+        "SELECT cursor FROM mailbox_messages WHERE message_id=$1 AND (mailbox_key=$2 OR (mailbox_key=$3 AND sender->>'kind'='owner'))",
     )
     .bind(request.message_id)
     .bind(&mailbox)
+    .bind(&owner_mailbox)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?
@@ -225,20 +242,26 @@ pub(super) async fn ack(
         Disposition::Received => "received",
         Disposition::Read => "read",
     };
-    // A message read stays read: a later `received` does not lower it.
-    let kept: String = sqlx::query_scalar("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,$2,$3) ON CONFLICT(message_id) DO UPDATE SET disposition=CASE WHEN supervisor_inbox_receipts.disposition='read' THEN 'read' ELSE EXCLUDED.disposition END,acknowledged_at_ms=EXCLUDED.acknowledged_at_ms RETURNING disposition")
-        .bind(request.message_id)
-        .bind(disposition)
-        .bind(at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
+    let kept = acknowledge(&mut tx, request.message_id, disposition, at as u64).await?;
     let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"recipient":request.recipient,"cursor":cursor.to_string(),"disposition":kept});
     receipt(&mut tx, &actor, request.operation_id, &payload, &response)
         .await
         .map_err(|_| unavailable())?;
     tx.commit().await.map_err(db)?;
     Ok(Json(response))
+}
+
+/// Reading never regresses to `received`, and either acknowledgement stops
+/// controller redelivery. Ownership is checked by the caller before this write.
+async fn acknowledge(
+    tx: &mut Transaction<'_, Postgres>,
+    message: Uuid,
+    disposition: &str,
+    at: u64,
+) -> Result<String> {
+    sqlx::query_scalar("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,$2,$3) ON CONFLICT(message_id) DO UPDATE SET disposition=CASE WHEN supervisor_inbox_receipts.disposition='read' THEN 'read' ELSE EXCLUDED.disposition END,acknowledged_at_ms=EXCLUDED.acknowledged_at_ms RETURNING disposition")
+        .bind(message).bind(disposition).bind(i64::try_from(at).map_err(|_| unavailable())?)
+        .fetch_one(&mut **tx).await.map_err(db)
 }
 
 /// What a caller states. A post without an operation ID is not idempotent; a

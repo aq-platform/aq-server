@@ -562,3 +562,6 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     assert!(!args.lines().last().unwrap().contains("--resume"));
     f.stop(&mut c, 1004).await;
 }
+
+#[path = "deliver.rs"]
+mod deliver;

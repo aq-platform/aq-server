@@ -94,7 +94,7 @@ async fn a_supervisor_reads_and_acknowledges_its_inbox() {
     let (f, token) = running(None).await;
     let first = inbox_mail(&f, f.conversation, "first notice, a little long", 10).await;
     let second = inbox_mail(&f, f.conversation, "second notice", 11).await;
-    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10});
+    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10,"thread_id":inbox_thread(&f, f.conversation).await});
     let (status, page) = f
         .post("/v1/supervisor/inbox", Some(&token), list.clone())
         .await;
@@ -118,6 +118,16 @@ async fn a_supervisor_reads_and_acknowledges_its_inbox() {
     assert_eq!(body["body"], "first");
     assert_eq!(body["next_offset"], "5");
     assert_eq!(body["complete"], false);
+    let disposition: String =
+        sqlx::query_scalar("SELECT disposition FROM supervisor_inbox_receipts WHERE message_id=$1")
+            .bind(first)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        disposition, "read",
+        "reading even one valid body chunk acknowledges mail"
+    );
     // An acknowledgement is recorded once and replays byte for byte.
     let ack = json!({"operation_id":Uuid::new_v4(),"recipient":mailbox(f.conversation),"message_id":first,"disposition":"read"});
     let (status, done) = f
@@ -183,7 +193,7 @@ async fn a_project_supervisor_cannot_read_the_global_inbox() {
         .unwrap();
     assert_eq!(received, 0);
     // Its own inbox holds its own mail.
-    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10});
+    let list = json!({"recipient":mailbox(f.conversation),"after":"0","limit":10,"thread_id":inbox_thread(&f, f.conversation).await});
     let (status, page) = f.post("/v1/supervisor/inbox", Some(&token), list).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
@@ -305,4 +315,73 @@ async fn retention_rolls_and_never_refuses_mail() {
         .unwrap();
     let _reopened = f.db.store().await;
     f.send().await;
+}
+
+#[tokio::test]
+async fn owner_mail_is_read_and_acknowledged_through_the_same_scoped_api() {
+    let (f, token) = running(None).await;
+    let owner = f.send().await;
+    let notice = inbox_mail(&f, f.conversation, "internal notice", 10).await;
+    let mut after = "0".to_owned();
+    let mut messages = Vec::new();
+    loop {
+        let (status, page) = f
+            .post(
+                "/v1/supervisor/inbox",
+                Some(&token),
+                json!({"recipient":mailbox(f.conversation),"after":after,"limit":1}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        messages.extend(page["messages"].as_array().unwrap().iter().cloned());
+        after = page["next_cursor"].as_str().unwrap().to_owned();
+        if page["has_more"] == false {
+            break;
+        }
+    }
+    assert_eq!(messages.len(), 3);
+    assert!(messages[..2].iter().all(|m| m["sender"]["kind"] == "owner"));
+    assert_eq!(messages[1]["message_id"], json!(owner));
+    assert_eq!(messages[2]["message_id"], json!(notice));
+    // A later message with a smaller cursor in the other stream is not lost.
+    let later = inbox_mail(&f, f.conversation, "later notice", 11).await;
+    let (status, page) = f
+        .post(
+            "/v1/supervisor/inbox",
+            Some(&token),
+            json!({"recipient":mailbox(f.conversation),"after":after,"limit":10}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(page["messages"][0]["message_id"], json!(later));
+    // Invalid body chunks must leave the message unacknowledged.
+    let invalid = json!({"recipient":mailbox(f.conversation),"message_id":owner,"offset":"99999","max_bytes":10});
+    assert_eq!(
+        f.post("/v1/supervisor/inbox/body", Some(&token), invalid)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let read: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_inbox_receipts WHERE message_id=$1)",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!read);
+    let chunk = json!({"recipient":mailbox(f.conversation),"message_id":owner,"offset":"0","max_bytes":16384});
+    let (status, body) = f
+        .post("/v1/supervisor/inbox/body", Some(&token), chunk)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["body"], "next owner message");
+    let disposition: String =
+        sqlx::query_scalar("SELECT disposition FROM supervisor_inbox_receipts WHERE message_id=$1")
+            .bind(owner)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(disposition, "read");
 }
