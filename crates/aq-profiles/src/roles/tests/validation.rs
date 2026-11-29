@@ -62,7 +62,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
             memory_bytes: 4 << 30,
             cpu_millis: 2000,
             process_limit: 512,
-            startup_context_bytes: 65_536,
+            startup_context_bytes: 262_144,
             max_output_tokens: 32_000,
         }
     );

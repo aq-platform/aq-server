@@ -224,6 +224,10 @@ impl Candidate {
                 .driver
                 .validate()
                 .map_err(|message| invalid(&message))?;
+            limits
+                .startup
+                .validate()
+                .map_err(|message| invalid(&message))?;
         }
         match change {
             Change::RoutingDocument(markdown) => self.validate_markdown("routing", markdown)?,

@@ -20,6 +20,7 @@ pub mod http;
 pub mod node;
 pub mod observation;
 pub mod refusals;
+pub mod startup;
 mod store;
 pub mod suggestions;
 
@@ -97,6 +98,10 @@ pub struct StoreLimits {
     /// What one quantum of the playbook driver may do ([`driver`]).
     #[serde(default)]
     pub driver: driver::DriverLimits,
+    /// The startup-text ceiling and the bound of the task thread in it
+    /// ([`startup`]).
+    #[serde(default)]
+    pub startup: startup::StartupLimits,
 }
 fn default_refusals_kept() -> u32 {
     1000
@@ -109,6 +114,7 @@ impl Default for StoreLimits {
             operations_kept: 200,
             refusals_kept: default_refusals_kept(),
             driver: driver::DriverLimits::default(),
+            startup: startup::StartupLimits::default(),
         }
     }
 }

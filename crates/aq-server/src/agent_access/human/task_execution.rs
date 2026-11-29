@@ -390,6 +390,32 @@ pub(super) async fn override_limit(
     replacement::override_budget(state, (project, task), code, o, revision).await
 }
 
+/// Records the owner's override of a `startup_over_limit` refusal of `task`.
+/// `false` when the task has no such refusal.
+async fn override_startup(
+    state: &AppState,
+    user: &User,
+    (p, request): (&Retry, &ActionRequest),
+    task: Uuid,
+    now: u64,
+) -> Result<bool> {
+    if !crate::role_settings::tables(state) {
+        return Ok(false);
+    }
+    let reason = request.reason.as_deref().map(str::trim);
+    let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
+    let actor = (!user.email.is_empty()).then(|| user.email.clone());
+    let actor = actor.unwrap_or_else(|| format!("supervisor session {}", user.id));
+    let owner = aq_role_settings::refusals::StartupOverride {
+        operation_id: p.operation_id,
+        reason,
+        actor: &actor,
+        recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
+    };
+    let held = aq_role_settings::refusals::override_startup(&state.store.pool, task, owner).await;
+    held.map_err(crate::role_settings::error)
+}
+
 async fn execute(
     state: &AppState,
     runtime: &ReadRuntime,
@@ -478,6 +504,12 @@ async fn execute(
             let at = (p.project_id, workspace, task, revision);
             assessment = override_limit(state, user, o, at, code).await?;
         }
+        // Startup text can exceed its limit before the first attempt or after
+        // a delivery return adds comments. Override it whenever retry is allowed.
+        let startup = matches!(
+            assessment,
+            replacement::Assessment::Fresh | replacement::Assessment::Replace(_)
+        ) && override_startup(state, user, (&p, request), task, now).await?;
         // Review M-5: a refusal names its reason code on the receipt (spec 0004 item 10).
         let r = match &assessment {
             replacement::Assessment::Replace(r) => r,
@@ -493,9 +525,10 @@ async fn execute(
                     },
                 );
             }
-            replacement::Assessment::Fresh if limit.is_some() || prior_override => {
+            replacement::Assessment::Fresh if limit.is_some() || prior_override || startup => {
                 return Ok(override_confirmed(task));
             }
+
             replacement::Assessment::Fresh => {
                 return Ok(Outcome::refused("task_has_no_attempt"));
             }
