@@ -120,9 +120,7 @@ impl Service {
         } = key;
         let (_, contract) = self.completion_contract(command)?;
         let payload = json!({"outcome": result.outcome, "output": result.output});
-        self.registry()
-            .commands
-            .get(command)
+        aq_playbook_host::served_command(self.registry(), command)
             .and_then(|c| c.asynchronous.as_ref())
             .ok_or(Error::Invalid)?
             .completion
