@@ -26,6 +26,9 @@ impl Controller {
             self.stop_proven().await?,
             "requested restart stop proof pending"
         );
+        // An explicit restart supersedes any idle-only renewal request.
+        // Fresh restarts enter the shared archive/startup path in restart().
+        state.renewal = None;
         state.consecutive = 0;
         state.last_restart_request = Some(request.operation_id);
         // restart persists the new instance and handled request before launch.

@@ -1,10 +1,7 @@
 //! One durable interactive session per supervisor. Every reconciliation pass has
 //! an explicit clock; recoverable errors leave the process and phase intact.
-<<<<<<< HEAD
-mod global_tools;
-=======
 mod context;
->>>>>>> refs/remotes/central/main
+mod global_tools;
 mod goal;
 pub mod launch;
 mod notes;
@@ -57,10 +54,8 @@ struct State {
     first_input: Uuid,
     stop_input: Uuid,
     reason: Option<String>,
-<<<<<<< HEAD
     #[serde(default)]
     last_restart_request: Option<Uuid>,
-=======
     /// A fresh start waiting for an idle point (design §6.3).
     #[serde(default)]
     renewal: Option<Renewal>,
@@ -99,7 +94,6 @@ fn operation(state: &State, purpose: &str, key: &str) -> Uuid {
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&hash[..16]);
     uuid::Builder::from_random_bytes(bytes).into_uuid()
->>>>>>> refs/remotes/central/main
 }
 pub struct Controller {
     config: ServiceConfig,
@@ -258,15 +252,12 @@ impl Controller {
             first_input: Uuid::new_v4(),
             stop_input: Uuid::new_v4(),
             reason: None,
-<<<<<<< HEAD
             last_restart_request: None,
-=======
             renewal: None,
             renewed: None,
             notes_copied: None,
             notes_warned: None,
             idle_marker: None,
->>>>>>> refs/remotes/central/main
         };
         let home = self.home(&state);
         std::fs::create_dir_all(&home)?;
@@ -377,7 +368,9 @@ impl Controller {
                         self.retain(&state)?;
                         session.stop().await?;
                         let reason = format!("renewed ({})", renewal.reason);
-                        return self.restart(state, &limits, now, &reason, false).await;
+                        return self
+                            .restart(state, &limits, now, &reason, RestartMode::Fresh)
+                            .await;
                     }
                 }
                 if typed {
@@ -552,21 +545,21 @@ impl Controller {
         // A resume that exits before reaching idle gets one fresh fallback.
         let failed_resume =
             crashed && state.resume && state.idle_since.is_none() && state.resume_fallback;
-<<<<<<< HEAD
-        state.resume = !failed_resume && !matches!(mode, RestartMode::Fresh);
-        state.resume_fallback = state.resume;
-        if failed_resume || matches!(mode, RestartMode::Fresh) {
-            state.cli_id = Uuid::new_v4().to_string();
-            if failed_resume {
-                state.reason = Some("resume failed; starting fresh".into());
-            }
-=======
-        if failed_resume {
+        if failed_resume
+            || (matches!(mode, RestartMode::Fresh)
+                && !state
+                    .renewal
+                    .as_ref()
+                    .is_some_and(|r| r.stage == Stage::Due))
+        {
             state.renewal = Some(Renewal {
-                reason: "resume failed".into(),
+                reason: if failed_resume {
+                    "resume failed".into()
+                } else {
+                    reason.into()
+                },
                 stage: Stage::Due,
             });
->>>>>>> refs/remotes/central/main
         }
         let renewal = state.renewal.take_if(|r| r.stage == Stage::Due);
         if let Some(renewal) = &renewal {

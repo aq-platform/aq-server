@@ -564,10 +564,6 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
     f.stop(&mut c, 1004).await;
 }
 
-<<<<<<< HEAD
-#[tokio::test]
-async fn requested_restarts_prove_stop_resume_or_start_fresh_and_replay_once() {
-=======
 const RENEWED_AFTER_FAILED_RESUME: &str =
     "Renewed (resume failed). Read notes.md, run aq message inbox, read the latest digest.";
 
@@ -620,69 +616,10 @@ impl Fixture {
 
 #[tokio::test]
 async fn context_over_the_threshold_warns_then_renews_fresh() {
->>>>>>> refs/remotes/central/main
     let f = Fixture::new("claude").await;
     let mut c = f.controller();
     c.step(1000).await.unwrap();
     f.wait_idle().await;
-<<<<<<< HEAD
-    c.step(1001).await.unwrap();
-    let original = f.state()["cli_id"].clone();
-    for (now, fresh) in [(1002, false), (1004, true)] {
-        // Explicit restart works while busy, unlike idle-only context renewal.
-        std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
-        f.input("busy").await;
-        f.wait_input("busy").await;
-        let old_instance = f.state()["instance"].clone();
-        let operation = Uuid::new_v4();
-        let request = json!({"operation_id":operation,"fresh":fresh,"requested_by":Uuid::new_v4(),"requested_at_ms":now});
-        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
-            .bind(f.config.conversation_id)
-            .bind(&request)
-            .execute(&f.pool)
-            .await
-            .unwrap();
-        c.step(now).await.unwrap();
-        let marker = format!("after restart {now}");
-        f.input(&marker).await;
-        f.wait_input(&marker).await;
-        assert_ne!(f.state()["instance"], old_instance);
-        assert_eq!(f.state()["consecutive"], 0);
-        if fresh {
-            assert_ne!(f.state()["cli_id"], original);
-        } else {
-            assert_eq!(f.state()["cli_id"], original);
-        }
-        let pending: Option<Value> = sqlx::query_scalar(
-            "SELECT restart_request FROM supervisor_controls WHERE conversation_id=$1",
-        )
-        .bind(f.config.conversation_id)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        assert!(pending.is_none());
-        let instance = f.state()["instance"].clone();
-        // Recreate a crash between launch and acknowledgement, then adopt.
-        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
-            .bind(f.config.conversation_id)
-            .bind(request)
-            .execute(&f.pool)
-            .await
-            .unwrap();
-        drop(c);
-        c = f.controller();
-        c.step(now + 1).await.unwrap();
-        assert_eq!(
-            f.state()["instance"],
-            instance,
-            "handled request survives adoption"
-        );
-        let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
-        assert_eq!(args.lines().last().unwrap().contains("--resume"), !fresh);
-        std::fs::remove_file(f.config.workspace.join("no-idle")).unwrap();
-    }
-    assert_eq!(f.state()["restarts"], 2);
-=======
     let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
     // Claude's transcript of this CLI session, 11 tokens over the default.
     let transcript = f.home().join(format!("projects/-workspace/{cli}.jsonl"));
@@ -784,12 +721,112 @@ async fn notes_are_copied_and_over_the_bound_only_asked_to_be_shortened() {
     f.wait_idle().await;
     c.step(1005).await.unwrap();
     assert_eq!(f.notes().await, ("short\n".into(), Some(1005)));
->>>>>>> refs/remotes/central/main
     f.stop(&mut c, 1006).await;
 }
 
 #[tokio::test]
-<<<<<<< HEAD
+async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
+    let f = Fixture::new("claude").await;
+    f.limits(|l| l.context_renew_tokens = 0).await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
+    c.request_renewal("requested by owner").unwrap();
+    c.step(1002).await.unwrap();
+    f.wait_input(
+        "Renewed (requested by owner). Read notes.md, run aq message inbox, read the latest digest.",
+    )
+    .await;
+    assert_ne!(f.state()["cli_id"], cli);
+    assert!(!f.last_launch().contains("--resume"));
+    assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 0);
+    f.stop(&mut c, 1003).await;
+}
+
+#[tokio::test]
+async fn requested_restarts_prove_stop_resume_or_start_fresh_and_replay_once() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    let original = f.state()["cli_id"].clone();
+    for (now, fresh) in [(1002, false), (1004, true)] {
+        // Explicit restart works while busy, unlike idle-only context renewal.
+        std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
+        f.input("busy").await;
+        f.wait_input("busy").await;
+        // A queued idle-only renewal must not turn a resume request fresh.
+        c.request_renewal("pending context renewal").unwrap();
+        let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
+        let transcript = f.home().join(format!("projects/-workspace/{cli}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        let old_instance = f.state()["instance"].clone();
+        let operation = Uuid::new_v4();
+        let request = json!({"operation_id":operation,"fresh":fresh,"requested_by":Uuid::new_v4(),"requested_at_ms":now});
+        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+            .bind(f.config.conversation_id)
+            .bind(&request)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        c.step(now).await.unwrap();
+        let marker = format!("after restart {now}");
+        f.input(&marker).await;
+        f.wait_input(&marker).await;
+        assert_ne!(f.state()["instance"], old_instance);
+        assert_eq!(f.state()["consecutive"], 0);
+        if fresh {
+            assert_ne!(f.state()["cli_id"], original);
+            assert!(
+                !transcript.exists(),
+                "fresh restart archives the old context"
+            );
+            f.wait_input(
+                "Renewed (Requested restart). Read notes.md, run aq message inbox, read the latest digest.",
+            )
+            .await;
+        } else {
+            assert_eq!(f.state()["cli_id"], original);
+            assert!(transcript.exists(), "resume keeps its context");
+        }
+        assert!(f.state()["renewal"].is_null());
+        let pending: Option<Value> = sqlx::query_scalar(
+            "SELECT restart_request FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(pending.is_none());
+        let instance = f.state()["instance"].clone();
+        // Recreate a crash between launch and acknowledgement, then adopt.
+        sqlx::query("UPDATE supervisor_controls SET restart_request=$2 WHERE conversation_id=$1")
+            .bind(f.config.conversation_id)
+            .bind(request)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        drop(c);
+        c = f.controller();
+        c.step(now + 1).await.unwrap();
+        assert_eq!(
+            f.state()["instance"],
+            instance,
+            "handled request survives adoption"
+        );
+        let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
+        assert_eq!(args.lines().last().unwrap().contains("--resume"), !fresh);
+        std::fs::remove_file(f.config.workspace.join("no-idle")).unwrap();
+    }
+    assert_eq!(f.state()["restarts"], 2);
+    f.stop(&mut c, 1006).await;
+}
+
+#[tokio::test]
 async fn inspect_terminal_snapshot_is_bounded_and_redacted() {
     let f = Fixture::new("claude").await;
     let mut c = f.controller();
@@ -825,24 +862,4 @@ async fn inspect_terminal_snapshot_is_bounded_and_redacted() {
         tokio::task::yield_now().await;
     }
     f.stop(&mut c, 1002).await;
-=======
-async fn a_requested_renewal_starts_fresh_at_the_next_idle_point() {
-    let f = Fixture::new("claude").await;
-    f.limits(|l| l.context_renew_tokens = 0).await;
-    let mut c = f.controller();
-    c.step(1000).await.unwrap();
-    f.wait_idle().await;
-    c.step(1001).await.unwrap();
-    let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
-    c.request_renewal("requested by owner").unwrap();
-    c.step(1002).await.unwrap();
-    f.wait_input(
-        "Renewed (requested by owner). Read notes.md, run aq message inbox, read the latest digest.",
-    )
-    .await;
-    assert_ne!(f.state()["cli_id"], cli);
-    assert!(!f.last_launch().contains("--resume"));
-    assert_eq!(f.inputs("Update notes.md now; you will be renewed"), 0);
-    f.stop(&mut c, 1003).await;
->>>>>>> refs/remotes/central/main
 }
