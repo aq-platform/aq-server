@@ -9,6 +9,13 @@ mod log_tail;
 mod pulls;
 
 pub use auth::{AppCredentials, AppJwtClaims, InstallationToken};
+
+/// `text` with credentials replaced by `[redacted]`, as in a kept check log
+/// (long-running supervisors: platform diagnostics reuse the patterns).
+#[cfg(feature = "long_running_supervisors")]
+pub fn redact_credentials(text: &str) -> String {
+    log_tail::redact(text)
+}
 pub use client::{ApiRequest, Auth, GitHubClient};
 
 use serde::Deserialize;

@@ -25,14 +25,17 @@ use crate::{AppState, version_info};
 /// declared mid-chain), so every admin route and the fallback is covered no
 /// matter where it is declared.
 pub fn admin_routes() -> Router<AppState> {
-    Router::new()
+    let routes = Router::new()
         .route("/api/me", get(me))
         .route("/api/status", get(status))
         .route("/api/workers", get(workers))
         .route("/api/enrollments", post(create_enrollment))
         .route("/api/workers/{id}/revoke", post(revoke_worker))
         .route("/api/users", get(list_users).post(create_user))
-        .merge(crate::updates::update_routes())
+        .merge(crate::updates::update_routes());
+    #[cfg(feature = "long_running_supervisors")]
+    let routes = routes.merge(crate::platform_diagnostics::routes());
+    routes
 }
 
 /// `Json` extractor whose rejections are `ApiError` bodies with 400.
