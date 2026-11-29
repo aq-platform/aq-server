@@ -23,4 +23,4 @@ ALTER TABLE playbook_host_operations DROP CONSTRAINT playbook_host_operations_co
 ALTER TABLE playbook_host_operations ADD CHECK (command_name IN ('judgment.request','check.request','work.ensure','decision.request','judgment.assess','main.sync','branch.publish','pull_request.open','pull_request.await_checks','pull_request.merge','pull_request.close','environment.build','environment.admit','branch.renumber_migrations'));
 SET LOCAL lock_timeout TO DEFAULT;
 
-UPDATE meta SET value='199' WHERE key='state_format_version';
+UPDATE meta SET value='200' WHERE key='state_format_version';
