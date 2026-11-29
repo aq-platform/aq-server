@@ -7,4 +7,4 @@ ALTER TABLE supervisor_controls ADD COLUMN restart_request JSONB;
 -- The controller publishes a bounded snapshot; inspect never needs host access.
 ALTER TABLE supervisor_sessions ADD COLUMN terminal_tail TEXT NOT NULL DEFAULT '';
 ALTER TABLE supervisor_sessions ADD COLUMN terminal_at_ms BIGINT;
-UPDATE meta SET value='203' WHERE key='state_format_version';
+UPDATE meta SET value='204' WHERE key='state_format_version';
