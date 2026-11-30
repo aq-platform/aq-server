@@ -77,6 +77,18 @@ pub struct SelectionDefaults {
         skip_serializing_if = "is_initial_launch_deadline"
     )]
     pub launch_deadline_ms: u64,
+    /// Pending source reservations without a live owner are released after this age.
+    #[serde(
+        default = "initial_source_export_orphan_age_ms",
+        skip_serializing_if = "is_initial_source_export_orphan_age"
+    )]
+    pub source_export_orphan_age_ms: u64,
+}
+fn initial_source_export_orphan_age_ms() -> u64 {
+    3_600_000
+}
+fn is_initial_source_export_orphan_age(value: &u64) -> bool {
+    *value == initial_source_export_orphan_age_ms()
 }
 /// Default launch deadline: five minutes from the grant.
 pub const LAUNCH_DEADLINE_MS: u64 = 300_000;
@@ -124,6 +136,7 @@ impl Default for SelectionDefaults {
             max_never_granted_offers: 8,
             launch_retry_backoff: LaunchRetryBackoff::default(),
             launch_deadline_ms: LAUNCH_DEADLINE_MS,
+            source_export_orphan_age_ms: initial_source_export_orphan_age_ms(),
         }
     }
 }
@@ -255,6 +268,7 @@ impl SelectionDefaults {
             max_never_granted_offers: d.max_never_granted_offers,
             launch_retry_backoff: d.launch_retry_backoff,
             launch_deadline_ms: d.launch_deadline_ms,
+            source_export_orphan_age_ms: d.source_export_orphan_age_ms,
         }
     }
     /// The full policy: these values, and from the execution profile the
@@ -290,6 +304,11 @@ impl SelectionDefaults {
             return Err(
                 "launch retry backoff must have 0 < initial_delay_ms <= max_delay_ms".into(),
             );
+        }
+        if self.source_export_orphan_age_ms == 0
+            || self.source_export_orphan_age_ms > 7 * 24 * 3_600_000
+        {
+            return Err("source export orphan age must be between 1 ms and 7 days".into());
         }
         if self.launch_deadline_ms == 0 || self.launch_deadline_ms > 24 * 3_600_000 {
             return Err("launch deadline must be above zero and at most 24 hours".into());

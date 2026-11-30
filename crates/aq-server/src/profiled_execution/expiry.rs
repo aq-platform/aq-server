@@ -160,9 +160,6 @@ pub async fn check_graph_completion(
 pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     let profiled = state.config.profiled_execution.is_some();
     let retry_checks = state.agent_access.is_some();
-    if !profiled && !retry_checks && state.config.intelligence.is_none() {
-        return;
-    }
     let mut sweep = Sweep::default();
     let mut rework = ReworkSweep::default();
     let mut closures = ClosureSweep::default();
@@ -181,6 +178,11 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = ticks.tick() => {}
         }
         tick_count = tick_count.wrapping_add(1);
+        // Independent of admission, staging capacity and worker availability.
+        if let Err(error) = super::source_exports::orphans::reconcile(&state, false, "reaper").await
+        {
+            tracing::warn!(?error, "source export orphan reconciliation deferred");
+        }
         if retry_checks && tick_count.is_multiple_of(3) {
             let retry =
                 crate::agent_access::human::task_execution::check_retry(&state, &retry_reads);

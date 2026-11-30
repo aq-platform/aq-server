@@ -1053,6 +1053,10 @@ async fn offers(
                     frozen,
                 )
                 .map_err(|_| AppError::Internal)?;
+                // Hold the operation owner through reservation, I/O and durable completion.
+                // Cancellation or process loss drops the transaction and makes it reapable.
+                let (_export_owner, operation) =
+                    source_exports::orphans::own_offer(state, operation).await?;
                 let reserved =
                     on_heap(|| reservation(state, &compiled, operation, task.task_id, observed));
                 Ok(match reserved.await? {

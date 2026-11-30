@@ -507,3 +507,143 @@ async fn assert_unscoped_routes_forbidden(f: &common::profiled::Fixture) {
         assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
     }
 }
+
+#[tokio::test]
+async fn orphan_reservation_reaper_uses_setting_clock_and_durable_release() {
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    // Exercise a nondefault Setting, without sleeping or waiting on wall time.
+    sqlx::query("UPDATE role_settings SET selection_defaults=jsonb_set(COALESCE(selection_defaults,'{}'::JSONB),'{source_export_orphan_age_ms}','1234'::JSONB)")
+        .execute(&pool).await.unwrap();
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let fact = synthetic_fact(&token);
+    let usage = |now| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            aq_history_caps::staging_used(&mut conn, now).await.unwrap()
+        }
+    };
+    let before = usage(NOW as i64).await;
+    assert!(before >= token.reserved_bytes() as i64);
+    f.time.store((NOW + 1233) as i64, Ordering::SeqCst);
+    assert_eq!(
+        source_exports::orphans::reconcile(&f.state, false, "reaper")
+            .await
+            .unwrap()["items"],
+        serde_json::json!([])
+    );
+    f.time.store((NOW + 1234) as i64, Ordering::SeqCst);
+    let dry = source_exports::orphans::reconcile(&f.state, true, "owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        dry["items"][0]["operation_id"],
+        serde_json::json!(request.operation_id)
+    );
+    assert_eq!(dry["items"][0]["released"], false);
+    assert_eq!(usage((NOW + 1234) as i64).await, before);
+    let released = source_exports::orphans::reconcile(&f.state, false, "reaper")
+        .await
+        .unwrap();
+    assert_eq!(released["items"][0]["released"], true);
+    assert_eq!(
+        usage((NOW + 1234) as i64).await,
+        before - token.reserved_bytes() as i64
+    );
+    let receipt: (String, i64, String, i64) = sqlx::query_as("SELECT state,released_at_ms,release_actor,charged_bytes FROM profiled_source_exports WHERE operation_id=$1")
+        .bind(request.operation_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        receipt,
+        ("released".into(), (NOW + 1234) as i64, "reaper".into(), 0)
+    );
+    assert!(
+        source_exports::reserve(&f.state, request.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        source_exports::finalize(&f.state, &token, &fact)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE profiled_source_exports SET release_actor='changed' WHERE operation_id=$1"
+        )
+        .bind(request.operation_id)
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+    assert!(
+        source_exports::orphans::reconcile(&f.state, false, "reaper")
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // An ordinary offer retry gets a new ID; old tokens remain fenced.
+    let (owner, next) = source_exports::orphans::own_offer(&f.state, request.operation_id)
+        .await
+        .unwrap();
+    assert_ne!(next, request.operation_id);
+    let mut retry = request.clone();
+    retry.operation_id = next;
+    assert!(matches!(
+        source_exports::reserve(&f.state, retry).await.unwrap(),
+        Reservation::Pending(_)
+    ));
+    owner.rollback().await.unwrap();
+    let (owner, same_next) = source_exports::orphans::own_offer(&f.state, request.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(same_next, next);
+    owner.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
+    let (f, request, _dir) = setup().await;
+    let owner = source_exports::orphans::own_operation(&f.state, request.operation_id)
+        .await
+        .unwrap();
+    source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap();
+    f.time
+        .store((NOW + 8 * 24 * 3_600_000) as i64, Ordering::SeqCst);
+    for dry_run in [true, false] {
+        assert!(
+            source_exports::orphans::reconcile(&f.state, dry_run, "reaper")
+                .await
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM profiled_source_exports WHERE operation_id=$1"
+        )
+        .bind(request.operation_id)
+        .fetch_one(&f.db.pool().await)
+        .await
+        .unwrap(),
+        "pending"
+    );
+    owner.rollback().await.unwrap();
+    assert_eq!(
+        source_exports::orphans::reconcile(&f.state, false, "reaper")
+            .await
+            .unwrap()["items"][0]["operation_id"],
+        serde_json::json!(request.operation_id)
+    );
+}

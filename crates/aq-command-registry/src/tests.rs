@@ -1071,3 +1071,29 @@ fn global_supervisor_tools_are_owner_and_supervisor_only() {
         }
     }
 }
+
+#[test]
+fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("source.exports.orphans").unwrap();
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert_eq!(
+        available(command, Some(Principal::Supervisor), None).is_ok(),
+        cfg!(feature = "supervisor_full_access")
+    );
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    assert_eq!(command.owner.unwrap().path, "/api/source-exports/orphans");
+    if let Some(route) = command.supervisor {
+        assert_eq!(
+            route.path,
+            "/v1/supervisor/owner/api/source-exports/orphans"
+        );
+    }
+    assert_eq!(command.owner.unwrap().method, "POST");
+    for params in [json!({}), json!({"dry_run": false})] {
+        let forwarded = command
+            .forward(&command.owner.unwrap(), &request(params.clone()), None)
+            .unwrap();
+        assert_eq!(forwarded.body, Some(params));
+    }
+}

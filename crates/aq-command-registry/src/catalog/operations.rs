@@ -2,6 +2,16 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    owner_write(
+        "source.exports.orphans",
+        "source.admin",
+        "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+        post_route(
+            "/api/source-exports/orphans",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"properties":{"dry_run":{"type":"boolean","default":true}}}"#,
+        ),
+    ),
     read(
         "performance.delivery.show",
         "dashboard.read",
