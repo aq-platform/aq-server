@@ -37,7 +37,7 @@ particular laptop poll advertised zero slots.
 4. **Slow latest-event query:** the existing `(attempt_id, recorded_at_ms)`
    performance index is partial, with a decision/event-kind predicate absent
    from the correlated `max(recorded_at_ms)` query. The attempt/sequence index
-   does not supply timestamp ordering. Migration 212 adds an unfiltered
+   does not supply timestamp ordering. Migration 213 adds an unfiltered
    `(attempt_id, recorded_at_ms DESC)` index so PostgreSQL can retrieve the
    maximum with an ordered index lookup. Actual production query latency and
    its contribution to request saturation remain unmeasured here.
@@ -91,7 +91,7 @@ was added to the workspace.
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0. |
 | `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed, exit 0. |
 | `cargo clippy -p aq-server --locked --features project_environments --lib --test it_server -- -D warnings` | Passed, exit 0. |
-| `python3 scripts/migration_catalog.py` | Passed, exit 0; latest migration 212. |
+| `python3 scripts/migration_catalog.py` | Passed, exit 0; latest migration 213. |
 | `python3 scripts/build-budget.py` | Passed ceiling checks, exit 0: 74 test binaries, 114,497 server library lines. No `origin/main` comparison available. |
 | `python3 scripts/renumber-migrations.py --check` | Unavailable, exit 2: workspace has no Git metadata or `origin/main`. |
 | `aq comment list --task 1ae11794-b39c-4897-a0b2-10b7f23314c2 --limit 10 --json` | Read succeeded; only the supplied owner comment was present. |
@@ -112,7 +112,7 @@ an empty database, and `TestDb::pool()` only connects to it. Neither applies
 migrations, so the test tried to explain a query against an absent
 `observation_events` table. The regression now initializes `TestDb::store()`
 and borrows its migrated pool through `store_pool()`, before opening the
-transaction and checking the query plan. Migration 212 and the query-plan
+transaction and checking the query plan. Migration 213 and the query-plan
 assertion are unchanged.
 
 This retry has no Git metadata or `/aq/main` comparison copy, and no PostgreSQL
@@ -134,6 +134,6 @@ build output or cache is retained in the workspace.
 | `cargo test -p aq-server --locked --test it_native native_offers::routed::routed_task_is_offered_on_the_level_document_of_its_class -- --exact` | Compiled; failed at fixture creation because `DATABASE_URL` is unset (exit 101). Bounded admission and zero-slot assertions did not execute. |
 | `cargo fmt --all --check` | Passed, exit 0. |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0. |
-| `python3 scripts/migration_catalog.py` | Passed, exit 0; latest migration 212. |
+| `python3 scripts/migration_catalog.py` | Passed, exit 0; latest migration 213. |
 | `python3 scripts/build-budget.py` | Passed ceiling checks, exit 0: 74 integration test binaries, 114,606 server library lines. No `origin/main` comparison available. |
 | `python3 scripts/renumber-migrations.py --check` | Unavailable, exit 2: no Git metadata or `origin/main`. |
