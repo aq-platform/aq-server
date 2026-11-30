@@ -1146,3 +1146,92 @@ fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
         assert_eq!(forwarded.body, Some(params));
     }
 }
+
+#[test]
+fn every_role_settings_value_route_has_show_and_set_commands() {
+    let registry = Registry::new(&actions()).unwrap();
+    // Read the actual route assembly, not a second manually maintained list.
+    let http = include_str!("../../aq-role-settings/src/http.rs");
+    let paths: Vec<_> = http
+        .split(".route(")
+        .skip(1)
+        .filter_map(|route| {
+            let (path, args) = route.trim_start().strip_prefix('"')?.split_once('"')?;
+            let handler = args.trim_start().strip_prefix(',')?.trim_start();
+            handler.starts_with("value").then_some(path)
+        })
+        .collect();
+    assert!(!paths.is_empty(), "no Settings value routes found");
+    for path in paths {
+        for (suffix, method) in [("show", "GET"), ("set", "PUT")] {
+            let command = registry
+                .commands()
+                .iter()
+                .find(|command| {
+                    command.name.starts_with("settings.")
+                        && command.name.ends_with(suffix)
+                        && command
+                            .owner
+                            .is_some_and(|r| r.path == path && r.method == method)
+                })
+                .unwrap_or_else(|| panic!("{method} {path} needs a Settings {suffix} command"));
+            let owner = command.owner.unwrap();
+            assert!(command.agent.is_none());
+            #[cfg(feature = "supervisor_full_access")]
+            {
+                let supervisor = command.supervisor.unwrap();
+                assert_eq!(supervisor.path, format!("{OWNER_PREFIX}{path}"));
+                assert_eq!(supervisor.method, method);
+            }
+            let mut params = json!({});
+            if suffix == "set" {
+                let schema = params_schema(&owner, &BTreeMap::new(), command.name);
+                let required = schema["required"].as_array().unwrap();
+                for key in ["expected_revision", "operation_id"] {
+                    assert!(required.contains(&json!(key)), "{}: {key}", command.name);
+                }
+                params = json!({"expected_revision":"7"});
+                let field = schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "expected_revision" | "operation_id"))
+                    .unwrap();
+                params[field] = if field == "markdown" {
+                    json!("text")
+                } else {
+                    json!({})
+                };
+            }
+            let mut request = request(params.clone());
+            request.operation_id = Some(Uuid::new_v4());
+            let forwarded = command.forward(&owner, &request, None).unwrap();
+            assert_eq!(forwarded.uri, path);
+            if suffix == "set" {
+                params["operation_id"] = json!(request.operation_id.unwrap());
+                assert_eq!(forwarded.body, Some(params));
+            } else {
+                assert_eq!(forwarded.body, None);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "supervisor_full_access")]
+fn published_settings_commands_match_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let settings = |document: &Value| -> Vec<Value> {
+        document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| command["name"].as_str().unwrap().starts_with("settings."))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(settings(&generated), settings(&published));
+}
