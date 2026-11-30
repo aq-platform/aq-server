@@ -5070,6 +5070,105 @@
       "cli": [
         "result",
         "publication",
+        "redispatch"
+      ],
+      "grant": "result.publication.redispatch",
+      "kind": "mutation",
+      "name": "result.publication.redispatch",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch"
+          }
+        }
+      },
+      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "publication",
         "show"
       ],
       "grant": "result.read",

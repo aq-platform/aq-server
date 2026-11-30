@@ -865,7 +865,11 @@ fn owner_commands_follow_the_supervisor_route_policy() {
 #[test]
 fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_identity() {
     let r = Registry::new(&actions()).unwrap();
-    for name in ["result.publication.show", "result.publication.reconcile"] {
+    for name in [
+        "result.publication.show",
+        "result.publication.reconcile",
+        "result.publication.redispatch",
+    ] {
         let c = r.get(name).unwrap();
         assert!(c.agent.is_none(), "no agent mutation capability is added");
         assert!(
@@ -890,6 +894,30 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
     for key in ["force", "retry", "resolve", "release", "accept"] {
         assert!(schema["properties"].get(key).is_none());
     }
+    // A redispatch names only the exact result, its repository and its own ID:
+    // the dispatch it replaces and the lease are the server's, never the caller's.
+    let c = r.get("result.publication.redispatch").unwrap();
+    let owner = c.owner.unwrap();
+    assert_eq!(owner.method, "POST");
+    assert!(owner.path.ends_with("/publication/redispatch"));
+    let schema = params_schema(&owner, &BTreeMap::new(), c.name);
+    let mut keys: Vec<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "operation_id",
+            "project_id",
+            "report_id",
+            "repository_id",
+            "revision"
+        ]
+    );
 }
 
 #[test]

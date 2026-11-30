@@ -727,3 +727,31 @@ fn exhausted_delivery_names_the_retry_owner_and_original_result() {
     assert_eq!(reason["blocker_owner"], "project_owner");
     assert_eq!(reason["wake_condition"], "owner_retry_authorized");
 }
+
+#[test]
+fn a_stuck_publication_names_the_result_and_the_redispatch_command() {
+    let attempt = Uuid::new_v4();
+    let result = Uuid::new_v4();
+    let stopped = Hold::from_authority(attempt, &authority("finished", "stopped", Value::Null));
+    let reason = delivery_hold(
+        &stopped,
+        result,
+        "publication_stuck",
+        Some("Publication of commit x failed."),
+    );
+    assert_eq!(reason["code"], "task_held");
+    assert_eq!(reason["hold_reason"], "publication_stuck");
+    assert_eq!(reason["result_id"], json!(result));
+    assert_eq!(reason["blocker_owner"], "project_owner");
+    assert_eq!(reason["wake_condition"], "owner_publication_redispatch");
+    let message = reason["message"].as_str().unwrap();
+    assert!(message.contains(&result.to_string()), "{message}");
+    assert!(
+        message.contains("result.publication.redispatch"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("Publication of commit x failed."),
+        "{message}"
+    );
+}

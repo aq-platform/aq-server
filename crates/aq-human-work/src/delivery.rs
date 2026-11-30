@@ -60,10 +60,13 @@ pub async fn waiting(
         return None;
     }
     if let Some(reason) = hold {
-        let evidence = store::held_pr_evidence(&mut db, result)
-            .await
-            .ok()
-            .flatten();
+        let evidence = if reason == "publication_stuck" {
+            store::publication_refusal(&mut db, result).await
+        } else {
+            store::held_pr_evidence(&mut db, result).await
+        }
+        .ok()
+        .flatten();
         let mut shown = crate::delivery_hold(h, result, &reason, evidence.as_deref());
         // The log tail is read for the supervisor, cut to the message limit; a read that fails shows none.
         if let (true, Some(Value::String(message)), Ok(Some(log))) = (
