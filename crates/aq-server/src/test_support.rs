@@ -402,3 +402,19 @@ pub async fn slot_poll_open(
     let free = crate::profiled_execution::compute::free_locked(&mut tx, node.id(), slot).await?;
     Ok((tx, free))
 }
+
+/// Capture poll decisions synchronously in a fixture, without a timed SQL flush.
+pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<String> + use<> {
+    use crate::scheduling_diagnostics::{Capture, Observation};
+    let (capture, mut receiver) = Capture::channel(256);
+    state.store.scheduling_diagnostics = Some(capture);
+    move || {
+        let mut reasons = Vec::new();
+        while let Ok(observation) = receiver.try_recv() {
+            if let Observation::Decision { reason, .. } = observation {
+                reasons.push(reason.to_owned());
+            }
+        }
+        reasons
+    }
+}
