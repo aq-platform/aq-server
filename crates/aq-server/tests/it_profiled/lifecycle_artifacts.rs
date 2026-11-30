@@ -123,8 +123,6 @@ fn router(store: Store, path: &std::path::Path) -> Router {
         staging_root: path.join("staging"),
         git_root: path.join("git"),
         git_socket: path.join("git.sock"),
-        max_staging_bytes: 2 * 1024 * 1024,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,
@@ -160,6 +158,7 @@ impl Harness {
         let task_id = Uuid::new_v4();
         store.execution_offer(task_id, &offer).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
+        crate::common::set_source_limits(&db.pool().await, 2 * 1024 * 1024, 4096).await;
         Self {
             app: router(store, dir.path()),
             token,

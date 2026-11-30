@@ -55,8 +55,8 @@ staging the sources into the sandbox.
 A fresh worker can fetch a pinned commit after its branch moves. AQ first
 tries the normal Git checkout. When the commit is absent, AQ serves a retained
 bundle for that repository, binding generation and commit. Repeated downloads
-reuse the bundle. The source-retention settings `max_bundle_bytes` and
-`max_staging_bytes` bound the size of an export and the workspace bundle
+reuse the bundle. The source-retention limits `max_bundle_bytes` and
+`max_staging_bytes` (the Settings value `source-retention-limits`) bound the size of an export and the workspace bundle
 reservations. These bundles currently have no automatic eviction. Capacity
 exhaustion can delay tasks that need a new bundle.
 

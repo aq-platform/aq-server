@@ -268,8 +268,6 @@ async fn source(root: &Path, repository: Uuid) -> Result<Source> {
         git_root: owner.root.clone(),
         git_socket: owner.socket.clone(),
         staging_root: root.join("central-staging"),
-        max_staging_bytes: 8 * 1024 * 1024,
-        max_bundle_bytes: 1024 * 1024,
         bulk_concurrency: 1,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

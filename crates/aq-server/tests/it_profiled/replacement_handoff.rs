@@ -39,6 +39,7 @@ async fn handed(reason: Option<&str>) -> Handed {
     .await;
     let git = tempfile::tempdir().unwrap();
     let socket = git.path().join("git.sock");
+    crate::common::set_source_limits(&env.f.db.pool().await, 2097152, 4096).await;
     env.f.state.source_retention = Some(Arc::new(
         Runtime::new(test_config(git.path(), &socket)).unwrap(),
     ));
@@ -99,8 +100,6 @@ fn test_config(directory: &std::path::Path, socket: &std::path::Path) -> SourceR
         staging_root: directory.join("staging"),
         git_root: directory.join("git"),
         git_socket: socket.to_owned(),
-        max_staging_bytes: 2097152,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

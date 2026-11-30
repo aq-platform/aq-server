@@ -558,9 +558,14 @@ async fn offers(
         .profiled_execution
         .as_ref()
         .ok_or_else(|| refused())?;
-    let staging = (state.source_retention.as_ref())
-        .map(|r| (r.config.max_staging_bytes, r.config.max_bundle_bytes));
     let mut conn = state.store.pool.acquire().await.map_err(|_| refused())?;
+    let staging = if state.source_retention.is_some() {
+        let limits = crate::source_retention::limits(&mut conn).await;
+        let limits = limits.map_err(|_| refused())?;
+        Some((limits.max_staging_bytes, limits.max_bundle_bytes))
+    } else {
+        None
+    };
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),

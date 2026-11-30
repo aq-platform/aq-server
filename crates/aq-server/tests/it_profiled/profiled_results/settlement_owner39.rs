@@ -830,6 +830,7 @@ async fn settlement39_prepare_held_git_reply_fences_revoked_preparer_before_priv
         reply.push(b'\n');
         socket.get_mut().write_all(&reply).await.unwrap();
     });
+    crate::common::set_source_limits(&c.env.f.db.pool().await, 1048576, 1048576).await;
     c.env.f.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -838,8 +839,6 @@ async fn settlement39_prepare_held_git_reply_fences_revoked_preparer_before_priv
                 staging_root: c.env._directory.path().join("held-stage"),
                 git_root: c.env._directory.path().join("held-git"),
                 git_socket: path,
-                max_staging_bytes: 1048576,
-                max_bundle_bytes: 1048576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,

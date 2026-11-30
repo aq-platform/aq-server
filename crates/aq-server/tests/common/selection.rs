@@ -272,14 +272,13 @@ pub async fn setup(real: bool) -> Env {
     })
     .await
     .unwrap();
+    super::set_source_limits(&pool, 1024 * 1024, 1024 * 1024).await;
     let git = GitRuntime::new(SourceRetentionConfig {
         keep_per_task: 2,
         max_age: 30 * 86400,
         staging_root: dir.path().join("staging"),
         git_root: dir.path().join("git"),
         git_socket: socket,
-        max_staging_bytes: 1024 * 1024,
-        max_bundle_bytes: 1024 * 1024,
         bulk_concurrency: 1,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

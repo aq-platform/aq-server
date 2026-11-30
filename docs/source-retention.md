@@ -95,13 +95,20 @@ Add the matching section to the vault's `config.toml`:
 staging_root = "/var/lib/aq/source-staging"
 git_root = "/var/lib/aq/git"
 git_socket = "/run/aq-git/central.sock"
-max_staging_bytes = 4294967296
-max_bundle_bytes = 1073741824
 bulk_concurrency = 2
 incomplete_ttl_secs = 86400
 keep_per_task = 2
 max_age = 2592000 # seconds (30 days)
 ```
+
+The two byte limits are not file keys (a file that still has them does not
+load). They are the owner's Settings value `source-retention-limits`,
+`{"limits": {"max_staging_bytes": ..., "max_bundle_bytes": ...}, "revision"}`
+at `/api/settings/source-retention-limits`. The defaults are 4 GiB of staging
+and 1 GiB per bundle. Every reservation and upload reads the saved value, so a
+change applies to the next one without a restart. The owner and a supervisor
+with the `settings` scope can save it (`PUT` with `expected_revision` and
+`operation_id`, as for the other limits).
 
 Put both state and staging on the same filesystem for atomic publication.
 Provision the central repository binding and retained base handle through the

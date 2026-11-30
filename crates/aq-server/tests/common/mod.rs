@@ -230,3 +230,15 @@ pub async fn delete_role(pool: &sqlx::PgPool, actor: uuid::Uuid, id: &str) {
     .await
     .unwrap();
 }
+
+/// Set the source-retention byte limits (the Settings value
+/// `source-retention-limits`), as a fixture: the same row an owner's save
+/// writes, with no revision bump.
+pub async fn set_source_limits(pool: &sqlx::PgPool, staging: u64, bundle: u64) {
+    let limits = json!({"max_staging_bytes": staging, "max_bundle_bytes": bundle});
+    sqlx::query("UPDATE role_settings SET source_retention_limits=$1::jsonb WHERE singleton")
+        .bind(limits.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+}

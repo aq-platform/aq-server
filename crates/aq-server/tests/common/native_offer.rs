@@ -496,6 +496,7 @@ async fn setup_with(
             assert!(matches!(error.kind(),std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::ConnectionReset),"unexpected synthetic Git response failure");
         }
     });}}));
+    crate::common::set_source_limits(&env.env.pool, 4_194_304, 1_048_576).await;
     env.env.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -504,8 +505,6 @@ async fn setup_with(
                 git_root: git,
                 git_socket: socket,
                 staging_root: env.env._dir.path().join("native-staging"),
-                max_staging_bytes: 4_194_304,
-                max_bundle_bytes: 1_048_576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,

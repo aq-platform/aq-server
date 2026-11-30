@@ -1,14 +1,11 @@
 //! SQL source ownership with explicitly synthetic observation/export facts.
 use crate::common;
 use aq_admission::Digest;
-use aq_server::source_retention::profiled_base::{RetentionObservation, VerifiedExport};
-use aq_server::{
-    profiled_execution::{
-        policies,
-        source_exports::{self, Reservation},
-    },
-    source_retention::Runtime,
+use aq_server::profiled_execution::{
+    policies,
+    source_exports::{self, Reservation},
 };
+use aq_server::source_retention::profiled_base::{RetentionObservation, VerifiedExport};
 use common::{
     profiled::NOW,
     source_exports::{setup, synthetic_fact},
@@ -380,10 +377,8 @@ async fn source_link_rechecks_freshness_after_observed_owned_export_lock_wait() 
 }
 #[tokio::test]
 async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_available() {
-    let (mut f, request, _dir) = setup().await;
-    let mut config = f.state.source_retention.as_ref().unwrap().config.clone();
-    config.max_staging_bytes = 268_435_456;
-    f.state.source_retention = Some(Arc::new(Runtime::new(config).unwrap()));
+    let (f, request, _dir) = setup().await;
+    common::set_source_limits(&f.db.pool().await, 268_435_456, 65536).await;
     let mut accepted = 0;
     for _ in 0..64 {
         let mut next = request.clone();
@@ -405,6 +400,40 @@ async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_avai
         source_exports::reserve(&f.state, request).await.unwrap(),
         Reservation::Pending(_)
     ));
+}
+
+/// `max_staging_bytes` is the Settings value `source-retention-limits`: the
+/// setup leaves room for one export, an owner's save raises the cap, and the
+/// very next reservation honours it without a restart.
+#[tokio::test]
+async fn a_staging_cap_saved_in_settings_applies_to_the_next_reservation() {
+    const PATH: &str = "/api/settings/source-retention-limits";
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    let first = source_exports::reserve(&f.state, request.clone()).await;
+    assert!(matches!(first, Ok(Reservation::Pending(_))));
+    let mut second = request.clone();
+    second.operation_id = Uuid::new_v4();
+    let refused = source_exports::reserve(&f.state, second.clone()).await;
+    assert!(matches!(
+        refused,
+        Err(aq_server::error::AppError::PayloadTooLarge(_))
+    ));
+    let saved = aq_role_settings::http::write(
+        aq_role_settings::Writer::new(&pool, f.actor, 1),
+        PATH,
+        serde_json::json!({
+            "limits": {"max_staging_bytes": 268_435_456_u64, "max_bundle_bytes": 65536_u64},
+            "expected_revision": "0",
+            "operation_id": Uuid::new_v4(),
+        }),
+    )
+    .await;
+    assert!(saved.is_ok(), "{saved:?}");
+    let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
+    assert_eq!(read["limits"]["max_staging_bytes"], 268_435_456_u64);
+    let admitted = source_exports::reserve(&f.state, second).await;
+    assert!(matches!(admitted, Ok(Reservation::Pending(_))));
 }
 
 /// Moved from the lib's unit tests (the lib line ratchet): the export request
