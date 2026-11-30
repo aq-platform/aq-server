@@ -134,10 +134,9 @@ impl MergeTarget<'_> {
                 let enqueue = json!({"id": queued.id, "head": self.head});
                 match s.graphql::<Value>(ENQUEUE, enqueue).await {
                     Ok(_) => MergeOutcome::Queued,
-                    // For example a required check has not passed on the head.
-                    Err(GitHubApiError::Invalid { message }) => {
-                        MergeOutcome::NotMergeable { message }
-                    }
+                    // For example a required check has not concluded on the
+                    // head yet: that waits, any other refusal does not.
+                    Err(GitHubApiError::Invalid { message }) => self.refused(s, message).await,
                     Err(e) => return Err(e),
                 }
             }

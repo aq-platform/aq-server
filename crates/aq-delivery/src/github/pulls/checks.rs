@@ -183,6 +183,31 @@ pub(super) fn evaluate(
     (state, failed.into_iter().collect())
 }
 
+/// With no required name known (no rule, no protection, no explicit list)
+/// every reported check counts, so a required check that has not reported
+/// yet is not seen at all (live 2026-11-30, museum #92: `passed` 6 s after the
+/// pull request opened, its required checks still queued). Such a pass also
+/// needs GitHub to stop blocking the open pull request: `blocked` or not yet
+/// computed stays pending.
+pub(super) fn unblocked(state: ChecksState, unnamed: bool, pr: &PullRequest) -> ChecksState {
+    let blocked = !matches!(pr.mergeability, Mergeability::Clean | Mergeability::Behind);
+    if state == ChecksState::Passed && unnamed && pr.state == PullRequestState::Open && blocked {
+        ChecksState::Pending
+    } else {
+        state
+    }
+}
+
+impl Session<'_> {
+    /// Whether the checks the base branch requires on `head` have not all
+    /// concluded and none failed: a refused merge then waits for them.
+    pub(super) async fn checks_pending(&self, base: &str, head: &str) -> GitHubResult<bool> {
+        let required = self.required_checks(short_branch(base)?).await?;
+        let reported = self.reported_checks(commit_sha(head)?).await?;
+        Ok(evaluate(&required, &reported).0 == ChecksState::Pending)
+    }
+}
+
 fn apply_rules(required: &mut RequiredChecks, rules: &[Value]) {
     for rule in rules
         .iter()

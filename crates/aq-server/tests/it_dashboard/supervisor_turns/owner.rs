@@ -657,6 +657,29 @@ async fn project_supervisor_is_refused_when_its_workspace_is_shared() {
     assert_eq!(out["message"], REFUSAL, "{out}");
 }
 
+/// `repo_sync` asks `project.show` for the repository id; a shared Graph workspace must not
+/// hide the project's own binding, and the project's repository is then fetchable.
+#[tokio::test]
+async fn project_supervisor_shows_its_own_binding_when_its_workspace_is_shared() {
+    let o = project_owner().await;
+    bind(&o.f, Uuid::new_v4(), o.workspace).await;
+    let tasks = format!("/api/human/projects/{}/tasks", o.project);
+    assert_eq!(
+        o.supervisor("GET", &tasks, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, shown) = o
+        .command("project.show", json!({"params":{"project_id":o.project}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let repository = shown["binding"]["repository_id"].as_str().unwrap();
+    assert!(Uuid::parse_str(repository).is_ok(), "{shown}");
+    // Another project's binding stays out of reach.
+    let params = json!({"project_id":o.other});
+    let (status, out) = o.command("project.show", json!({"params":params})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+}
+
 #[tokio::test]
 async fn project_supervisor_cannot_replace_its_binding() {
     let o = project_owner().await;

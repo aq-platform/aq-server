@@ -112,6 +112,12 @@ pub enum MergeOutcome {
     },
     /// In the base branch's merge queue: enqueued now or earlier. Look again.
     Queued,
+    /// GitHub refused the merge (or the enqueue) while the checks the base
+    /// requires on the head have not all concluded and none failed. Look
+    /// again; the merge wait's deadline ends it as `NotMergeable`.
+    ChecksPending {
+        message: String,
+    },
     /// The merge queue took it out because required checks failed on its
     /// merge group commit `merge_group` (`None` when GitHub shows no run).
     ChecksFailed {

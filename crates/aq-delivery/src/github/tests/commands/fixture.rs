@@ -198,3 +198,25 @@ pub(super) async fn poll_result(delivery: &Delivery, pr: u64, head: &str) -> Opt
         .step
         .map(done)
 }
+
+/// The base branch's ruleset requires `names` (any producer); the branch has
+/// no classic protection. The rules and branch reads of a check evaluation.
+pub(super) fn ruleset(mock: &Mock, names: &[&str]) {
+    let checks: Vec<Value> = names.iter().map(|n| json!({"context": n})).collect();
+    mock.reply(
+        200,
+        vec![],
+        json!([
+            {"type": "merge_queue", "ruleset_id": 9},
+            {"type": "required_status_checks", "ruleset_id": 9,
+             "parameters": {"required_status_checks": checks}}
+        ]),
+    );
+    mock.reply(200, vec![], json!({"name": "main", "protected": false}));
+}
+/// The reads a refused merge makes of the head's required checks.
+pub(super) fn refusal_reads(mock: &Mock, names: &[&str], check_runs: Value) {
+    ruleset(mock, names);
+    mock.reply(200, vec![], check_runs);
+    mock.reply(200, vec![], no_statuses());
+}

@@ -65,16 +65,27 @@ async fn project_body(
     if !names_only(project, method, uri.path(), json.as_ref()) {
         return Err(refusal());
     }
-    // An owner handler binds tasks to its project's Graph workspace. Shared workspaces are refused.
-    let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
-        .bind(project)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
-    if !owned {
-        return Err(refusal());
+    // An owner handler binds tasks to its project's Graph workspace. Shared workspaces are
+    // refused, except for reading the project's own binding: that writes nothing, and
+    // `repo_sync` needs it (the repository id) whatever the workspace sharing.
+    if !reads_own_binding(project, method, uri.path()) {
+        let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+        if !owned {
+            return Err(refusal());
+        }
     }
     Ok(body)
+}
+
+/// Whether the request is `GET /api/projects/<project>` (no query), the `project.show` read.
+pub fn reads_own_binding(project: uuid::Uuid, method: &Method, path: &str) -> bool {
+    method == Method::GET
+        && matches!(path.split('/').collect::<Vec<_>>()[..],
+            ["", "api", "projects", id] if id.parse() == Ok(project))
 }
 
 /// The owner who approved `p`, when `p` may act as that owner.
@@ -96,11 +107,16 @@ pub async fn approving_owner(
 /// is `project`: each segment after `projects` in `path` (no query), and for
 /// `POST /api/v1/actions` the body's `payload.project_id` and project subject.
 /// Replacing the binding (`project.set`) and any `playbook.*` action are
-/// refused: either would reach past the project.
+/// refused: either would reach past the project. So is
+/// `result.publication.redispatch`, which only an owner or the global
+/// supervisor may authorize.
 pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option<&Value>) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     // project.set could repoint the binding at another project's workspace.
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
+        return false;
+    }
+    if segments.ends_with(&["publication", "redispatch"]) {
         return false;
     }
     // An unparsable id still counts as named, so it can only refuse.
@@ -189,7 +205,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::names_only;
+    use super::{names_only, reads_own_binding};
     use axum::http::Method;
     use serde_json::json;
     use uuid::Uuid;
@@ -201,6 +217,28 @@ mod tests {
     fn names_only_accepts_the_own_project_path() {
         let path = format!("/api/human/projects/{P}/tasks");
         assert!(names_only(P, &Method::GET, &path, None));
+    }
+
+    #[test]
+    fn only_the_own_binding_read_skips_the_shared_workspace_check() {
+        let own = format!("/api/projects/{P}");
+        assert!(reads_own_binding(P, &Method::GET, &own));
+        assert!(!reads_own_binding(P, &Method::POST, &own));
+        assert!(!reads_own_binding(
+            P,
+            &Method::GET,
+            &format!("/api/projects/{Q}")
+        ));
+        assert!(!reads_own_binding(
+            P,
+            &Method::GET,
+            &format!("{own}/disable")
+        ));
+        assert!(!reads_own_binding(
+            P,
+            &Method::GET,
+            &format!("/api/human/projects/{P}/tasks")
+        ));
     }
 
     #[test]
@@ -256,6 +294,20 @@ mod tests {
             };
             assert!(names_only(P, &method, &path(P), None));
             assert!(!names_only(P, &method, &path(Q), None));
+        }
+    }
+
+    /// A publication redispatch is for the owner or the global supervisor (no
+    /// project, so no `names_only` check), never a project supervisor.
+    #[test]
+    fn project_supervisors_cannot_redispatch_a_publication() {
+        let result = Uuid::from_u128(3);
+        for project in [P, Q] {
+            let path = format!(
+                "/api/projects/{project}/results/{result}/revisions/{}/publication/redispatch",
+                "a".repeat(64)
+            );
+            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
         }
     }
 
