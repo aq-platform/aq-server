@@ -54,6 +54,8 @@ struct State {
     login: Digest,
     issued: u64,
     expires: u64,
+    /// Unused: the first input is the CLI's initial prompt. Kept so that
+    /// session records written before still load.
     first_input: Uuid,
     stop_input: Uuid,
     reason: Option<String>,
@@ -445,7 +447,6 @@ impl Controller {
                 state.idle_since = None;
             }
             self.renew(&mut state, &limits, now).await?;
-            self.initial_input(&session, &state).await?;
             self.deliver(&session, &state, &limits, now).await?;
             if self.leased(&state) {
                 self.write_back_login(&mut state).await?;
@@ -514,29 +515,20 @@ impl Controller {
         if self.leased(state) {
             self.lease_login(state).await?;
         }
-        let script = self.prepare_launch(state)?;
-        let session = self.start_tmux(state, &script).await?;
-        self.initial_input(&session, state).await?;
+        let script = self.prepare_launch(state, Self::start_line(state))?;
+        self.start_tmux(state, &script).await?;
         state.phase = "running".into();
         Ok(())
     }
-    async fn initial_input(&self, session: &Session, state: &State) -> Result<()> {
+    /// The CLI's first input; a renewed CLI is told why it started fresh.
+    fn start_line(state: &State) -> String {
         let inbox = deliver::inbox(state.conversation, 0);
-        let line = match &state.renewed {
+        match &state.renewed {
             Some(reason) => format!(
                 "Renewed ({reason}). Read notes.md and the latest digest; list your inbox. Run: {inbox}"
             ),
             None => format!("Start: read your notes file, then list your inbox. Run: {inbox}"),
-        };
-        let typed = session
-            .type_line(state.first_input, &self.config.root, &line)
-            .await;
-        // A CLI that exits at once (a failed resume) can close its pane before
-        // the line is pasted. The next step sees the exit and restarts it.
-        if typed.is_err() && self.pane_exit().await?.is_some() {
-            return Ok(());
         }
-        typed.map(drop)
     }
     /// One idle point: copy the notes, then measure context use against
     /// `context_renew_tokens`. Returns whether it typed into the session.
@@ -656,7 +648,6 @@ impl Controller {
         state.resume = state.renewed.is_none();
         state.resume_fallback = state.resume;
         state.instance = Uuid::new_v4();
-        state.first_input = Uuid::new_v4();
         state.stop_input = Uuid::new_v4();
         state.issued = 0;
         state.expires = 0;

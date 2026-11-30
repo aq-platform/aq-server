@@ -70,14 +70,15 @@ async fn store_tick(
     // concurrent collectors, cancellation and restart from publishing half a tick.
     let inserted = sqlx::query(
         "INSERT INTO performance_fleet_minutes
-         (minute_ms,observed_at_ms,inventory_complete,ready_count,ready_accuracy)
-         VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+         (minute_ms,observed_at_ms,inventory_complete,ready_count,ready_accuracy,ready_by_project)
+         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
     )
     .bind(minute)
     .bind(observed)
     .bind(inventory_complete)
     .bind(ready.count)
     .bind(ready.accuracy)
+    .bind(sqlx::types::Json(&ready.by_project))
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 1 {
@@ -116,6 +117,8 @@ async fn store_tick(
 struct Ready {
     count: Option<i64>,
     accuracy: &'static str,
+    /// Ready tasks of each project read, at most one page each.
+    by_project: BTreeMap<Uuid, i64>,
 }
 
 async fn ready(state: &AppState) -> Ready {
@@ -124,6 +127,7 @@ async fn ready(state: &AppState) -> Ready {
         return Ready {
             count: None,
             accuracy: "unknown",
+            by_project: BTreeMap::new(),
         };
     };
     let projects = config.enabled_projects();
@@ -131,6 +135,7 @@ async fn ready(state: &AppState) -> Ready {
     let mut read = false;
     let mut workspaces = BTreeSet::new();
     let mut tasks = BTreeSet::new();
+    let mut by_project = BTreeMap::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     for project in projects.into_iter().take(MAX_PROJECTS) {
         let page = tokio::time::timeout_at(deadline, async {
@@ -158,6 +163,7 @@ async fn ready(state: &AppState) -> Ready {
             Ok(Some(Some(page))) => {
                 read = true;
                 complete &= page.next_cursor.is_none();
+                by_project.insert(project, page.items.len() as i64);
                 tasks.extend(page.items.into_iter().map(|item| item.revision.task_id));
             }
             Ok(Some(None)) => {}
@@ -177,6 +183,7 @@ async fn ready(state: &AppState) -> Ready {
         } else {
             "unknown"
         },
+        by_project,
     }
 }
 
@@ -357,6 +364,7 @@ mod tests {
         let ready = |count| Ready {
             count: Some(count),
             accuracy: "exact",
+            by_project: BTreeMap::new(),
         };
         store_tick(
             pool,
