@@ -33,7 +33,17 @@ run_named_command() {
         printf '%s\n' "$1" >> "$HOME/refused.log"
     fi
 }
-while IFS= read -r line; do
+# Claude Code's first-start dialog: launched in bypassPermissions mode without
+# the skip setting it reads, it waits for a key press and the default answer
+# is "No, exit". Recorded as a refusal, so every wait in the tests fails on it.
+if [[ -f "$PWD/bypass-prompt" && " $* " == *" --permission-mode bypassPermissions "* && " $* " != *'"skipDangerousModePermissionPrompt":true'* ]]; then
+    printf 'Bypass Permissions dialog shown\n' >> "$HOME/refused.log"
+    printf 'WARNING: Claude Code running in Bypass Permissions mode\n> No, exit\n  Yes, I accept\n'
+    IFS= read -r _
+    exit 1
+fi
+handle() {
+    local line="$1"
     # Refusals are recorded before the input, so a test that sees the input sees them.
     case "$line" in
         Mail\ *|Start:\ *|Renewed\ *|*\ new\ messages\ *) run_named_command "$line" ;;
@@ -54,4 +64,11 @@ while IFS= read -r line; do
         printf '{"hook_event_name":"Stop","last_assistant_message":"ready"}\n' > "$AQ_SUPERVISOR_STOP_FILE.tmp"
         mv "$AQ_SUPERVISOR_STOP_FILE.tmp" "$AQ_SUPERVISOR_STOP_FILE"
     fi
+}
+# The controller's first input is the CLI's initial prompt, the last argument.
+case "${@: -1}" in
+    Start:\ *|Renewed\ *) handle "${@: -1}" ;;
+esac
+while IFS= read -r line; do
+    handle "$line"
 done

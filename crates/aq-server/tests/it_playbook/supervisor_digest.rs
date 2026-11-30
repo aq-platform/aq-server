@@ -364,3 +364,30 @@ async fn default_branch_observations_roll_per_project_under_mail_retention() {
     .unwrap();
     assert_eq!(state, ("green".into(), None));
 }
+
+#[tokio::test]
+async fn a_project_digest_leaves_out_other_projects_and_counts_its_own_ready_tasks() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let (other, _) = supervised(&pool).await;
+    let t = trouble(&pool, other).await;
+    // 40 sampled minutes of 3 free slots, 9 ready tasks, 2 of them this
+    // project's. The digest reads the last 32 (the Setting plus two).
+    sqlx::query("INSERT INTO performance_fleet_minutes(minute_ms,observed_at_ms,inventory_complete,ready_count,ready_accuracy,ready_by_project) SELECT m,m,true,9,'exact',jsonb_build_object($2::text,2,$3::text,7) FROM generate_series($1-40*60000,$1,60000) m")
+        .bind(NOW).bind(project).bind(other).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO performance_machine_minutes(minute_ms,machine_id,label,state,enabled_slots,occupied_slots,free_slots,enabled_occupied_slots) SELECT minute_ms,'m1','m1','online',4,1,3,1 FROM performance_fleet_minutes")
+        .execute(&pool).await.unwrap();
+    tick(&pool, NOW).await;
+    let mail = inbox(&pool, conversation).await;
+    assert_eq!(mail.len(), 1);
+    let body = &mail[0].1;
+    assert!(
+        body.contains("3 free slots across the fleet, on 1 machines, while 2 of this project's tasks are ready, for 32m"),
+        "{body}"
+    );
+    for task in [t.held, t.refused, t.stuck] {
+        assert!(!body.contains(&task.to_string()), "{body}");
+    }
+}

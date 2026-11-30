@@ -29,6 +29,9 @@ struct Launch {
     origin: String,
     cli_id: String,
     resume: bool,
+    /// The first input, as the CLI's own initial prompt: it is submitted once
+    /// the CLI reaches its prompt, so nothing is typed into a startup dialog.
+    prompt: String,
     #[cfg(feature = "test-support")]
     test_identity: bool,
 }
@@ -55,7 +58,7 @@ impl Controller {
             None => Digest::of(b""),
         })
     }
-    pub(super) fn prepare_launch(&self, state: &State) -> Result<PathBuf> {
+    pub(super) fn prepare_launch(&self, state: &State, prompt: String) -> Result<PathBuf> {
         let (native, digest, secret) = installation(&self.config, &state.profile)?;
         let launch = Launch {
             home: self.home(state),
@@ -67,6 +70,7 @@ impl Controller {
             origin: self.config.server_origin.clone(),
             cli_id: state.cli_id.clone(),
             resume: state.resume,
+            prompt,
             #[cfg(feature = "test-support")]
             test_identity: !self.identity.drop_privileges,
         };
@@ -128,8 +132,10 @@ pub fn native(path: &Path) -> Result<()> {
             &launch.home.join("action-receipts"),
         )?;
         let hook = json!([{"hooks":[{"type":"command","command":"/usr/local/libexec/aq-supervisor-idle"}]}]);
-        let private_settings =
-            json!({"enableAllProjectMcpServers":false,"hooks":{"Stop":hook,"StopFailure":hook}});
+        // `--setting-sources ""` hides the user settings where accepting the
+        // Bypass Permissions dialog is recorded, so every launch would ask
+        // again; flag settings are always read.
+        let private_settings = json!({"enableAllProjectMcpServers":false,"skipDangerousModePermissionPrompt":true,"hooks":{"Stop":hook,"StopFailure":hook}});
         args = vec![
             "--model".into(),
             model.into(),
@@ -202,6 +208,7 @@ pub fn native(path: &Path) -> Result<()> {
             args.extend(["resume".into(), launch.cli_id]);
         }
     }
+    args.push(launch.prompt);
     let marker_dir = format!("'{}'", launch.home.to_string_lossy().replace('\'', "'\\''"));
     let hook = if claude {
         aq_manual_session::provider::IDLE_HOOK
