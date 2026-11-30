@@ -450,3 +450,102 @@ async fn per_turn_replies_stay_in_the_owner_chat_after_the_cutover() {
     assert_eq!(items[1]["attachments"], json!([draft]));
     assert_eq!(items[3]["attachments"], json!([]));
 }
+
+/// Exercise the same command envelope the native supervisor host sends, for
+/// global and project credentials, without an operation ID inside params.
+#[tokio::test]
+async fn host_ack_marks_global_and_project_mail_read_and_excludes_it_from_new_mail() {
+    for project in [None, Some(Uuid::new_v4())] {
+        let (mut f, token) = running(project).await;
+        f.app = aq_server::commands::mount(
+            f.app.clone(),
+            f.state.clone(),
+            aq_server::commands::Listener::Machine,
+        );
+        let message = inbox_mail(&f, f.conversation, "handle once", 10).await;
+        let operation = Uuid::new_v4();
+        let ack = json!({"operation_id":operation,"params":{
+            "recipient":mailbox(f.conversation),"message_id":message,"disposition":"read"
+        }});
+        let (status, response) = f
+            .post("/api/v1/commands/message.ack", Some(&token), ack.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["disposition"], "read", "{response}");
+        let (status, replay) = f
+            .post("/api/v1/commands/message.ack", Some(&token), ack)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, response);
+        let (_, page) = f
+            .post(
+                "/v1/supervisor/inbox",
+                Some(&token),
+                json!({
+                    "recipient":mailbox(f.conversation),"after":"0","limit":32,"unread_only":true
+                }),
+            )
+            .await;
+        assert!(
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["message_id"] != json!(message))
+        );
+        let disposition: String = sqlx::query_scalar(
+            "SELECT disposition FROM supervisor_inbox_receipts WHERE message_id=$1",
+        )
+        .bind(message)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(disposition, "read");
+    }
+}
+
+#[tokio::test]
+async fn notice_page_uses_the_inbox_byte_bound_and_skips_acknowledged_mail() {
+    let (f, token) = running(None).await;
+    let acknowledged = inbox_mail(&f, f.conversation, "already handled", 10).await;
+    sqlx::query("INSERT INTO supervisor_inbox_receipts VALUES($1,'read',10)")
+        .bind(acknowledged)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        inbox_mail(&f, f.conversation, &"x".repeat(16384), 11).await;
+    }
+    let mut tx = f.pool.begin().await.unwrap();
+    let expected = aq_supervisor_control::read::inbox::page(
+        &mut tx,
+        aq_supervisor_control::read::inbox::Query {
+            conversation: f.conversation,
+            owner_after: 0,
+            inbox_after: 0,
+            thread: None,
+            limit: 32,
+            unread_only: true,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (status, actual) = f
+        .post(
+            "/v1/supervisor/inbox",
+            Some(&token),
+            json!({
+                "recipient":mailbox(f.conversation),"after":"0","limit":32,"unread_only":true
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{actual}");
+    assert!(expected.has_more);
+    assert!(expected.messages.len() < 21);
+    assert_eq!(actual["messages"], json!(expected.messages));
+    assert_eq!(
+        actual["next_cursor"],
+        ((expected.owner_cursor as u128) << 64 | expected.inbox_cursor as u128).to_string()
+    );
+}

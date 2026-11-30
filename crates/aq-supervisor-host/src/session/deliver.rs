@@ -1,12 +1,12 @@
 //! Journal before paste: an uncertain delivery is never replayed on adoption.
-//! Unacknowledged mail can be named again only after distinct Stop events.
+//! Wakes name only unread mail newer than the recipient's delivered cursors.
 use super::{Controller, State, write_private};
 use anyhow::{Context, Result};
 use aq_manual_session::Session;
 use aq_role_settings::supervisor::SupervisorLimits;
-use aq_supervisor_control::read::{SessionMail, session_mail};
+use aq_supervisor_control::read::{SessionMail, inbox as mail_inbox};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::Path};
+use std::path::Path;
 use uuid::Uuid;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -14,9 +14,6 @@ pub(super) struct Delivery {
     sequence: u64,
     delivered_cursor: i64,
     inbox_cursor: i64,
-    idle_count: u64,
-    marker: Option<String>,
-    outstanding: BTreeMap<Uuid, u64>,
     inputs: Vec<u64>,
     last_input: Option<u64>,
 }
@@ -53,12 +50,6 @@ impl Delivery {
         let name = input.map_or_else(|| "delivery.json".into(), |id| format!("input-{id}"));
         write_private(&directory.join(name), &serde_json::to_vec(self)?, None)
     }
-    fn observe(&mut self, marker: String) {
-        if self.marker.as_ref() != Some(&marker) {
-            self.idle_count = self.idle_count.saturating_add(1);
-            self.marker = Some(marker);
-        }
-    }
     fn throttled(&mut self, limits: &SupervisorLimits, now: u64) -> bool {
         // An hour defines the rolling rate unit, not a configurable limit.
         self.inputs.retain(|at| now.saturating_sub(*at) < 3_600_000);
@@ -69,18 +60,6 @@ impl Delivery {
                 .last_input
                 .is_some_and(|at| now.saturating_sub(at) < limits.digest_interval_ms)
     }
-}
-fn marker(path: &Path) -> Result<String> {
-    let m = std::fs::metadata(path)?;
-    Ok(format!(
-        "{}:{}:{}:{}:{}:{}",
-        m.dev(),
-        m.ino(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec()
-    ))
 }
 fn pointer(conversation: Uuid, mail: &[&SessionMail], delivery: &Delivery) -> String {
     let recipient = aq_supervisor_control::wire::recipient(conversation);
@@ -101,16 +80,7 @@ fn pointer(conversation: Uuid, mail: &[&SessionMail], delivery: &Delivery) -> St
         );
         format!("Mail {} from {sender}. Read it: {read}", m.id)
     } else {
-        // The page starts just before the oldest named mail of each stream.
-        let after = |owner: bool, cursor: i64| {
-            mail.iter()
-                .filter(|m| m.owner == owner)
-                .map(|m| m.cursor - 1)
-                .min()
-                .unwrap_or(cursor) as u128
-        };
-        let after =
-            (after(true, delivery.delivered_cursor) << 64) | after(false, delivery.inbox_cursor);
+        let after = (delivery.delivered_cursor as u128) << 64 | delivery.inbox_cursor as u128;
         format!(
             "{} new messages ({} owner). Run: {}",
             mail.len(),
@@ -123,13 +93,16 @@ fn pointer(conversation: Uuid, mail: &[&SessionMail], delivery: &Delivery) -> St
 pub(super) fn inbox(conversation: Uuid, after: u128) -> String {
     super::goal::command(
         "message.inbox",
-        serde_json::json!({"recipient":aq_supervisor_control::wire::recipient(conversation),"after":after.to_string(),"limit":32}),
+        serde_json::json!({"recipient":aq_supervisor_control::wire::recipient(conversation),"after":after.to_string(),"limit":32,"unread_only":true}),
     )
 }
 impl Controller {
-    async fn delivery_cursors(&self, delivery: &Delivery) -> Result<()> {
-        sqlx::query("UPDATE supervisor_sessions SET delivered_cursor=GREATEST(delivered_cursor,$2),inbox_cursor=GREATEST(inbox_cursor,$3) WHERE conversation_id=$1")
-            .bind(self.config.conversation_id).bind(delivery.delivered_cursor).bind(delivery.inbox_cursor).execute(&self.pool).await?;
+    async fn delivery_cursors(&self, delivery: &mut Delivery) -> Result<()> {
+        // Both the durable journal and authenticated inbox reads advance delivery.
+        let (owner, inbox): (i64, i64) = sqlx::query_as("UPDATE supervisor_sessions SET delivered_cursor=GREATEST(delivered_cursor,$2),inbox_cursor=GREATEST(inbox_cursor,$3) WHERE conversation_id=$1 RETURNING delivered_cursor,inbox_cursor")
+            .bind(self.config.conversation_id).bind(delivery.delivered_cursor).bind(delivery.inbox_cursor).fetch_one(&self.pool).await?;
+        delivery.delivered_cursor = owner;
+        delivery.inbox_cursor = inbox;
         Ok(())
     }
     pub(super) async fn deliver(
@@ -145,61 +118,54 @@ impl Controller {
             None => Delivery::read(&directory)?,
         };
         // Finish a journaled cursor projection even while the CLI is busy.
-        self.delivery_cursors(&delivery).await?;
+        self.delivery_cursors(&mut delivery).await?;
         if !session.is_idle().await? {
             self.delivery = Some(delivery);
             return Ok(());
         }
-        delivery.observe(marker(&self.marker(state))?);
-        let outstanding: Vec<_> = delivery.outstanding.keys().copied().collect();
-        let mail = session_mail(
-            &self.pool,
-            state.conversation,
-            delivery.delivered_cursor,
-            delivery.inbox_cursor,
-            &outstanding,
+        let mut tx = self.pool.begin().await?;
+        let page = mail_inbox::page(
+            &mut tx,
+            mail_inbox::Query {
+                conversation: state.conversation,
+                owner_after: delivery.delivered_cursor,
+                inbox_after: delivery.inbox_cursor,
+                thread: None,
+                limit: 32,
+                unread_only: true,
+            },
         )
         .await?;
-        delivery
-            .outstanding
-            .retain(|id, _| mail.iter().any(|m| m.id == *id && !m.acknowledged));
-        let due: Vec<_> = mail
+        tx.commit().await?;
+        let mail: Vec<_> = page
+            .messages
             .iter()
-            .filter(|m| {
-                !m.acknowledged
-                    && delivery.outstanding.get(&m.id).is_none_or(|last| {
-                        limits.redeliver_after_idle_count != 0
-                            && delivery.idle_count.saturating_sub(*last)
-                                >= limits.redeliver_after_idle_count
-                    })
+            .map(|m| {
+                Ok(SessionMail {
+                    id: serde_json::from_value(m["message_id"].clone())?,
+                    cursor: m["cursor"].as_str().context("mail cursor")?.parse()?,
+                    owner: m["recipient"]["kind"] == "global_supervisor",
+                    sender: m["sender"].clone(),
+                    acknowledged: false,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
+        let due: Vec<_> = mail.iter().collect();
         if due.is_empty() || delivery.throttled(limits, now) {
             delivery.save(&directory, None)?;
             self.delivery = Some(delivery);
             return Ok(());
         }
-        let input = due
-            .iter()
-            .find(|m| !delivery.outstanding.contains_key(&m.id))
-            .map_or_else(Uuid::new_v4, |m| m.id);
+        let input = due[0].id;
         let line = pointer(state.conversation, &due, &delivery);
-        for m in &mail {
-            if m.owner {
-                delivery.delivered_cursor = delivery.delivered_cursor.max(m.cursor);
-            } else {
-                delivery.inbox_cursor = delivery.inbox_cursor.max(m.cursor);
-            }
-        }
-        for m in due {
-            delivery.outstanding.insert(m.id, delivery.idle_count);
-        }
+        delivery.delivered_cursor = page.owner_cursor;
+        delivery.inbox_cursor = page.inbox_cursor;
         delivery.inputs.push(now);
         delivery.last_input = Some(now);
-        // Cursor, pending acknowledgements and rate accounting are one durable
+        // Cursors and rate accounting are one durable
         // record before any terminal bytes. A failed paste remains uncertain.
         delivery.save(&directory, Some(input))?;
-        self.delivery_cursors(&delivery).await?;
+        self.delivery_cursors(&mut delivery).await?;
         delivery.save(&directory, None)?;
         self.delivery = Some(delivery);
         let pastes = directory.join("pastes");

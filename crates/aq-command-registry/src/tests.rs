@@ -31,6 +31,27 @@ fn supervisor_mail_forwards_outer_operation_id_in_both_directions() {
     }
 }
 
+#[test]
+fn supervisor_ack_forwards_outer_operation_id() {
+    let registry = Registry::new(&actions()).unwrap();
+    let ack = registry.get("message.ack").unwrap();
+    let route = ack.supervisor.as_ref().unwrap();
+    let operation = Uuid::new_v4();
+    let mut request = request(json!({
+        "recipient": {"kind":"global_supervisor", "conversation_id":Uuid::new_v4()},
+        "message_id":Uuid::new_v4(), "disposition":"read"
+    }));
+    request.operation_id = Some(operation);
+    let body = ack.forward(route, &request, None).unwrap().body.unwrap();
+    assert_eq!(body["operation_id"], json!(operation));
+    let explicit = Uuid::new_v4();
+    request
+        .params
+        .insert("operation_id".into(), json!(explicit));
+    let body = ack.forward(route, &request, None).unwrap().body.unwrap();
+    assert_eq!(body["operation_id"], json!(explicit));
+}
+
 fn actions() -> Vec<ActionSpec> {
     vec![
         ActionSpec {
