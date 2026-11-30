@@ -9,6 +9,32 @@ use serde_json::json;
 use sqlx::Row;
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 use uuid::Uuid;
+
+#[test]
+fn exhausted_database_pool_is_retryable_not_unknown() {
+    assert_eq!(Error::from(sqlx::Error::PoolTimedOut), Error::Overloaded);
+}
+
+/// Inject the database outcomes directly, without waiting for any timeout.
+#[tokio::test]
+async fn database_contention_is_retryable_and_other_failures_remain_unknown() {
+    let db = aq_server::test_support::TestDb::create().await;
+    let pool = db.pool().await;
+    for (code, expected) in [
+        ("55P03", Error::Overloaded),
+        ("57014", Error::Overloaded),
+        ("40P01", Error::Overloaded),
+        ("40001", Error::Overloaded),
+        ("P0001", Error::Unknown),
+    ] {
+        let sql = format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'injected database refusal' USING ERRCODE='{code}'; END $$"
+        );
+        let error = sqlx::raw_sql(&sql).execute(&pool).await.unwrap_err();
+        assert_eq!(Error::from(error), expected, "{code}");
+    }
+}
+
 struct Env {
     f: Fixture,
     service: Service,

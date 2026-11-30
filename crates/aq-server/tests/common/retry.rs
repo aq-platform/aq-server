@@ -10,8 +10,8 @@
 use std::future::Future;
 
 /// Repeats the step while `retryable` holds; returns the first other outcome.
-/// The attempt bound only stops a server that never recovers, so the test
-/// reports that error instead of hanging.
+/// A fixed attempt count would make success depend on how long another test
+/// holds capacity. A server that never recovers leaves the test waiting.
 pub async fn while_retryable<T, E, Fut>(
     retryable: impl Fn(&E) -> bool,
     mut step: impl FnMut() -> Fut,
@@ -19,11 +19,9 @@ pub async fn while_retryable<T, E, Fut>(
 where
     Fut: Future<Output = Result<T, E>>,
 {
-    let mut attempts = 0u32;
     loop {
         match step().await {
-            Err(error) if retryable(&error) && attempts < 400 => {
-                attempts += 1;
+            Err(error) if retryable(&error) => {
                 tokio::task::yield_now().await;
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }

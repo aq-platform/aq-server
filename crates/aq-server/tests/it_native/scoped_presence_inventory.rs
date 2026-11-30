@@ -9,6 +9,15 @@ use common::presence as presence_fixture;
 use presence_fixture::{Case, definition, setup};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[test]
+fn exhausted_database_pool_is_retryable_not_internal() {
+    use axum::response::IntoResponse;
+    let response = aq_server::error::db(sqlx::Error::PoolTimedOut).into_response();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["retry-after"], "1");
+}
+
 async fn auth(c: &Case) -> worker_api::AuthenticatedNode {
     let mut h = axum::http::HeaderMap::new();
     h.insert(
@@ -460,8 +469,6 @@ async fn snapshot_row_lock_timeout_is_retryable_not_internal() {
         record(&c, &next).await;
         latest = next;
     }
-    let exhausted = aq_server::error::db(sqlx::Error::PoolTimedOut);
-    assert_eq!(exhausted.status(), 503, "{exhausted:?}");
 }
 
 /// Posts `r` to the worker's inventory-v2 route: (status, Retry-After, body).

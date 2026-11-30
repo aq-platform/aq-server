@@ -1,7 +1,7 @@
 //! Controlled capacity checks, not throughput or fleet qualification.
 use super::*;
 use http_body_util::{BodyExt, Full};
-use std::{convert::Infallible, time::Duration};
+use std::convert::Infallible;
 use tokio::sync::oneshot;
 fn held_body(bytes: Vec<u8>) -> (Body, oneshot::Receiver<()>, oneshot::Sender<()>) {
     let (entered_tx, entered) = oneshot::channel();
@@ -32,10 +32,7 @@ async fn occupy(
         .body(body)
         .unwrap();
     let job = tokio::spawn(async move { router.oneshot(req).await.unwrap() });
-    tokio::time::timeout(Duration::from_secs(1), entered)
-        .await
-        .unwrap()
-        .unwrap();
+    entered.await.unwrap();
     (job, release)
 }
 type HeldAdmission = (
@@ -67,13 +64,21 @@ async fn held_inventory_admission_does_not_consume_report_or_renewal_capacity() 
         aq_machine_control::limits::LaunchLimits::DEFAULT.inventory_requests,
     )
     .await;
-    let (status, body) = json_post(
-        &f.c,
+    // This probe must observe admission refusal once. Retrying a 503 here
+    // cannot make progress: this task owns every slot until release_all.
+    let response = native_offer::post(
+        &f.c.case.env.env.state,
+        &f.c.case.env.env.credential,
         "/v1/worker/profiled/inventory-v2",
-        &f.inventory_request,
+        serde_json::to_vec(&f.inventory_request).unwrap(),
     )
     .await;
+    let status = response.status();
+    assert_eq!(response.headers()["retry-after"], "1");
+    let body = to_bytes(response.into_body(), 65_536).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "overloaded", "{body}");
     let (status, body) = send_presence(&f.c, &f.report).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, reply) = renew(&f.c, &f.initial).await;
@@ -120,9 +125,7 @@ async fn occupied_presence_pg_connections_do_not_consume_renewal_pool() {
     let pool = f.c.case.env.env.state.store.presence_pool_for_testing();
     let a = pool.acquire().await.unwrap();
     let b = pool.acquire().await.unwrap();
-    let (status, reply) = tokio::time::timeout(Duration::from_secs(2), renew(&f.c, &f.initial))
-        .await
-        .unwrap();
+    let (status, reply) = renew(&f.c, &f.initial).await;
     assert_eq!(status, StatusCode::OK, "{reply:?}");
     drop((a, b));
 }
