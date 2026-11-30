@@ -54,6 +54,7 @@ impl Harness {
         let (source, offer) = offered_source(&store, &identity).await;
         let (manifest, bytes) = checkpoint(&offer, source);
         let dir = tempfile::tempdir().unwrap();
+        crate::common::set_source_limits(&pool, 2 * 1024 * 1024, 4096).await;
         let state = source_state(store, dir.path());
         Self {
             admin: aq_server::build_admin_router(state.clone()),
@@ -241,8 +242,6 @@ fn source_state(store: aq_server::store::Store, dir: &std::path::Path) -> AppSta
         staging_root: dir.join("staging"),
         git_root: dir.join("git"),
         git_socket: dir.join("git.sock"),
-        max_staging_bytes: 2 * 1024 * 1024,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 1,
         git_deadline_ms: 30_000,

@@ -278,8 +278,6 @@ pub async fn setup(real: bool) -> Env {
         staging_root: dir.path().join("staging"),
         git_root: dir.path().join("git"),
         git_socket: socket,
-        max_staging_bytes: 1024 * 1024,
-        max_bundle_bytes: 1024 * 1024,
         bulk_concurrency: 1,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,
@@ -358,6 +356,7 @@ enabled=true
     };
     let app = aq_server::build_admin_router(state.clone());
     let snapshot = super::roles::install(&pool, owner.id).await;
+    super::set_source_limits(&pool, 1024 * 1024, 1024 * 1024).await;
     let body = json!({"schema_version":1,"project_id":Uuid::from_u128(1),"name":"Example project","enabled":true,"repository_id":repository,"repository_binding_generation":1,"repository_adapter_reference":"aq.git.configured","graph_adapter_reference":"aq.graph.configured","graph_workspace_id":workspace,"allowed_node_ids":[],"allowed_worker_groups":["engineering"],"allowed_environments":["confined-worktree"],"policy":{"identity":"policy","revision":"1","digest":"b".repeat(64)},"context":[],"ceilings":{"permissions":[{"operation":"task.read","scope_reference":"project:example"}],"context_bytes":8192,"wall_time_ms":60000,"memory_bytes":268435456,"cpu_millis":60000,"process_limit":8,"cost_limit_microunits":null,"currency":null,"require_hard_cost_enforcement":false}});
     Env {
         app,

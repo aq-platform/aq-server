@@ -43,8 +43,6 @@ async fn publish_env_with(outcome: Option<aq_admission::transport::ProcessOutcom
         staging_root: git.path().join("staging"),
         git_root: git.path().join("git"),
         git_socket: socket.clone(),
-        max_staging_bytes: 2097152,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

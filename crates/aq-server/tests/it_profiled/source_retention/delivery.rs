@@ -11,8 +11,6 @@ pub(super) fn service(h: &Harness) -> DeliveryService {
         staging_root: h.dir.path().join("staging"),
         git_root: h.dir.path().join("git"),
         git_socket: h.dir.path().join("git.sock"),
-        max_staging_bytes: 2097152,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

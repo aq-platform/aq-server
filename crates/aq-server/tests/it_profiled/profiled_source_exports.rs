@@ -1,14 +1,11 @@
 //! SQL source ownership with explicitly synthetic observation/export facts.
 use crate::common;
 use aq_admission::Digest;
-use aq_server::source_retention::profiled_base::{RetentionObservation, VerifiedExport};
-use aq_server::{
-    profiled_execution::{
-        policies,
-        source_exports::{self, Reservation},
-    },
-    source_retention::Runtime,
+use aq_server::profiled_execution::{
+    policies,
+    source_exports::{self, Reservation},
 };
+use aq_server::source_retention::profiled_base::{RetentionObservation, VerifiedExport};
 use common::{
     profiled::NOW,
     source_exports::{setup, synthetic_fact},
@@ -380,10 +377,8 @@ async fn source_link_rechecks_freshness_after_observed_owned_export_lock_wait() 
 }
 #[tokio::test]
 async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_available() {
-    let (mut f, request, _dir) = setup().await;
-    let mut config = f.state.source_retention.as_ref().unwrap().config.clone();
-    config.max_staging_bytes = 268_435_456;
-    f.state.source_retention = Some(Arc::new(Runtime::new(config).unwrap()));
+    let (f, request, _dir) = setup().await;
+    common::set_source_limits(&f.db.pool().await, 268_435_456, 65536).await;
     let mut accepted = 0;
     for _ in 0..64 {
         let mut next = request.clone();
@@ -405,6 +400,121 @@ async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_avai
         source_exports::reserve(&f.state, request).await.unwrap(),
         Reservation::Pending(_)
     ));
+}
+
+/// `max_staging_bytes` is the Settings value `source-retention-limits`: the
+/// setup leaves room for one export, an owner or global supervisor raises
+/// the cap over HTTP, and the very next reservation honours both byte limits.
+#[tokio::test]
+async fn a_staging_cap_saved_in_settings_applies_to_the_next_reservation() {
+    for supervisor in [false, true] {
+        save_staging_cap_and_reserve(supervisor).await;
+    }
+}
+
+async fn save_staging_cap_and_reserve(supervisor: bool) {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    const PATH: &str = "/api/settings/source-retention-limits";
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    let first = source_exports::reserve(&f.state, request.clone()).await;
+    assert!(matches!(first, Ok(Reservation::Pending(_))));
+    let mut second = request.clone();
+    second.operation_id = Uuid::new_v4();
+    let refused = source_exports::reserve(&f.state, second.clone()).await;
+    assert!(matches!(
+        refused,
+        Err(aq_server::error::AppError::PayloadTooLarge(_))
+    ));
+    let (app, request) = if supervisor {
+        let token = common::supervisor::supervisor_token(&f.state, &pool, None).await;
+        #[cfg(feature = "supervisor_full_access")]
+        let (app, path) = (
+            aq_server::build_worker_router_with_owner_app(
+                f.state.clone(),
+                aq_server::build_admin_router(f.state.clone()),
+            ),
+            format!("/v1/supervisor/owner{PATH}"),
+        );
+        #[cfg(not(feature = "supervisor_full_access"))]
+        let (app, path) = (
+            aq_server::build_worker_router(f.state.clone()),
+            format!("/v1/supervisor/admin{PATH}"),
+        );
+        (
+            app,
+            Request::put(path).header("authorization", format!("Bearer {token}")),
+        )
+    } else {
+        (
+            aq_server::build_admin_router(f.state.clone()),
+            Request::put(PATH)
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1"),
+        )
+    };
+    let request = request
+        .header("content-type", "application/json")
+        .body(())
+        .unwrap();
+    let saved = app
+        .clone()
+        .oneshot(
+            request.clone().map(|()| {
+                Body::from(
+                    serde_json::json!({
+                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 65536_u64},
+                        "expected_revision": "0",
+                        "operation_id": Uuid::new_v4(),
+                    })
+                    .to_string(),
+                )
+            }),
+        )
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
+    assert_eq!(read["limits"]["max_staging_bytes"], 68_719_476_736_u64);
+    assert_eq!(read["limits"]["max_bundle_bytes"], 65536_u64);
+    let admitted = source_exports::reserve(&f.state, second.clone()).await;
+    let Ok(Reservation::Pending(token)) = admitted else {
+        panic!("the next reservation must use the saved staging cap")
+    };
+    assert_eq!(token.reserved_bytes(), 65536 + 1_048_576);
+
+    // Change only the bundle cap on the same running server. The next fresh
+    // reservation must charge that value rather than the earlier one.
+    let saved = app
+        .oneshot(
+            request.map(|()| {
+                Body::from(
+                    serde_json::json!({
+                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
+                        "expected_revision": receipt["revision"],
+                        "operation_id": Uuid::new_v4(),
+                    })
+                    .to_string(),
+                )
+            }),
+        )
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    second.operation_id = Uuid::new_v4();
+    let admitted = source_exports::reserve(&f.state, second).await;
+    let Ok(Reservation::Pending(token)) = admitted else {
+        panic!("the next reservation must use the saved bundle cap")
+    };
+    assert_eq!(token.reserved_bytes(), 32768 + 1_048_576);
 }
 
 /// Moved from the lib's unit tests (the lib line ratchet): the export request
@@ -661,9 +771,10 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
 async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_execution_services() {
     let (mut f, request, _dir) = setup().await;
     let pool = f.db.pool().await;
-    let mut retention = f.state.source_retention.as_ref().unwrap().config.clone();
-    retention.max_staging_bytes *= 2;
-    f.state.source_retention = Some(Arc::new(Runtime::new(retention).unwrap()));
+    let (limits, _) = aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    common::set_source_limits(&pool, limits.max_staging_bytes * 2, limits.max_bundle_bytes).await;
     source_exports::reserve(&f.state, request.clone())
         .await
         .unwrap();

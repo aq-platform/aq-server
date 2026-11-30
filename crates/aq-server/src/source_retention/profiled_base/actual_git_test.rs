@@ -80,8 +80,6 @@ async fn real_export_exact_retry_and_fresh_inspection_preserve_original_fact() {
         staging_root: dir.path().join("staging"),
         git_root: dir.path().join("git"),
         git_socket: dir.path().join("git.sock"),
-        max_staging_bytes: 4_194_304,
-        max_bundle_bytes: 1_048_576,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,
@@ -95,6 +93,10 @@ async fn real_export_exact_retry_and_fresh_inspection_preserve_original_fact() {
     .await;
     let token = reserve_fixture(&runtime, &seed, base).await;
     let db = TestDb::create().await;
+    sqlx::query("UPDATE role_settings SET source_retention_limits='{\"max_staging_bytes\":4194304,\"max_bundle_bytes\":1048576}'::jsonb WHERE singleton")
+        .execute(&db.pool().await)
+        .await
+        .unwrap();
     let config:Config=toml::from_str("format_version=1\nenvironment='development'\n[server]\nadmin_bind='127.0.0.1:0'\nworker_bind='127.0.0.1:0'\npublic_origin='http://127.0.0.1:8080'\n[auth]\nmode='dev'\ndev_email='owner@localhost'\n[bootstrap]\nowner_email='owner@localhost'\nenabled=true\n").unwrap();
     let state = AppState {
         internal_work: Default::default(),

@@ -47,6 +47,14 @@ fn digest(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 pub use aq_row_retention::source_config::SourceRetentionConfig;
+/// The byte limits in force now: the Settings value `source-retention-limits`,
+/// read at every use so a change applies without a restart.
+pub(crate) async fn limits(
+    conn: &mut sqlx::PgConnection,
+) -> Result<aq_role_settings::source_retention::SourceRetentionLimits> {
+    let stored = aq_role_settings::source_retention_limits(conn).await;
+    Ok(stored.map_err(crate::error::db)?.0)
+}
 pub struct Runtime {
     pub config: SourceRetentionConfig,
     bulk: Semaphore,

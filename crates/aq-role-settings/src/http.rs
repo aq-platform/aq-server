@@ -12,6 +12,7 @@
 //! | `/observation-limits` | the node observation limits: `{limits, revision}` | replace | |
 //! | `/node-limits` | the node limits (headroom, build-cache keys, deferral attention): `{limits, revision}` | replace | |
 //! | `/authoring-limits` | the playbook authoring limits (deadlines, turns, sizes, cases, runs kept): `{limits, revision}` | replace | |
+//! | `/source-retention-limits` | the source-retention byte limits (`max_staging_bytes`, `max_bundle_bytes`): `{limits, revision}` | replace | |
 //! | `/supervisor-document` | the project supervisor's role text: `{markdown, revision}`; empty means the compiled text | replace | |
 //! | `/delivery-document` | the delivery document: `{markdown, revision}` | replace | |
 //! | `/delivery-limits` | the delivery limits: `{limits, revision}` | replace | |
@@ -64,6 +65,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route("/api/settings/observation-limits", value.clone())
         .route("/api/settings/node-limits", value.clone())
         .route("/api/settings/authoring-limits", value.clone())
+        .route("/api/settings/source-retention-limits", value.clone())
         .route("/api/settings/supervisor-document", value.clone())
         .route("/api/settings/profiles/snapshot", read);
     let router = router
@@ -86,6 +88,7 @@ enum Target {
     ObservationLimits,
     NodeLimits,
     AuthoringLimits,
+    SourceRetentionLimits,
     SupervisorDocument,
     DeliveryDocument,
     DeliveryLimits,
@@ -110,6 +113,7 @@ fn target(path: &str) -> Result<Target> {
         ("observation-limits", None) => Ok(Target::ObservationLimits),
         ("node-limits", None) => Ok(Target::NodeLimits),
         ("authoring-limits", None) => Ok(Target::AuthoringLimits),
+        ("source-retention-limits", None) => Ok(Target::SourceRetentionLimits),
         ("supervisor-document", None) => Ok(Target::SupervisorDocument),
         ("delivery-document", None) => Ok(Target::DeliveryDocument),
         ("delivery-limits", None) => Ok(Target::DeliveryLimits),
@@ -220,6 +224,11 @@ pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
             let (limits, revision) = store::authoring_limits(&mut *pool.acquire().await?).await?;
             Ok(json!({"limits": limits, "revision": revision.to_string()}))
         }
+        Target::SourceRetentionLimits => {
+            let conn = &mut *pool.acquire().await?;
+            let (limits, revision) = store::source_retention_limits(conn).await?;
+            Ok(json!({"limits": limits, "revision": revision.to_string()}))
+        }
         Target::SupervisorDocument => {
             let (markdown, revision) =
                 store::supervisor_document(&mut *pool.acquire().await?).await?;
@@ -294,6 +303,9 @@ pub async fn write(writer: crate::Writer<'_>, path: &str, body: Value) -> Result
         }
         (Target::AuthoringLimits, None, None, Some(limits)) => {
             Change::AuthoringLimits(serde_json::from_value(limits).map_err(|_| bad())?)
+        }
+        (Target::SourceRetentionLimits, None, None, Some(limits)) => {
+            Change::SourceRetentionLimits(serde_json::from_value(limits).map_err(|_| bad())?)
         }
         (Target::DeliveryDocument, Some(markdown), None, None) => {
             Change::DeliveryDocument(markdown)

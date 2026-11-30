@@ -20,6 +20,7 @@ pub mod http;
 pub mod node;
 pub mod observation;
 pub mod refusals;
+pub mod source_retention;
 pub mod startup;
 mod store;
 pub mod suggestions;
@@ -31,7 +32,7 @@ pub use store::{
     delete, document_of, driver_limits, get, install_defaults, list, node_limits,
     observation_limits, pin, release_finished_pins, routing_document, save, save_limits,
     save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
-    settings, snapshot, startup, supervisor_document, unpin,
+    settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
 };
 pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
 #[cfg(feature = "project_environments")]
@@ -190,6 +191,8 @@ pub enum Change {
     NodeLimits(node::NodeLimits),
     /// The playbook authoring limits. They are not part of a snapshot.
     AuthoringLimits(authoring::AuthoringLimits),
+    /// The source-retention byte limits. They are not part of a snapshot.
+    SourceRetentionLimits(source_retention::SourceRetentionLimits),
     /// The project supervisor's role text. It is not part of a snapshot.
     SupervisorDocument(String),
     /// The delivery document. It is not part of a snapshot.

@@ -313,6 +313,26 @@ fn playbook_authoring_section_is_gone() {
 }
 
 #[test]
+fn source_retention_byte_limits_are_not_file_keys() {
+    // `max_staging_bytes` and `max_bundle_bytes` are the Settings value
+    // `source-retention-limits`; the file no longer carries them and does not
+    // fall back to them.
+    let paths = "staging_root = \"/var/lib/aq/staging\"\ngit_root = \"/var/lib/aq/git\"\ngit_socket = \"/run/aq-git.sock\"\n";
+    let kept = format!("{VALID}\n[source_retention]\n{paths}");
+    assert!(
+        load(vault_with(&kept).path())
+            .unwrap()
+            .source_retention
+            .is_some()
+    );
+    for key in ["max_staging_bytes", "max_bundle_bytes"] {
+        let old = format!("{VALID}\n[source_retention]\n{paths}{key} = 1048576\n");
+        let err = load(vault_with(&old).path()).unwrap_err().to_string();
+        assert!(err.contains(key), "{err}");
+    }
+}
+
+#[test]
 fn delivery_github_section_is_optional_strict_and_validated() {
     let cfg = load(vault_with(VALID).path()).unwrap();
     assert!(cfg.delivery.is_none());

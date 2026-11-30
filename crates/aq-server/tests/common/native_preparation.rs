@@ -249,6 +249,7 @@ pub async fn setup_with_capabilities(qualified_required: bool, registered_journa
         .await
         .unwrap();
     let socket = env.env._dir.path().join("preparation-source.sock");
+    super::set_source_limits(&f.db.pool().await, 4194304, 1048576).await;
     f.state.source_retention = Some(Arc::new(
         Runtime::new(SourceRetentionConfig {
             keep_per_task: 2,
@@ -256,8 +257,6 @@ pub async fn setup_with_capabilities(qualified_required: bool, registered_journa
             git_socket: socket.clone(),
             git_root: env.env._dir.path().join("preparation-git"),
             staging_root: env.env._dir.path().join("preparation-stage"),
-            max_bundle_bytes: 1048576,
-            max_staging_bytes: 4194304,
             bulk_concurrency: 2,
             incomplete_ttl_secs: 60,
             git_deadline_ms: 30_000,
