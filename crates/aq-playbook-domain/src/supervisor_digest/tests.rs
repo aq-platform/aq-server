@@ -298,27 +298,22 @@ fn idle_slots_while_work_is_ready_are_found_after_the_setting() {
     assert_eq!(found(idle_minutes(NOW - threshold + MINUTE_MS)), None);
     assert_eq!(
         found(idle_minutes(NOW - threshold)).unwrap(),
-<<<<<<< HEAD
         "platform-wide: 4 free slots on 2 machines while 6 tasks are ready, for 30m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): no_admissible_worker (5 poll decisions)"
-=======
-        "4 free slots across the fleet, on 2 machines, while 2 of this project's tasks are ready, for 30m"
->>>>>>> refs/remotes/central/main
     );
     assert!(found(idle_minutes(NOW - threshold - MINUTE_MS)).is_some());
     // A minute with nothing ready ends the run; a stopped sampler reports nothing.
     let mut broken = idle_minutes(NOW - threshold);
-    broken[5].ready_by_project.insert(P, 0);
+    broken[5].ready = Some(0);
     assert_eq!(found(broken), None);
     let mut stale = idle_minutes(NOW - 2 * threshold);
     stale.truncate(stale.len() - 3);
     assert_eq!(found(stale), None);
 }
 
-/// A project digest carries only its own project's findings; idle slots are
-/// the fleet's, weighed against its own ready tasks. The global digest keeps
-/// the fleet's ready count and waiting reasons.
+/// Fleet capacity and waiting reasons belong only to the global digest,
+/// even when a project has ready tasks of its own.
 #[test]
-fn a_project_digest_excludes_other_projects_and_counts_its_own_ready_tasks() {
+fn a_project_digest_excludes_other_projects_and_fleet_capacity() {
     let hold = |project, task| Hold {
         project,
         task: id(task),
@@ -330,29 +325,19 @@ fn a_project_digest_excludes_other_projects_and_counts_its_own_ready_tasks() {
     let mut capacity = idle_minutes(NOW - HOUR_MS);
     let s = Sources {
         capacity: capacity.clone(),
-        waiting: vec![("delivery_policy_held".into(), 4)],
-        holds: vec![hold(Q, 0x5001)],
+        waiting: vec![("delivery_policy_held".into(), 4, vec![])],
+        holds: vec![hold(P, 0x5000), hold(Q, 0x5001)],
         ..sources()
     };
     let findings = project(&s);
-    assert!(of(&findings, Signal::Hold).is_empty(), "{findings:?}");
-    let idle = of(&findings, Signal::IdleSlots);
-    assert_eq!(idle.len(), 1, "{findings:?}");
-    assert!(
-        idle[0].detail.contains("across the fleet"),
-        "{}",
-        idle[0].detail
-    );
-    assert!(
-        idle[0]
-            .detail
-            .contains("while 2 of this project's tasks are ready")
-    );
-    assert!(!idle[0].detail.contains("delivery_policy_held"));
+    let holds = of(&findings, Signal::Hold);
+    assert_eq!(holds.len(), 1, "{findings:?}");
+    assert_eq!(holds[0].subject, id(0x5000).to_string());
+    assert!(of(&findings, Signal::IdleSlots).is_empty());
     let global = global(&s);
     assert!(
         of(&global, Signal::IdleSlots)[0].detail.contains(
-            "while 6 tasks are ready, for 1h 0m; waiting reasons: delivery_policy_held (4)"
+            "while 6 tasks are ready, for 1h 0m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): delivery_policy_held (4 poll decisions)"
         )
     );
     // Nothing of P's ready: no idle-slots finding for P, whatever Q has.
@@ -714,11 +699,7 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
         ..sources()
     };
     let body = render(Scope::Project(P), NOW, &project(&s));
-<<<<<<< HEAD
     assert!(!body.contains("Idle slots while work is ready"), "{body}");
-=======
-    assert!(body.contains("\n\nIdle slots while work is ready:\nfree slots while tasks are ready (1):\n- 4 free slots across the fleet, on 2 machines, while 2 of this project's tasks are ready, for 40m."), "{body}");
->>>>>>> refs/remotes/central/main
     assert!(
         body.contains("\n\nAttempts that never started:\noffer not accepted (2):"),
         "{body}"
@@ -835,8 +816,13 @@ fn museum_default_branch_red_names_the_merge_and_last_green_in_one_digest() {
 
 #[test]
 fn fleet_observations_do_not_become_project_ready_holds_or_throughput() {
+    let mut capacity = idle_minutes(NOW - 40 * MINUTE_MS);
+    for minute in &mut capacity {
+        minute.ready_by_project.insert(P, 0);
+        minute.ready_by_project.insert(Q, 6);
+    }
     let s = Sources {
-        capacity: idle_minutes(NOW - 40 * MINUTE_MS),
+        capacity,
         waiting: vec![
             ("zero_available_slots".into(), 37, vec![]),
             ("project_node_ineligible".into(), 12, vec![id(42), id(43)]),
