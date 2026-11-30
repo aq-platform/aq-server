@@ -104,7 +104,7 @@ max_age = 2592000 # seconds (30 days)
 The two byte limits are not file keys (a file that still has them does not
 load). They are the owner's Settings value `source-retention-limits`,
 `{"limits": {"max_staging_bytes": ..., "max_bundle_bytes": ...}, "revision"}`
-at `/api/settings/source-retention-limits`. The defaults are 4 GiB of staging
+at `/api/settings/source-retention-limits`. The defaults are 64 GiB of staging
 and 1 GiB per bundle. Every reservation and upload reads the saved value, so a
 change applies to the next one without a restart. The owner and a supervisor
 with the `settings` scope can save it (`PUT` with `expected_revision` and

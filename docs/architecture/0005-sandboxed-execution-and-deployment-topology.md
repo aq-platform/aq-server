@@ -559,7 +559,7 @@ In v1, per-slot Cargo caches filled a 1 TB disk to 99% overnight (W36, `rev-azur
 | Existing AQ images | Worker 106 MB, server about 0.29 GB, supervisor host 97 MB, a native worker/runtime image 1.14 GB | `docker images` |
 | Compose log rotation | Already `json-file`, `max-size: 10m`, `max-file: 3` on every service (`x-runtime` in `compose.yaml` and `compose.workers.yaml`) | `compose.yaml` |
 | Updater backups | `pg_dump --format=custom` into `/var/lib/agent-q/backups/`. `backups_keep = 5` is commented out, so it is not configured. | `docs/operations.md` |
-| Central source staging | Settings value `source-retention-limits` (`max_staging_bytes` 4 GiB, `max_bundle_bytes` 1 GiB by default), and `[source_retention] incomplete_ttl_secs = 86400`. Staging and the aq-git store share `/var/lib/aq` (`aq_source` volume). | `docs/source-retention.md` |
+| Central source staging | Settings value `source-retention-limits` (`max_staging_bytes` 64 GiB, `max_bundle_bytes` 1 GiB by default), and `[source_retention] incomplete_ttl_secs = 86400`. Staging and the aq-git store share `/var/lib/aq` (`aq_source` volume). | `docs/source-retention.md` |
 | aq-git retention lifecycle | `retention.release` and `repo.cache-evict` exist in the API (`aq-git/docs/api.md`). Nothing in aq-server calls release after accept or merge. | aq-git `e05d4e6` |
 | Worker disk accounting | `inventory()` reserves `request.disk_bytes` for every attempt not `Destroyed`/`Abandoned`, so preserved attempts keep their reservation. An unknown orphan reserves the whole configured `capacity.disk_bytes`. Capacity is configured, never measured, except the 16 MiB journal floor (`minimum_free_disk_bytes`, `fstatvfs`). | aq-worker `f4703fe`, `controller/mod.rs`, `controller/storage.rs` |
 | docker-local launch policy | One named volume per attempt plus mount aliases; `HostConfig` sets `NanoCpus`, `Memory`, `MemorySwap` and `PidsLimit` only | aq-worker `backend/docker_local/policy.rs` |
@@ -577,7 +577,7 @@ The VPS has two filesystems:
 | 1 | OS, packages, kernel, `/tmp` | root | 10 | Distribution; journald capped (DEP7) |
 | 2 | Compose images: current and previous release of server, Postgres, aq-graph, aq-git, cloudflared, supervisor host and worker | root | 6 | DEP7 prune keeps the current and previous release |
 | 3 | Container and system logs | root | 2 | 10 MB × 3 per Compose service (already set); journald `SystemMaxUse=1G`; Podman `log_size_max` (DEP7) |
-| 4 | Server state `/var/lib/aq`: aq-git store, staging, `aq_git_run`, `aq_runtime` | root | 14 | 4 GiB staging cap (existing); aq-git retention GC (SBX24) |
+| 4 | Server state `/var/lib/aq`: aq-git store, staging, `aq_git_run`, `aq_runtime` | root | 14 | 64 GiB staging cap by default in Settings; aq-git retention GC (SBX24) |
 | 5 | Postgres data (`aq_postgres`) | root | 8 | Row retention (DEP6); `storage.pressure` alert |
 | 6 | Backups `/var/lib/agent-q/backups` and off-host staging | root | 10 | `backups_keep = 5` made explicit; staging deleted after upload (DEP8) |
 | 7 | Supervisor host (sessions, harness homes) | root | 3 | Session homes pruned on session end |

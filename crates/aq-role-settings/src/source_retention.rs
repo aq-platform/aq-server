@@ -20,7 +20,7 @@ pub struct SourceRetentionLimits {
 impl Default for SourceRetentionLimits {
     fn default() -> Self {
         Self {
-            max_staging_bytes: 4 * 1024 * 1024 * 1024,
+            max_staging_bytes: 64 * 1024 * 1024 * 1024,
             max_bundle_bytes: 1024 * 1024 * 1024,
         }
     }
@@ -50,9 +50,12 @@ mod tests {
 
     #[test]
     fn defaults_are_valid_and_each_range_is_checked() {
-        assert_eq!(SourceRetentionLimits::default().validate(), Ok(()));
+        let defaults = SourceRetentionLimits::default();
+        assert_eq!(defaults.max_staging_bytes, 68_719_476_736);
+        assert_eq!(defaults.max_bundle_bytes, 1_073_741_824);
+        assert_eq!(defaults.validate(), Ok(()));
         let big = SourceRetentionLimits {
-            max_staging_bytes: 68_719_476_736,
+            max_staging_bytes: 128 * 1024 * 1024 * 1024,
             ..Default::default()
         };
         assert_eq!(big.validate(), Ok(()));

@@ -403,10 +403,20 @@ async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_avai
 }
 
 /// `max_staging_bytes` is the Settings value `source-retention-limits`: the
-/// setup leaves room for one export, an owner's save raises the cap, and the
-/// very next reservation honours it without a restart.
+/// setup leaves room for one export, an owner or global supervisor raises
+/// the cap over HTTP, and the very next reservation honours both byte limits.
 #[tokio::test]
 async fn a_staging_cap_saved_in_settings_applies_to_the_next_reservation() {
+    for supervisor in [false, true] {
+        save_staging_cap_and_reserve(supervisor).await;
+    }
+}
+
+async fn save_staging_cap_and_reserve(supervisor: bool) {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
     const PATH: &str = "/api/settings/source-retention-limits";
     let (f, request, _dir) = setup().await;
     let pool = f.db.pool().await;
@@ -419,21 +429,59 @@ async fn a_staging_cap_saved_in_settings_applies_to_the_next_reservation() {
         refused,
         Err(aq_server::error::AppError::PayloadTooLarge(_))
     ));
-    let saved = aq_role_settings::http::write(
-        aq_role_settings::Writer::new(&pool, f.actor, 1),
-        PATH,
-        serde_json::json!({
-            "limits": {"max_staging_bytes": 268_435_456_u64, "max_bundle_bytes": 65536_u64},
-            "expected_revision": "0",
-            "operation_id": Uuid::new_v4(),
-        }),
-    )
-    .await;
-    assert!(saved.is_ok(), "{saved:?}");
+    let (app, request) = if supervisor {
+        let token = common::supervisor::supervisor_token(&f.state, &pool, None).await;
+        #[cfg(feature = "supervisor_full_access")]
+        let (app, path) = (
+            aq_server::build_worker_router_with_owner_app(
+                f.state.clone(),
+                aq_server::build_admin_router(f.state.clone()),
+            ),
+            format!("/v1/supervisor/owner{PATH}"),
+        );
+        #[cfg(not(feature = "supervisor_full_access"))]
+        let (app, path) = (
+            aq_server::build_worker_router(f.state.clone()),
+            format!("/v1/supervisor/admin{PATH}"),
+        );
+        (
+            app,
+            Request::put(path).header("authorization", format!("Bearer {token}")),
+        )
+    } else {
+        (
+            aq_server::build_admin_router(f.state.clone()),
+            Request::put(PATH)
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1"),
+        )
+    };
+    let saved = app
+        .oneshot(
+            request
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
+                        "expected_revision": "0",
+                        "operation_id": Uuid::new_v4(),
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
     let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
-    assert_eq!(read["limits"]["max_staging_bytes"], 268_435_456_u64);
+    assert_eq!(read["limits"]["max_staging_bytes"], 68_719_476_736_u64);
     let admitted = source_exports::reserve(&f.state, second).await;
-    assert!(matches!(admitted, Ok(Reservation::Pending(_))));
+    let Ok(Reservation::Pending(token)) = admitted else {
+        panic!("the next reservation must use the saved limits")
+    };
+    assert_eq!(token.reserved_bytes(), 32768 + 1_048_576);
 }
 
 /// Moved from the lib's unit tests (the lib line ratchet): the export request
