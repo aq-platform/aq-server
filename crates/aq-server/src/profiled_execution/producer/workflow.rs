@@ -1470,6 +1470,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivery_waits_are_not_counted_or_polled_and_do_not_hide_ready_work() {
+        use crate::agent_access::scheduling::exclude_delivery_waits;
+
+        let mut page = ready(3);
+        let waiting: Vec<_> = page.items[..2].iter().map(|r| r.revision.task_id).collect();
+        let admissible = page.items[2].revision.clone();
+        page.next_cursor = Some("next-page".into());
+        let original = page.clone();
+        for _ in 0..3 {
+            let mut page = original.clone();
+            exclude_delivery_waits(&mut page, &waiting);
+            assert_eq!(page.items.len(), 1); // The same page feeds capacity counts.
+            assert_eq!(page.next_cursor.as_deref(), Some("next-page"));
+            let mut polled = Vec::new();
+            let chosen = first_eligible_task(&page, &Default::default(), None, |task| {
+                polled.push(task);
+                std::future::ready(Ok(Assessment::Fresh))
+            })
+            .await
+            .unwrap();
+            assert_eq!(chosen, Some((admissible.clone(), Assessment::Fresh)));
+            assert_eq!(polled, vec![admissible.task_id]);
+        }
+        exclude_delivery_waits(
+            &mut page,
+            &original
+                .items
+                .iter()
+                .map(|r| r.revision.task_id)
+                .collect::<Vec<_>>(),
+        );
+        assert!(page.items.is_empty());
+        assert_eq!(page.next_cursor.as_deref(), Some("next-page"));
+        // Once the owner reconciles delivery, the next read restores the task.
+        let mut page = original;
+        exclude_delivery_waits(&mut page, &[]);
+        assert_eq!(page.items.len(), 3);
+    }
+
+    #[tokio::test]
     async fn blocked_decisions_leave_selection_unchanged_with_capture_disabled_or_unavailable() {
         use crate::scheduling_diagnostics::{Capture, Observation};
 

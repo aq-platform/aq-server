@@ -401,3 +401,37 @@ pub async fn lock_release(
         .await?;
     Ok(())
 }
+
+/// Graph readiness does not include the daemon's delivery state. Read the live
+/// owner facts in a bounded query, before selection or capacity accounting.
+/// No timer expires this hold: a committed stop/effects/settlement change makes
+/// the task eligible on the next ready read. Admission still rechecks authority.
+pub async fn delivery_waits(
+    pool: &sqlx::PgPool,
+    tasks: &[uuid::Uuid],
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Frozen stores before settlement format 39 have no delivery reconciliation.
+    let settlement: bool =
+        sqlx::query_scalar("SELECT value::integer>=39 FROM meta WHERE key='state_format_version'")
+            .fetch_one(pool)
+            .await?;
+    if !settlement {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.task_id FROM execution_attempts a
+         JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.task_id=ANY($1) AND a.kind='profiled_v1' AND a.holds_task
+         AND h.state#>>'{stop,kind}' IN ('stopped','not_started')
+         AND (h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent'
+           OR EXISTS(SELECT 1 FROM profiled_settlement_evaluations e
+             WHERE e.attempt_id=a.attempt_id AND e.disposition='needs_reconciliation')
+           OR EXISTS(SELECT 1 FROM profiled_task_completions c WHERE c.attempt_id=a.attempt_id))",
+    )
+    .bind(tasks)
+    .fetch_all(pool)
+    .await
+}

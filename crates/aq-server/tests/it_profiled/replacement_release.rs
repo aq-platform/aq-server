@@ -130,6 +130,42 @@ fn replacement_of(assessment: Assessment) -> Replacement {
 }
 
 #[tokio::test]
+async fn delivery_waits_follow_owner_facts_without_a_poll_timer() {
+    use aq_profiled_state::replacement_sql::delivery_waits;
+
+    let f = fixture().await;
+    let task = f.selection.lineage.task_id;
+    let fresh = Uuid::new_v4();
+    let (attempt, pool, mut hot) = granted(&f).await;
+    let tasks = [task, fresh];
+    assert!(delivery_waits(&pool, &tasks).await.unwrap().is_empty());
+    hot.status = Status::Cancelling;
+    hot.revoked = true;
+    set_hot(&pool, attempt, &hot).await;
+    hot.status = Status::Finished;
+    hot.stop = Stop::Stopped {
+        receipt: artifact("synthetic-stop-owner-receipt", b"synthetic-stop"),
+    };
+    hot.retention = Retention::Retained {
+        receipt: artifact("synthetic-source-owner-receipt", b"synthetic-source"),
+    };
+    set_hot(&pool, attempt, &hot).await;
+    for _ in 0..3 {
+        assert_eq!(delivery_waits(&pool, &tasks).await.unwrap(), vec![task]);
+    }
+    assert_eq!(
+        replacement::assess_task(&f.state, task, NOW).await.unwrap(),
+        Assessment::Blocked("replacement_effects_unreconciled")
+    );
+    hot.effects = Effects::Quiescent {
+        receipt: artifact("synthetic-effect-owner-receipt", b"synthetic-effects"),
+    };
+    set_hot(&pool, attempt, &hot).await;
+    assert!(delivery_waits(&pool, &tasks).await.unwrap().is_empty());
+    assert!(delivery_waits(&pool, &[]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn failed_profiled_attempt_is_released_once_and_its_claim_stays_released() {
     let f = fixture().await;
     let task = f.selection.lineage.task_id;
