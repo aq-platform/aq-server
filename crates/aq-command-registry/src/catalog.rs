@@ -214,7 +214,7 @@ fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 2] {
             c.supervisor = Some(post_route(
                 path,
                 &[],
-                r#"{"type":"object","additionalProperties":false,"required":["recipient","after","limit"],"properties":{"recipient":{"$ref":"protocol/agent-access/v1/schema.json#/$defs/MailboxRecipient"},"after":{"type":"string","pattern":"^(0|[1-9][0-9]{0,38})$","description":"Opaque next_cursor from the prior page; 0 starts with owner mail"},"thread_id":{"type":["string","null"],"format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":32}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["recipient","after","limit"],"properties":{"recipient":{"$ref":"protocol/agent-access/v1/schema.json#/$defs/MailboxRecipient"},"after":{"type":"string","pattern":"^(0|[1-9][0-9]{0,38})$","description":"Opaque next_cursor from the prior page; 0 starts with owner mail"},"thread_id":{"type":["string","null"],"format":"uuid"},"unread_only":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":1,"maximum":32}}}"#,
             ));
         }
     }

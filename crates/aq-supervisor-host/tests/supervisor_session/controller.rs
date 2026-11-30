@@ -222,7 +222,7 @@ impl Fixture {
             json!({"kind":"global_supervisor","conversation_id":self.config.conversation_id});
         tool(
             "message.inbox",
-            json!({"recipient":recipient,"after":after.to_string(),"limit":32}),
+            json!({"recipient":recipient,"after":after.to_string(),"limit":32,"unread_only":true}),
         )
     }
     fn start_line(&self) -> String {

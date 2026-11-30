@@ -57,15 +57,6 @@ impl Fixture {
             .map(str::to_owned)
             .collect()
     }
-    async fn wait_lines(&self, count: usize) {
-        loop {
-            if self.input_lines().len() >= count {
-                return self.assert_runnable();
-            }
-            self.assert_runnable();
-            tokio::task::yield_now().await;
-        }
-    }
     fn idle_point(&self) {
         let marker = self.home().join("stop.json");
         let temporary = marker.with_extension("test-stop");
@@ -204,7 +195,7 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
 }
 
 #[tokio::test]
-async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
+async fn delivered_mail_never_wakes_again_at_later_stop_events() {
     let f = Fixture::new("claude").await;
     f.limits(|l| l.redeliver_after_idle_count = 2).await;
     let mut c = f.controller();
@@ -224,9 +215,7 @@ async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
     );
     f.idle_point();
     c.step(1008).await.unwrap();
-    f.wait_lines(3).await;
-    f.wait_idle().await;
-    assert_eq!(f.input_lines()[2], f.owner_pointer(id));
+    assert_eq!(f.input_lines().len(), 2, "delivered mail is not new");
     sqlx::query("INSERT INTO supervisor_inbox_receipts VALUES($1,'received',1009)")
         .bind(id)
         .execute(&f.pool)
@@ -236,7 +225,7 @@ async fn unread_mail_counts_stop_events_and_acknowledgement_stops_redelivery() {
         f.idle_point();
         c.step(now).await.unwrap();
     }
-    assert_eq!(f.input_lines().len(), 3);
+    assert_eq!(f.input_lines().len(), 2);
     f.stop(&mut c, 1012).await;
 }
 
@@ -373,7 +362,54 @@ async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
     assert_eq!(receipt, "read");
     assert_eq!(c.pane_pid().await.unwrap(), pid);
     assert_eq!(f.input_lines().len(), 2);
-    f.stop(&mut c, 1002).await;
+    // A bounded notice names exactly the page read by the live host broker.
+    // Reading ahead consumes the remaining page without another wake.
+    for _ in 0..35 {
+        f.mail(false).await;
+    }
+    c.step(1002).await.unwrap();
+    f.wait_input(&format!(
+        "32 new messages (0 owner). Run: {}",
+        f.inbox(1 << 64)
+    ))
+    .await;
+    f.wait_idle().await;
+    let page: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
+            .unwrap();
+    assert_eq!(page["after"], (1_u128 << 64).to_string());
+    assert_eq!(page["messages"].as_array().unwrap().len(), 32);
+    assert_eq!(page["has_more"], true);
+    let line = format!(
+        "Start: Run: {}",
+        f.inbox(page["next_cursor"].as_str().unwrap().parse().unwrap())
+    );
+    f.input(&line).await;
+    f.wait_input(&line).await;
+    f.wait_idle().await;
+    let page: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
+            .unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+    let before = f.input_lines().len();
+    for now in 1003..1007 {
+        f.idle_point();
+        c.step(now).await.unwrap();
+    }
+    assert_eq!(
+        f.input_lines().len(),
+        before,
+        "inbox reads advance the wake cursor"
+    );
+    drop(c);
+    let mut c = f.controller();
+    c.step(1007).await.unwrap();
+    assert_eq!(
+        f.input_lines().len(),
+        before,
+        "adoption preserves the read cursor"
+    );
+    f.stop(&mut c, 1008).await;
     server.abort();
     let _ = server.await;
 }

@@ -64,6 +64,8 @@ struct ListRequest {
     /// Opaque cursor covering the independent owner and internal mail streams.
     after: String,
     thread_id: Option<Uuid>,
+    #[serde(default)]
+    unread_only: bool,
     limit: u32,
 }
 
@@ -88,38 +90,38 @@ pub(super) async fn list(
     }
     let mut tx = service.tx().await?;
     let (_, conversation) = caller(&state, &mut tx, &service, &headers).await?;
-    let (owner_mailbox, mailbox) = own_keys(&mut tx, conversation, &request.recipient).await?;
-    let rows = sqlx::query("SELECT m.*,m.mailbox_key=$1 AS owner,r.disposition AS receipt FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts r ON r.message_id=m.message_id WHERE ((m.mailbox_key=$1 AND m.sender->>'kind'='owner' AND m.cursor>$3) OR (m.mailbox_key=$2 AND m.cursor>$4)) AND ($5::uuid IS NULL OR m.thread_id=$5) ORDER BY owner DESC,m.cursor LIMIT $6")
-        .bind(&owner_mailbox)
-        .bind(&mailbox)
-        .bind(owner_after)
-        .bind(inbox_after)
-        .bind(request.thread_id)
-        .bind(i64::from(request.limit) + 1)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
-    tx.commit().await.map_err(db)?;
-    let mut has_more = rows.len() > request.limit as usize;
-    let (mut owner_last, mut inbox_last) = (owner_after, inbox_after);
-    let mut messages = Vec::new();
-    let mut bytes = 1024;
-    for row in rows.into_iter().take(request.limit as usize) {
-        let item = json!({"message_id":row.get::<Uuid,_>("message_id"),"thread_id":row.get::<Uuid,_>("thread_id"),"cursor":row.get::<i64,_>("cursor").to_string(),"sender":row.get::<Value,_>("sender"),"recipient":row.get::<Value,_>("recipient"),"body":row.get::<String,_>("body"),"payload_digest":row.get::<String,_>("payload_digest"),"created_at_ms":row.get::<i64,_>("created_at_ms"),"disposition":row.get::<Option<String>,_>("receipt").unwrap_or_else(||"queued".into()),"delivery":Value::Null});
-        bytes += item.to_string().len();
-        if !messages.is_empty() && bytes > PAGE_BYTES {
-            has_more = true;
-            break;
-        }
-        if row.get::<bool, _>("owner") {
-            owner_last = row.get("cursor");
-        } else {
-            inbox_last = row.get("cursor");
-        }
-        messages.push(item);
+    own_keys(&mut tx, conversation, &request.recipient).await?;
+    let page = aq_supervisor_control::read::inbox::page(
+        &mut tx,
+        aq_supervisor_control::read::inbox::Query {
+            conversation,
+            owner_after,
+            inbox_after,
+            thread: request.thread_id,
+            limit: request.limit,
+            unread_only: request.unread_only,
+        },
+    )
+    .await
+    .map_err(db)?;
+    // Inbox reads are delivery too. Advance only streams with returned mail,
+    // never a caller-supplied cursor for an empty or unselected stream.
+    if !page.messages.is_empty() {
+        let owner = page
+            .messages
+            .iter()
+            .any(|m| m["recipient"]["kind"] == "global_supervisor");
+        let internal = page
+            .messages
+            .iter()
+            .any(|m| m["recipient"]["kind"] != "global_supervisor");
+        sqlx::query("UPDATE supervisor_sessions SET delivered_cursor=GREATEST(delivered_cursor,$2),inbox_cursor=GREATEST(inbox_cursor,$3) WHERE conversation_id=$1")
+            .bind(conversation).bind(if owner { page.owner_cursor } else { 0 }).bind(if internal { page.inbox_cursor } else { 0 })
+            .execute(&mut *tx).await.map_err(db)?;
     }
+    tx.commit().await.map_err(db)?;
     Ok(Json(
-        json!({"api_version":1,"recipient":request.recipient,"after":request.after,"next_cursor":((owner_last as u128) << 64 | inbox_last as u128).to_string(),"has_more":has_more,"messages":messages}),
+        json!({"api_version":1,"recipient":request.recipient,"after":request.after,"next_cursor":((page.owner_cursor as u128) << 64 | page.inbox_cursor as u128).to_string(),"has_more":page.has_more,"messages":page.messages}),
     ))
 }
 
