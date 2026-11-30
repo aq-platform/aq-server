@@ -861,3 +861,22 @@ fn fleet_observations_do_not_become_project_ready_holds_or_throughput() {
     assert_eq!(of(&q, Signal::ThroughputDrop).len(), 1);
     assert!(of(&q, Signal::IdleSlots).is_empty());
 }
+
+#[test]
+fn an_inventory_commit_refusal_is_named_in_the_idle_slots_finding() {
+    let s = Sources {
+        capacity: idle_minutes(NOW - 40 * MINUTE_MS),
+        waiting: vec![("inventory_commit_rejected".into(), 9, vec![])],
+        ..sources()
+    };
+    let findings = global(&s);
+    let idle = of(&findings, Signal::IdleSlots);
+    assert_eq!(idle.len(), 1);
+    assert!(
+        idle[0]
+            .detail
+            .contains("inventory_commit_rejected (9 poll decisions; constraint: the server refused the node's latest capability inventory at commit_inventory"),
+        "{}",
+        idle[0].detail
+    );
+}
