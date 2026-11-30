@@ -208,9 +208,19 @@ impl Ports for DbPorts {
         // A gap/incomplete/fence record as the newest one, or a refused source: unknown, not stuck.
         let blind =
             row.get::<bool, _>("refused") || latest.as_ref().is_some_and(|k| k["kind"] == "gap");
-        let explanation = if blind
-            || observed.is_none_or(|t| now.saturating_sub(t) > policy.grace_ms)
-        {
+        let unobserved = observed.is_none_or(|t| now.saturating_sub(t) > policy.grace_ms);
+        // Not seeing a source that should report (no refusal, no gap) is a silent session, not
+        // a monitoring gap: the ladder stops it at the silence bound. A deployment that has no
+        // observation source for the attempt, or a human at the pane, stays unavailable.
+        let silent = unobserved
+            && !blind
+            && input != InputState::HumanControlled
+            && crate::observations::catalog::source_for_attempt(&self.state, target.attempt_id)
+                .await
+                .is_ok_and(|source| source.is_some());
+        let explanation = if silent {
+            Some(Explanation::SessionSilent)
+        } else if blind || unobserved {
             Some(Explanation::ObservationsUnavailable)
         } else if input == InputState::HumanControlled {
             Some(Explanation::HumanControl)

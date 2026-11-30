@@ -965,6 +965,18 @@
             "type": "string",
             "maxLength": 64
           },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The node the attempt runs on."
+          },
+          "last_event_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "When the server last recorded an observation event of the attempt, in epoch milliseconds; null when none has arrived. A granted attempt with a null or old value is silent: a hung launch or a quiet run."
+          },
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           }
@@ -973,7 +985,9 @@
           "task_id",
           "attempt_id",
           "session_id",
-          "status"
+          "status",
+          "node_id",
+          "last_event_at_ms"
         ],
         "additionalProperties": false
       },

@@ -13,7 +13,8 @@ pub async fn holding_executions(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT e.task_id,e.attempt_id,e.session_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status \
+        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
          WHERE e.task_id=ANY($1) AND e.kind='profiled_v1' AND e.holds_task \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
@@ -33,6 +34,10 @@ pub async fn holding_executions(
                 "attempt_id": attempt,
                 "session_id": row.try_get::<Uuid, _>("session_id")?,
                 "status": row.try_get::<String, _>("status")?,
+                // Where the attempt runs and when the server last recorded any event of it (null:
+                // none yet), so a hung launch can be told from a quiet run.
+                "node_id": row.try_get::<Uuid, _>("node_id")?,
+                "last_event_at_ms": row.try_get::<Option<i64>, _>("last_event_at_ms")?,
             });
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);
