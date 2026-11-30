@@ -10,6 +10,10 @@ use axum::{
 use sqlx::{Postgres, Row, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
+
+/// Shared bounded inbox page used by the API and wake notices.
+pub mod inbox;
+
 #[derive(Clone)]
 pub struct ReadOwner {
     pub id: Uuid,
