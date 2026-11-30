@@ -108,3 +108,5 @@ mod completion;
 pub use completion::{LinkedExport, finalize, load_linked_locked};
 mod link;
 pub use link::{LinkEvidence, link_locked};
+
+pub mod orphans;
