@@ -162,8 +162,10 @@ pub struct Sources {
     pub unstarted: Vec<UnstartedOffer>,
     /// Oldest first.
     pub capacity: Vec<CapacityMinute>,
-    /// The newest scheduling minute's waiting reasons, most frequent first.
-    pub waiting: Vec<(String, i64)>,
+    /// Poll decisions in the newest scheduling minute, node ineligibility first.
+    /// Counts are observations, including repeated polls, not ready tasks.
+    /// The final field lists distinct observed task IDs (poll-level reasons have none).
+    pub waiting: Vec<(String, i64, Vec<Uuid>)>,
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
@@ -292,7 +294,7 @@ fn finding(
 }
 
 /// The findings of one digest. A project digest holds its project's findings
-/// and the fleet's. The global digest holds the fleet's, those of projects
+/// only. The global digest holds the fleet's, those of projects
 /// without a supervisor of their own, supervisor liveness, repeated
 /// overrides, and a count line for each supervised project with findings.
 pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -> Vec<Finding> {
@@ -307,8 +309,8 @@ pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -
     };
     let mut out = Vec::new();
     project_findings(&mut out, now, settings, sources, &mine);
-    fleet_findings(&mut out, now, settings, sources, scope);
     if scope == Scope::Global {
+        fleet_findings(&mut out, now, settings, sources);
         supervisor_findings(&mut out, now, &settings.limits, sources);
         project_counts(&mut out, now, settings, sources);
     }
@@ -536,13 +538,7 @@ fn throughput(
     ));
 }
 
-fn fleet_findings(
-    out: &mut Vec<Finding>,
-    now: i64,
-    settings: &Settings,
-    sources: &Sources,
-    scope: Scope,
-) {
+fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
     if let Some((start, newest)) = idle_run(now, &sources.capacity)
         && reached(now, start, settings.limits.digest_no_progress_ms)
     {
@@ -550,11 +546,26 @@ fn fleet_findings(
             .waiting
             .iter()
             .take(5)
-            .map(|(reason, count)| format!("{} ({count})", clean(reason)))
+            .map(|(reason, count, tasks)| {
+                let explanation = match reason.as_str() {
+                    "zero_available_slots" => "; constraint: the polling node advertised zero available slots; fleet free slots may belong to other nodes or polls",
+                    "project_node_ineligible" => "; constraint: the polling node is excluded by the project node/group eligibility policy",
+                    _ => "",
+                };
+                let tasks = if tasks.is_empty() {
+                    String::new()
+                } else {
+                    format!("; observed task IDs: {}", tasks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+                };
+                format!("{} ({count} poll decisions{explanation}{tasks})", clean(reason))
+            })
             .collect();
         let reasons = match reasons.is_empty() {
             true => String::new(),
-            false => format!("; waiting reasons: {}", reasons.join(", ")),
+            false => format!(
+                "; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): {}",
+                reasons.join(", ")
+            ),
         };
         out.push(finding(
             Signal::IdleSlots,
@@ -563,7 +574,7 @@ fn fleet_findings(
             "fleet",
             (u64::try_from(newest.free_slots).unwrap_or(0), start),
             format!(
-                "{} free slots on {} machines while {} tasks are ready, for {}{reasons}",
+                "platform-wide: {} free slots on {} machines while {} tasks are ready, for {}{reasons}",
                 newest.free_slots,
                 newest.idle_machines,
                 newest.ready.unwrap_or(0),
@@ -571,13 +582,11 @@ fn fleet_findings(
             ),
         ));
     }
-    if scope == Scope::Global {
-        let (recent, baseline) = sources
-            .completions
-            .iter()
-            .fold((0, 0), |(r, b), c| (r + c.recent, b + c.baseline));
-        throughput(out, None, (recent, baseline), &settings.limits);
-    }
+    let (recent, baseline) = sources
+        .completions
+        .iter()
+        .fold((0, 0), |(r, b), c| (r + c.recent, b + c.baseline));
+    throughput(out, None, (recent, baseline), &settings.limits);
 }
 
 /// The run of minutes, ending at the newest sample, in which online machines

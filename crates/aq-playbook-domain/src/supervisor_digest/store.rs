@@ -100,11 +100,16 @@ FROM performance_fleet_minutes f LEFT JOIN performance_machine_minutes m ON m.mi
 WHERE f.minute_ms>=$1 AND f.minute_ms<=$2
 GROUP BY f.minute_ms,f.ready_count ORDER BY f.minute_ms";
 
-/// The newest scheduling minute's waiting reasons (`swarm_waiting`).
+/// Poll-decision counts and their distinct task IDs in the same recorded minute.
 const WAITING: &str = "
-SELECT reason,count FROM performance_scheduling_minute
-WHERE minute_ms=(SELECT max(minute_ms) FROM performance_scheduling_minute WHERE minute_ms<=$1)
-ORDER BY count DESC,reason LIMIT 5";
+SELECT m.reason,m.count,ARRAY(
+ SELECT DISTINCT d.task_id FROM performance_scheduling_decisions d
+ WHERE d.reason=m.reason AND d.observed_at_ms>=m.minute_ms AND d.observed_at_ms<m.minute_ms+60000
+ AND d.task_id<>'00000000-0000-0000-0000-000000000000'::uuid ORDER BY d.task_id)
+FROM performance_scheduling_minute m
+WHERE m.reason<>'dropped_observation'
+ AND m.minute_ms=(SELECT max(minute_ms) FROM performance_scheduling_minute WHERE minute_ms<=$1)
+ORDER BY (m.reason='project_node_ineligible') DESC,m.count DESC,m.reason LIMIT 5";
 
 /// Confirmed completions per project in ($1,$2] and ($2,$3], clocked as the
 /// performance outcomes clock them.

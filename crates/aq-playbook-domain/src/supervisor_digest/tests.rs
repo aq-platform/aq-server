@@ -286,17 +286,17 @@ fn idle_slots_while_work_is_ready_are_found_after_the_setting() {
     let found = |minutes: Vec<CapacityMinute>| {
         let s = Sources {
             capacity: minutes,
-            waiting: vec![("no_admissible_worker".into(), 5)],
+            waiting: vec![("no_admissible_worker".into(), 5, vec![])],
             ..sources()
         };
-        of(&project(&s), Signal::IdleSlots)
+        of(&global(&s), Signal::IdleSlots)
             .first()
             .map(|f| f.detail.clone())
     };
     assert_eq!(found(idle_minutes(NOW - threshold + MINUTE_MS)), None);
     assert_eq!(
         found(idle_minutes(NOW - threshold)).unwrap(),
-        "4 free slots on 2 machines while 6 tasks are ready, for 30m; waiting reasons: no_admissible_worker (5)"
+        "platform-wide: 4 free slots on 2 machines while 6 tasks are ready, for 30m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): no_admissible_worker (5 poll decisions)"
     );
     assert!(found(idle_minutes(NOW - threshold - MINUTE_MS)).is_some());
     // A minute with nothing ready ends the run; a stopped sampler reports nothing.
@@ -642,7 +642,7 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
     };
     let s = Sources {
         capacity: idle_minutes(NOW - 40 * MINUTE_MS),
-        waiting: vec![("no_admissible_worker".into(), 5)],
+        waiting: vec![("no_admissible_worker".into(), 5, vec![])],
         unstarted: vec![offer(0x4001), offer(0x4003)],
         completions: vec![
             Completions {
@@ -659,7 +659,7 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
         ..sources()
     };
     let body = render(Scope::Project(P), NOW, &project(&s));
-    assert!(body.contains("\n\nIdle slots while work is ready:\nfree slots while tasks are ready (1):\n- 4 free slots on 2 machines while 6 tasks are ready, for 40m; waiting reasons: no_admissible_worker (5)."), "{body}");
+    assert!(!body.contains("Idle slots while work is ready"), "{body}");
     assert!(
         body.contains("\n\nAttempts that never started:\noffer not accepted (2):"),
         "{body}"
@@ -772,4 +772,47 @@ fn museum_default_branch_red_names_the_merge_and_last_green_in_one_digest() {
             .detail
             .contains(&format!("last green head {}", "e".repeat(40)))
     );
+}
+
+#[test]
+fn fleet_observations_do_not_become_project_ready_holds_or_throughput() {
+    let s = Sources {
+        capacity: idle_minutes(NOW - 40 * MINUTE_MS),
+        waiting: vec![
+            ("zero_available_slots".into(), 37, vec![]),
+            ("project_node_ineligible".into(), 12, vec![id(42), id(43)]),
+        ],
+        holds: vec![Hold {
+            project: Q,
+            task: id(44),
+            attempt: id(45),
+            reason: "retry_budget".into(),
+            cause: None,
+            since_ms: NOW - HOUR_MS,
+        }],
+        completions: vec![Completions {
+            project: Q,
+            recent: 0,
+            baseline: 30,
+        }],
+        ..sources()
+    };
+    // P has no ready tasks, holds or completions; Q and the fleet do.
+    assert!(project(&s).is_empty());
+    let findings = global(&s);
+    let idle = of(&findings, Signal::IdleSlots);
+    assert_eq!(idle.len(), 1);
+    let detail = &idle[0].detail;
+    assert!(detail.starts_with("platform-wide: 4 free slots"));
+    assert!(detail.contains("6 tasks are ready"));
+    assert!(detail.contains("repeated polls, not ready-task counts"));
+    assert!(detail.contains("zero_available_slots (37 poll decisions; constraint: the polling node advertised zero available slots"));
+    assert!(detail.contains("project_node_ineligible (12 poll decisions; constraint: the polling node is excluded by the project node/group eligibility policy"));
+    for task in [id(42), id(43)] {
+        assert!(detail.contains(&task.to_string()), "{detail}");
+    }
+    let q = compose(Scope::Project(Q), NOW, &settings(), &s);
+    assert_eq!(of(&q, Signal::Hold).len(), 1);
+    assert_eq!(of(&q, Signal::ThroughputDrop).len(), 1);
+    assert!(of(&q, Signal::IdleSlots).is_empty());
 }

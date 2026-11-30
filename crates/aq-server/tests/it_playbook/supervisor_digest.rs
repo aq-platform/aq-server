@@ -364,3 +364,47 @@ async fn default_branch_observations_roll_per_project_under_mail_retention() {
     .unwrap();
     assert_eq!(state, ("green".into(), None));
 }
+
+#[tokio::test]
+async fn scheduling_observations_keep_poll_units_and_distinct_task_ids_in_one_minute() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let tasks = [Uuid::from_u128(41), Uuid::from_u128(42)];
+    for (at, reason, count) in [
+        (NOW - MINUTE, "old_reason", 99_i64),
+        (NOW, "zero_available_slots", 37),
+        (NOW, "project_node_ineligible", 4),
+        (NOW, "dropped_observation", 100),
+    ] {
+        sqlx::query(
+            "INSERT INTO performance_scheduling_minute(minute_ms,reason,count) VALUES($1,$2,$3)",
+        )
+        .bind(at)
+        .bind(reason)
+        .bind(count)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (task, at) in [
+        (tasks[0], NOW),
+        (tasks[0], NOW + 1),
+        (tasks[1], NOW + 2),
+        (Uuid::nil(), NOW + 3),
+        (Uuid::new_v4(), NOW - MINUTE),
+    ] {
+        sqlx::query("INSERT INTO performance_scheduling_decisions(operation_id,task_id,reason,observed_at_ms) VALUES($1,$2,'project_node_ineligible',$3)")
+            .bind(Uuid::new_v4()).bind(task).bind(at).execute(&pool).await.unwrap();
+    }
+    let sources = store::gather(&pool, NOW + 10, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        sources.waiting,
+        vec![
+            ("project_node_ineligible".into(), 4, tasks.to_vec()),
+            ("zero_available_slots".into(), 37, vec![]),
+        ]
+    );
+}
