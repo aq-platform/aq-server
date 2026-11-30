@@ -82,4 +82,4 @@ WHERE (NOT k.delivery OR (a.holds_task AND h.report_id=k.identity))
   AND NOT EXISTS (SELECT 1 FROM profiled_task_completions c WHERE c.task_id=k.task_id AND c.state='confirmed')
 ORDER BY k.project_id,k.task_id,k.delivery ASC,k.since_ms DESC,k.identity;
 
-UPDATE meta SET value='213' WHERE key='state_format_version';
+UPDATE meta SET value='214' WHERE key='state_format_version';
