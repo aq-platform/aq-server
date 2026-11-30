@@ -8,4 +8,4 @@ ALTER TABLE role_settings
     ADD COLUMN source_retention_limits JSONB,
     ADD COLUMN source_retention_limits_revision BIGINT NOT NULL DEFAULT 0;
 
-UPDATE meta SET value='210' WHERE key='state_format_version';
+UPDATE meta SET value='211' WHERE key='state_format_version';

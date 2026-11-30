@@ -738,9 +738,10 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
 async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_execution_services() {
     let (mut f, request, _dir) = setup().await;
     let pool = f.db.pool().await;
-    let mut retention = f.state.source_retention.as_ref().unwrap().config.clone();
-    retention.max_staging_bytes *= 2;
-    f.state.source_retention = Some(Arc::new(Runtime::new(retention).unwrap()));
+    let (limits, _) = aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    common::set_source_limits(&pool, limits.max_staging_bytes * 2, limits.max_bundle_bytes).await;
     source_exports::reserve(&f.state, request.clone())
         .await
         .unwrap();

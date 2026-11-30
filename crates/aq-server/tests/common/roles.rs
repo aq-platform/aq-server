@@ -88,13 +88,13 @@ async fn stored(pool: &sqlx::PgPool) -> bool {
 }
 /// Give a store whose `role_settings` predates migration 0142 that
 /// migration's delivery columns, migration 0195's supervisor columns and
-/// migration 0210's source-retention columns. Only the columns, not the
+/// migration 0211's source-retention columns. Only the columns, not the
 /// format stamp, so the store's format stays at its prefix.
 pub async fn add_delivery_settings(pool: &sqlx::PgPool) {
     for migration in [
         include_str!("../../migrations/0142_delivery_settings.sql"),
         include_str!("../../migrations/0195_supervisor_settings.sql"),
-        include_str!("../../migrations/0210_source_retention_limits.sql"),
+        include_str!("../../migrations/0211_source_retention_limits.sql"),
     ] {
         let (columns, stamp) = migration.split_once("UPDATE meta").unwrap();
         assert!(stamp.contains("state_format_version"));
