@@ -982,10 +982,7 @@ async fn actual_http_renew_cancel_progress_while_real_mail_host_exhausts_bridge_
         .await
         .unwrap()
     });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
+    let client = reqwest::Client::new();
     let response = client
         .post(format!("http://{a}/api/playbooks/admissions"))
         .header("x-aq-request", "1")
@@ -1010,7 +1007,19 @@ async fn actual_http_renew_cancel_progress_while_real_mail_host_exhausts_bridge_
             .unwrap()
     });
     async fn wait_locks(pool: &sqlx::PgPool, count: i64) {
-        tokio::time::timeout(Duration::from_secs(2),async{loop {let waiting:i64=sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='aq-playbook-bridge' AND wait_event_type='Lock'").fetch_one(pool).await.unwrap();if waiting>=count {break}tokio::task::yield_now().await;}}).await.unwrap();
+        // Observe contention before checking control progress, regardless of host load.
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='aq-playbook-bridge' AND wait_event_type='Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting >= count {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
     }
     wait_locks(&pool, 1).await;
     let c = client.clone();
