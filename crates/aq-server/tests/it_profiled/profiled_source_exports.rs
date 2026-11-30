@@ -499,7 +499,8 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
     // Change only the bundle cap on the same running server. The next fresh
     // reservation must charge that value rather than the earlier one.
     let saved = app
-        .oneshot(request.map(|()| {
+        .clone()
+        .oneshot(request.clone().map(|()| {
             write_body(serde_json::json!({
                 "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
                 "expected_revision": receipt["revision"],
@@ -511,12 +512,36 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
     let status = saved.status();
     let body = saved.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
     second.operation_id = Uuid::new_v4();
-    let admitted = source_exports::reserve(&f.state, second).await;
+    let admitted = source_exports::reserve(&f.state, second.clone()).await;
     let Ok(Reservation::Pending(token)) = admitted else {
         panic!("the next reservation must use the saved bundle cap")
     };
     assert_eq!(token.reserved_bytes(), 32768 + 1_048_576);
+
+    // Lowering the staging cap also applies immediately, including when the
+    // existing reservations already exceed the new cap.
+    let saved = app
+        .oneshot(request.map(|()| {
+            write_body(serde_json::json!({
+                "limits": {"max_staging_bytes": 1_u64, "max_bundle_bytes": 32768_u64},
+                "expected_revision": receipt["revision"],
+                "operation_id": Uuid::new_v4(),
+            }))
+        }))
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
+    assert_eq!(read["limits"]["max_staging_bytes"], 1_u64);
+    second.operation_id = Uuid::new_v4();
+    assert!(matches!(
+        source_exports::reserve(&f.state, second).await,
+        Err(aq_server::error::AppError::PayloadTooLarge(_))
+    ));
 }
 
 /// Moved from the lib's unit tests (the lib line ratchet): the export request
