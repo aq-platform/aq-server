@@ -52,6 +52,19 @@ impl MergeTarget<'_> {
         };
         Ok(Some(outcome))
     }
+    /// A refusal that the head's required checks explain (none failed, one
+    /// has not concluded) waits for them until the merge wait ends; any other
+    /// refusal, or one whose checks cannot be read, is `NotMergeable`.
+    pub(super) async fn refused(&self, s: &Session<'_>, message: String) -> MergeOutcome {
+        let pending = s.checks_pending(self.base, self.head).await;
+        match pending {
+            Ok(true) if self.queue.give_up => MergeOutcome::NotMergeable {
+                message: format!("required checks did not conclude in the merge wait: {message}"),
+            },
+            Ok(true) => MergeOutcome::ChecksPending { message },
+            Ok(false) | Err(_) => MergeOutcome::NotMergeable { message },
+        }
+    }
     fn after_refusal(&self, current: WirePull) -> Option<MergeOutcome> {
         if current.base.name != self.base || !matches!(current.state(), Ok(PullRequestState::Open))
         {
@@ -90,11 +103,11 @@ impl MergeTarget<'_> {
         };
         // GitHub can advance the base between the read and the merge request.
         // A refusal alone is also consistent with checks or review policy.
-        Ok(s.pull(pr)
-            .await
-            .ok()
-            .and_then(|current| self.after_refusal(current))
-            .unwrap_or(MergeOutcome::NotMergeable { message }))
+        let current = s.pull(pr).await.ok();
+        match current.and_then(|current| self.after_refusal(current)) {
+            Some(outcome) => Ok(outcome),
+            None => Ok(self.refused(s, message).await),
+        }
     }
 }
 

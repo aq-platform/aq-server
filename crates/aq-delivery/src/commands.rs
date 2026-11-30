@@ -545,6 +545,12 @@ impl Delivery {
             Ok(MergeOutcome::Queued) => {
                 MergeAttempt::Unconfirmed(Step::Retry("in the merge queue".into()))
             }
+            // Live 2026-11-30 (museum #92): refused only while required
+            // checks ran is no reason to hold the result. The request's
+            // merge wait bounds this; past it the adapter says NotMergeable.
+            Ok(MergeOutcome::ChecksPending { .. }) => {
+                MergeAttempt::Unconfirmed(Step::Retry("required checks have not concluded".into()))
+            }
             // The pull request is fine alone but not on the base the queue
             // built. 2.10.0's merge has no failed outcome, so it answers
             // conflict and records the failed checks; the delivery playbook
