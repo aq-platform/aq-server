@@ -1,4 +1,6 @@
 //! Owner/project-supervisor publication recovery. The only remote operation is a read.
+//! `redispatch` (owner or global supervisor) authorizes the host to push the same
+//! exact commit once more under its lease; it calls no remote itself.
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use aq_delivery::retained_publication::{self as publication, Identity};
@@ -19,6 +21,12 @@ struct Recovery {
     repository_id: Uuid,
     operation_id: Uuid,
     publication_operation_id: Uuid,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Redispatch {
+    repository_id: Uuid,
+    operation_id: Uuid,
 }
 type Key = (Uuid, Uuid, String);
 fn error(e: aq_delivery::DeliveryError) -> AppError {
@@ -51,6 +59,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/reconcile",
             post(reconcile),
+        )
+        .route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch",
+            post(redispatch),
         )
 }
 async fn inspect(
@@ -107,5 +119,19 @@ async fn reconcile(
     )
     .await
     .map_err(error)?;
+    Ok(Json(receipt))
+}
+async fn redispatch(
+    State(s): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<Key>,
+    Extension(budget): Extension<Arc<Semaphore>>,
+    Json(q): Json<Redispatch>,
+) -> Result<Json<Value>> {
+    let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
+    let id = identity(&s, &user, &key, q.repository_id).await?;
+    let receipt = publication::authorize_redispatch(&s.store.pool, &id, q.operation_id, user.id)
+        .await
+        .map_err(error)?;
     Ok(Json(receipt))
 }

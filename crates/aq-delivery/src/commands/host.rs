@@ -490,7 +490,7 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, report).await? {
                     return Ok(Some(
                         crate::retained_publication::recover_step(
-                            pool, db, delivery, target, frozen,
+                            pool, db, delivery, target, frozen, now_ms,
                         )
                         .await?,
                     ));
@@ -524,7 +524,7 @@ pub async fn run_step(
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
-                            pool, db, delivery, target, frozen,
+                            pool, db, delivery, target, frozen, now_ms,
                         )
                         .await?,
                     )

@@ -131,7 +131,8 @@ the exact-result dispatch fence. A recovered receipt can re-enter the existing
 result-ready/delivery path, where ordinary checks, review and settlement gates
 still apply. Recovery does not change source retention, report bytes, budgets,
 dependencies, holds or human decisions. There is no forced-publication or
-permission-override parameter, and no automatic retry of a refused push.
+permission-override parameter. A refused push is sent again only as described
+in "Re-dispatch a publication whose push never landed" below.
 An exact retained-result publication encountering `operation_indeterminate`
 returns the bounded `publication_indeterminate` diagnostic. It never resolves a
 blocking publication, even when its remote head still equals the old lease, and
@@ -143,6 +144,46 @@ Only a terminal refusal explicitly recorded by the upgraded host as
 That refusal does not consume permission for the first dispatch. An existing
 dispatch marker still wins, and historical refusals without that proof stay
 fenced. This distinction does not authorize a retry of a dispatched publication.
+
+## Re-dispatch a publication whose push never landed
+
+Migration 0212 adds one exception to "never sends `publish` again" (live
+2026-11-30: museum M02 was refused 403 times in 14 hours as a duplicate of a
+first push that never landed). A later `branch.publish` of the same result
+sends the **same exact commit under the same lease**, as its own operation,
+when either holds for the result's current dispatch:
+
+- **Proven not landed.** The dispatch's aq-git journal is terminal (`complete`
+  or `failed`) without a publication receipt, and the forge's task branch still
+  equals the lease (absent when the lease is none). The host records a
+  `not_landed` re-dispatch before calling Git. A dispatch that did land still
+  recovers its receipt by observation, without a second push.
+- **Authorized.** An owner or the global supervisor ran
+  `result.publication.redispatch` (project supervisors are refused):
+
+  ```sh
+  aq run result.publication.redispatch \
+    --param project_id=PROJECT --param repository_id=REPOSITORY \
+    --param report_id=RESULT --param revision=REVISION \
+    --param operation_id=$(uuidgen) --json
+  ```
+
+  It records an authorization bound to the current dispatch and lifts the
+  result's `publication_stuck` hold; it pushes nothing itself. The next
+  `branch.publish` of the result consumes it (an `operator` re-dispatch).
+  Repeating the operation ID returns the same receipt; another ID for the same
+  dispatch conflicts.
+
+Each re-dispatch replaces exactly one dispatch (`retained_publication_redispatches`
+is an immutable chain from `retained_publication_dispatches`); aq-git's lease
+still refuses to overwrite anything else. When neither holds, the host refuses
+with `reconciliation_required` as before, and after Settings
+`delivery-limits.publication_refusal_limit` (default 5) host observations of the
+same dispatch it stops: it records a delivery hold with reason
+`publication_stuck` on the result, which ends its announcements and reaches the
+project supervisor (`supervisor_hold_waits`) with the redispatch command named.
+Automatic `not_landed` re-dispatches since the last authorized one are bounded
+by the same Setting.
 
 ## Evidence and release prerequisites
 

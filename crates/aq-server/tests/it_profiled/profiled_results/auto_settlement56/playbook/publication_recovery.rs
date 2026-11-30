@@ -1,16 +1,31 @@
 use super::*;
 use aq_delivery::commands::{GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef};
 use aq_delivery::{
+    BranchDeletion, Checks, GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome,
+    PullRequest, QueueWait,
+    github::{GitHubApiError, GitHubResult},
+};
+use aq_delivery::{
     commands::{Delivery, DeliveryTarget, FrozenCommand, GitTarget},
     retained_publication as publication,
 };
 use publication::Identity;
 
+/// One push: its operation, lease and exact source commit.
+type Push = (Uuid, Option<String>, Option<String>);
 struct Journal {
     head: Mutex<Option<String>>,
     reads: AtomicUsize,
     refused: AtomicBool,
     unavailable: AtomicBool,
+    /// The dispatch's journal is settled without landing (`failed`).
+    terminal: AtomicBool,
+    /// The dispatch's journal is settled and attests the push (`applied`).
+    landed: AtomicBool,
+    /// Whether `publish_ref` may be called at all; otherwise it panics.
+    push_allowed: AtomicBool,
+    /// Every push: its operation, lease and exact source commit.
+    pushes: Mutex<Vec<Push>>,
 }
 #[async_trait::async_trait]
 impl GitPort for Journal {
@@ -33,6 +48,16 @@ impl GitPort for Journal {
         if self.refused.load(Ordering::SeqCst) {
             return Ok(
                 json!({"operation_id":original,"generation":7,"status":"complete","phase":"complete","outcome":"rejected","reason":"remote_rejected","rejection_class":"hook_declined","published":false}),
+            );
+        }
+        if self.landed.load(Ordering::SeqCst) {
+            return Ok(
+                json!({"operation_id":original,"generation":7,"status":"complete","phase":"complete","outcome":"applied","published":true}),
+            );
+        }
+        if self.terminal.load(Ordering::SeqCst) {
+            return Ok(
+                json!({"operation_id":original,"generation":7,"status":"failed","phase":"terminal","outcome":"indeterminate","error_code":"remote_unreachable","published":false}),
             );
         }
         Ok(
@@ -66,13 +91,24 @@ impl GitPort for Journal {
     }
     async fn publish_ref(
         &self,
-        _: Uuid,
+        operation: Uuid,
         _: &GitTarget,
         _: &str,
-        _: Option<&str>,
-        _: Option<&str>,
+        expected_old: Option<&str>,
+        expected_source: Option<&str>,
     ) -> std::result::Result<RefPublication, GitFailure> {
-        panic!("recovery must never publish or force")
+        assert!(
+            self.push_allowed.load(Ordering::SeqCst),
+            "recovery must never publish or force"
+        );
+        self.pushes.lock().unwrap().push((
+            operation,
+            expected_old.map(str::to_owned),
+            expected_source.map(str::to_owned),
+        ));
+        Ok(RefPublication::Published {
+            head: expected_source.unwrap().to_owned(),
+        })
     }
     async fn delete_ref(
         &self,
@@ -91,6 +127,59 @@ impl GitPort for Journal {
         _: Option<&str>,
     ) -> std::result::Result<RefDeletion, GitFailure> {
         panic!("recovery must not release source")
+    }
+}
+/// The forge's task branch as the host reads it: `None` cannot be read,
+/// `Some(None)` is absent and `Some(Some(head))` is at `head`.
+#[derive(Default)]
+struct Forge {
+    branch: Mutex<Option<Option<String>>>,
+}
+fn unread<T>() -> GitHubResult<T> {
+    Err(GitHubApiError::Unconfigured)
+}
+#[async_trait::async_trait]
+impl GitHubAdapter for Forge {
+    async fn open_or_find(
+        &self,
+        _: &GitHubRepository,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> GitHubResult<PullRequest> {
+        unread()
+    }
+    async fn pull_request(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
+        unread()
+    }
+    async fn checks(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+        _: Option<&[String]>,
+    ) -> GitHubResult<Checks> {
+        unread()
+    }
+    async fn merge(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+        _: MergeMethod,
+        _: &str,
+        _: &str,
+        _: QueueWait,
+    ) -> GitHubResult<MergeOutcome> {
+        unread()
+    }
+    async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
+        unread()
+    }
+    async fn branch_head(&self, _: &GitHubRepository, _: &str) -> GitHubResult<Option<String>> {
+        self.branch.lock().unwrap().clone().map_or_else(unread, Ok)
+    }
+    async fn delete_branch(&self, _: &GitHubRepository, _: &str) -> GitHubResult<BranchDeletion> {
+        unread()
     }
 }
 /// The host retains only a completion its catalog contract accepts; any other
@@ -113,6 +202,7 @@ struct Case {
     target: DeliveryTarget,
     delivery: Delivery,
     journal: Arc<Journal>,
+    forge: Arc<Forge>,
     ns: Uuid,
 }
 impl Case {
@@ -153,8 +243,13 @@ impl Case {
             reads: AtomicUsize::new(0),
             refused: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+            landed: AtomicBool::new(false),
+            push_allowed: AtomicBool::new(false),
+            pushes: Mutex::new(vec![]),
         });
-        let delivery = Delivery::new(journal.clone(), Arc::new(aq_delivery::UnconfiguredGitHub));
+        let forge = Arc::new(Forge::default());
+        let delivery = Delivery::new(journal.clone(), forge.clone());
         let ns = Uuid::new_v4();
         sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'recovery',$2,$3,$4,repeat('a',64),repeat('b',64))")
             .bind(ns).bind(env.f.selection.lineage.workspace_id).bind(project).bind(env.f.actor).execute(&pool).await.unwrap();
@@ -165,6 +260,7 @@ impl Case {
             target,
             delivery,
             journal,
+            forge,
             ns,
         }
     }
@@ -208,6 +304,7 @@ impl Case {
             &self.delivery,
             &self.target,
             FrozenCommand::new(op, "branch.publish", frozen),
+            NOW as i64,
         )
         .await
         .unwrap()
@@ -215,6 +312,10 @@ impl Case {
     /// A later delivery run's `branch.publish` for the same result, stepped in a
     /// transaction that holds the attempt lock as the host's step does.
     async fn duplicate(&self) -> aq_delivery::commands::Completion {
+        self.duplicate_with_id().await.0
+    }
+    /// [`Self::duplicate`] and the operation ID of that later `branch.publish`.
+    async fn duplicate_with_id(&self) -> (aq_delivery::commands::Completion, Uuid) {
         let request = self.request();
         let duplicate = self.original().await;
         let mut tx = self.pool.begin().await.unwrap();
@@ -241,7 +342,39 @@ impl Case {
         .unwrap()
         .unwrap();
         tx.commit().await.unwrap();
-        step
+        (step, duplicate)
+    }
+    /// Settings `delivery-limits.publication_refusal_limit`.
+    async fn refusal_limit(&self, limit: u64) {
+        aq_role_settings::save_delivery_limits(
+            aq_role_settings::Writer::new(&self.pool, self.env.f.actor, NOW as i64)
+                .edit(0, Uuid::new_v4()),
+            &aq_role_settings::delivery::DeliveryLimits {
+                publication_refusal_limit: limit,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    /// The delivery decision recorded on the result, if any.
+    async fn decision(&self) -> Option<(String, Option<String>)> {
+        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(self.id.report_id)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap()
+    }
+    /// The re-dispatch a later publication recorded: what it replaced, why and on whose authority.
+    async fn redispatch(&self, operation: Uuid) -> (Uuid, String, Option<Uuid>) {
+        sqlx::query_as("SELECT previous_operation_id,cause,authorization_id FROM retained_publication_redispatches WHERE operation_id=$1")
+            .bind(operation)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+    fn pushes(&self) -> Vec<Push> {
+        self.journal.pushes.lock().unwrap().clone()
     }
     /// The first run's dispatch, as `reserve` commits it before calling Git.
     async fn dispatch(&self) -> Uuid {
@@ -681,4 +814,140 @@ async fn a_duplicate_without_journal_proof_still_requires_reconciliation_until_p
     // A later announcement observes again and heals once the head is proven.
     *c.journal.head.lock().unwrap() = Some(c.id.head.clone());
     assert_eq!(c.duplicate().await.outcome, "published");
+}
+
+/// Live 2026-11-30 (museum M02): the first dispatch failed before it landed, and
+/// every later publication of the result was refused as a duplicate for 14 hours.
+#[tokio::test]
+async fn a_dispatch_that_never_landed_is_pushed_again_under_the_same_lease() {
+    let c = Box::pin(Case::new()).await;
+    let original = c.dispatch().await;
+    c.journal.terminal.store(true, Ordering::SeqCst);
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    // A settled journal alone proves nothing while the forge cannot be read,
+    // nor when the forge branch is off the lease.
+    let unread = c.duplicate().await;
+    *c.forge.branch.lock().unwrap() = Some(Some("b".repeat(40)));
+    let moved = c.duplicate().await;
+    for step in [&unread, &moved] {
+        retainable(step);
+        assert_eq!(step.outcome, "refused");
+        assert_eq!(step.diagnostic, Some("reconciliation_required"));
+    }
+    assert!(c.pushes().is_empty());
+    // Settled without landing and the forge branch still at the lease (absent).
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let (step, later) = c.duplicate_with_id().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert_eq!(step.output, json!({"head": c.id.head}));
+    assert_eq!(
+        c.pushes(),
+        [(later, None, Some(c.id.head.clone()))],
+        "the same exact commit, under the same lease, as the later operation"
+    );
+    assert_eq!(
+        c.redispatch(later).await,
+        (original, "not_landed".into(), None)
+    );
+    assert_eq!(
+        c.journal.reads.load(Ordering::SeqCst),
+        0,
+        "nothing to reconcile"
+    );
+    assert_eq!(c.decision().await, None, "no hold");
+    assert!(
+        c.env.holds_task().await,
+        "publication does not release or accept"
+    );
+}
+
+#[tokio::test]
+async fn a_settled_dispatch_that_landed_is_recovered_without_a_second_push() {
+    let c = Box::pin(Case::new()).await;
+    c.dispatch().await;
+    // The forge is even still at the lease; the journal's receipt decides.
+    c.journal.landed.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    // publish_ref panics: any push fails this test.
+    let step = c.duplicate().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert_eq!(c.recoveries().await[0]["observation"]["state"], "published");
+    assert!(c.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn identical_refusals_stop_at_the_settings_limit_and_hold_the_result_for_the_supervisor() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(3).await;
+    c.dispatch().await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    for refusal in 1..=3 {
+        let step = c.duplicate().await;
+        retainable(&step);
+        assert_eq!(step.diagnostic, Some("reconciliation_required"));
+        assert_eq!(
+            c.decision().await.is_some(),
+            refusal == 3,
+            "refusal {refusal}"
+        );
+    }
+    assert_eq!(
+        c.decision().await,
+        Some(("held".into(), Some("publication_stuck".into())))
+    );
+    // The hold is the project supervisor's, naming the exact result.
+    let seen: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_hold_waits WHERE task_id=$1 AND identity=$2 AND reason='publication_stuck')")
+        .bind(c.id.task_id)
+        .bind(c.id.report_id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert!(seen);
+    assert!(c.pushes().is_empty());
+    assert!(c.env.holds_task().await);
+}
+
+#[tokio::test]
+async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(1).await;
+    let original = c.dispatch().await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(c.duplicate().await.outcome, "refused");
+    assert!(c.decision().await.is_some(), "held after one refusal");
+    let operation = Uuid::new_v4();
+    let authorize =
+        |operation| publication::authorize_redispatch(&c.pool, &c.id, operation, c.env.f.actor);
+    let receipt = authorize(operation).await.unwrap();
+    assert_eq!(receipt["state"], "authorized");
+    assert_eq!(receipt["publication_operation_id"], json!(original));
+    assert_eq!(receipt["hold_cleared"], true);
+    assert_eq!(
+        c.decision().await,
+        None,
+        "delivery announces the result again"
+    );
+    assert_eq!(authorize(operation).await.unwrap(), receipt, "a replay");
+    assert!(matches!(
+        authorize(Uuid::new_v4()).await,
+        Err(aq_delivery::DeliveryError::IdempotencyConflict)
+    ));
+    assert!(c.pushes().is_empty(), "the command itself never pushes");
+    // Nothing more is proven, but the authorization lets the next publication push.
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    let (step, later) = c.duplicate_with_id().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert_eq!(c.pushes(), [(later, None, Some(c.id.head.clone()))]);
+    assert_eq!(
+        c.redispatch(later).await,
+        (original, "operator".into(), Some(operation))
+    );
+    // One authorization is one push: the next unproven refusal holds again.
+    assert_eq!(c.duplicate().await.outcome, "refused");
+    assert_eq!(c.pushes().len(), 1);
+    assert!(c.decision().await.is_some());
+    assert!(c.env.holds_task().await);
 }

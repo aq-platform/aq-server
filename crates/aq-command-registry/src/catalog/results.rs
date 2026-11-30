@@ -22,6 +22,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","publication_operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"publication_operation_id":{"type":"string","format":"uuid"}}}"#,
         ),
     ),
+    owner_write(
+        "result.publication.redispatch",
+        "result.publication.redispatch",
+        "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"}}}"#,
+        ),
+    ),
     owner(
         "result.list",
         op::RESULT_READ,
