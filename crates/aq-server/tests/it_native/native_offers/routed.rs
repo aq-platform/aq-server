@@ -163,7 +163,28 @@ async fn routed_task_is_offered_on_the_level_document_of_its_class() {
     on_the_router(&mut c).await;
     routing(&c, true).await;
     route(&c, "standard-high", &[]);
-    assert_eq!(offered_on(&c).await, LEVEL);
+    assert!(c.request.available.slots > 0);
+    assert_eq!(attempts(&c).await, 0, "the eligible polling node is idle");
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
+    // A cancellation-only poll advertises zero; verify capture before checking
+    // that a poll advertising the idle slot never records that refusal.
+    let slots = c.request.available.slots;
+    c.request.available.slots = 0;
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty());
+    assert_eq!(reasons(), ["zero_available_slots"]);
+    c.request.available.slots = slots;
+    c.request.operation_id = Uuid::new_v4();
+    let level = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let level = offered_on(&c).await;
+        assembled(&c).await;
+        level
+    })
+    .await
+    .expect("fresh credentials and an idle eligible slot must admit the routed task within 30s");
+    assert_eq!(level, LEVEL);
+    assert!(!reasons().iter().any(|r| r == "zero_available_slots"));
     // The decision names the level itself: nothing stands in for it.
     assert_eq!(decided(&c).await, (json!("standard-high"), None));
     assert!(stored_route(&c).is_some(), "a placed route is kept");

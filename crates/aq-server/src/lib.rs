@@ -417,7 +417,10 @@ fn build_worker_router_inner(
         .merge(profiled_execution::git_grant::routes(state.clone()))
         .merge(task_workspace_delivery::worker_routes());
     #[cfg(feature = "project_environments")]
-    let closure = closure.merge(aq_environments::worker::routes(&state.config.projects));
+    let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
+        &state.config.projects,
+        state.control_view(),
+    ));
 
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).1;
 

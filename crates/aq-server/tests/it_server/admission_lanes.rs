@@ -74,3 +74,116 @@ fn profiled_routes_keep_their_specialized_lanes_and_exact_matches() {
         assert_eq!(classify(&path), expected, "{path}");
     }
 }
+
+#[tokio::test]
+async fn worker_reports_progress_while_polling_general_bulk_and_terminal_output_are_full() {
+    use aq_server::admission::{Class, classify};
+    use axum::routing::get;
+    let limits = LaunchLimits {
+        general_requests: 1,
+        control_requests: 1,
+        bulk_transfers: 1,
+        ..LaunchLimits::DEFAULT
+    };
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = {
+        let entered = entered.clone();
+        let release = release.clone();
+        move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            async move {
+                entered.add_permits(1);
+                release.acquire().await.unwrap().forget();
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/general", post(held.clone()))
+        .route("/api/execution/test-control", post(held.clone()))
+        .route("/api/execution/test-bulk", post(held.clone()))
+        .route("/v1/terminal-relay/upload", post(held))
+        .route("/v1/worker/control", post(|| async {}))
+        .route("/v1/worker/environments", get(|| async {}))
+        .route("/v1/worker/environments/ready", post(|| async {}))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(Admission::new(&limits)),
+            gate,
+        ));
+    let mut pending = Vec::new();
+    for path in [
+        "/general",
+        "/api/execution/test-control",
+        "/api/execution/test-bulk",
+        "/v1/terminal-relay/upload",
+        "/v1/terminal-relay/upload",
+        "/v1/terminal-relay/upload",
+        "/v1/terminal-relay/upload",
+    ] {
+        let router = app.clone();
+        pending.push(tokio::spawn(async move {
+            router
+                .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    entered.acquire_many(7).await.unwrap().forget();
+    for path in [
+        "/general",
+        "/api/execution/test-control",
+        "/api/execution/test-bulk",
+        "/v1/terminal-relay/upload",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    for (method, path) in [
+        ("POST", "/v1/worker/control"),
+        ("GET", "/v1/worker/environments"),
+        ("POST", "/v1/worker/environments/ready"),
+    ] {
+        assert_eq!(classify(path), Class::WorkerReport);
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for path in [
+        "/v1/worker/environments/claim",
+        "/v1/worker/environments/complete",
+    ] {
+        assert_eq!(classify(path), Class::WorkerReport);
+    }
+    assert_eq!(classify("/v1/worker/environments/extra"), Class::General);
+    assert_eq!(
+        classify("/v1/worker/host-terminals"),
+        Class::TerminalInteractive
+    );
+    assert_eq!(
+        classify("/v1/worker/host-terminals/id/terminal-stream"),
+        Class::TerminalInteractive
+    );
+    release.add_permits(7);
+    for task in pending {
+        assert_eq!(task.await.unwrap(), StatusCode::OK);
+    }
+}

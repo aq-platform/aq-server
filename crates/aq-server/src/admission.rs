@@ -19,6 +19,7 @@ pub const BULK_LIMIT: usize = LaunchLimits::DEFAULT.bulk_transfers;
 
 pub struct Admission {
     control: Semaphore,
+    worker_report: Semaphore,
     renewal: Semaphore,
     material_presence: Semaphore,
     material_inventory: Semaphore,
@@ -37,6 +38,7 @@ impl Admission {
     pub fn new(limits: &LaunchLimits) -> Self {
         Self {
             control: Semaphore::new(limits.control_requests),
+            worker_report: Semaphore::new(4),
             renewal: Semaphore::new(limits.renewal_requests),
             material_presence: Semaphore::new(limits.presence_requests),
             material_inventory: Semaphore::new(limits.inventory_requests),
@@ -56,6 +58,8 @@ impl Admission {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Class {
     Control,
+    /// Machine control and environment reports must progress even during polling.
+    WorkerReport,
     Renewal,
     MaterialPresence,
     MaterialInventory,
@@ -85,6 +89,19 @@ pub(crate) fn agent_revoke_path(path: &str) -> bool {
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 pub fn classify(path: &str) -> Class {
+    if matches!(
+        path,
+        "/v1/worker/control"
+            | "/v1/worker/environments"
+            | "/v1/worker/environments/ready"
+            | "/v1/worker/environments/claim"
+            | "/v1/worker/environments/complete"
+    ) {
+        return Class::WorkerReport;
+    }
+    if path == "/v1/worker/host-terminals" || path.starts_with("/v1/worker/host-terminals/") {
+        return Class::TerminalInteractive;
+    }
     if path == "/v1/worker/manual-agents" {
         return Class::Control;
     }
@@ -283,6 +300,7 @@ pub async fn gate(
     let path = request.uri().path().to_owned();
     let (slots, timeout) = match classify(&path) {
         Class::Control => (&admission.control, Duration::from_secs(5)),
+        Class::WorkerReport => (&admission.worker_report, Duration::from_secs(5)),
         Class::Renewal => (&admission.renewal, Duration::from_secs(8)),
         Class::MaterialPresence => (&admission.material_presence, Duration::from_secs(4)),
         Class::MaterialInventory => (&admission.material_inventory, Duration::from_secs(4)),
