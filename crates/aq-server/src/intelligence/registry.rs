@@ -82,13 +82,28 @@ pub(super) async fn check_current(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<u64> {
-    let row = sqlx::query(
-        "SELECT revision,config_digest FROM intelligence_registry WHERE singleton=TRUE FOR UPDATE",
-    )
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?
-    .ok_or_else(|| conflict("intelligence registry has not been installed"))?;
+    current(state, tx, "FOR UPDATE").await
+}
+/// The same recheck for a caller that never writes the registry row: it holds the
+/// row against an install or an observation, but not against other fences. An
+/// exclusive fence here made every attempt admission, renewal and worker inventory
+/// commit queue on one global row, and an inventory commit that waited past the
+/// presence pool's lock timeout was refused as `overloaded` (503).
+pub(super) async fn check_current_shared(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<u64> {
+    current(state, tx, "FOR SHARE").await
+}
+async fn current(state: &AppState, tx: &mut Transaction<'_, Postgres>, lock: &str) -> Result<u64> {
+    let sql = format!(
+        "SELECT revision,config_digest FROM intelligence_registry WHERE singleton=TRUE {lock}"
+    );
+    let row = sqlx::query(&sql)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| conflict("intelligence registry has not been installed"))?;
     if row.get::<String, _>("config_digest")
         != loaded(state)?
             .digest()
