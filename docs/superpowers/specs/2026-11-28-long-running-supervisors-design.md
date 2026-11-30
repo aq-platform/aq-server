@@ -489,10 +489,12 @@ existing row-retention tick that runs the hold sweep today
 
 - **Interval.** The Setting `supervisor_digest_interval_ms` sets it.
   Default: 10 minutes. 0 means off.
-- **Skipping.** A digest is not delivered when it has no findings and its
-  finding set matches the last one delivered. A quiet project costs nothing.
-- **Grouping.** A finding that persists is repeated in each digest with its
-  age. Findings are grouped by cause, as the project review groups holds
+- **Skipping.** A digest is not delivered when its finding set matches the
+  last one delivered (a wake that only changes ages is not news), or when it
+  has no findings and the last one delivered had none. A quiet project costs
+  nothing.
+- **Grouping.** A finding that persists is shown with its age whenever the
+  digest is delivered. Findings are grouped by cause, as the project review groups holds
   today (`scheduling_notices.rs::review_body`).
 - **What replaces the hold sweep.** The digest takes over from the hold
   first notice, the reminders and the project review. The view

@@ -50,6 +50,12 @@ impl Delivery {
         let name = input.map_or_else(|| "delivery.json".into(), |id| format!("input-{id}"));
         write_private(&directory.join(name), &serde_json::to_vec(self)?, None)
     }
+    /// Whether the unread `mail` waits for the rate limit. One unthrottled
+    /// message releases the whole batch, as its pointer names them all.
+    fn withheld(&mut self, limits: &SupervisorLimits, now: u64, mail: &[&SessionMail]) -> bool {
+        let throttled = self.throttled(limits, now);
+        throttled && !mail.iter().copied().any(unthrottled)
+    }
     fn throttled(&mut self, limits: &SupervisorLimits, now: u64) -> bool {
         // An hour defines the rolling rate unit, not a configurable limit.
         self.inputs.retain(|at| now.saturating_sub(*at) < 3_600_000);
@@ -60,6 +66,12 @@ impl Delivery {
                 .last_input
                 .is_some_and(|at| now.saturating_sub(at) < limits.digest_interval_ms)
     }
+}
+/// Owner mail and a central supervisor's reply are the people's and the
+/// escalation path's words: they are pasted at the next idle point, whatever
+/// the input rate. Only system mail and digests wait out the throttle.
+fn unthrottled(mail: &SessionMail) -> bool {
+    mail.owner || mail.sender["kind"] == "central_supervisor"
 }
 fn pointer(conversation: Uuid, mail: &[&SessionMail], delivery: &Delivery) -> String {
     let recipient = aq_supervisor_control::wire::recipient(conversation);
@@ -151,7 +163,7 @@ impl Controller {
             })
             .collect::<Result<_>>()?;
         let due: Vec<_> = mail.iter().collect();
-        if due.is_empty() || delivery.throttled(limits, now) {
+        if due.is_empty() || delivery.withheld(limits, now, &due) {
             delivery.save(&directory, None)?;
             self.delivery = Some(delivery);
             return Ok(());

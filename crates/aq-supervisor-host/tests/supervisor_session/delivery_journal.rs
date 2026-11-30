@@ -47,6 +47,48 @@ fn rolling_hour_and_digest_boundaries_use_the_supplied_clock() {
     ));
 }
 
+fn mail(owner: bool, sender: serde_json::Value) -> SessionMail {
+    SessionMail {
+        id: Uuid::new_v4(),
+        cursor: 1,
+        owner,
+        sender,
+        acknowledged: false,
+    }
+}
+
+#[test]
+fn owner_and_central_mail_skip_the_throttle_but_system_mail_waits() {
+    let limits = SupervisorLimits {
+        inputs_per_hour: 2,
+        digest_interval_ms: 600_000,
+        ..Default::default()
+    };
+    // The hourly budget is spent and the last input was a minute ago.
+    let spent = || Delivery {
+        inputs: vec![1_000, 61_000],
+        last_input: Some(61_000),
+        ..Default::default()
+    };
+    let now = 121_000;
+    let owner = mail(true, serde_json::json!({"kind":"owner"}));
+    let central = mail(false, serde_json::json!({"kind":"central_supervisor"}));
+    let digest = mail(
+        false,
+        serde_json::json!({"kind":"system","component":"digest"}),
+    );
+    let worker = mail(false, serde_json::json!({"kind":"agent"}));
+    assert!(spent().withheld(&limits, now, &[&digest]));
+    assert!(spent().withheld(&limits, now, &[&worker, &digest]));
+    assert!(!spent().withheld(&limits, now, &[&owner]));
+    assert!(!spent().withheld(&limits, now, &[&central]));
+    // A batch with one owner message is released whole.
+    assert!(!spent().withheld(&limits, now, &[&digest, &owner]));
+    // System mail still waits for the interval, then goes.
+    assert!(spent().withheld(&limits, 61_000 + 599_999, &[&digest]));
+    assert!(!spent().withheld(&limits, 61_000 + 600_000, &[&digest]));
+}
+
 #[test]
 fn pointers_name_mail_without_pasting_its_body_or_sender_text() {
     let owner = SessionMail {
