@@ -148,6 +148,7 @@ pub mod native_cancellation;
 pub mod native_offer;
 
 pub mod closure;
+pub mod retry;
 
 /// Shared source-only presence fixture; independent of phase protocol profile.
 pub mod presence;

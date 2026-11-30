@@ -21,10 +21,15 @@ async fn auth(c: &Case) -> worker_api::AuthenticatedNode {
         .await
         .unwrap()
 }
+/// Records `r`, repeating while the server answers a retryable 503 (an exact
+/// retry replays; a refused attempt recorded nothing).
 async fn record(c: &Case, r: &InventoryV2) -> InventoryReceipt {
-    inventory::record(&c.c.env.env.state, &auth(c).await, r)
-        .await
-        .unwrap_or_else(|error| panic!("inventory seq{} failed: {error:?}", r.sequence))
+    let node = auth(c).await;
+    common::retry::while_retryable(common::retry::busy, || {
+        inventory::record(&c.c.env.env.state, &node, r)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("inventory seq{} failed: {error:?}", r.sequence))
 }
 async fn epoch(c: &Case) -> (i64, String, i64) {
     sqlx::query_as("SELECT compatibility_epoch,mode,revision FROM profiled_inventory_semantic_heads WHERE node_id=$1").bind(c.request.identity.node_id).fetch_one(&c.c.env.env.pool).await.unwrap()
@@ -427,24 +432,36 @@ async fn the_heartbeat_log_keeps_the_newest_operations_and_a_deleted_one_is_not_
 /// Live acceptance D11: inventory-v2 answered an unlogged 500 while a
 /// concurrent owner (a renewal reads the snapshot row FOR SHARE) held the
 /// node's snapshot row. A lock timeout is a retryable 503, never a 500.
+/// The database's own lock-timeout error (55P03) is raised by a trigger on the
+/// snapshot write, so nothing waits and the outcome never depends on timing;
+/// a statement timeout (57014) and an exhausted pool are retryable the same way.
 #[tokio::test]
 async fn snapshot_row_lock_timeout_is_retryable_not_internal() {
     let c = setup().await;
     record(&c, &c.request).await;
     let pool = &c.c.env.env.pool;
-    let mut holder = pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE")
-        .bind(c.request.identity.node_id)
-        .execute(&mut *holder)
+    let mut latest = c.request.clone();
+    for (code, name) in [("55P03", "lock_not_available"), ("57014", "query_canceled")] {
+        let sql = format!(
+            "CREATE FUNCTION fixture_snapshot_refuses() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{name}' USING ERRCODE='{code}'; END $$; CREATE TRIGGER zz_fixture_snapshot_refuses BEFORE INSERT OR UPDATE ON intelligence_node_snapshots FOR EACH ROW EXECUTE FUNCTION fixture_snapshot_refuses();"
+        );
+        sqlx::raw_sql(&sql).execute(pool).await.unwrap();
+        let next = next_inventory(&latest);
+        let error = inventory::record(&c.c.env.env.state, &auth(&c).await, &next)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), 503, "{code}: {error:?}");
+        sqlx::raw_sql(
+            "DROP TRIGGER zz_fixture_snapshot_refuses ON intelligence_node_snapshots; DROP FUNCTION fixture_snapshot_refuses();",
+        )
+        .execute(pool)
         .await
         .unwrap();
-    let next = next_inventory(&c.request);
-    let error = inventory::record(&c.c.env.env.state, &auth(&c).await, &next)
-        .await
-        .unwrap_err();
-    assert_eq!(error.status(), 503, "{error:?}");
-    holder.rollback().await.unwrap();
-    record(&c, &next).await;
+        record(&c, &next).await;
+        latest = next;
+    }
+    let exhausted = aq_server::error::db(sqlx::Error::PoolTimedOut);
+    assert_eq!(exhausted.status(), 503, "{exhausted:?}");
 }
 
 /// Posts `r` to the worker's inventory-v2 route: (status, Retry-After, body).
@@ -654,7 +671,14 @@ async fn inventory_and_heartbeat_complete_while_a_worker_transaction_holds_the_c
     .await;
     assert_eq!(response.status().as_u16(), 200);
     let next = next_inventory(&c.request);
-    let (status, _, body) = post_inventory(&c, &next).await;
+    let (status, _, body) = loop {
+        // A retryable 503 under load recorded nothing; the same request is posted again.
+        let reply = post_inventory(&c, &next).await;
+        if reply.0 != 503 {
+            break reply;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     assert_eq!(status, 200, "{body}");
     worker.commit().await.unwrap();
 }

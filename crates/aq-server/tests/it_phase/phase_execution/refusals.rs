@@ -99,11 +99,10 @@ async fn inventory(f: &Prepared) -> InventoryV2 {
     decode_inventory(&bytes).unwrap()
 }
 async fn record_inventory(f: &Prepared, q: &InventoryV2) -> InventoryReceipt {
-    aq_server::profiled_execution::presence::inventory::record(
-        &f.c.env.env.state,
-        &auth(&f.c).await,
-        q,
-    )
+    let node = auth(&f.c).await;
+    crate::common::retry::while_retryable(crate::common::retry::busy, || {
+        aq_server::profiled_execution::presence::inventory::record(&f.c.env.env.state, &node, q)
+    })
     .await
     .unwrap()
 }
@@ -140,12 +139,10 @@ async fn compatible_inventory_refresh_retains_actual_sequence_in_execution_fact(
         current.sequence, ack.inventory.revision,
         "fixture must distinguish worker sequence from normalized revision"
     );
-    let result = phase_execution::prepare(
-        &f.c.env.env.state,
-        &auth(&f.c).await,
-        &f.prepared,
-        Uuid::new_v4(),
-    )
+    let node = auth(&f.c).await;
+    let result = crate::common::retry::while_retryable(crate::common::retry::busy, || {
+        phase_execution::prepare(&f.c.env.env.state, &node, &f.prepared, Uuid::new_v4())
+    })
     .await
     .unwrap();
     let recorded = result

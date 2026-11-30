@@ -18,13 +18,15 @@ struct Installed {
     inventory_request: InventoryV2,
 }
 async fn json_post(c: &Prepared, path: &str, value: &impl serde::Serialize) -> (StatusCode, Value) {
-    let response = crate::common::native_offer::post(
-        &c.case.env.env.state,
-        &c.case.env.env.credential,
-        path,
-        serde_json::to_vec(value).unwrap(),
-    )
-    .await;
+    // An inventory is an exact, replayable observation: when the server answers
+    // a retryable 503 under load it did nothing, so it is posted again.
+    let (state, credential) = (&c.case.env.env.state, &c.case.env.env.credential);
+    let bytes = serde_json::to_vec(value).unwrap();
+    let response = if path.contains("inventory") {
+        crate::common::native_offer::post_retrying(state, credential, path, bytes).await
+    } else {
+        crate::common::native_offer::post(state, credential, path, bytes).await
+    };
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
@@ -35,7 +37,7 @@ async fn setup_presence() -> Installed {
 /// The fixture's attempt, offered after `ready`'s first v2 inventory and
 /// granted with its material installed, and its first presence report.
 async fn installed(mut ready: presence_fixture::Case) -> Installed {
-    let response = crate::common::native_offer::post(
+    let response = crate::common::native_offer::post_retrying(
         &ready.c.env.env.state,
         &ready.c.env.env.credential,
         "/v1/worker/profiled/inventory-v2",

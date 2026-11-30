@@ -653,6 +653,24 @@ pub async fn post(
         .await
         .unwrap()
 }
+/// `post`, repeated while the server answers a retryable 503 (it did nothing
+/// and says to try again). Every route it is used for replays an exact retry.
+pub async fn post_retrying(
+    state: &AppState,
+    credential: &str,
+    path: &str,
+    bytes: Vec<u8>,
+) -> axum::response::Response {
+    let mut attempts = 0u32;
+    loop {
+        let response = post(state, credential, path, bytes.clone()).await;
+        if response.status() != axum::http::StatusCode::SERVICE_UNAVAILABLE || attempts >= 400 {
+            return response;
+        }
+        attempts += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
 pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
     let r = post(
         &c.env.env.state,

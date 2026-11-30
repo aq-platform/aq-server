@@ -25,7 +25,7 @@ pub(super) struct Head {
 }
 /// Lock and statement timeouts are retryable (503); anything else is a logged 500.
 pub(super) fn db(e: sqlx::Error) -> AppError {
-    if aq_machine_control::is_contention(&e) {
+    if aq_machine_control::is_contention(&e) || matches!(e, sqlx::Error::PoolTimedOut) {
         AppError::Busy
     } else if (e.as_database_error())
         .is_some_and(|e| matches!(e.code().as_deref(), Some("54000" | "57014")))
