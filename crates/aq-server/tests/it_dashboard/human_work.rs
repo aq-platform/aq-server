@@ -604,6 +604,44 @@ async fn disabled_and_missing_roles_hold_their_tasks(x: &Fixture, review: Uuid, 
     );
 }
 
+/// A supervisor can tell a hung launch from a quiet run: the attached execution names its
+/// node and the last time the server recorded an event of it.
+#[tokio::test]
+async fn work_execution_shows_node_and_last_event_time() {
+    let x = setup().await;
+    let (held, pool) = (x.held(), x.pool().await);
+    x.put_context(held, alone(&task(held, x.w(), "Held", "active")));
+    let attempt = x.f.profiled.offer.binding.attempt_id;
+    let node: Uuid =
+        sqlx::query_scalar("SELECT node_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let silent = x.get(&format!("/tasks/{held}/work")).await;
+    assert_eq!(silent["execution"]["node_id"], json!(node));
+    assert_eq!(silent["execution"]["last_event_at_ms"], Value::Null);
+    sqlx::query("INSERT INTO observation_nodes(node_id,event_count,retained_bytes) VALUES($1,2,0)")
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (sequence, at) in [(1_i64, 1_000_i64), (2, 5_000)] {
+        sqlx::query("INSERT INTO observation_events(event_id,node_id,sequence,lineage_id,attempt_id,recorded_at_ms,record,decision) VALUES($1,$2,$3,$4,$5,$6,'{}','{}')")
+            .bind(Uuid::new_v4())
+            .bind(node)
+            .bind(sequence)
+            .bind(held)
+            .bind(attempt)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let seen = x.get(&format!("/tasks/{held}/work")).await;
+    assert_eq!(seen["execution"]["last_event_at_ms"], json!(5_000));
+}
+
 #[tokio::test]
 async fn task_pages_carry_attached_executions() {
     let x = setup().await;
