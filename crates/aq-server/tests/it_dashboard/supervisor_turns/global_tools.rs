@@ -252,18 +252,38 @@ async fn project_supervisor_is_refused_all_global_tools() {
 #[tokio::test]
 async fn global_delegates_to_each_project_and_posts_one_combined_report() {
     let f = Fixture::new(aq_server::STATE_FORMAT_VERSION).await;
+    let machine = aq_server::commands::mount(
+        f.app.clone(),
+        f.state.clone(),
+        aq_server::commands::Listener::Machine,
+    );
     let global = f.conversation;
     let token = session_token(&f, global).await;
     let targets = [project(&f, "Museum").await, project(&f, "Archive").await];
     for target in targets {
         let body = json!({"operation_id":Uuid::new_v4(),"message_id":Uuid::new_v4(),"thread_id":target,"recipient":{"kind":"global_supervisor","conversation_id":target},"body":"Check for stuck work; reply by mail."});
-        let sent = f
-            .post("/v1/supervisor/messages/send", Some(&token), body.clone())
-            .await;
+        let send_request = json!({"operation_id":body["operation_id"],"params":{
+            "message_id":body["message_id"],"thread_id":body["thread_id"],
+            "recipient":body["recipient"],"body":body["body"]
+        }});
+        let sent = call(
+            &machine,
+            "POST",
+            "/api/v1/commands/message.send",
+            ("authorization", &format!("Bearer {token}")),
+            Some(send_request.clone()),
+        )
+        .await;
         assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
         assert_eq!(
-            f.post("/v1/supervisor/messages/send", Some(&token), body)
-                .await,
+            call(
+                &machine,
+                "POST",
+                "/api/v1/commands/message.send",
+                ("authorization", &format!("Bearer {token}")),
+                Some(send_request)
+            )
+            .await,
             sent
         );
         let inbox = inbox_thread(&f, target).await;
@@ -285,10 +305,53 @@ async fn global_delegates_to_each_project_and_posts_one_combined_report() {
         .unwrap();
         let scoped = session_token(&f, target).await;
         let reply = |to| json!({"operation_id":Uuid::new_v4(),"message_id":Uuid::new_v4(),"thread_id":to,"recipient":{"kind":"global_supervisor","conversation_id":to},"body":format!("Checked {project_id}: no stuck work.")});
-        let result = f
-            .post("/v1/supervisor/messages/send", Some(&scoped), reply(global))
-            .await;
+        let mut reply_request = reply(global);
+        let operation = reply_request
+            .as_object_mut()
+            .unwrap()
+            .remove("operation_id")
+            .unwrap();
+        let result = call(
+            &machine,
+            "POST",
+            "/api/v1/commands/message.send",
+            ("authorization", &format!("Bearer {scoped}")),
+            Some(json!({"operation_id":operation,"params":reply_request})),
+        )
+        .await;
         assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+        // Both directions explain rejected correlation threads and incomplete
+        // send payloads on the public command surface, before admitting mail.
+        for (sender, destination) in [(&token, target), (&scoped, global)] {
+            let mut invalid = reply(destination);
+            invalid["thread_id"] = json!(Uuid::new_v4());
+            let (status, error) =
+                crate::common::supervisor::supervised(&machine, sender, "message.send", invalid)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("thread_id to equal recipient.conversation_id"),
+                "{error}"
+            );
+            let mut incomplete = reply(destination);
+            incomplete.as_object_mut().unwrap().remove("message_id");
+            let (status, error) =
+                crate::common::supervisor::supervised(&machine, sender, "message.send", incomplete)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("message_id, thread_id, recipient and body"),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("kind: global_supervisor"),
+                "{error}"
+            );
+        }
         let other = targets.into_iter().find(|id| *id != target).unwrap();
         assert_eq!(
             f.post("/v1/supervisor/messages/send", Some(&scoped), reply(other))
