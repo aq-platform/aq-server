@@ -551,6 +551,9 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
             .map(|(reason, count, tasks)| {
                 let explanation = match reason.as_str() {
                     "zero_available_slots" => "; constraint: the polling node advertised zero available slots; fleet free slots may belong to other nodes or polls",
+                    "inventory_commit_rejected" => "; constraint: the server refused the node's latest capability inventory at commit_inventory and its last accepted inventory has expired, so the node's free slots receive no offers until a report is accepted",
+                    "inventory_rejected" => "; constraint: the server refused the node's latest capability inventory and its last accepted inventory has expired, so the node's free slots receive no offers until a report is accepted",
+                    "inventory_missing" | "inventory_stale" => "; constraint: the node has no live accepted capability inventory, so its free slots receive no offers until a report is accepted",
                     "project_node_ineligible" => "; constraint: the polling node is excluded by the project node/group eligibility policy",
                     _ => "",
                 };

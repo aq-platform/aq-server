@@ -57,6 +57,7 @@ async fn runtime(
     state: &AppState,
     auth: &AuthenticatedNode,
     request: &Poll,
+    diagnostics: &PollDiagnostics<'_>,
 ) -> Result<
     (
         registration::RegisteredRuntime,
@@ -131,7 +132,13 @@ async fn runtime(
     if modes.is_empty() {
         return Err(refused());
     }
-    let row=sqlx::query("SELECT boot_id,sequence,snapshot FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE").bind(auth.id()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(|| refused())?;
+    let row = sqlx::query("SELECT boot_id,sequence,snapshot FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE").bind(auth.id()).fetch_optional(&mut *tx).await.map_err(db)?;
+    // No usable inventory is a wait of its own, not an unexplained refusal: when the
+    // node's latest inventory was rejected (e.g. at `commit_inventory`) the poll says so.
+    let Some(row) = row else {
+        diagnostics.record(None, inventory_reason(state, auth, "inventory_missing"));
+        return Err(refused());
+    };
     let snapshot: CapabilitySnapshot =
         serde_json::from_value(row.get("snapshot")).map_err(|_| refused())?;
     if row.get::<Uuid, _>("boot_id") != request.identity.boot_id
@@ -143,6 +150,7 @@ async fn runtime(
             })
         || now(state)? >= snapshot.expires_at_ms
     {
+        diagnostics.record(None, inventory_reason(state, auth, "inventory_stale"));
         return Err(refused());
     }
     tx.commit().await.map_err(db)?;
@@ -247,6 +255,24 @@ async fn selection(
     )
     .await
 }
+/// The reason a node has no usable inventory while its latest inventory report is
+/// still refused (an acceptance newer than the refusal, or one still live, clears it).
+fn inventory_rejection_reason(state: &AppState, auth: &AuthenticatedNode) -> Option<&'static str> {
+    let at = u64::try_from((state.clock)().timestamp_millis()).ok()?;
+    state
+        .store
+        .inventory_diagnostics
+        .unresolved_reason(auth.id(), at)
+}
+
+fn inventory_reason(
+    state: &AppState,
+    auth: &AuthenticatedNode,
+    otherwise: &'static str,
+) -> &'static str {
+    inventory_rejection_reason(state, auth).unwrap_or(otherwise)
+}
+
 struct PollDiagnostics<'a> {
     capture: Option<&'a crate::scheduling_diagnostics::Capture>,
     clock: &'a crate::Clock,
@@ -442,7 +468,10 @@ pub(super) async fn poll_slot(
     let diagnostics = PollDiagnostics::new(state, request);
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
-        diagnostics.record(None, "zero_available_slots");
+        // A node whose inventory the server last refused advertises nothing to offer
+        // against; that is the reason, not the zero it then reports.
+        let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
+        diagnostics.record(None, reason);
         page.validate_for(request).map_err(|_| refused())?;
         return Ok(page);
     }
@@ -500,7 +529,8 @@ async fn offers(
     supports_workspace: bool,
 ) -> Result<PollDelivery, AppError> {
     let diagnostics = PollDiagnostics::new(state, request);
-    let (runtime, snapshot, modes) = on_heap(|| runtime(state, auth, request)).await?;
+    let (runtime, snapshot, modes) =
+        on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
     if request.available.slots == 0 {
         return Ok(page);
     }
