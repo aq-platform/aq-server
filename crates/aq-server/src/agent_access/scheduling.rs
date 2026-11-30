@@ -254,7 +254,7 @@ impl Runtime {
         limit: u16,
         max_bytes: u32,
     ) -> Result<TaskContext> {
-        self.scheduling_context_clock(expected, depth, limit, max_bytes, &now)
+        self.scheduling_context_clock(expected, depth, limit, max_bytes, &now, false)
             .await
     }
     /// Trusted daemon clock around a genuinely new request/body receive. This
@@ -268,7 +268,18 @@ impl Runtime {
         clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
     ) -> Result<TaskContext> {
         let observed_now = || observed_now(clock);
-        self.scheduling_context_clock(expected, depth, limit, max_bytes, &observed_now)
+        self.scheduling_context_clock(expected, depth, limit, max_bytes, &observed_now, false)
+            .await
+    }
+    /// The same read of the task's current revision: `expected`'s task at
+    /// its version or a later one, still active.
+    pub(crate) async fn scheduling_context_latest(
+        &self,
+        expected: &TaskRevision,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<TaskContext> {
+        let observed_now = || observed_now(clock);
+        self.scheduling_context_clock(expected, 1, 64, 1_048_576, &observed_now, true)
             .await
     }
     async fn scheduling_context_clock(
@@ -278,6 +289,7 @@ impl Runtime {
         limit: u16,
         max_bytes: u32,
         clock: &(dyn Fn() -> Result<u64> + Sync),
+        newer: bool,
     ) -> Result<TaskContext> {
         expected
             .validate()
@@ -308,7 +320,13 @@ impl Runtime {
         }
         let revision = graph_task_revision(&value["node"], expected.workspace_id)
             .map_err(|_| SchedulingReadError::InvalidResponse)?;
-        if revision != *expected
+        let same = if newer {
+            (revision.workspace_id, revision.task_id) == (expected.workspace_id, expected.task_id)
+                && revision.version >= expected.version
+        } else {
+            revision == *expected
+        };
+        if !same
             || value["node"]["task_state"] != "active"
             || value["node"]["retired"] != false
             || value["node"]["deleted"] != false

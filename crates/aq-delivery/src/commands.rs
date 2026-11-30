@@ -11,12 +11,16 @@
 //! it again with the same operation id, which aq-git and GitHub both treat as
 //! the same operation. Time is a parameter (`now_ms`), never read here.
 mod checks;
+
+pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
 pub use checks::{CheckRequest, Refreshed};
 pub use run::FrozenCommand;
 mod git;
 mod host;
+mod renumber;
+pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 
 pub use git::{
     GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
@@ -115,6 +119,9 @@ pub struct Completion {
     pub pull_request: Option<Box<PullRequestObserved>>,
     /// Diagnostic retained with the operation, outside the versioned catalog response.
     pub diagnostic: Option<&'static str>,
+    /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
+    /// Only on completions whose diagnostic no query matches exactly.
+    pub detail: Option<String>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -123,6 +130,7 @@ impl Completion {
             output,
             pull_request: None,
             diagnostic: None,
+            detail: None,
         }
     }
     fn behind_base() -> Self {
@@ -213,6 +221,9 @@ pub struct MergeGuard<'a> {
 pub struct Delivery {
     git: Arc<dyn GitPort>,
     github: Arc<dyn GitHubAdapter>,
+    /// Where `branch.renumber_migrations` makes its scratch clone (`None`:
+    /// the system's temporary directory).
+    scratch: Option<std::path::PathBuf>,
 }
 
 /// The bounded, static reason aq-git did not publish, kept with the refused operation.
@@ -304,7 +315,19 @@ impl Delivery {
     }
 
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
-        Self { git, github }
+        Self {
+            git,
+            github,
+            scratch: None,
+        }
+    }
+
+    /// The same commands, making scratch clones under `dir`.
+    pub fn with_scratch(self, dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            scratch: Some(dir.into()),
+            ..self
+        }
     }
 
     /// `main.sync`: syncs the default branch from the forge into central
@@ -523,7 +546,9 @@ impl Delivery {
                 MergeAttempt::Unconfirmed(Step::Retry("in the merge queue".into()))
             }
             // The pull request is fine alone but not on the base the queue
-            // built: the playbook's conflict path sends it back to update.
+            // built. 2.10.0's merge has no failed outcome, so it answers
+            // conflict and records the failed checks; the delivery playbook
+            // reads them (`failed_checks_head`) and returns `checks_failed`.
             Ok(MergeOutcome::ChecksFailed { names, merge_group }) => {
                 let log = match merge_group {
                     Some(group) if check_log_bytes > 0 && !names.is_empty() => self
@@ -543,9 +568,11 @@ impl Delivery {
             }),
             Err(GitHubApiError::NotFound) => done(Completion::refused("no_pull_request")),
             // On replay the adapter reads the PR and checks its head before any PUT.
+            // A rate limit is transient: it retries (paced) instead of a final `unreachable`.
             Err(
                 error @ (GitHubApiError::Transport(_)
                 | GitHubApiError::Protocol(_)
+                | GitHubApiError::Retryable { .. }
                 | GitHubApiError::Status {
                     status: 500..=599, ..
                 }),

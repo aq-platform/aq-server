@@ -94,8 +94,7 @@ pub(super) async fn publish(
     .bind(built.spec.task.task_id)
     .fetch_one(&mut *tx)
     .await
-    .map_err(db)?
-        || super::super::disposition::task_disposed(&mut tx, built.spec.task.task_id).await?;
+    .map_err(db)?;
     if !slot_free {
         // The slot was taken since the poll's early gate: no offer, no refusal.
         aq_machine_control::recent::forget(node).await;
@@ -104,6 +103,14 @@ pub(super) async fn publish(
         return Err(refused());
     }
     crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision).await?;
+    // A project paused since the poll admits no new attempt.
+
+    crate::project_bindings::pause::fence_not_paused(
+        state,
+        &mut tx,
+        built.decision.project.project.binding.project_id,
+    )
+    .await?;
     if let Some(replacement) = &built.decision.inputs.replacement {
         let retained = super::super::replacement::retained_source_locked(
             &mut tx,
@@ -114,9 +121,15 @@ pub(super) async fn publish(
         .await?;
         let shared = retained.token().request_digest() == export.request_digest()
             && retained.fact().canonical_bytes()? == fact.canonical_bytes()?;
-        // Spec 0007: a handoff successor's own export of the saved commit, or a re-pin.
+        // Spec 0007: a handoff successor's own export of the saved commit, or a re-pin; or an
+        // export of the moving ref, observed for a retained base out of date.
         let predecessor = replacement.predecessor_attempt_id;
+        let moving = matches!(
+            built.source.admission.selection,
+            aq_admission::SourceSelection::NamedRef { .. }
+        );
         if !shared
+            && !moving
             && !super::super::handoff::export_is_handoff(&mut tx, predecessor, export.request())
                 .await?
             && !repins_retained(&mut tx, predecessor, export.request()).await?

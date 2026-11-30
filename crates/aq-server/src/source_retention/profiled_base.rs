@@ -1,7 +1,7 @@
 //! Fixed pre-offer Git export I/O. SQL reservation/finalization are owned by
 //! profiled_execution::source_exports; this module cannot mint launch authority.
 use super::{
-    AppError, AppState, GitManifest, Result, RetentionRecord, Runtime, json, runtime,
+    AppError, AppState, GitManifest, Result, RetentionRecord, Runtime, json, limits, runtime,
     successful_reply,
 };
 pub use crate::profiled_execution::source_exports::Request;
@@ -246,12 +246,11 @@ pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<V
     // A timed-out regular-file read keeps this slot until its OS call actually
     // returns. Cancellation cannot accumulate unbounded blocking hash workers.
     let slot = file_slot()?;
-    if token.reserved_bytes()
-        < rt.config
-            .max_bundle_bytes
-            .checked_add(MAX_MANIFEST as u64)
-            .ok_or_else(refused)?
-    {
+    let max = {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        limits(&mut conn).await?.max_bundle_bytes
+    };
+    if token.reserved_bytes() < max.checked_add(MAX_MANIFEST as u64).ok_or_else(refused)? {
         return Err(refused());
     }
     let body = json!({"protocol_version":1,"request_id":format!("profiled-base-export-{}",request.operation_id),"operation":"artifact.export","repository_id":request.repository_id,"operation_id":request.operation_id,"expected_binding_generation":request.binding_generation,"params":{"source":request.base,"base":request.base,"retention_handle":request.source_retention_handle,"confirmed_prerequisites":[],"reference_only":false,"caller_correlation":correlation(request)},"deadline_ms":30000});
@@ -260,7 +259,6 @@ pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<V
     let root = rt.config.git_root.clone();
     let request_for_read = request.clone();
     let response_for_read = response.clone();
-    let max = rt.config.max_bundle_bytes;
     let read = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         read_files(&root, &request_for_read, &response_for_read, max)

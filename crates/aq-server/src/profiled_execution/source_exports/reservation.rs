@@ -92,15 +92,15 @@ pub async fn reserve(state: &AppState, request: Request) -> Result<Reservation, 
         tx.commit().await.map_err(database)?;
         return Ok(reservation);
     }
-    let runtime = state.source_retention.as_ref().ok_or_else(unavailable)?;
-    let reserved = runtime
-        .config
+    state.source_retention.as_ref().ok_or_else(unavailable)?;
+    let limits = crate::source_retention::limits(&mut tx).await?;
+    let reserved = limits
         .max_bundle_bytes
         .checked_add(1_048_576)
         .ok_or_else(unavailable)?;
     let staging = Staging {
         reserved,
-        limit: runtime.config.max_staging_bytes,
+        limit: limits.max_staging_bytes,
         project: encoded.request.project_id,
         request_bytes: encoded.bytes.len(),
     };

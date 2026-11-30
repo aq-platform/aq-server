@@ -13,7 +13,8 @@ pub async fn holding_executions(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT e.task_id,e.attempt_id,e.session_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status \
+        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
          WHERE e.task_id=ANY($1) AND e.kind='profiled_v1' AND e.holds_task \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
@@ -33,6 +34,10 @@ pub async fn holding_executions(
                 "attempt_id": attempt,
                 "session_id": row.try_get::<Uuid, _>("session_id")?,
                 "status": row.try_get::<String, _>("status")?,
+                // Where the attempt runs and when the server last recorded any event of it (null:
+                // none yet), so a hung launch can be told from a quiet run.
+                "node_id": row.try_get::<Uuid, _>("node_id")?,
+                "last_event_at_ms": row.try_get::<Option<i64>, _>("last_event_at_ms")?,
             });
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);
@@ -396,6 +401,32 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
         "hold_reason":reason,"message":message,"blocker_owner":owner,
         "wake_condition":wake,"next_check_at_ms":next}),
     )
+}
+
+/// A granted attempt whose agent has not started within its launch deadline (Settings ›
+/// Selection defaults `launch_deadline_ms`), or whose grant expired first: "launch overdue on
+/// <node>" until the server ends it as not started and offers the task again.
+pub async fn launch_overdue_wait(pool: &PgPool, hold: &Hold, now_ms: i64) -> Option<Value> {
+    if !matches!(hold.status.as_str(), "granted" | "cancelling") || hold.stopped {
+        return None;
+    }
+    let mut conn = pool.acquire().await.ok()?;
+    let settings = aq_role_settings::selection_defaults(&mut conn).await.ok()?;
+    let deadline = settings.launch_deadline_ms;
+    let overdue =
+        aq_machine_control::lapse::overdue_attempt(&mut conn, hold.attempt_id, now_ms, deadline);
+    let overdue = overdue.await.ok()??;
+    Some(launch_overdue_reason(&overdue))
+}
+
+pub(crate) fn launch_overdue_reason(o: &aq_machine_control::lapse::Overdue) -> Value {
+    let node: String = o.node_name.chars().take(128).collect();
+    let message = format!(
+        "Launch overdue on {node}: the agent has not started within its launch deadline. AQ ends the attempt as not started, so it can never start later, and offers the task to another node."
+    );
+    json!({"code":"launch_overdue","attempt_id":o.attempt_id,"node_id":o.node_id,
+        "blocker_owner":"aq_scheduler","wake_condition":"launch_overdue_settlement",
+        "message":message})
 }
 
 /// The derived wake for repeated worker interruptions or verified nonstarts.

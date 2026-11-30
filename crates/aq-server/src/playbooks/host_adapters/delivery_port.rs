@@ -121,6 +121,13 @@ impl Integration for DeliveryIntegration {
         }))
     }
 
+    async fn paused(&self, project: Uuid) -> Result<bool> {
+        crate::project_bindings::pause::current_pause(&self.state.store.pool, project)
+            .await
+            .map(|paused| paused.is_some())
+            .map_err(|_| Error::Unknown)
+    }
+
     async fn prepare(&self, call: &PrepareCall) -> Result<PrepareReply> {
         let request = CandidateRequest {
             context: context(call.operation, call.repository_id, call.binding_generation),

@@ -18,7 +18,6 @@ aq-playbook-authoring = { path = "../aq-playbook-authoring" }
 hmac = "=0.12.1"
 subtle = "=2.6.1"
 http-body = "=1.1.0"
-aq-central-authority = { path = "../aq-central-authority", version = "=0.1.0" }
 aq-result-media = { path = "../aq-result-media", version = "=0.1.0" }
 aq-command-registry = { path = "../aq-command-registry", version = "=0.1.0" }
 aq-intelligence-config = { path = "../aq-intelligence-config", version = "=0.1.0" }
@@ -98,6 +97,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [features]
+default = ["supervisor_full_access"]
 # Spec 0017 (sandbox environments per project and per task), off by default.
 project_environments = ["aq-agent-grants/project_environments", "aq-playbook-authoring/project_environments", "aq-playbook-domain/project_environments", "aq-command-registry/project_environments", "aq-environments/project_environments", "aq-human-work/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments", "aq-profiles/project_environments", "aq-selection/project_environments"]
 # Supervisors get full access (owner scope), off by default.

@@ -1,4 +1,5 @@
 //! Explicit catalog2 addition. Catalog1 functions/fixture bytes remain fixed.
+mod balancing;
 mod scope;
 use crate::{Error, Recipient, Result};
 use aq_playbook_host::{model::*, runner::Authority};
@@ -41,6 +42,8 @@ pub enum CatalogProfile {
     Host10,
     /// AQ host catalog 2.4.0: Host9 plus decision notes and draft-subtree activation.
     Host11,
+    /// Routing usage and availability policy, work.route 1.1.0.
+    Host13,
     /// AQ host catalog 2.5.0 (spec 0017): Host10's delivery lineage plus
     /// Host11's changes and the environment commands. Compiled in only with
     /// the cargo feature `project_environments`.
@@ -167,7 +170,7 @@ pub const HOST10_CAPABILITIES: [&str; 16] = HOST9_CAPABILITIES;
 /// grant may name them, so that the built-in `delivery` source (spec 0016 §8)
 /// can hold a grant for the playbook its document is authored into; whether a
 /// command is served is the business of the task that implements it.
-pub const HOST10_DELIVERY_CAPABILITIES: [&str; 10] = [
+pub const HOST10_DELIVERY_CAPABILITIES: [&str; 11] = [
     "work.complete",
     "work.return",
     "work.hold",
@@ -178,6 +181,8 @@ pub const HOST10_DELIVERY_CAPABILITIES: [&str; 10] = [
     "pull_request.await_checks",
     "pull_request.merge",
     "pull_request.close",
+    // Catalog 2.10.0 (task e8fd200b).
+    aq_playbook_host::RENUMBER_MIGRATIONS,
 ];
 /// The delivery commands a Host10 namespace serves so far (Epic 0 S8).
 pub const HOST10_DELIVERY_COMMANDS: [&str; 4] = [
@@ -187,7 +192,7 @@ pub const HOST10_DELIVERY_COMMANDS: [&str; 4] = [
     "supervisor.notify",
 ];
 /// The commands a Host10 namespace serves (see [`HOST10_CAPABILITIES`]).
-pub const HOST10_COMMANDS: [&str; 26] = [
+pub const HOST10_COMMANDS: [&str; 27] = [
     "context.read",
     "work.ensure",
     "work.change",
@@ -214,6 +219,7 @@ pub const HOST10_COMMANDS: [&str; 26] = [
     "pull_request.await_checks",
     "pull_request.merge",
     "pull_request.close",
+    aq_playbook_host::RENUMBER_MIGRATIONS,
 ];
 /// The asynchronous delivery commands: each completes by `aq.delivery.completed`.
 pub use aq_playbook_host::ASYNC_DELIVERY_COMMANDS as DELIVERY_COMMANDS;
@@ -327,6 +333,7 @@ impl CatalogProfile {
             Self::Host9 => 9,
             Self::Host10 => 10,
             Self::Host11 => 11,
+            Self::Host13 => 13,
             #[cfg(feature = "project_environments")]
             Self::Host12 => 12,
         }
@@ -348,12 +355,12 @@ impl CatalogProfile {
     }
     /// Catalog 2.4.0 and later: decision notes and `work.activate`.
     pub fn has_notes(self) -> bool {
-        self == Self::Host11 || self.has_environments()
+        matches!(self, Self::Host11 | Self::Host13) || self.has_environments()
     }
     /// Catalog 2.2.0 and later: `work.read`, `work.route`, `work.unroutable`,
     /// `judgment.assess` and the event `aq.work.route_needed`.
     pub fn has_routing(self) -> bool {
-        matches!(self, Self::Host9 | Self::Host11) || self.is_delivery()
+        matches!(self, Self::Host9 | Self::Host11 | Self::Host13) || self.is_delivery()
     }
     /// Catalog 2.x host profiles (Host7 = 2.0.0, Host8 = 2.1.0, Host9 =
     /// 2.2.0): the asynchronous judgment/check, integration and
@@ -391,6 +398,7 @@ impl CatalogProfile {
             Self::Host8,
             Self::Host9,
             Self::Host11,
+            Self::Host13,
         ]
         .into_iter()
         .chain(delivery)
@@ -410,6 +418,7 @@ impl CatalogProfile {
             Self::Host9 => "host_v9",
             Self::Host10 => "host_v10",
             Self::Host11 => "host_v11",
+            Self::Host13 => "host_v13",
             #[cfg(feature = "project_environments")]
             Self::Host12 => "host_v12",
         }
@@ -440,7 +449,7 @@ impl CatalogProfile {
     pub fn commands(self) -> &'static [&'static str] {
         match self {
             Self::Host9 => &HOST9_COMMANDS,
-            Self::Host11 => {
+            Self::Host11 | Self::Host13 => {
                 static COMMANDS: std::sync::LazyLock<Vec<&'static str>> =
                     std::sync::LazyLock::new(|| {
                         [HOST9_COMMANDS.as_slice(), &[WORK_ACTIVATE]].concat()
@@ -481,6 +490,7 @@ impl CatalogProfile {
             Self::Host8 => HOST8_CATALOG.load(),
             Self::Host9 => HOST9_CATALOG.load(),
             Self::Host11 => HOST11_CATALOG.load(),
+            Self::Host13 => balancing::registry(),
             Self::Host10 => HOST10_CATALOG.load(),
             #[cfg(feature = "project_environments")]
             Self::Host12 => host12_registry(),

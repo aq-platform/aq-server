@@ -222,11 +222,14 @@ and recreate the server on the same new image. The old engine namespace was
 not deleted, so it resumes. Source grants of the new namespace stay unused.
 
 3.5. Configuration keys added on this branch. All are optional; the
-defaults are given.
+defaults are given. The authoring bounds (agent deadline, turns, outcome size,
+case budgets, the deadline of the server's check of a save, finished runs kept,
+facts restarts) are not file keys: they are the Settings value
+`/api/settings/authoring-limits`, read at every run. A file with a
+`[playbook_authoring]` section is refused at start.
 
 | Table | Keys (default) | What it bounds |
 | --- | --- | --- |
-| `[playbook_authoring]` | `deadline_ms` (1800000), `max_turns` (200), `outcome_bytes` (4194304), `case_transitions` (40000), `regression_cases` (200), `check_deadline_ms` (60000), `keep_finished_runs` (50), `facts_restarts` (3), `poll_ms` (2000) | One authoring run: the agent's time and turns, the size of its outcome, the server's own re-run of the cases, how many cases of the previous playbook a save may leave out and still have run again as regression cases (each batch has the `case_transitions` budget), how many finished runs a source keeps, how often authoring restarts by itself when Settings changed under it, and how often the server looks for finished runs. A value internal work would refuse is refused at start. |
 | `[playbooks]` | `request_bytes` (262144; 1024 to 1048576) | The largest request to the engine owner. An install carries its whole artifact: raise it when the routing artifact does not install. |
 | `[playbooks]` | `installation_routing` (false) | See 3.3. |
 | `[playbooks.retention]` | `keep_finished` (10000), `delete_batch` (500) | Rolling deletion of the server's finished playbook bridge rows, per table. |

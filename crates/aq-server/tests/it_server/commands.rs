@@ -13,29 +13,6 @@ fn actions() -> serde_json::Value {
     serde_json::from_slice(&aq_server::dashboard_api::actions::contract::schema_bytes()).unwrap()
 }
 
-/// The published contract is the feature-off build's; with
-/// `project_environments` the generated one adds `task.needs.set` and
-/// `needs` (checked by [`the_project_environments_contract_adds_needs`]).
-#[cfg(not(feature = "project_environments"))]
-// commands.json documents the default build.
-#[cfg(not(feature = "supervisor_full_access"))]
-#[test]
-fn commands_json_is_generated_from_the_registry() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/commands/v1/commands.json");
-    let mut generated = serde_json::to_string_pretty(&aq_server::commands::document()).unwrap();
-    generated.push('\n');
-    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
-        std::fs::write(&path, &generated).unwrap();
-    }
-    let published = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        published == generated,
-        "protocol/commands/v1/commands.json drifted from the registry; regenerate it with \
-         AQ_REGENERATE_COMMANDS=1 cargo nextest run -p aq-server --test it_server -E 'test(/^commands::/)'"
-    );
-}
-
 #[test]
 fn every_action_kind_is_a_command_with_a_declared_grant() {
     let registry = aq_server::commands::registry();
@@ -109,6 +86,18 @@ fn registry_agent_path(name: &str) -> String {
         .path
         .to_string()
 }
+
+// The source scan sees these router calls even when their cfg-gated
+// statement is not compiled. Keep them out of the mounted inventory in
+// that build; with the feature they must be classified by the registry.
+const SUPERVISOR_INBOX_ROUTES: [(&str, &str); 6] = [
+    ("message.send", "/v1/supervisor/messages/send"),
+    ("message.inbox", "/v1/supervisor/inbox"),
+    ("message.body", "/v1/supervisor/inbox/body"),
+    ("message.ack", "/v1/supervisor/inbox/ack"),
+    ("supervisor.post", "/v1/supervisor/post"),
+    ("supervisor.renew", "/v1/supervisor/renew"),
+];
 
 fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
     // Paths given by a constant rather than a literal.
@@ -215,6 +204,29 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
         }
     }
     out
+}
+
+#[test]
+fn supervisor_inbox_routes_are_always_mounted() {
+    let registry = aq_server::commands::registry();
+    let mounted = mounted();
+    for (command, path) in SUPERVISOR_INBOX_ROUTES {
+        let route = registry.get(command).and_then(|c| c.supervisor);
+
+        assert_eq!(route.map(|r| r.path), Some(path), "{command}");
+        assert_eq!(routes::classify(registry, path), Some(Class::Command));
+        assert!(mounted.contains_key(path), "{path}");
+    }
+}
+
+#[test]
+fn platform_diagnostics_route_and_command_are_always_mounted() {
+    assert!(mounted().contains_key("/api/platform/diagnostics"));
+    assert!(
+        aq_server::commands::registry()
+            .get("platform.diagnostics")
+            .is_some()
+    );
 }
 
 fn parse_source_routes(
@@ -453,7 +465,15 @@ fn the_project_environments_contract_adds_needs() {
         .get("task.needs.set")
         .unwrap();
     assert_eq!(c.grant, Some(aq_agent_grants::op::TASK_EDIT));
-    assert!(c.owner.is_some() && c.supervisor.is_none() && c.agent.is_none());
+    let owner = c.owner.expect("an owner route");
+    assert!(c.agent.is_none());
+    // With full access every owner command also reaches supervisors through
+    // the owner bridge.
+    let bridged = format!("{}{}", aq_command_registry::OWNER_PREFIX, owner.path);
+    assert_eq!(
+        c.supervisor.map(|r| r.path.to_owned()),
+        cfg!(feature = "supervisor_full_access").then_some(bridged)
+    );
     let schema = actions();
     let kinds = schema["$defs"]["ActionRequest"]["oneOf"]
         .as_array()

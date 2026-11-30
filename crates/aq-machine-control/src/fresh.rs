@@ -36,7 +36,8 @@ impl FreshStart {
 /// Why a retry is refused for the owner's choice of `fresh` and the task's hold `held` (the
 /// code the offer path records, if any): the code and the message of the refusal. A plain
 /// retry is refused for a hold that is not a budget ([`holds::retry_refusal`]); a fresh retry
-/// only for a task that is not held by [`HOLD`], and says so.
+/// only for a task that is not held by [`HOLD`], and says so. The caller passes a fresh retry
+/// whose last base is out of date (aq-server `replacement::fresh_base`) as a plain one.
 pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str, String)> {
     match (fresh, held) {
         (false, Some(code)) if !holds::is_budget_hold(code) => {
@@ -45,12 +46,39 @@ pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str,
         (true, held) if held != Some(HOLD) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry refused: it applies only to a task held because the project binding changed, and {why}."
+                "Fresh retry refused: it applies only to a task held because the project binding changed or whose last base is out of date, and {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }
         _ => None,
     }
+}
+
+/// SQL condition on an attempt `a` of the started-attempt history (`attempts::COUNTS_157`,
+/// aq-profiled-state `replacement_sql::PRIORS_157`): it is outside every ended lineage. An
+/// owner's fresh start ends the lineage of the attempts it recorded; an owner's disposition
+/// (`profiled_stopped_dispositions`) ends the disposed attempt's lineage, which is that attempt
+/// and every earlier one (a lower assignment generation). The task's next attempt after either
+/// is a first attempt.
+#[macro_export]
+macro_rules! current_lineage_sql {
+    () => {
+        concat!(
+            " AND NOT EXISTS(SELECT 1 FROM task_fresh_starts f WHERE f.attempt_id=a.attempt_id)",
+            " AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d JOIN execution_attempts x ON x.attempt_id=d.attempt_id",
+            " WHERE d.task_id=a.task_id AND ",
+            $crate::current_lineage_sql!(generation "x"),
+            ">=",
+            $crate::current_lineage_sql!(generation "a"),
+            ")"
+        )
+    };
+    (generation $a:literal) => {
+        concat!(
+            "COALESCE((", $a, ".state#>>'{offer,binding,assignment_generation}')::BIGINT,(",
+            $a, ".state#>>'{offer,attempt,generation}')::BIGINT)"
+        )
+    };
 }
 
 /// Whether the store has `task_fresh_starts`.

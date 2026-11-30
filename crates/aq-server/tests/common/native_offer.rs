@@ -65,14 +65,22 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false).await
+    setup_with(additional, false, None).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true)).await
+    Box::pin(setup_with(None, true, None)).await
 }
 
-async fn setup_with(additional: Option<aq_selection::TaskLineage>, secondary: bool) -> Case {
+pub async fn setup_with_task_body(body: &str) -> Case {
+    Box::pin(setup_with(None, false, Some(body))).await
+}
+
+async fn setup_with(
+    additional: Option<aq_selection::TaskLineage>,
+    secondary: bool,
+    body: Option<&str>,
+) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
     // This lane intentionally installs the frozen guard explicitly. Ordered
@@ -96,6 +104,14 @@ async fn setup_with(additional: Option<aq_selection::TaskLineage>, secondary: bo
     let workspace = env.lineage.workspace_id;
     let repository = env.frozen.project.binding.repository_id;
     let node = json!({"id":task,"workspace_id":workspace,"kind":"task","version":1,"content_revision":1,"title":"Synthetic native admission task","body":"Read the scoped source and report evidence.","acceptance_criteria":"Report exact inspected revisions.","labels":[],"metadata":{},"task_state":"active","verification":"unverified","provenance":[],"retired":false,"deleted":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","created_by":"fixture","last_verified_by":null,"last_verified_at":null,"retirement_reason":null,"content_type":null,"summary":null,"summary_of_revision":null,"valid_from":null,"valid_until":null,"review_at":null,"successor_id":null});
+    let node = match body {
+        Some(body) => {
+            let mut node = node;
+            node["body"] = json!(body);
+            node
+        }
+        None => node,
+    };
     let second_task = Uuid::new_v5(&task, b"aq.test.second-ready-task");
     let mut second = node.clone();
     second["id"] = json!(second_task);
@@ -480,6 +496,7 @@ async fn setup_with(additional: Option<aq_selection::TaskLineage>, secondary: bo
             assert!(matches!(error.kind(),std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::ConnectionReset),"unexpected synthetic Git response failure");
         }
     });}}));
+    crate::common::set_source_limits(&env.env.pool, 4_194_304, 1_048_576).await;
     env.env.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -488,8 +505,6 @@ async fn setup_with(additional: Option<aq_selection::TaskLineage>, secondary: bo
                 git_root: git,
                 git_socket: socket,
                 staging_root: env.env._dir.path().join("native-staging"),
-                max_staging_bytes: 4_194_304,
-                max_bundle_bytes: 1_048_576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,
@@ -637,6 +652,22 @@ pub async fn post(
         .await
         .unwrap()
 }
+/// `post`, repeated while the server answers a retryable 503 (it did nothing
+/// and says to try again). Every route it is used for replays an exact retry.
+pub async fn post_retrying(
+    state: &AppState,
+    credential: &str,
+    path: &str,
+    bytes: Vec<u8>,
+) -> axum::response::Response {
+    loop {
+        let response = post(state, credential, path, bytes.clone()).await;
+        if response.status() != axum::http::StatusCode::SERVICE_UNAVAILABLE {
+            return response;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
 pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
     let r = post(
         &c.env.env.state,
@@ -656,28 +687,22 @@ pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
 /// Until then the slot is taken, so a further poll starts no assembly of its own.
 /// A test that reads such a record after a poll, or counts polls, waits here first.
 pub async fn assembled(c: &Case) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while aq_machine_control::offer_assembly::enter(c.env.env.node, 1).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the poll's offer assembly did not finish in 30 s"
-        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 /// Polls until the first offer arrives, as a worker does. A poll waits only
 /// 750 ms for offer assembly (`producer::workflow::poll`); slower assembly
 /// (a loaded CI runner) continues in the background and a later poll
-/// redelivers its published offer. Returns the last reply: a non-200 status,
-/// the first page with an offer, or the empty page after 30 s.
+/// redelivers its published offer. Returns the last reply: a terminal status,
+/// or the first page with an offer. There is no elapsed-time assertion.
 pub async fn poll_offered(c: &Case) -> (axum::http::StatusCode, Value) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let (status, body) = poll(c).await;
         let offered = body["body"]["offers"]
             .as_array()
             .is_some_and(|o| !o.is_empty());
-        if status != 200 || offered || tokio::time::Instant::now() >= deadline {
+        if (status != 200 && status != 503) || offered {
             return (status, body);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

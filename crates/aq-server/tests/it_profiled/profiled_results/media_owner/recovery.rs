@@ -383,6 +383,7 @@ async fn intent_row(pool: &sqlx::PgPool, id: Uuid) -> serde_json::Value {
         .unwrap()
 }
 
+<<<<<<< HEAD
 #[tokio::test]
 async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
     let (f, _report, _revision, owner, root, _actor) = setup().await;
@@ -419,11 +420,109 @@ async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
     .unwrap();
     runtime.shutdown().await.unwrap();
     drop(runtime);
+=======
+/// The root fingerprint the server must persist: identity without st_dev,
+/// optionally with a (simulated) device number for the retired v1 form.
+fn root_fingerprint(root: &std::path::Path, storage: Uuid, dev: Option<u64>) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::fs::metadata(root).unwrap();
+    let lock = std::fs::metadata(root.join("owner.lock")).unwrap();
+    let text = match dev {
+        None => format!(
+            "aq.result-media.root.v2\n{storage}\n{}\n{}\n{}\n{}\n",
+            dir.ino(),
+            dir.uid(),
+            lock.ino(),
+            lock.uid()
+        ),
+        Some(dev) => format!(
+            "aq.result-media.root.v1\n{storage}\n{dev}\n{}\n{}\n{dev}\n{}\n{}\n",
+            dir.ino(),
+            dir.uid(),
+            lock.ino(),
+            lock.uid()
+        ),
+    };
+    media::Digest::of(text.as_bytes()).as_str()[7..].to_owned()
+}
+
+async fn stored_binding(pool: &sqlx::PgPool) -> (Uuid, String) {
+    sqlx::query_as("SELECT storage_id,root_fingerprint FROM result_media_storage")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn media_actual_device_renumbering_keeps_root_binding() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, _report, _revision, owner, root, _actor) = setup().await;
+    drop(owner);
+    let pool = f.db.pool().await;
+    let (storage, stored) = stored_binding(&pool).await;
+    // The persisted binding has no device number, so a restart that reattaches
+    // the same disk as another device (2112 -> 2128 live) reproduces it.
+    assert_eq!(stored, root_fingerprint(root.path(), storage, None));
+    Owner::open(f.state.clone(), root.path(), storage)
+        .await
+        .unwrap();
+
+    // A pre-upgrade v1 row is rebound to v2 when it matches the live root.
+    let dev = std::fs::metadata(root.path()).unwrap().dev();
+    let set = |fingerprint: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE result_media_storage SET root_fingerprint=$1")
+                .bind(fingerprint)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    set(root_fingerprint(root.path(), storage, Some(dev))).await;
+    Owner::open(f.state.clone(), root.path(), storage)
+        .await
+        .unwrap();
+    assert_eq!(stored_binding(&pool).await, (storage, stored.clone()));
+
+    // A v1 row from another device cannot prove the inodes, so it is refused.
+    set(root_fingerprint(root.path(), storage, Some(dev + 16))).await;
+    assert!(matches!(
+        Owner::open(f.state.clone(), root.path(), storage).await,
+        Err(Error::Storage)
+    ));
+}
+
+#[tokio::test]
+async fn media_actual_other_marker_or_copied_root_is_refused() {
+    let (f, _report, _revision, owner, root, _actor) = setup().await;
+    drop(owner);
+    let pool = f.db.pool().await;
+    let (storage, stored) = stored_binding(&pool).await;
+    let marker = root.path().join("owner.lock");
+    let original = std::fs::read(&marker).unwrap();
+
+    // Same inode, but the marker names another storage id.
+    std::fs::write(
+        &marker,
+        format!("aq.result-media.private.v1\n{}\n", Uuid::new_v4()),
+    )
+    .unwrap();
+    assert!(
+        Owner::open(f.state.clone(), root.path(), storage)
+            .await
+            .is_err()
+    );
+    std::fs::write(&marker, &original).unwrap();
+
+    // Another storage id is refused by the stored binding.
+>>>>>>> refs/remotes/central/main
     assert!(
         Owner::open(f.state.clone(), root.path(), Uuid::new_v4())
             .await
             .is_err()
     );
+<<<<<<< HEAD
     let other = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -467,4 +566,23 @@ async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
     .await
     .unwrap();
     assert_eq!(after_refusals, before);
+=======
+
+    // A copy with the right marker has new root and lock inodes.
+    let moved = root.path().with_extension("moved");
+    std::fs::rename(root.path(), &moved).unwrap();
+    std::fs::create_dir(root.path()).unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::copy(moved.join("owner.lock"), &marker).unwrap();
+    assert!(matches!(
+        Owner::open(f.state.clone(), root.path(), storage).await,
+        Err(Error::Storage)
+    ));
+    std::fs::remove_dir_all(root.path()).unwrap();
+    std::fs::rename(&moved, root.path()).unwrap();
+    assert_eq!(stored_binding(&pool).await, (storage, stored));
+    Owner::open(f.state.clone(), root.path(), storage)
+        .await
+        .unwrap();
+>>>>>>> refs/remotes/central/main
 }

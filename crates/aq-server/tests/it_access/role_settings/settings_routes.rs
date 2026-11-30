@@ -209,7 +209,8 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         "decision_repeat_ms": 120000, "longest_check_wait_ms": 3600000,
         "git_transfer_timeout_ms": 600000, "max_push_bytes": 268435456,
         "require_landed_results": true, "check_log_bytes": 16384,
-        "hold_followup_interval_ms": 86400000, "longest_merge_queue_wait_ms": 14400000});
+        "hold_followup_interval_ms": 86400000, "longest_merge_queue_wait_ms": 14400000,
+        "github_poll_interval_ms": 30000});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
@@ -218,7 +219,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
 
     let mut changed = defaults.clone();
     changed["main_sync_interval_ms"] = json!(15000);
-    changed["hold_followup_interval_ms"] = json!(120000);
+    changed["github_poll_interval_ms"] = json!(120000);
     let put = json!({"limits": changed, "expected_revision": "0",
         "operation_id": Uuid::new_v4()});
     let (status, body) = f.viewer().put(PATH, put.clone()).await;
@@ -236,7 +237,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     );
     let (limits, revision) = settings::delivery_limits(&f.pool).await.unwrap();
     assert_eq!(limits.main_sync_interval_ms, 15000);
-    assert_eq!(limits.hold_followup_interval_ms, 120000);
+    assert_eq!(limits.github_poll_interval_ms, 120000);
     assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
     // The store's own limits keep their revision.
     let (_, own) = f.owner().get("/api/settings/profiles/limits").await;
@@ -272,7 +273,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     old_client
         .as_object_mut()
         .unwrap()
-        .remove("hold_followup_interval_ms");
+        .remove("github_poll_interval_ms");
     old_client["main_sync_interval_ms"] = json!(16000);
     let old_put = json!({"limits": old_client, "expected_revision": expected,
         "operation_id": Uuid::new_v4()});
@@ -280,9 +281,9 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     assert_eq!(status, StatusCode::OK, "{old_saved}");
     let (_, old_read) = f.owner().get(PATH).await;
     assert_eq!(old_read["limits"]["main_sync_interval_ms"], 16000);
-    assert_eq!(old_read["limits"]["hold_followup_interval_ms"], 120000);
+    assert_eq!(old_read["limits"]["github_poll_interval_ms"], 120000);
 
-    changed["hold_followup_interval_ms"] = json!(180000);
+    changed["github_poll_interval_ms"] = json!(180000);
     let new_put = json!({"limits": changed, "expected_revision": old_saved["revision"],
         "operation_id": Uuid::new_v4()});
     let (status, new_saved) = f.owner_write().put(PATH, new_put).await;
@@ -292,7 +293,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         (StatusCode::OK, old_saved)
     );
     let (_, now) = f.owner().get(PATH).await;
-    assert_eq!(now["limits"]["hold_followup_interval_ms"], 180000);
+    assert_eq!(now["limits"]["github_poll_interval_ms"], 180000);
 }
 
 fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
@@ -313,6 +314,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
             "check_log_bytes",
             "hold_followup_interval_ms",
             "longest_merge_queue_wait_ms",
+            "github_poll_interval_ms",
         ]
         .contains(&field.as_str())
         {
@@ -325,6 +327,181 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
     unknown["surprise"] = json!(1);
     cases.push(unknown);
     cases
+}
+
+#[tokio::test]
+async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
+    const PATH: &str = "/api/settings/supervisor-limits";
+    let f = started().await;
+    let defaults = json!({
+        "digest_interval_ms": 600000, "digest_no_progress_ms": 1800000,
+        "digest_repeat_failures": 5, "digest_operation_running_ms": 900000,
+        "digest_throughput_window_ms": 21600000, "digest_throughput_drop_pct": 50,
+        "digest_stale_finding_ms": 3600000, "digest_repeat_overrides": 3,
+        "inputs_per_hour": 30, "redeliver_after_idle_count": 2, "crashloop_restarts": 3,
+        "context_renew_tokens": 150000, "credential_ttl_ms": 3600000,
+        "heartbeat_stale_ms": 120000, "notes_max_bytes": 65536, "inspect_actions": 50,
+        "inspect_terminal_lines": 100, "inspect_terminal_max_bytes": 16384,
+        "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
+        "mail_retained_messages": 5000});
+    let (status, body) = f.owner().get(PATH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
+    let (status, _) = f.viewer_read().get(PATH).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a viewer does not read them");
+
+    let mut changed = defaults.clone();
+    changed["inputs_per_hour"] = json!(0);
+    changed["digest_interval_ms"] = json!(60000);
+    let put = json!({"limits": changed, "expected_revision": "0",
+        "operation_id": Uuid::new_v4()});
+    let (status, body) = f.viewer().put(PATH, put.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = f.owner().put(PATH, put.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let before = f.active().await;
+    let (status, saved) = f.owner_write().put(PATH, put.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(f.active().await.1, before.1, "nothing is compiled");
+    let (_, read) = f.owner().get(PATH).await;
+    assert_eq!(
+        read,
+        json!({"limits": changed, "revision": saved["revision"]})
+    );
+    // What the supervisor code reads is what the route saved, without a restart.
+    let (limits, revision) = settings::supervisor_limits(&f.pool).await.unwrap();
+    assert_eq!(
+        (limits.inputs_per_hour, limits.digest_interval_ms),
+        (0, 60000)
+    );
+    assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
+    // The other Settings values keep their revisions.
+    let (_, own) = f.owner().get("/api/settings/profiles/limits").await;
+    assert_eq!(own["revision"], "0");
+    let (_, delivery) = f.owner().get("/api/settings/delivery-limits").await;
+    assert_eq!(delivery["revision"], "0");
+
+    // The same operation again answers as the first time; a stale read is a conflict.
+    let (status, again) = f.owner_write().put(PATH, put.clone()).await;
+    assert_eq!((status, &again), (StatusCode::OK, &saved));
+    let stale = json!({"limits": defaults, "expected_revision": "0",
+        "operation_id": Uuid::new_v4()});
+    let (status, body) = f.owner_write().put(PATH, stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(f.owner().get(PATH).await.1, read);
+
+    // Invalid limits are refused and store nothing.
+    let expected = saved["revision"].clone();
+    let mut cases = Vec::new();
+    for field in defaults.as_object().unwrap().keys() {
+        let mut huge = defaults.clone();
+        huge[field] = json!(u64::MAX);
+        cases.push(huge);
+        let mut negative = defaults.clone();
+        negative[field] = json!(-1);
+        cases.push(negative);
+    }
+    let mut zero = defaults.clone();
+    zero["inspect_actions"] = json!(0);
+    cases.push(zero);
+    let mut unknown = defaults.clone();
+    unknown["surprise"] = json!(1);
+    cases.push(unknown);
+    for limits in cases {
+        let put = json!({"limits": limits, "expected_revision": expected,
+            "operation_id": Uuid::new_v4()});
+        let (status, body) = f.owner_write().put(PATH, put).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{limits}: {body}");
+    }
+    assert_eq!(f.owner().get(PATH).await.1, read);
+    let wrong = json!({"markdown": "x", "expected_revision": expected,
+        "operation_id": Uuid::new_v4()});
+    assert_eq!(
+        f.owner_write().put(PATH, wrong).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // A field the request leaves out keeps its stored value.
+    let put = json!({"limits": {"inspect_actions": 7}, "expected_revision": expected,
+        "operation_id": Uuid::new_v4()});
+    let (status, body) = f.owner_write().put(PATH, put).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, now) = f.owner().get(PATH).await;
+    assert_eq!(now["limits"]["inspect_actions"], 7);
+    assert_eq!(now["limits"]["digest_interval_ms"], 60000);
+    assert_eq!(now["limits"]["inputs_per_hour"], 0);
+}
+
+#[tokio::test]
+async fn the_global_supervisor_document_is_saved_replayed_and_fenced_over_http() {
+    const PATH: &str = "/api/settings/global-supervisor-document";
+    let f = started().await;
+    let (status, body) = f.owner().get(PATH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"markdown": "", "revision": "0"}));
+    let (status, _) = f.viewer_read().get(PATH).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a viewer does not read it");
+
+    let put = json!({"markdown": "Keep every project moving.",
+        "expected_revision": "0", "operation_id": Uuid::new_v4()});
+    let (status, body) = f.viewer().put(PATH, put.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = f.owner().put(PATH, put.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let before = f.active().await;
+    let (status, saved) = f.owner_write().put(PATH, put.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(f.active().await.1, before.1, "it compiles nothing");
+    let (_, read) = f.owner().get(PATH).await;
+    assert_eq!(
+        read,
+        json!({"markdown": "Keep every project moving.", "revision": saved["revision"]})
+    );
+    // The project supervisor's document is a separate document.
+    let (_, project) = f.owner().get("/api/settings/supervisor-document").await;
+    assert_eq!(project, json!({"markdown": "", "revision": "0"}));
+    let (markdown, revision) = settings::global_supervisor_document(&f.pool).await.unwrap();
+    assert_eq!(
+        (markdown.as_str(), revision.to_string()),
+        (
+            "Keep every project moving.",
+            saved["revision"].as_str().unwrap().to_owned()
+        )
+    );
+
+    let (status, again) = f.owner_write().put(PATH, put.clone()).await;
+    assert_eq!((status, &again), (StatusCode::OK, &saved));
+    let mut other = put.clone();
+    other["markdown"] = json!("Something else.");
+    assert_eq!(
+        f.owner_write().put(PATH, other).await.0,
+        StatusCode::CONFLICT
+    );
+    let stale =
+        json!({"markdown": "Late.", "expected_revision": "0", "operation_id": Uuid::new_v4()});
+    assert_eq!(
+        f.owner_write().put(PATH, stale).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(f.owner().get(PATH).await.1, read);
+    let limit = StoreLimits::default().documents.max_document_bytes;
+    let big = json!({"markdown": "x".repeat(limit + 1), "expected_revision": saved["revision"],
+        "operation_id": Uuid::new_v4()});
+    assert_eq!(
+        f.owner_write().put(PATH, big).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let wrong = json!({"limits": {}, "expected_revision": saved["revision"],
+        "operation_id": Uuid::new_v4()});
+    assert_eq!(
+        f.owner_write().put(PATH, wrong).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let next = json!({"markdown": "", "expected_revision": saved["revision"],
+        "operation_id": Uuid::new_v4()});
+    let (status, body) = f.owner_write().put(PATH, next).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.owner().get(PATH).await.1["markdown"], "");
 }
 
 #[tokio::test]

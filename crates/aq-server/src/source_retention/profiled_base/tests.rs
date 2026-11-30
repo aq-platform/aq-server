@@ -249,8 +249,6 @@ fn runtime_for(f: &Fixture) -> Runtime {
         staging_root: f._dir.path().join("staging"),
         git_root: f.root.clone(),
         git_socket: f._dir.path().join("git.sock"),
-        max_staging_bytes: 4_194_304,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

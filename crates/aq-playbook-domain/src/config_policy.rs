@@ -27,6 +27,8 @@ pub enum Profile {
     Host10,
     #[serde(rename = "host_v11")]
     Host11,
+    #[serde(rename = "host_v13")]
+    Host13,
     #[cfg(feature = "project_environments")]
     #[serde(rename = "host_v12")]
     Host12,
@@ -62,6 +64,7 @@ impl From<Profile> for CatalogProfile {
             Profile::Host9 => CatalogProfile::Host9,
             Profile::Host10 => CatalogProfile::Host10,
             Profile::Host11 => CatalogProfile::Host11,
+            Profile::Host13 => CatalogProfile::Host13,
             #[cfg(feature = "project_environments")]
             Profile::Host12 => CatalogProfile::Host12,
         }

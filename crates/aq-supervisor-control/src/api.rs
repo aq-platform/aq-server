@@ -13,15 +13,15 @@ use uuid::Uuid;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone)]
 pub struct Service {
-    pool: PgPool,
-    owner: Auth,
+    pub(crate) pool: PgPool,
+    pub(crate) owner: Auth,
 }
 impl Service {
     pub fn new(pool: PgPool, owner: Auth) -> Self {
         Self { pool, owner }
     }
     pub fn routes<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
-        Router::new()
+        let routes = Router::new()
             .route("/api/supervisors", get(list))
             .route(
                 "/api/supervisors/{id}/control",
@@ -30,7 +30,10 @@ impl Service {
             .route(
                 "/api/supervisors/{id}/operations/{operation}",
                 get(operation),
-            )
+            );
+
+        let routes = routes.merge(crate::global_tools::routes());
+        routes
             .layer(DefaultBodyLimit::max(16384))
             .with_state(self.clone())
     }
@@ -99,8 +102,19 @@ fn stored(mut choice: Value) -> Value {
 }
 async fn list(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Value>> {
     (s.owner)(headers).await?;
-    let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'actor_id',c.actor_id,'project_id',i.project_id,'label',COALESCE(p.label,'Global supervisor'),'enabled',c.enabled,'revision',c.revision,'profile',c.profile,'phase',CASE WHEN r.observed_at_ms IS NULL OR r.observed_at_ms<$1 THEN 'unavailable' WHEN NOT c.enabled AND r.phase NOT IN ('working','stopping','uncertain') THEN 'stopped' ELSE r.phase END,'stage',CASE WHEN r.observed_at_ms IS NULL OR r.observed_at_ms<$1 THEN 'Supervisor service is unavailable' ELSE r.stage END,'observed_at_ms',r.observed_at_ms,'generation',r.generation,'session_id',r.session_id,'last_error',r.last_error) FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) LEFT JOIN supervisor_service_reports r USING(conversation_id) ORDER BY i.project_id IS NOT NULL,p.label,c.conversation_id")
-        .bind(chrono::Utc::now().timestamp_millis()-15000).fetch_all(&s.pool).await?;
+
+    let rows: Vec<Value> = {
+        let (limits, _) = aq_role_settings::supervisor_limits(&s.pool)
+            .await
+            .map_err(|_| {
+                Error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Supervisor Settings unavailable",
+                )
+            })?;
+        sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'actor_id',c.actor_id,'project_id',i.project_id,'label',COALESCE(p.label,'Global supervisor'),'enabled',c.enabled,'revision',c.revision,'profile',c.profile,'phase',CASE WHEN NOT c.enabled AND (r.phase IS NULL OR r.phase='stopped') THEN 'stopped' WHEN r.heartbeat_at_ms IS NULL OR r.heartbeat_at_ms<$1 THEN 'unavailable' ELSE r.phase END,'stage',COALESCE(r.last_restart_reason,r.phase,'Supervisor service is unavailable'),'observed_at_ms',r.heartbeat_at_ms,'generation',NULL,'session_id',c.session_id,'last_error',r.last_error,'running_since_ms',CASE WHEN r.phase='running' THEN r.started_at_ms END,'restarts',COALESCE(r.restarts,0),'unread_count',(SELECT count(*) FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts receipt USING(message_id) WHERE m.thread_id=i.inbox_id AND receipt.disposition IS DISTINCT FROM 'read'),'open_findings',COALESCE((SELECT jsonb_array_length(d.findings) FROM supervisor_digests d WHERE d.conversation_id=c.conversation_id ORDER BY composed_at_ms DESC LIMIT 1),0),'last_command',(SELECT to_jsonb(a) FROM supervisor_actions a WHERE a.conversation_id=c.conversation_id ORDER BY recorded_at_ms DESC,audit_id DESC LIMIT 1)) FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) LEFT JOIN supervisor_sessions r USING(conversation_id) ORDER BY i.project_id IS NOT NULL,p.label,c.conversation_id")
+            .bind(chrono::Utc::now().timestamp_millis().saturating_sub(limits.heartbeat_stale_ms as i64)).fetch_all(&s.pool).await?
+    };
     let profiles = choices(&s.pool).await?;
     // A stored choice is resolved against the active snapshot on every read:
     // a supervisor whose level is gone, or no longer lists its candidate,
@@ -194,7 +208,7 @@ async fn control(
     tx.commit().await?;
     Ok(Json(receipt))
 }
-async fn replay_control(
+pub(crate) async fn replay_control(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     op: Uuid,
     actor: Uuid,

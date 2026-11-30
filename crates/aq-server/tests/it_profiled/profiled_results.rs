@@ -1300,6 +1300,7 @@ async fn review_env_for_outcome(
             reader.get_mut().write_all(&bytes).await.unwrap();
         }
     });
+    crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -1308,8 +1309,6 @@ async fn review_env_for_outcome(
                 staging_root: directory.path().join("staging"),
                 git_root: directory.path().join("git"),
                 git_socket: socket,
-                max_staging_bytes: 1048576,
-                max_bundle_bytes: 1048576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,

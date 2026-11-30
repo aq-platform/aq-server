@@ -274,3 +274,25 @@ pub async fn retire(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, ApiError> 
     tx.commit().await?;
     Ok(rows)
 }
+/// Record the owner's acknowledgement of an uncertain operation, once. Returns
+/// the recorded acknowledgement (the original one on a repeat) with the
+/// disposition, which it leaves unchanged; None once the operation settled.
+pub(super) async fn acknowledge(
+    pool: &PgPool,
+    principal: Uuid,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Option<(Uuid, DateTime<Utc>, Disposition)>, ApiError> {
+    let mut tx = transaction(pool).await?;
+    sqlx::query("UPDATE dashboard_operations SET acknowledged_by=$2,acknowledged_at=GREATEST($3,created_at) WHERE operation_id=$1 AND principal_id=$2 AND disposition IN ('pending','unknown') AND retired_at IS NULL AND acknowledged_at IS NULL")
+        .bind(id).bind(principal).bind(now).execute(&mut *tx).await?;
+    let row: Option<(Option<Uuid>, Option<DateTime<Utc>>, String)> = sqlx::query_as("SELECT acknowledged_by,acknowledged_at,disposition FROM dashboard_operations WHERE operation_id=$1 AND principal_id=$2 AND retired_at IS NULL")
+        .bind(id).bind(principal).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    let Some((Some(by), Some(at), disposition)) = row else {
+        return Ok(None);
+    };
+    let disposition: Disposition = serde_json::from_value(serde_json::Value::String(disposition))
+        .map_err(|_| ApiError::unavailable())?;
+    Ok(disposition.unresolved().then_some((by, at, disposition)))
+}

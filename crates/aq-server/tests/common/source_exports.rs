@@ -27,6 +27,9 @@ pub async fn setup() -> (Fixture, Request, tempfile::TempDir) {
     cfg.profiled_execution = Some(Arc::new(config));
     f.state.config = Arc::new(cfg);
     f.state.source_retention = Some(Arc::new(retention_runtime(dir.path())));
+    let max_bundle = 65536;
+    let pool = f.db.pool().await;
+    super::set_source_limits(&pool, max_bundle + 1_048_576 + 4096, max_bundle).await;
     let admission = SourceAdmission {
         schema_version: 1,
         project_id: project,
@@ -114,15 +117,12 @@ fn profiled_config(f: &Fixture, handle: Uuid, runtime: QualifiedRuntime) -> Prof
     }
 }
 fn retention_runtime(dir: &std::path::Path) -> Runtime {
-    let max_bundle = 65536;
     Runtime::new(SourceRetentionConfig {
         keep_per_task: 2,
         max_age: 30 * 86400,
         git_socket: dir.join("absent.sock"),
         git_root: dir.join("git"),
         staging_root: dir.join("stage"),
-        max_bundle_bytes: max_bundle,
-        max_staging_bytes: max_bundle + 1_048_576 + 4096,
         bulk_concurrency: 1,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

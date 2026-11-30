@@ -44,12 +44,15 @@ pub(super) async fn send_to_current(e: &Env) -> (Uuid, Uuid) {
     (current, message_id)
 }
 pub(super) async fn verify_record(e: &Env, message_id: Uuid) {
-    let row: (Value, bool, bool) = sqlx::query_as("SELECT m.sender,m.mailbox_key=central_global_mailbox_key(),central_global_mail_source_valid(m.message_id) FROM mailbox_messages m WHERE m.message_id=$1")
+    // Agent mail goes to the supervisor's inbox, apart from the conversation
+    // the owner reads.
+    let (sender, recipient, thread, inbox): (Value, Value, Uuid, Uuid) = sqlx::query_as("SELECT m.sender,m.recipient,m.thread_id,i.inbox_id FROM mailbox_messages m, global_supervisor_conversation g JOIN supervisor_conversation_ids i USING(conversation_id) WHERE m.message_id=$1 AND g.singleton")
         .bind(message_id).fetch_one(&e.pool).await.unwrap();
-    assert_eq!(row.0, json!({"kind":"session","binding":e.binding}));
-    assert!(
-        row.1 && row.2,
-        "agent mail lands in the proven supervisor mailbox"
+    assert_eq!(sender, json!({"kind":"session","binding":e.binding}));
+    assert_eq!(thread, inbox, "agent mail lands in the supervisor's inbox");
+    assert_eq!(
+        recipient,
+        json!({"kind":"supervisor_inbox","inbox_id":inbox})
     );
     let retained: i64 = sqlx::query_scalar(
         "SELECT retained_operations FROM global_supervisor_conversation WHERE singleton",

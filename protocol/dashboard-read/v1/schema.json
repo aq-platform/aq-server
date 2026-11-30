@@ -1097,7 +1097,8 @@
         "no_free_slot",
         "history_rate_limited",
         "history_cap_reached",
-        "tasks_held"
+        "tasks_held",
+        "launch_overdue"
       ],
       "type": "string"
     },
@@ -3722,6 +3723,15 @@
             "$ref": "#/$defs/SwarmMachine"
           },
           "type": "array"
+        },
+        "provider_split": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Current slot-holding agents by provider, including offered reservations.",
+          "type": "object"
         },
         "server": {
           "$ref": "#/$defs/SwarmServer"

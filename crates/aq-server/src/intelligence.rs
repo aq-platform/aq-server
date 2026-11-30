@@ -4,6 +4,7 @@ pub mod config {
     pub use aq_intelligence_config::*;
 }
 pub(crate) mod availability_action;
+mod availability_settlement;
 mod feedback;
 mod observations;
 use observations::observe;
@@ -12,13 +13,14 @@ pub mod login_import;
 mod principal;
 mod registry;
 pub mod resolver;
-/// Recheck the installed registry while retaining its lock through admission.
-/// This never installs configuration or reads private files.
+/// Recheck the installed registry while retaining a shared lock on it through
+/// admission (an install or observation waits; other fences do not). This never
+/// installs configuration or reads private files.
 pub(crate) async fn fence_current_registry(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<u64> {
-    registry::check_current(state, tx).await
+    registry::check_current_shared(state, tx).await
 }
 /// Current original principal for one sealed attempt; never a fresh selection.
 pub(crate) async fn fence_continuing_principal(

@@ -775,6 +775,74 @@ mod tests {
         }
     }
 
+    /// Catalog 2.10.0 is 2.9.0 with `branch.renumber_migrations` added: its
+    /// fixtures agree with its registry, its compatibility section with the
+    /// fingerprints, and every other contract is 2.9.0's. A delivery
+    /// namespace takes the added command; another one does not.
+    #[test]
+    fn catalog_2_10_0_fixtures_agree_with_its_registry() {
+        const NAME: &str = "branch.renumber_migrations";
+        let (registry, v2_9) = (vendored("2.10.0"), vendored("2.9.0"));
+        let path = format!(
+            "{}/../../vendor/aq-host-catalog-2.10.0/fixtures.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let fixtures: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = fixtures["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for (i, case) in cases.iter().enumerate() {
+            let contract = &registry.commands[case["contract"].as_str().unwrap()];
+            let schema = &contract.outcomes[case["outcome"].as_str().unwrap()];
+            let valid = schema.validate(&case["value"]).is_ok();
+            assert_eq!(valid, case["valid"].as_bool().unwrap(), "case {i}");
+        }
+        let compatibility = &fixtures["compatibility"];
+        let added = &compatibility["added_commands"][NAME];
+        assert_eq!(
+            added["fingerprint"],
+            registry.commands[NAME].fingerprint().unwrap()
+        );
+        assert_eq!(compatibility["base"]["version"], "2.9.0");
+        let unchanged = compatibility["unchanged_commands"].as_object().unwrap();
+        assert_eq!(unchanged.len() + 1, registry.commands.len());
+        for (name, contract) in &v2_9.commands {
+            assert_eq!(&registry.commands[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        assert_eq!(registry.events, v2_9.events);
+        // Its completions are ones the shared completion event carries.
+        let event = &registry.events["aq.delivery.completed"].payload;
+        let completion = &registry.commands[NAME]
+            .asynchronous
+            .as_ref()
+            .unwrap()
+            .completion;
+        for (outcome, output) in [
+            ("published", json!({"head": "5".repeat(40)})),
+            ("passed", json!({})),
+            ("conflict", json!({})),
+            ("not_mergeable", json!({})),
+            ("refused", json!({"reason": "head_changed"})),
+            ("refused", json!({"reason": "not_published"})),
+            ("refused", json!({"reason": "no_branch"})),
+        ] {
+            let value = json!({"outcome": outcome, "output": output});
+            completion.validate(&value).unwrap();
+            event.validate(&value).unwrap();
+        }
+        let contract = &registry.commands[NAME];
+        let host10 = CatalogProfile::Host10.registry();
+        assert!(aq_playbook_host::accepts_command(&host10, contract));
+        assert!(!aq_playbook_host::accepts_command(
+            &CatalogProfile::Host9.registry(),
+            contract
+        ));
+        let mut changed = contract.clone();
+        changed.version = "1.0.1".into();
+        assert!(!aq_playbook_host::accepts_command(&host10, &changed));
+    }
+
     #[test]
     fn final_message_is_the_text_of_the_attempts_final_message_comment() {
         let attempt = Uuid::new_v4();

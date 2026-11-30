@@ -147,11 +147,13 @@ async fn setup_from_presence_observed(
     if v2 {
         let node = auth(&c).await;
         let receipt = on_heap(|| {
-            aq_server::profiled_execution::presence::inventory::record(
-                &c.env.env.state,
-                &node,
-                &ready.request,
-            )
+            crate::common::retry::while_retryable(crate::common::retry::busy, || {
+                aq_server::profiled_execution::presence::inventory::record(
+                    &c.env.env.state,
+                    &node,
+                    &ready.request,
+                )
+            })
         })
         .await
         .unwrap();

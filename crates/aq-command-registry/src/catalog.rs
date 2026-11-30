@@ -132,6 +132,23 @@ pub fn catalog() -> Vec<CommandSpec> {
             ..owner
         });
     }
+
+    {
+        let post = supervisor_inbox(&mut commands);
+        commands.extend(post);
+    }
+    // Global only: a project supervisor reaches this bridge path and the bridge
+    // refuses it (the request names no project of its own).
+
+    for c in commands
+        .iter_mut()
+        .filter(|c| c.name == "platform.diagnostics")
+    {
+        c.supervisor = c.owner.map(|owner| Route {
+            path: "/v1/supervisor/owner/api/platform/diagnostics",
+            ..owner
+        });
+    }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());
     for command in &mut commands {
@@ -174,6 +191,57 @@ pub fn catalog() -> Vec<CommandSpec> {
         }
     }
     commands
+}
+
+/// Long-running supervisors P2: a supervisor reads and acknowledges its own
+/// inbox with `message.inbox`, `message.body` and `message.ack` (its own routes
+/// on the supervisor listener, not the owner bridge, so it reaches no other
+/// supervisor's inbox), posts to the conversation the owner reads with
+/// `supervisor.post`, and asks for its own renewal with `supervisor.renew`.
+fn supervisor_inbox(commands: &mut [CommandSpec]) -> [CommandSpec; 2] {
+    for c in commands.iter_mut() {
+        let path = match c.name {
+            "message.send" => "/v1/supervisor/messages/send",
+            "message.inbox" => "/v1/supervisor/inbox",
+            "message.body" => "/v1/supervisor/inbox/body",
+            "message.ack" => "/v1/supervisor/inbox/ack",
+            _ => continue,
+        };
+        c.supervisor = c.agent.map(|agent| Route { path, ..agent });
+        if c.name == "message.inbox" {
+            // Owner chat and internal mail have independent cursor streams.
+            // Only the supervisor route uses a packed decimal pair.
+            c.supervisor = Some(post_route(
+                path,
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["recipient","after","limit"],"properties":{"recipient":{"$ref":"protocol/agent-access/v1/schema.json#/$defs/MailboxRecipient"},"after":{"type":"string","pattern":"^(0|[1-9][0-9]{0,38})$","description":"Opaque next_cursor from the prior page; 0 starts with owner mail"},"thread_id":{"type":["string","null"],"format":"uuid"},"unread_only":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":1,"maximum":32}}}"#,
+            ));
+        }
+    }
+    let mut post = mutation(
+        "supervisor.post",
+        op::MESSAGE_SEND,
+        TargetRule::Own,
+        "Post a message to your own conversation, where the owner reads it; nothing else you do reaches the owner chat (each call posts a message)",
+    );
+    post.supervisor = Some(post_route(
+        "/v1/supervisor/post",
+        &[],
+        r#"{"type":"object","additionalProperties":false,"required":["body"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Retry with the same ID to post once"},"message_id":{"type":"string","format":"uuid","description":"Omitted: derived from the operation ID"},"body":{"type":"string","minLength":1,"maxLength":16384,"description":"What the owner should read"}}}"#,
+    ));
+    // The credential names the caller, so a supervisor renews only itself.
+    let mut renew = mutation(
+        "supervisor.renew",
+        "supervisor.control",
+        TargetRule::Own,
+        "Ask for your own fresh start, with an empty context, at your next idle point; update notes.md first",
+    );
+    renew.supervisor = Some(post_route(
+        "/v1/supervisor/renew",
+        &[],
+        r#"{"type":"object","additionalProperties":false,"required":["operation_id"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Retry with the same ID to ask once"}}}"#,
+    ));
+    [post, renew]
 }
 
 /// Spec 0017 §6.2: an agent tries a recipe of its project. The node's channel

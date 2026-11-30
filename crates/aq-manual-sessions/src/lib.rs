@@ -9,6 +9,8 @@ pub mod intelligence;
 pub mod logins;
 mod management;
 mod stream;
+
+mod supervisor;
 mod terminal;
 mod worker;
 use axum::{
@@ -27,6 +29,7 @@ pub struct Runtime(
     Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
     Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
     Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
+    Arc<Mutex<BTreeMap<Uuid, terminal::Screen>>>,
 );
 /// What a live terminal stream is attached to. Each kind has its own screens.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,19 @@ enum Subject {
     HostShell,
     /// A queued attempt's session-host terminal on the node that runs it.
     Attempt,
+
+    Supervisor,
+}
+impl Subject {
+    fn fixed(self) -> bool {
+        self == Self::Attempt || self.read_only()
+    }
+    fn read_only(self) -> bool {
+        if self == Self::Supervisor {
+            return true;
+        }
+        false
+    }
 }
 pub type Auth =
     Arc<dyn Fn(HeaderMap) -> Pin<Box<dyn Future<Output = Result<Uuid>> + Send>> + Send + Sync>;
@@ -134,6 +150,20 @@ impl Service {
         self.origin = Some((origin, development));
         self
     }
+    /// Separate screens and producer authority from enrolled worker terminals.
+    pub fn supervisor_routes<S: Clone + Send + Sync + 'static>(
+        &self,
+        producer: Auth,
+    ) -> (axum::Router<S>, axum::Router<S>) {
+        let mut service = self.clone();
+        service.runtime.0 = self.runtime.3.clone();
+        service.subject = Subject::Supervisor;
+        service.node = producer;
+        (
+            supervisor::human_routes().with_state(service.clone()),
+            supervisor::producer_routes().with_state(service),
+        )
+    }
     fn host_service(&self) -> Self {
         let mut service = self.clone();
         service.runtime.0 = self.runtime.1.clone();
@@ -221,6 +251,8 @@ async fn terminal_subject(s: &Service, id: Uuid) -> Result<(Uuid, bool)> {
     match s.subject {
         Subject::HostShell => host::subject(s, id).await,
         Subject::Attempt => attempt::subject(s, id).await,
+
+        Subject::Supervisor => supervisor::subject(s, id).await,
         Subject::Manual => {
             let v = session(s, id).await?;
             Ok((v.node_id, terminal::live(&v)))

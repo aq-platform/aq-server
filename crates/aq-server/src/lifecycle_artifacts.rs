@@ -234,13 +234,14 @@ async fn begin(
     if a.retention_released {
         return Err(conflict("attempt retention has already been released"));
     }
-    if r.bytes > rt.config.max_bundle_bytes {
+    let limits = crate::source_retention::limits(&mut tx).await?;
+    if r.bytes > limits.max_bundle_bytes {
         return Err(AppError::PayloadTooLarge("artifact limit exceeded".into()));
     }
     inventory::lock(&mut tx).await.map_err(internal)?;
     let now = crate::execution::api::now(&s);
     cleanup(&rt, &mut tx, now).await?;
-    if let Some(reason) = inventory::capacity(&mut tx, r.bytes, rt.config.max_staging_bytes)
+    if let Some(reason) = inventory::capacity(&mut tx, r.bytes, limits.max_staging_bytes)
         .await
         .map_err(internal)?
     {

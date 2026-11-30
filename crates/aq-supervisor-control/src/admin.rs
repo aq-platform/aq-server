@@ -11,19 +11,26 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-/// The routing switch, the routing document, the level documents and the
-/// internal work default and overrides: each at its own path and below it.
-const DOCUMENTS: [&str; 4] = [
+/// The routing switch, the routing document, the level documents, the
+/// source-retention limits and the internal work default and overrides: each
+/// at its own path and below it.
+const DOCUMENTS: [&str; 5] = [
     "/api/settings/routing",
     "/api/settings/routing-document",
     "/api/settings/intelligence-profiles",
     "/api/settings/internal-work",
+    SOURCE_LIMITS,
 ];
+/// The source-retention byte limits: a supervisor that finds the staging cap
+/// exhausted can raise it without the owner editing a file.
+const SOURCE_LIMITS: &str = "/api/settings/source-retention-limits";
 /// Settings a supervisor saves with PUT or removes with DELETE, as the owner
-/// does: the routing document and the level documents.
-const WRITTEN: [&str; 2] = [
+/// does: the routing document, the level documents and the source-retention
+/// limits.
+const WRITTEN: [&str; 3] = [
     "/api/settings/routing-document",
     "/api/settings/intelligence-profiles",
+    SOURCE_LIMITS,
 ];
 /// Internal runs: only below it.
 const RUNS: &str = "/api/internal-work/";

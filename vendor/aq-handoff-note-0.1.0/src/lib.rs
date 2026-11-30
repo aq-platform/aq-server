@@ -1,0 +1,294 @@
+//! The handoff marker the service writes beside a driver, and the handoff note
+//! the driver (or a restarted node's salvage) claims for a stopped attempt.
+use serde::Deserialize;
+use std::path::Path;
+mod preserve;
+mod secret_file;
+pub use preserve::{
+    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, platform_failed, preserved,
+    preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
+    write_platform_failure, write_transcript,
+};
+pub mod claim;
+pub mod final_message;
+pub mod harness;
+mod stream;
+pub use secret_file::{parse_token, read_private};
+pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+
+/// Review R2-M3, R3-M2: a character the result text keeps. Dropped: control
+/// characters other than tab; every Unicode format (Cf) character (bidi embeddings,
+/// overrides and isolates, zero-width and joiner characters, marks, the soft hyphen,
+/// the BOM, interlinear annotation and prefixed-format characters); the tag block
+/// U+E0000-U+E007F; variation selectors; Hangul fillers; U+2028 and U+2029.
+pub fn visible(c: char) -> bool {
+    (!c.is_control() || c == '\t')
+        && !matches!(c,
+            '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+            | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{115F}' | '\u{1160}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Unix milliseconds now (0 before the epoch).
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Folds whitespace and bounds a claim to 500 bytes.
+pub fn fold_claim(text: String) -> String {
+    let mut text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.len() > 500 {
+        let mut cut = 497;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("...");
+    }
+    text
+}
+
+/// File beside `driver.json`, written by the service, asking the driver to stop and hand off.
+pub const HANDOFF_MARKER: &str = "handoff";
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffMarker {
+    pub schema_version: u32,
+    pub reason: aq_protocol::HandoffReason,
+}
+/// None when absent; None (and a println) when unreadable or invalid; never panics.
+pub fn read_handoff_marker(path: &Path) -> Option<aq_protocol::HandoffReason> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            println!("aq-sandbox-harness: handoff marker unreadable: {e}");
+            return None;
+        }
+    };
+    parse_handoff_marker(&bytes)
+}
+
+fn parse_handoff_marker(bytes: &[u8]) -> Option<aq_protocol::HandoffReason> {
+    match serde_json::from_slice::<HandoffMarker>(bytes) {
+        Ok(m) if m.schema_version == 1 => Some(m.reason),
+        _ => {
+            println!("aq-sandbox-harness: handoff marker invalid; ignored");
+            None
+        }
+    }
+}
+
+/// The text of the last stream-json `assistant` event, if it has any.
+fn last_assistant_text(stream: &[u8]) -> Option<String> {
+    let event = stream
+        .split(|b| *b == b'\n')
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .find(|v| v["type"] == "assistant")?;
+    let text: String = event["message"]["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Why the node driver stopped an unfinished attempt and saved its work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Handoff(aq_protocol::HandoffReason),
+    /// The transcript mount passed the node's byte or entry limit.
+    TranscriptBytes,
+    TranscriptFiles,
+    /// The attempt's build-cache slot passed the node's size limit (SBX20).
+    BuildCacheBytes,
+}
+impl From<aq_protocol::HandoffReason> for Stop {
+    fn from(reason: aq_protocol::HandoffReason) -> Self {
+        Self::Handoff(reason)
+    }
+}
+/// The reason a stop at a disk limit carries in its claim (SBX20).
+pub const DISK_LIMIT: &str = "sandbox_disk_limit_exceeded";
+/// The reason a transcript-limit stop carries in its claim.
+pub const TRANSCRIPT_LIMIT: &str = "transcript_limit_exceeded";
+
+/// The node's limits on one attempt's transcript mount. The mount is outside the
+/// sandbox's disk limit, so the node driver stops an attempt that outgrows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptBound {
+    /// Disk space of all files under the mount.
+    pub max_bytes: u64,
+    /// Directory entries under the mount, of any kind.
+    pub max_files: u64,
+}
+impl TranscriptBound {
+    /// The limit `directory` is over, if any. The sandbox wrote the tree: a link is
+    /// one entry and is never followed, and the walk ends at the first entry past
+    /// `max_files`, so it reads at most `max_files + 1` entries.
+    pub fn exceeded(&self, directory: &Path) -> Option<Stop> {
+        let mut walk = TranscriptWalk::default();
+        walk.pending.push(directory.to_owned());
+        while let Some(directory) = walk.pending.pop() {
+            for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+                if let Some(stop) = walk.count(entry, self) {
+                    return Some(stop);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct TranscriptWalk {
+    bytes: u64,
+    files: u64,
+    pending: Vec<std::path::PathBuf>,
+}
+impl TranscriptWalk {
+    fn count(&mut self, entry: std::fs::DirEntry, bound: &TranscriptBound) -> Option<Stop> {
+        use std::os::unix::fs::MetadataExt;
+        self.files += 1;
+        if self.files > bound.max_files {
+            return Some(Stop::TranscriptFiles);
+        }
+        // DirEntry::metadata reports a link itself. Charge regular files for allocated blocks.
+        let metadata = entry.metadata().ok()?;
+        if metadata.is_dir() {
+            self.pending.push(entry.path());
+        } else if metadata.is_file() {
+            self.bytes = self
+                .bytes
+                .saturating_add(metadata.blocks().saturating_mul(512));
+            if self.bytes > bound.max_bytes {
+                return Some(Stop::TranscriptBytes);
+            }
+        }
+        None
+    }
+}
+
+/// The claim text for a stopped attempt whose work was saved (at most 500
+/// characters): a handoff, or a stop at the node's transcript limit.
+pub fn handoff_note(
+    reason: impl Into<Stop>,
+    changed: &[String],
+    stream: &[u8],
+    token: &[u8],
+) -> String {
+    use aq_protocol::HandoffReason::*;
+    let head = match reason.into() {
+        Stop::Handoff(OwnerStop) => "Handoff (owner stop)".to_owned(),
+        Stop::Handoff(ServiceStop) => "Handoff (service stop)".to_owned(),
+        Stop::Handoff(Restart) => "Handoff (node restart)".to_owned(),
+        Stop::TranscriptBytes => format!("Stopped ({TRANSCRIPT_LIMIT}: bytes)"),
+        Stop::TranscriptFiles => format!("Stopped ({TRANSCRIPT_LIMIT}: files)"),
+        Stop::BuildCacheBytes => format!("Stopped ({DISK_LIMIT}: build cache slot)"),
+    };
+    let paths = if changed.is_empty() {
+        "none".to_string()
+    } else {
+        let more = changed.len().saturating_sub(20);
+        let shown = changed[..changed.len() - more].join(", ");
+        if more > 0 {
+            format!("{shown} (+{more} more)")
+        } else {
+            shown
+        }
+    };
+    let mut note = format!(
+        "{head}: the agent was stopped before it finished; its work so far is saved. Changed: {paths}."
+    );
+    if let Some(text) = last_assistant_text(stream).filter(|t| !holds_secret(t.as_bytes(), token)) {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        note.push_str(&format!(
+            " Last agent message: {}.",
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+    fold_claim(note)
+}
+
+/// Omit agent text if any credential in this login would appear in the note.
+pub fn handoff_note_for_login(
+    reason: Stop,
+    changed: &[String],
+    stream: &[u8],
+    secrets: &[zeroize::Zeroizing<Vec<u8>>],
+) -> String {
+    let note = handoff_note(reason, changed, stream, &secrets[0]);
+    if secrets
+        .iter()
+        .skip(1)
+        .any(|token| holds_token(note.as_bytes(), token))
+    {
+        handoff_note(reason, changed, &[], &[])
+    } else {
+        note
+    }
+}
+
+/// A salvaged handoff's note, with the interrupted host's recorded stop reason, if any.
+pub fn salvage_note(
+    reason: aq_protocol::HandoffReason,
+    changed: &[String],
+    stopped: Option<&Option<String>>,
+) -> String {
+    let note = handoff_note(reason, changed, &[], &[]);
+    match stopped.and_then(Option::as_deref) {
+        Some(proof) => fold_claim(format!("{note} Host stop: {proof}.")),
+        None => note,
+    }
+}
+
+/// Whether `haystack` contains the token's exact bytes.
+pub fn holds_token(haystack: &[u8], token: &[u8]) -> bool {
+    !token.is_empty()
+        && haystack.len() >= token.len()
+        && haystack.windows(token.len()).any(|w| w == token)
+}
+
+/// The exact login token, or anything shaped like an AQ agent credential
+/// (`aqa_…`, 0006 §8: no AQ secret exists in the sandbox, so any is a leak).
+pub fn holds_secret(haystack: &[u8], token: &[u8]) -> bool {
+    holds_token(haystack, token) || aq_agent_channel::holds_agent_credential(haystack)
+}
+
+/// What the driver refuses to copy back, record or print: the exact login token
+/// anywhere, and any AQ agent credential shape that the base workspace did not
+/// already hold. A credential-shaped string that was in the repository before the
+/// agent ran (a test fixture in AQ's own source) is not a leak; the same shape with
+/// any other value is, and so is the login token wherever it appears.
+pub struct Secrets<'a> {
+    tokens: Vec<&'a [u8]>,
+    base: std::collections::BTreeSet<Vec<u8>>,
+}
+impl<'a> Secrets<'a> {
+    /// `base`: every path, file content and link target of the workspace as it was
+    /// given to the sandbox.
+    pub fn new(token: &'a [u8], base: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        Self::of_tokens(vec![token], base)
+    }
+    /// `new` for a login made of several secrets (a Codex ChatGPT login: its id,
+    /// access and refresh tokens). Each one is refused wherever it appears.
+    pub fn of_tokens(tokens: Vec<&'a [u8]>, base: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let shapes = |bytes| aq_agent_channel::agent_credentials(bytes).map(<[u8]>::to_vec);
+        Self {
+            tokens,
+            base: base.into_iter().flat_map(shapes).collect(),
+        }
+    }
+    pub fn holds(&self, haystack: &[u8]) -> bool {
+        self.tokens.iter().any(|token| holds_token(haystack, token))
+            || aq_agent_channel::agent_credentials(haystack).any(|c| !self.base.contains(c))
+    }
+}

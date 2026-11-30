@@ -1,8 +1,9 @@
 //! Subscription-backed native turn in its own central container/UID boundary.
-use crate::config::{Config, protected_read};
+use crate::config::protected_read;
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::Digest;
-use serde_json::{Value, json};
+use serde_json::Value;
+
 use std::{
     io::{Read, Write},
     os::unix::{
@@ -13,7 +14,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-mod claude;
+pub(crate) mod claude;
 
 /// The uid and gid agent work runs as; ordinary runs use [`Identity::NATIVE`]'s.
 pub(crate) const AGENT_UID: u32 = 10002;
@@ -70,88 +71,7 @@ impl Default for Identity {
     }
 }
 
-pub async fn native(c: &Config, home: &Path, credential: &Path, startup: &[u8]) -> Result<()> {
-    let identity = Identity::NATIVE;
-    unsafe {
-        libc::umask(0o077);
-    }
-    let settings = c
-        .subscription
-        .as_ref()
-        .context("subscription mode missing")?;
-    crate::tool::origin(&settings.server_origin)?;
-    ensure!(
-        settings.instructions.len() <= 131072,
-        "supervisor instruction bound"
-    );
-    let executable = verify_native(&c.native, &c.native_digest, identity)?;
-    let actions = home.join("action-receipts");
-    let text = match c.host.harness.harness.as_str() {
-        "codex" => codex_turn(c, home, credential, startup, &executable, &actions).await?,
-        "claude" => claude::turn(c, home, credential, startup, &executable, &actions).await?,
-        _ => anyhow::bail!("unsupported subscription harness"),
-    };
-    let token = protected_read_native(credential, identity.run_as)?;
-    let text = text.replace(std::str::from_utf8(&token)?, "[credential redacted]");
-    publish(c, credential, &shorten_message(text), &actions).await
-}
-
-async fn codex_turn(
-    c: &Config,
-    home: &Path,
-    credential: &Path,
-    startup: &[u8],
-    executable: &std::fs::File,
-    actions: &Path,
-) -> Result<String> {
-    let identity = Identity::NATIVE;
-    let settings = c
-        .subscription
-        .as_ref()
-        .context("subscription mode missing")?;
-    let auth = stage_login(&c.secret_file, home, identity)?;
-    let auth_path = home.join("auth.json");
-    let output = home.join("last-message.txt");
-    let args = exec_arguments(
-        "danger-full-access",
-        c.model.model.as_str(),
-        &c.workspace,
-        &output,
-    )?;
-    let overrides =
-        supervisor_overrides(settings, c.model.reasoning.as_str(), credential, actions)?;
-    let mut command = native_command(
-        executable,
-        exec_finish(args, overrides),
-        CommandHome {
-            home,
-            cwd: &c.workspace,
-        },
-        identity,
-    );
-    let mut child = command.spawn()?;
-    child
-        .stdin
-        .take()
-        .context("native stdin")?
-        .write_all(startup)?;
-    let status = tokio::task::spawn_blocking(move || child.wait()).await??;
-    // Retain only a validated refresh of this subscription account inside this
-    // central container; never write the operator's original host auth document.
-    let copied = copy_back(&c.secret_file, &auth_path, &auth, identity);
-    let _ = std::fs::remove_file(&auth_path);
-    copied?;
-    ensure!(status.success(), "native supervisor turn failed");
-    redact_login(
-        read_reply(&output, identity.run_as)?,
-        &[
-            &auth,
-            &Zeroizing::new(protected_read(&c.secret_file, 65536)?),
-        ],
-    )
-}
-
-fn supervisor_overrides(
+pub(crate) fn supervisor_overrides(
     settings: &crate::config::Subscription,
     reasoning: &str,
     credential: &Path,
@@ -450,6 +370,24 @@ pub(crate) fn native_command(
     directories: CommandHome<'_>,
     identity: Identity,
 ) -> std::process::Command {
+    native_command_mode(executable, args, directories, identity, false)
+}
+
+pub(crate) fn interactive_command(
+    executable: &std::fs::File,
+    args: Vec<String>,
+    directories: CommandHome<'_>,
+    identity: Identity,
+) -> std::process::Command {
+    native_command_mode(executable, args, directories, identity, true)
+}
+fn native_command_mode(
+    executable: &std::fs::File,
+    args: Vec<String>,
+    directories: CommandHome<'_>,
+    identity: Identity,
+    terminal: bool,
+) -> std::process::Command {
     let CommandHome { home, cwd } = directories;
     use std::os::fd::AsRawFd;
     let fd = executable.as_raw_fd();
@@ -470,7 +408,9 @@ pub(crate) fn native_command(
     } = identity;
     unsafe {
         command.pre_exec(move || {
-            crate::adapter::new_session()?;
+            if !terminal && libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -514,7 +454,7 @@ pub(crate) fn redact_login(mut text: String, documents: &[&[u8]]) -> Result<Stri
     Ok(text)
 }
 
-fn protected_read_native(path: &Path, owner: u32) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn protected_read_native(path: &Path, owner: u32) -> Result<Zeroizing<Vec<u8>>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -551,85 +491,4 @@ pub(crate) fn read_reply(path: &Path, owner: u32) -> Result<String> {
         "native final reply missing"
     );
     Ok(body)
-}
-
-fn shorten_message(mut body: String) -> String {
-    if body.len() > 16000 {
-        let mut end = 15900;
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-        body.push_str("\n[Reply shortened to fit the conversation.]");
-    }
-    body
-}
-
-async fn publish(c: &Config, credential: &Path, body: &str, actions: &Path) -> Result<()> {
-    // One short connection, closed before the HTTP retries: no pool, and no
-    // session held for their duration.
-    use sqlx::Connection as _;
-    let mut conn = sqlx::PgConnection::connect(&c.database_url).await?;
-    let existing: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM central_supervisor_replies WHERE dispatch_id=$1)",
-    )
-    .bind(c.central.dispatch_id)
-    .fetch_one(&mut conn)
-    .await?;
-    conn.close().await?;
-    if existing {
-        return Ok(());
-    }
-    let refs = action_receipts(actions)?;
-    let request = json!({"operation_id":uuid::Uuid::new_v4(),"message_id":uuid::Uuid::new_v4(),"dispatch_id":c.central.dispatch_id,"body":body,"attachments":refs.into_iter().map(|id|json!({"type":"action_receipt","operation_id":id})).collect::<Vec<_>>()});
-    let token = protected_read_native(credential, Identity::NATIVE.run_as)?;
-    let mut bearer = reqwest::header::HeaderValue::from_str(&format!(
-        "Bearer {}",
-        std::str::from_utf8(&token)?
-    ))?;
-    bearer.set_sensitive(true);
-    let url = crate::tool::origin(
-        &c.subscription
-            .as_ref()
-            .context("subscription mode")?
-            .server_origin,
-    )?
-    .join("v1/supervisor/conversation/replies")?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(8))
-        .build()?;
-    for _ in 0..3 {
-        match client
-            .post(url.clone())
-            .header(reqwest::header::AUTHORIZATION, bearer.clone())
-            .json(&request)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => return Ok(()),
-            Ok(r) if r.status().is_client_error() => anyhow::bail!("supervisor reply refused"),
-            _ => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
-        }
-    }
-    anyhow::bail!("supervisor reply confirmation unavailable")
-}
-
-fn action_receipts(actions: &Path) -> Result<Vec<uuid::Uuid>> {
-    let Ok(bytes) = protected_read_native(actions, Identity::NATIVE.run_as) else {
-        return Ok(Vec::new());
-    };
-    let mut receipts = Vec::new();
-    for id in std::str::from_utf8(&bytes)?
-        .lines()
-        .filter_map(|line| line.parse::<uuid::Uuid>().ok())
-    {
-        if !receipts.contains(&id) {
-            receipts.push(id);
-        }
-        if receipts.len() == 4 {
-            break;
-        }
-    }
-    Ok(receipts)
 }

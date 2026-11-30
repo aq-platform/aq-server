@@ -1,7 +1,7 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "e0ef3e2bfc7746ee88760f3652ad9d5a3ca9ea14",
-  "method": "Cargo package archives; public contract only, immutable integration candidate, no remote publication",
+  "source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
+  "method": "Verified merged worker source; public package source inventories match the daemon vendored packages.",
   "packages": [
     {
       "name": "aq-worker-protocol",
@@ -72,32 +72,19 @@
     },
     {
       "name": "aq-protocol",
-      "version": "0.1.4",
-      "archive_sha256": "a12a3e4802fe8f2abcf929c2242e81b7afc790259acb9b00611c3258453b4080",
+      "version": "0.1.5",
       "files": [
         {
-          "path": ".cargo_vcs_info.json",
-          "sha256": "b6035d0dbd0877d487a34cf8156fc044d39d2a7a19009226ed8aa4d3795ddbc0"
-        },
-        {
-          "path": "Cargo.lock",
-          "sha256": "170b8c78dccd7267b13ceab309e2a065f6595dc4934c4061acfe06092293b28b"
-        },
-        {
           "path": "Cargo.toml",
-          "sha256": "a72caaca794d57ce420a0e06e66d18a68b80d924888b82aa4cbe6d8940e3bf9e"
-        },
-        {
-          "path": "Cargo.toml.orig",
-          "sha256": "ed3cdff16b12cd1e83988cb2a661519e2af9085ca77ec22e1e1453be2c84abad"
+          "sha256": "6325165379aee380fa855489e00bf3a52928d82396f33070109db516ea505933"
         },
         {
           "path": "fixtures/machine-v1.json",
-          "sha256": "f3cdf47c95ab08690d0b38c689ae8dee571c30a71fa4433f8affd4018fa833e9"
+          "sha256": "54a8d0ac52beedf3be5436bf456b005e6ac5d73bf241c4371a13fd614aa1a719"
         },
         {
           "path": "src/lib.rs",
-          "sha256": "3722357f5a0b46042716113f7d4cf091da79705a454b916a7d1ef867c1310094"
+          "sha256": "c457c3423faea2431c5a1fd847b42eb3599ed30f4cfd9dd2da29c39e96d15c3d"
         }
       ]
     }

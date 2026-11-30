@@ -57,7 +57,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp "target/$CARGO_PROFILE/aq-server" /out/
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 libexpat1 libssl3 zlib1g \
+# python3: delivery's branch.renumber_migrations runs the default branch's
+# scripts/renumber-migrations.py and scripts/migration_catalog.py of the
+# delivered repository in a scratch clone (task e8fd200b).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 libexpat1 libssl3 zlib1g python3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 aq && useradd --uid 10001 --gid aq --create-home --home-dir /home/aq aq
 
@@ -82,8 +85,8 @@ COPY --from=git-build /opt/aq-git-runtime /opt/aq-git-runtime
 RUN ln -s /opt/aq-git-runtime/bin/git /usr/bin/git
 COPY vendor/git-candidate.json /usr/share/agent-q/git-candidate.json
 ENV PATH="/opt/aq-git-runtime/bin:${PATH}"
-COPY vendor/aq-dashboard-v0.1.7.tar.gz /tmp/dashboard.tar.gz
-RUN echo '16b05ac79dfce3ab7adfa163e4971e1de9b1512fdb544ce668a4205c90ec9d90  /tmp/dashboard.tar.gz' | sha256sum -c - \
+COPY vendor/aq-dashboard-v0.1.8.tar.gz /tmp/dashboard.tar.gz
+RUN echo '78580996cfd1e8d0af9cb5a302260d37ec69db5232ef86c8c05a3771b132afaa  /tmp/dashboard.tar.gz' | sha256sum -c - \
     && mkdir -p /usr/share/agent-q/dashboard \
     && tar -xzf /tmp/dashboard.tar.gz -C /usr/share/agent-q/dashboard \
     && rm /tmp/dashboard.tar.gz

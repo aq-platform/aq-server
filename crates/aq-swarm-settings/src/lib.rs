@@ -51,6 +51,14 @@ pub struct IndividualCellLimit {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
+    /// Independent supervisor capacity; absent or zero is unlimited.
+    #[serde(default)]
+    pub supervisor_capacity: Option<u32>,
+
+    #[serde(default)]
+    pub supervisor_provider_limits: Vec<ProviderLimit>,
+    #[serde(default)]
+    pub balancing: aq_selection::BalancingPolicy,
     #[serde(default)]
     pub provider_limits: Vec<ProviderLimit>,
     #[serde(default)]
@@ -59,6 +67,13 @@ pub struct Limits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_provider: Option<ProviderLimit>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_capacity: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<aq_selection::BalancingPolicy>,
     pub operation_id: uuid::Uuid,
     pub expected_revision: String,
     pub provider: Option<ProviderLimit>,
@@ -165,4 +180,24 @@ fn validate(matrix: &[CellLimit], levels: &[LevelCell]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod balancing_tests {
+    use super::*;
+    #[test]
+    fn existing_settings_load_balancing_defaults_and_limits_requests_accept_policy() {
+        let old: Limits = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.balancing, aq_selection::BalancingPolicy::default());
+        let request: LimitsRequest = serde_json::from_value(serde_json::json!({
+            "operation_id": uuid::Uuid::from_u128(1), "expected_revision":"1",
+            "provider":null,"cell":null,"balancing":{"usage_weight":4,"stale_after_ms":60000}
+        }))
+        .unwrap();
+        let policy = request.balancing.unwrap();
+        assert!(policy.valid());
+        assert_eq!(policy.usage_weight, 4);
+        assert_eq!(policy.stale_after_ms, 60000);
+        assert_eq!(policy.hard_ceiling_percent, 95);
+    }
 }

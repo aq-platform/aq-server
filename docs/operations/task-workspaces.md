@@ -13,6 +13,8 @@ For example, a terminal repair filed against the server can declare both require
 }
 ```
 
+A running agent can first call `task.workspace.targets` to list requestable project UUIDs, labels, repository names, default branches and read/write access modes for its own task under current sharing rules. Legacy bindings without onboarding metadata return null repository and branch. Source resolution and revision fencing still run at request time.
+
 A running agent can submit the same body with the scoped `task.workspace.request` command. Submit related requirements together so AQ checkpoints the current attempt once. The request is idempotent for the same inputs. The successor receives the approved workspace and a fresh database. Preserve any SQL setup in migrations or fixtures in source.
 
 ## Target project policy
@@ -53,8 +55,8 @@ staging the sources into the sandbox.
 A fresh worker can fetch a pinned commit after its branch moves. AQ first
 tries the normal Git checkout. When the commit is absent, AQ serves a retained
 bundle for that repository, binding generation and commit. Repeated downloads
-reuse the bundle. The source-retention settings `max_bundle_bytes` and
-`max_staging_bytes` bound the size of an export and the workspace bundle
+reuse the bundle. The source-retention limits `max_bundle_bytes` and
+`max_staging_bytes` (the Settings value `source-retention-limits`) bound the size of an export and the workspace bundle
 reservations. These bundles currently have no automatic eviction. Capacity
 exhaustion can delay tasks that need a new bundle.
 

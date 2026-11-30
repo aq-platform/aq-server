@@ -8,7 +8,6 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-mod central_sessions;
 mod dashboard_actions;
 mod dashboard_aggregation;
 mod dashboard_assets;
@@ -19,6 +18,7 @@ mod dashboard_read;
 mod dashboard_search;
 mod dashboard_swarm;
 mod dashboard_task_knowledge;
+mod dashboard_uncertain_operations;
 mod dashboard_usage;
 mod dashboard_worker_actions;
 mod human_graph;

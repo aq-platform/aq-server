@@ -37,11 +37,13 @@ pub struct DeliveryLimits {
     #[serde(default = "require_landed_results")]
     pub require_landed_results: bool,
     /// The most bytes of failed-job log the host keeps for a failed required
-    /// check, read through the GitHub App and redacted.
+    /// check, read through the GitHub App and redacted; also the most bytes of
+    /// a failed `branch.renumber_migrations` step's output kept with it.
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-    /// How long AQ waits between project supervisor reminders for a still-current hold.
+    /// How long AQ waits before it offers a result again after a definitive
+    /// publication rejection, unless the result's facts change.
     #[serde(default = "hold_followup_interval_ms")]
     pub hold_followup_interval_ms: u64,
     /// The longest a merge waits in the base branch's merge queue before AQ
@@ -49,6 +51,11 @@ pub struct DeliveryLimits {
     /// Settings stored before this field existed read as the default.
     #[serde(default = "longest_merge_queue_wait_ms")]
     pub longest_merge_queue_wait_ms: u64,
+    /// The least time between two looks at GitHub for one running check wait
+    /// or merge, so polling stays inside the GitHub App's hourly request
+    /// budget. Settings stored before this field existed read as the default.
+    #[serde(default = "github_poll_interval_ms")]
+    pub github_poll_interval_ms: u64,
 }
 fn require_landed_results() -> bool {
     true
@@ -61,6 +68,9 @@ fn hold_followup_interval_ms() -> u64 {
 }
 fn longest_merge_queue_wait_ms() -> u64 {
     4 * 60 * 60 * SECOND_MS
+}
+fn github_poll_interval_ms() -> u64 {
+    30 * SECOND_MS
 }
 impl Default for DeliveryLimits {
     fn default() -> Self {
@@ -75,13 +85,14 @@ impl Default for DeliveryLimits {
             check_log_bytes: check_log_bytes(),
             hold_followup_interval_ms: hold_followup_interval_ms(),
             longest_merge_queue_wait_ms: longest_merge_queue_wait_ms(),
+            github_poll_interval_ms: github_poll_interval_ms(),
         }
     }
 }
 impl DeliveryLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
-        let fields: [(&str, u64, u64, u64); 9] = [
+        let fields: [(&str, u64, u64, u64); 10] = [
             (
                 "main_sync_interval_ms",
                 self.main_sync_interval_ms,
@@ -136,6 +147,12 @@ impl DeliveryLimits {
                 SECOND_MS,
                 WEEK_MS,
             ),
+            (
+                "github_poll_interval_ms",
+                self.github_poll_interval_ms,
+                SECOND_MS,
+                DAY_MS,
+            ),
         ];
         for (name, value, least, most) in fields {
             if !(least..=most).contains(&value) {
@@ -150,20 +167,24 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 2] = ["hold_followup_interval_ms", "longest_merge_queue_wait_ms"];
+const KEPT_WHEN_ABSENT: [&str; 3] = [
+    "hold_followup_interval_ms",
+    "longest_merge_queue_wait_ms",
+    "github_poll_interval_ms",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryLimitsChange {
     limits: DeliveryLimits,
     /// [`KEPT_WHEN_ABSENT`] by index: whether the request left it out.
-    kept: [bool; 2],
+    kept: [bool; 3],
 }
 
 impl DeliveryLimitsChange {
     pub(crate) fn replace(limits: DeliveryLimits) -> Self {
         Self {
             limits,
-            kept: [false; 2],
+            kept: [false; 3],
         }
     }
 
@@ -182,6 +203,9 @@ impl DeliveryLimitsChange {
         }
         if self.kept[1] {
             limits.longest_merge_queue_wait_ms = stored.longest_merge_queue_wait_ms;
+        }
+        if self.kept[2] {
+            limits.github_poll_interval_ms = stored.github_poll_interval_ms;
         }
         limits
     }
@@ -225,12 +249,13 @@ mod tests {
         assert!(d.require_landed_results);
         assert_eq!(d.check_log_bytes, 16_384);
         assert_eq!(d.longest_merge_queue_wait_ms, 14_400_000);
+        assert_eq!(d.github_poll_interval_ms, 30_000);
         assert_eq!(d.validate(), Ok(()));
     }
     #[test]
     fn each_field_is_refused_at_zero_and_over_its_maximum() {
         type Set = fn(&mut DeliveryLimits, u64);
-        let setters: [(&str, Set, u64); 9] = [
+        let setters: [(&str, Set, u64); 10] = [
             (
                 "main_sync_interval_ms",
                 |l, v| l.main_sync_interval_ms = v,
@@ -271,6 +296,11 @@ mod tests {
                 "longest_merge_queue_wait_ms",
                 |l, v| l.longest_merge_queue_wait_ms = v,
                 WEEK_MS,
+            ),
+            (
+                "github_poll_interval_ms",
+                |l, v| l.github_poll_interval_ms = v,
+                DAY_MS,
             ),
         ];
         for (name, set, most) in setters {
@@ -332,6 +362,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(change.resolve(owner).longest_merge_queue_wait_ms, 60_000);
+        assert_eq!(serde_json::to_value(&change).unwrap(), stored);
+    }
+    #[test]
+    fn the_github_poll_interval_defaults_and_is_kept_when_not_sent() {
+        let mut stored = serde_json::to_value(DeliveryLimits::default()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("github_poll_interval_ms");
+        let read: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(read.github_poll_interval_ms, 30_000);
+        let change = DeliveryLimitsChange::from_request(stored.clone()).unwrap();
+        let owner = DeliveryLimits {
+            github_poll_interval_ms: 5_000,
+            ..Default::default()
+        };
+        assert_eq!(change.resolve(owner).github_poll_interval_ms, 5_000);
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
     }
     #[test]

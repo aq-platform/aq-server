@@ -16,7 +16,7 @@ use snapshot::fence_snapshot;
 
 /// Internal authenticated-caller service, never a grant. Task/context arguments
 /// must be obtained from their real owners. Replays retain their original result;
-/// new observations need a new operation ID. No provider calls occur here.
+/// new observations need a new operation ID. Quota reads share the dashboard cache.
 pub async fn resolve_trusted(
     state: &AppState,
     actor: Uuid,
@@ -59,12 +59,12 @@ async fn resolve_with_principal(
     if let Some(decision) = publication.replay().await? {
         return Ok(decision);
     }
-    let (project, input) = inputs::collect(state, request, snapshot.digest()).await?;
+    let (project, mut input) = inputs::collect(state, request, snapshot.digest()).await?;
     use aq_swarm_settings::placement::{self, PlacementError};
     let result = if workspace_alternative {
-        placement::select_for_workspace(&state.store.pool, &launch, &input).await
+        placement::select_for_workspace(&state.store.pool, &launch, &mut input).await
     } else {
-        placement::select(&state.store.pool, &launch, &input).await
+        placement::select(&state.store.pool, &launch, &mut input).await
     };
     let outcome = result.map_err(|e| match e {
         PlacementError::Database(e) => db(e),

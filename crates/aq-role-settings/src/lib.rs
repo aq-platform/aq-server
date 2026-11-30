@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod attempts;
+pub mod authoring;
 pub mod delivery;
 pub mod driver;
 #[cfg(feature = "project_environments")]
@@ -19,19 +20,28 @@ pub mod http;
 pub mod node;
 pub mod observation;
 pub mod refusals;
+pub mod source_retention;
+pub mod startup;
 mod store;
 pub mod suggestions;
+
+pub mod supervisor;
 pub mod tasks;
 pub use store::{
-    activate_stored, active_snapshot, apply, apply_referenced, check_binding, delete, document_of,
-    driver_limits, get, install_defaults, list, node_limits, observation_limits, pin,
-    release_finished_pins, routing_document, save, save_limits, save_routing_document,
-    save_selection_defaults, save_supervisor_document, selection_defaults, settings, snapshot,
-    startup, supervisor_document, unpin,
+    activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
+    delete, document_of, driver_limits, get, install_defaults, list, node_limits,
+    observation_limits, pin, release_finished_pins, routing_document, save, save_limits,
+    save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
+    settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
 };
 pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
 #[cfg(feature = "project_environments")]
 pub use store::{environment_limits, save_environment_limits};
+
+pub use store::{
+    global_supervisor_document, save_global_supervisor_document, save_supervisor_limits,
+    supervisor_limits,
+};
 
 /// Something outside this store that names one of its documents, such as a
 /// project binding's default role.
@@ -89,6 +99,10 @@ pub struct StoreLimits {
     /// What one quantum of the playbook driver may do ([`driver`]).
     #[serde(default)]
     pub driver: driver::DriverLimits,
+    /// The startup-text ceiling and the bound of the task thread in it
+    /// ([`startup`]).
+    #[serde(default)]
+    pub startup: startup::StartupLimits,
 }
 fn default_refusals_kept() -> u32 {
     1000
@@ -101,6 +115,7 @@ impl Default for StoreLimits {
             operations_kept: 200,
             refusals_kept: default_refusals_kept(),
             driver: driver::DriverLimits::default(),
+            startup: startup::StartupLimits::default(),
         }
     }
 }
@@ -136,6 +151,14 @@ pub struct Settings {
     /// The delivery limits (spec 0016 §4), a Settings value of their own.
     pub delivery_limits: delivery::DeliveryLimits,
     pub delivery_limits_revision: i64,
+    /// The `supervisor` limits group, a Settings value of its own.
+    pub supervisor_limits: supervisor::SupervisorLimits,
+
+    pub supervisor_limits_revision: i64,
+    /// The global supervisor's role text. Empty means the compiled text.
+    pub global_supervisor_markdown: String,
+
+    pub global_supervisor_revision: i64,
 }
 
 /// The active snapshot and the store revision it was read at.
@@ -166,12 +189,20 @@ pub enum Change {
     ObservationLimits(observation::ObservationLimits),
     /// The node limits. They are not part of a snapshot.
     NodeLimits(node::NodeLimits),
+    /// The playbook authoring limits. They are not part of a snapshot.
+    AuthoringLimits(authoring::AuthoringLimits),
+    /// The source-retention byte limits. They are not part of a snapshot.
+    SourceRetentionLimits(source_retention::SourceRetentionLimits),
     /// The project supervisor's role text. It is not part of a snapshot.
     SupervisorDocument(String),
     /// The delivery document. It is not part of a snapshot.
     DeliveryDocument(String),
     /// The delivery limits. They are not part of a snapshot.
     DeliveryLimits(delivery::DeliveryLimitsChange),
+    /// The `supervisor` limits group. It is not part of a snapshot.
+    SupervisorLimits(supervisor::SupervisorLimitsChange),
+    /// The global supervisor's role text. It is not part of a snapshot.
+    GlobalSupervisorDocument(String),
     /// The environment limits (spec 0017 §6.7). They are not part of a snapshot.
     #[cfg(feature = "project_environments")]
     EnvironmentLimits(environments::EnvironmentLimits),

@@ -102,14 +102,11 @@ struct Manifest {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    // stderr only: stdout carries machine-read output (manifest, readiness).
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+
+    // The same output, and a ring of recent warnings and errors for
+    // `platform.diagnostics`.
+
+    aq_server::platform_diagnostics::init_tracing();
     let result = match cli.command {
         Command::Serve { vault } => serve(vault).await,
         Command::Healthcheck { vault } => std::process::exit(healthcheck(vault).await),

@@ -27,6 +27,7 @@ async fn fixed_public_source_reads_preserve_original_age_and_refuse_released_ret
     let handle = Uuid::new_v4();
     let policy = configure_main(&mut f, handle);
     let (_dir, _socket, listener) = install_git(&mut f);
+    crate::common::set_source_limits(&f.db.pool().await, 1024 * 1024, 65536).await;
     let released = Arc::new(AtomicBool::new(false));
     let peer_released = released.clone();
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -102,6 +103,7 @@ async fn named_main_follows_remote_pushes_through_synced_retained_heads() {
     let configured = Uuid::new_v4();
     let policy = configure_main(&mut f, configured);
     let (_dir, socket, listener) = install_git(&mut f);
+    crate::common::set_source_limits(&f.db.pool().await, 1024 * 1024, 65536).await;
     // The fixture remote's `main`, and the heads aq-git retained by handle.
     let (a, c) = ("a".repeat(40), "c".repeat(40));
     let repository = frozen.project.binding.repository_id;
@@ -245,8 +247,6 @@ fn install_git(
             git_socket: socket.clone(),
             git_root: dir.path().join("git"),
             staging_root: dir.path().join("stage"),
-            max_staging_bytes: 1024 * 1024,
-            max_bundle_bytes: 65536,
             bulk_concurrency: 1,
             incomplete_ttl_secs: 60,
             git_deadline_ms: 30_000,

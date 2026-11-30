@@ -24,35 +24,23 @@ fn route(edit: impl FnOnce(&mut RouteLimits)) -> Option<RouteLimits> {
     edit(&mut route);
     Some(route)
 }
-/// (profile candidate, harness, state, first reason) of each trace, in order.
-fn rows(out: &SelectionOutcome) -> Vec<(String, String, CandidateState, String)> {
-    (out.traces.iter())
-        .map(|t| {
-            let reason = t.reason_codes.first().cloned().unwrap_or_default();
-            (
-                t.profile_candidate_id.clone(),
-                t.harness.clone(),
-                t.state,
-                reason,
-            )
-        })
-        .collect()
-}
 #[test]
-fn legacy_provider_and_harness_filters_are_queued_preferences() {
+fn legacy_preferences_do_not_prioritize_a_provider() {
     let (catalog, mut input) = fixture();
     input.route = route(|r| {
         r.pinned = true;
         r.providers = vec!["fixture-b".into()];
         r.harnesses = vec!["opencode".into()];
     });
-    let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
-    assert_eq!(choice.provider, "fixture-b");
-
-    input.observations[1].state = Availability::QuotaUnavailable;
-    input.observations[1].cooldown_until_ms = 5000;
-    let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
-    assert_eq!(choice.provider, "fixture-a");
+    assert_eq!(
+        select(&catalog, &input)
+            .unwrap()
+            .resolved
+            .unwrap()
+            .choice
+            .provider,
+        "fixture-a"
+    );
 }
 
 /// An advertised and qualified sandbox harness can honor the queued route's preference.
@@ -72,69 +60,42 @@ fn node_advertising_both_sandbox_harnesses_is_selected_for_either() {
         }];
     }
     for harness in ["codex", "claude"] {
-        input.route = route(|r| r.harnesses = vec![harness.into()]);
+        input.route = route(|r| {
+            r.balancing = Some(BalancingPolicy {
+                required_harnesses: vec![harness.into()],
+                ..Default::default()
+            })
+        });
         let chosen = select(&catalog, &input).unwrap().resolved.unwrap().choice;
         assert_eq!(chosen.harness, harness);
     }
     // Without the sandbox adapter identity the Codex harness is refused.
     input.node.harnesses[0].adapter.id =
         aq_session_protocol::Text::new("aq.codex-result-local-adapter").unwrap();
-    input.route = route(|r| r.harnesses = vec!["codex".into()]);
-    let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
-    assert_ne!(choice.harness, "codex");
+    input.route = route(|r| {
+        r.balancing = Some(BalancingPolicy {
+            required_harnesses: vec!["codex".into()],
+            ..Default::default()
+        })
+    });
+    assert!(select(&catalog, &input).unwrap().resolved.is_none());
     input.node.harnesses.retain(|h| h.harness == "codex");
     assert!(select(&catalog, &input).unwrap().resolved.is_none());
 }
 #[test]
-fn preferred_harness_is_tried_first_and_profile_order_is_kept_otherwise() {
+fn legacy_harness_preferences_leave_deterministic_ties_in_profile_order() {
     let (catalog, mut input) = two_harnesses();
-    let out = select(&catalog, &input).unwrap();
-    let chosen = &out.resolved.as_ref().unwrap().choice;
-    assert_eq!(
-        (
-            chosen.profile_candidate_id.as_str(),
-            chosen.harness.as_str()
-        ),
-        (PRIMARY, "codex")
-    );
-    let order = |out: &SelectionOutcome| {
-        rows(out)
-            .into_iter()
-            .map(|(c, h, _, _)| {
-                format!("{}/{h}", if c == PRIMARY { "primary" } else { "fallback" })
-            })
-            .collect::<Vec<_>>()
-    };
-    let profile_order = [
-        "primary/codex",
-        "primary/claude",
-        "fallback/opencode",
-        "fallback/gemini",
-    ];
-    assert_eq!(order(&out), profile_order);
+    let first = select(&catalog, &input).unwrap().resolved.unwrap().choice;
     input.route = route(|r| r.prefer = vec!["claude".into(), "gemini".into()]);
-    let out = select(&catalog, &input).unwrap();
-    let chosen = &out.resolved.as_ref().unwrap().choice;
     assert_eq!(
-        (
-            chosen.profile_candidate_id.as_str(),
-            chosen.harness.as_str()
-        ),
-        (PRIMARY, "claude")
+        select(&catalog, &input)
+            .unwrap()
+            .resolved
+            .unwrap()
+            .choice
+            .candidate_id,
+        first.candidate_id
     );
-    assert_eq!(
-        order(&out),
-        [
-            "primary/claude",
-            "fallback/gemini",
-            "primary/codex",
-            "fallback/opencode"
-        ]
-    );
-    // A preferred harness that no candidate row has keeps the profile order exactly.
-    input.route = route(|r| r.prefer = vec!["pi".into()]);
-    let out = select(&catalog, &input).unwrap();
-    assert_eq!(order(&out), profile_order);
 }
 #[test]
 fn the_server_fixture_inputs_roundtrip_and_a_route_changes_their_digest() {

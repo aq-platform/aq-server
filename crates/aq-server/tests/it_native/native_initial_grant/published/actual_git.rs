@@ -131,6 +131,7 @@ async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
     };
     config.profiled_execution = Some(Arc::new(profiled));
     case.env.env.state.config = Arc::new(config);
+    crate::common::set_source_limits(&case.env.env.pool, 4_194_304, 1_048_576).await;
     case.env.env.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -139,8 +140,6 @@ async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
                 git_root: root,
                 git_socket: socket.clone(),
                 staging_root: dir.join("actual-staging"),
-                max_staging_bytes: 4_194_304,
-                max_bundle_bytes: 1_048_576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,

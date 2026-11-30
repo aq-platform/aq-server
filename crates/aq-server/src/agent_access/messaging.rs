@@ -285,13 +285,14 @@ async fn send(
             return Err(Error("not_found"));
         }
     }
+    let (thread_id, recipient, mailbox_key) = mail_address(tx, &request, supervisor).await?;
     let cursor = append(
         tx,
         Envelope {
             message_id: request.message_id,
-            thread_id: request.thread_id,
-            recipient: serde_json::to_value(&request.recipient)?,
-            mailbox_key: request.recipient.key()?,
+            thread_id,
+            recipient,
+            mailbox_key,
             body: &request.body,
         },
         &sender,
@@ -303,6 +304,26 @@ async fn send(
     receipt(tx, &actor, request.operation_id, &payload, &response).await?;
     Ok(response)
 }
+/// Where a message is stored: its thread, its stored recipient and its mailbox
+/// key. Mail a session sends to a supervisor goes to that supervisor's inbox,
+/// apart from the conversation the owner reads.
+async fn mail_address(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &Send,
+    supervisor: Option<Uuid>,
+) -> Result<(Uuid, Value, String)> {
+    if let Some(conversation) = supervisor {
+        return global::inbox_of(tx, conversation)
+            .await
+            .map_err(|_| Error("not_found"));
+    }
+    Ok((
+        request.thread_id,
+        serde_json::to_value(&request.recipient)?,
+        request.recipient.key()?,
+    ))
+}
+
 /// Reserve retained capacity under the sending project's supervisor scope.
 async fn admit_supervisor(
     tx: &mut Transaction<'_, Postgres>,

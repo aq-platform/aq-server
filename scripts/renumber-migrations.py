@@ -22,6 +22,10 @@ lines belong to main's migrations):
     `pub const FORMAT: u32 = N;`; other constants keep their numbers;
   * `migration N` in comments and docs, and a zero padded `NNNN`.
 
+Each renamed migration uses its own number mapping. Outside migrations, bare
+numbers shared by branch migrations with different destinations are ambiguous
+and stay unchanged; exact file stems still follow the corresponding rename.
+
 The catalog itself is generated from the directory, so it needs no edit. If
 the branch has not merged origin/main yet, main's own new migrations are
 missing from the tree; the script says so, and the catalog passes after the
@@ -154,24 +158,29 @@ def plan(root, base_ref):
     renames = [(old, new) for old, new in pairs if old != new]
     edits = {}
     if renames:
-        numbers = {int(old[:4]): int(new[:4]) for old, new in renames}
+        destinations = {}
+        for old, new in pairs:
+            destinations.setdefault(int(old[:4]), set()).add(int(new[:4]))
+        numbers = {old: next(iter(targets)) for old, targets in destinations.items()
+                   if len(targets) == 1}
         stems = {old[:-4]: new[:-4] for old, new in renames}
-        added = {f"{MIGRATIONS}/{old}" for old, _ in pairs}
-        edits = plan_edits(root, added, added_lines(root, merge_base), rewriter(numbers, stems))
+        migrations = {f"{MIGRATIONS}/{old}": rewriter({int(old[:4]): int(new[:4])}, stems)
+                      for old, new in renames}
+        edits = plan_edits(root, migrations, added_lines(root, merge_base), rewriter(numbers, stems))
     return pairs, renames, edits, top, on_main
 
 
-def plan_edits(root, added, changed, rewrite):
+def plan_edits(root, migrations, changed, rewrite):
     edits = {}
-    # Every line in a new migration belongs to the branch. Other migrations belong to main.
+    # Only renamed migrations may change, and each uses its own number mapping.
     candidates = {path: which for path, which in changed.items() if not path.startswith(f"{MIGRATIONS}/")}
-    candidates.update(dict.fromkeys(added))
+    candidates.update(dict.fromkeys(migrations))
     for path, which in sorted(candidates.items()):
         text = read_candidate(root / path)
         if text is None:
             continue
-        new_text = rewrite_lines(text, which, rewrite)
-        if new_text != text or path in added:
+        new_text = rewrite_lines(text, which, migrations.get(path, rewrite))
+        if new_text != text or path in migrations:
             edits[path] = new_text
     return edits
 

@@ -215,6 +215,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn project_supervisors_cannot_inspect_nudge_or_restart_supervisors() {
+        for target in [P, Q] {
+            for (method, tool) in [
+                (Method::GET, "inspect"),
+                (Method::POST, "nudge"),
+                (Method::POST, "restart"),
+            ] {
+                let path = format!("/api/supervisors/{target}/{tool}");
+                assert!(!names_only(P, &method, &path, None), "{method} {path}");
+            }
+        }
+    }
+
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
     /// refuses an attempt launched in another project.
     #[test]
@@ -295,6 +309,22 @@ mod tests {
                 !names_only(P, &Method::POST, "/api/v1/actions", Some(&body)),
                 "{kind}"
             );
+        }
+    }
+
+    /// A project supervisor may pause and resume its own project, and no other.
+    #[test]
+    fn a_project_supervisor_pauses_and_resumes_only_its_own_project() {
+        for verb in ["pause", "resume"] {
+            let path = |project| format!("/api/projects/{project}/{verb}");
+            assert!(names_only(P, &Method::POST, &path(P), None), "{verb}");
+            assert!(!names_only(P, &Method::POST, &path(Q), None), "{verb}");
+            assert!(!names_only(
+                P,
+                &Method::POST,
+                &format!("/api/projects/{verb}"),
+                None
+            ));
         }
     }
 

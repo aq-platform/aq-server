@@ -111,8 +111,6 @@ impl Workspace {
                 git_root: self.socket.parent().unwrap().join("state"),
                 git_socket: self.socket.clone(),
                 staging_root: runtime.join("source-staging"),
-                max_staging_bytes: 1 << 30,
-                max_bundle_bytes: 1 << 28,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 3600,
                 keep_per_task: 2,
@@ -125,6 +123,7 @@ impl Workspace {
 
     async fn bind(&self, f: &mut Fixture) {
         let pool = f.db.pool().await;
+        crate::common::set_source_limits(&pool, 1 << 30, 1 << 28).await;
         let home = f.selection.lineage.project_id;
         let (mut target, mut observation): (Value, Value) = sqlx::query_as(
             "SELECT binding,binding_observation FROM project_execution_bindings WHERE project_id=$1",

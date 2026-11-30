@@ -113,3 +113,15 @@ Use `aq commands` to see the attempt's available commands. Invoke the task
 actions through `aq run <command>` or the equivalent `aq task …` commands.
 When delivery is uncertain, use `aq operation show <operation_id>` with the
 original ID.
+
+### Dependency project scope
+
+`task.dependency.add` supports blockers in the dependent task's project only.
+Cross-project dependencies are unsupported: Graph mutations are scoped to one
+workspace. Owner and supervisor callers receive HTTP 422 with the non-retryable
+code `blocker_not_in_project` if the blocker ID is absent from that workspace or
+is assigned to another project. A genuinely missing blocker receives the same
+code; it does not assert that the ID exists elsewhere. Resolve or create the
+blocker in the dependent task's project before retrying with a new operation ID.
+This refusal also applies with `resume_held=true`: no edge or dependency intent
+is recorded and no hold is released.

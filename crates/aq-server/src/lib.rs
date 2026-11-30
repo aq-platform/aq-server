@@ -26,6 +26,8 @@ mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
 pub mod observations;
+
+pub mod platform_diagnostics;
 pub mod playbooks;
 pub mod profiled_execution;
 pub mod project_bindings;
@@ -276,7 +278,11 @@ pub fn build_admin_router_with_optional_owners(
     let media_routes = media
         .map(result_media::api::routes)
         .unwrap_or_else(|| result_media::api::unavailable_routes(false));
+
+    let supervisor_terminals = manual_agents::supervisor_terminals(&state).0;
+
     let app = Router::new()
+        .merge(supervisor_terminals)
         .merge(
             dashboard
                 .as_ref()
@@ -314,6 +320,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(agent_access::admin_routes(state.clone()))
         .merge(hibernation::admin_routes())
         .merge(source_retention::admin_routes())
+        .merge(profiled_execution::source_exports::orphans::routes())
         .merge(execution::api::admin_routes(state.clone()))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readiness::readyz))
@@ -411,7 +418,11 @@ fn build_worker_router_inner(
         .merge(task_workspace_delivery::worker_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes(&state.config.projects));
+
+    let supervisor_terminals = manual_agents::supervisor_terminals(&state).1;
+
     let router = Router::new()
+        .merge(supervisor_terminals)
         .merge(closure)
         .merge(worker_api::worker_routes(state.clone()))
         .merge(delegated_permits::incarnation::routes(state.clone()))

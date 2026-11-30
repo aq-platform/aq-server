@@ -1,0 +1,56 @@
+//! A real fixture CLI and tmux pane, transported by the controller's shared PTY.
+use super::*;
+use axum::{Router, extract::WebSocketUpgrade, routing::get};
+use futures_util::StreamExt;
+
+#[tokio::test]
+async fn controller_streams_the_existing_pane_without_typing_or_starting_a_cli() {
+    let mut f = Fixture::new("claude").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.config.server_origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut frames) = tokio::sync::mpsc::channel(1);
+    let app = Router::new().route("/v1/supervisor/{id}/terminal-stream", get(move |ws: WebSocketUpgrade| {
+        let tx = tx.clone();
+        async move { ws.on_upgrade(move |mut socket| async move {
+            use axum::extract::ws::Message;
+            let connection = Uuid::new_v4();
+            socket.send(Message::Text(json!({"kind":"attach","connection_id":connection,"generation":1,"read_only":true}).to_string().into())).await.unwrap();
+            let mut bytes = Vec::new();
+            while let Some(frame) = socket.next().await {
+                match frame.unwrap() {
+                    Message::Text(text) => {
+                        let ready: Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(ready["kind"], "ready");
+                        assert_eq!(ready["connection_id"], connection.to_string());
+                    }
+                    Message::Binary(frame) => {
+                        assert_eq!(&frame[..16], connection.as_bytes());
+                        bytes.extend_from_slice(&frame[16..]);
+                        if bytes.windows(b"persistent-pane".len()).any(|b| b == b"persistent-pane") {
+                            tx.send(()).await.unwrap();
+                            return;
+                        }
+                    }
+                    Message::Ping(bytes) => socket.send(Message::Pong(bytes)).await.unwrap(),
+                    _ => (),
+                }
+            }
+        }) }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    f.input("PRINT persistent-pane").await;
+    f.wait_input("PRINT persistent-pane").await;
+    f.wait_idle().await;
+    let pid = c.pane_pid().await.unwrap();
+    c.step(1001).await.unwrap();
+    frames.recv().await.unwrap();
+    assert_eq!(c.pane_pid().await.unwrap(), pid);
+    let inputs = std::fs::read_to_string(f.home().join("inputs.log")).unwrap();
+    assert_eq!(inputs.lines().count(), 2, "viewing types no input");
+    f.stop(&mut c, 1002).await;
+    server.abort();
+    let _ = server.await;
+}

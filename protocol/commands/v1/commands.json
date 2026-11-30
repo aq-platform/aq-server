@@ -2365,6 +2365,44 @@
     {
       "cli": [
         "operation",
+        "acknowledge"
+      ],
+      "grant": "operation.acknowledge",
+      "kind": "mutation",
+      "name": "operation.acknowledge",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:54f66b0ace4e59813f1d3cdea9c1e22abdae0dfd222aa0021bd307077b4e1fe9",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "description": "The operation ID, as operation.show shows it",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/operations/{id}/acknowledge"
+          }
+        }
+      },
+      "summary": "Acknowledge an operation whose outcome stays unknown after looking it up: it leaves Needs your attention, and its disposition stays unknown with who acknowledged it and when",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "operation",
         "recover"
       ],
       "grant": "operation.recover",
@@ -8623,7 +8661,7 @@
       },
       "summary": "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
       "target": {
-        "rule": "own"
+        "rule": "own_task"
       }
     },
     {
@@ -8671,6 +8709,36 @@
       "target": {
         "param": "task_id",
         "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
+        "targets"
+      ],
+      "grant": "task.workspace.request",
+      "kind": "read",
+      "name": "task.workspace.targets",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "params",
+          "params_digest": "sha256:99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/agent/workspace/targets"
+          }
+        }
+      },
+      "summary": "List projects and access modes this task may request with task.workspace.request",
+      "target": {
+        "rule": "own_task"
       }
     },
     {

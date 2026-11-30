@@ -158,6 +158,14 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<PullRequest>;
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// Every reported check and commit status on the default branch head.
+    async fn default_branch_checks(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Check the PR head against base branch protection, rulesets, and any
     /// additional names supplied by the project.
     async fn checks(
@@ -221,6 +229,14 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _sha: &str,
     ) -> GitHubResult<Vec<String>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Where git fetches and pushes the repository, with the HTTP header that
+    /// authenticates it (a secret, for git's environment only).
+    async fn git_remote(
+        &self,
+        _repo: &GitHubRepository,
+    ) -> GitHubResult<crate::migration_renumber::ForgeRemote> {
         Err(GitHubApiError::Unconfigured)
     }
 }

@@ -22,7 +22,9 @@ pub use selection::{
     Launch, LaunchRetryBackoff, ResolveError, SelectionDefaults, SelectionOverrides,
     drop_removed_keys,
 };
-pub use startup::{StartupError, StartupInput, StartupPart, StartupText, assemble_startup};
+pub use startup::{
+    StartupError, StartupInput, StartupPart, StartupText, assemble_startup, describe_breakdown,
+};
 pub use validate::{
     DocumentLimits, DocumentSet, Problem, Snapshot, SourceDocument, compile, validate,
 };

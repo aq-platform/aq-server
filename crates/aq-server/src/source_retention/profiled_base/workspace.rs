@@ -25,7 +25,10 @@ pub(crate) async fn chunk(
         hex: base.into(),
     };
     let root = rt.config.git_root.clone();
-    let max = rt.config.max_bundle_bytes;
+    let max = {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        limits(&mut conn).await?.max_bundle_bytes
+    };
     let mut out = read_chunk(
         root.clone(),
         repository,
@@ -187,8 +190,8 @@ async fn reserve(
     base: &str,
     limit: u64,
 ) -> Result<()> {
-    let quota = runtime(state)?.config.max_staging_bytes;
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let quota = limits(&mut tx).await?.max_staging_bytes;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('workspace-bundle-quota',0))")
         .execute(&mut *tx)
         .await

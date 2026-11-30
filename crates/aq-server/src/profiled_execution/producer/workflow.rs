@@ -57,6 +57,7 @@ async fn runtime(
     state: &AppState,
     auth: &AuthenticatedNode,
     request: &Poll,
+    diagnostics: &PollDiagnostics<'_>,
 ) -> Result<
     (
         registration::RegisteredRuntime,
@@ -131,7 +132,13 @@ async fn runtime(
     if modes.is_empty() {
         return Err(refused());
     }
-    let row=sqlx::query("SELECT boot_id,sequence,snapshot FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE").bind(auth.id()).fetch_optional(&mut *tx).await.map_err(db)?.ok_or_else(|| refused())?;
+    let row = sqlx::query("SELECT boot_id,sequence,snapshot FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE").bind(auth.id()).fetch_optional(&mut *tx).await.map_err(db)?;
+    // No usable inventory is a wait of its own, not an unexplained refusal: when the
+    // node's latest inventory was rejected (e.g. at `commit_inventory`) the poll says so.
+    let Some(row) = row else {
+        diagnostics.record(None, inventory_reason(state, auth, "inventory_missing"));
+        return Err(refused());
+    };
     let snapshot: CapabilitySnapshot =
         serde_json::from_value(row.get("snapshot")).map_err(|_| refused())?;
     if row.get::<Uuid, _>("boot_id") != request.identity.boot_id
@@ -143,6 +150,7 @@ async fn runtime(
             })
         || now(state)? >= snapshot.expires_at_ms
     {
+        diagnostics.record(None, inventory_reason(state, auth, "inventory_stale"));
         return Err(refused());
     }
     tx.commit().await.map_err(db)?;
@@ -247,6 +255,24 @@ async fn selection(
     )
     .await
 }
+/// The reason a node has no usable inventory while its latest inventory report is
+/// still refused (an acceptance newer than the refusal, or one still live, clears it).
+fn inventory_rejection_reason(state: &AppState, auth: &AuthenticatedNode) -> Option<&'static str> {
+    let at = u64::try_from((state.clock)().timestamp_millis()).ok()?;
+    state
+        .store
+        .inventory_diagnostics
+        .unresolved_reason(auth.id(), at)
+}
+
+fn inventory_reason(
+    state: &AppState,
+    auth: &AuthenticatedNode,
+    otherwise: &'static str,
+) -> &'static str {
+    inventory_rejection_reason(state, auth).unwrap_or(otherwise)
+}
+
 struct PollDiagnostics<'a> {
     capture: Option<&'a crate::scheduling_diagnostics::Capture>,
     clock: &'a crate::Clock,
@@ -442,7 +468,10 @@ pub(super) async fn poll_slot(
     let diagnostics = PollDiagnostics::new(state, request);
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
-        diagnostics.record(None, "zero_available_slots");
+        // A node whose inventory the server last refused advertises nothing to offer
+        // against; that is the reason, not the zero it then reports.
+        let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
+        diagnostics.record(None, reason);
         page.validate_for(request).map_err(|_| refused())?;
         return Ok(page);
     }
@@ -500,7 +529,8 @@ async fn offers(
     supports_workspace: bool,
 ) -> Result<PollDelivery, AppError> {
     let diagnostics = PollDiagnostics::new(state, request);
-    let (runtime, snapshot, modes) = on_heap(|| runtime(state, auth, request)).await?;
+    let (runtime, snapshot, modes) =
+        on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
     if request.available.slots == 0 {
         return Ok(page);
     }
@@ -558,9 +588,14 @@ async fn offers(
         .profiled_execution
         .as_ref()
         .ok_or_else(|| refused())?;
-    let staging = (state.source_retention.as_ref())
-        .map(|r| (r.config.max_staging_bytes, r.config.max_bundle_bytes));
     let mut conn = state.store.pool.acquire().await.map_err(|_| refused())?;
+    let staging = if state.source_retention.is_some() {
+        let limits = crate::source_retention::limits(&mut conn).await;
+        let limits = limits.map_err(|_| refused())?;
+        Some((limits.max_staging_bytes, limits.max_bundle_bytes))
+    } else {
+        None
+    };
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),
@@ -582,7 +617,7 @@ async fn offers(
     {
         diagnostics.record(None, "project_history_capacity_hold");
     }
-    let candidates = config
+    let mut candidates = config
         .projects
         .iter()
         .filter(|p| p.enabled && !gate.is_held(p.project_id))
@@ -591,6 +626,20 @@ async fn offers(
             priority: p.priority,
         })
         .collect::<Vec<_>>();
+    // A project disabled with `project.disable` is skipped up front, before
+    // any Graph read or per-task assessment, and reported once, not per pass.
+    let ids: Vec<Uuid> = candidates.iter().map(|c| c.project_id).collect();
+    let off = on_heap(|| fairness::disabled(&state.store.pool, &ids))
+        .await
+        .map_err(db)?;
+    fairness::report_disabled(&ids, &off);
+    candidates.retain(|c| !off.contains(&c.project_id));
+    // A paused project admits no new attempt: skipped like a disabled one.
+
+    {
+        let held = crate::project_bindings::pause::paused_among(state, &ids).await?;
+        candidates.retain(|c| !held.contains(&c.project_id));
+    }
     let graph = state.agent_access.as_ref().ok_or_else(|| refused())?;
     let polled_at = now(state)?;
     let recorded = on_heap(|| fairness::recorded(&state.store.pool))
@@ -632,7 +681,25 @@ async fn offers(
             let record =
                 on_heap(|| crate::project_bindings::current(state, policy.project_id)).await?;
             if !(record.binding).eligible_node(&state.config.projects, auth.id()) {
-                diagnostics.record(None, "project_node_ineligible");
+                // Keep the rejected project's observed ready task IDs so the
+                // global digest can explain which work this node cannot run.
+                // A diagnostic read failure must not block other projects.
+                if diagnostics.capture.is_some()
+                    && let Ok(ready) = on_heap(|| {
+                        graph.scheduling_ready_for_project(
+                            &record.binding,
+                            8,
+                            None,
+                            state.clock.as_ref(),
+                            &state.store.pool,
+                        )
+                    })
+                    .await
+                {
+                    for task in ready.items {
+                        diagnostics.record(Some(task.revision.task_id), "project_node_ineligible");
+                    }
+                }
                 continue;
             }
             // The head page first, as ever. When nothing on it can be offered
@@ -959,6 +1026,21 @@ async fn offers(
             }
             None => None,
         };
+        // A replacement whose retained base is out of date observes the moving ref, as a new
+        // offer does (`replacement::fresh_base`); its work is on the task branch it starts from.
+        let fresh_base = match replacement
+            .as_ref()
+            .filter(|_| enrolled && retained.is_some())
+        {
+            Some(r) => {
+                let fresh = || {
+                    replacement::fresh_base(state, task.task_id, r.predecessor, &context.context)
+                };
+                on_heap(fresh).await?
+            }
+            None => false,
+        };
+        let retained = retained.filter(|_| !fresh_base);
         // Past the fence, a newer revision differs only in placement: export it again.
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
@@ -1006,6 +1088,10 @@ async fn offers(
                     frozen,
                 )
                 .map_err(|_| AppError::Internal)?;
+                // Hold the operation owner through reservation, I/O and durable completion.
+                // Cancellation or process loss drops the transaction and makes it reapable.
+                let (_export_owner, operation) =
+                    source_exports::orphans::own_offer(state, operation).await?;
                 let reserved =
                     on_heap(|| reservation(state, &compiled, operation, task.task_id, observed));
                 Ok(match reserved.await? {
@@ -1100,7 +1186,7 @@ async fn offers(
             holds::cleared(&state.store.pool, task.task_id).await;
         }
         let observed = async {
-            let source = if replacement.is_some() {
+            let source = if replacement.is_some() && !fresh_base {
                 on_heap(|| {
                     source::observe_retained(
                         state,

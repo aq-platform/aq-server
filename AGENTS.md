@@ -127,7 +127,11 @@ branch wrote it (`value='N'`, `supported >= N`, `COUNTS_N`, `PRIORS_N`,
 `*_FORMAT N`, `const FORMAT: u32 = N;`, `migration N`). `--check` only reports and exits 1 when
 renumbering is needed. Its test is `python3 scripts/test-renumber-migrations.py`.
 CI ran against an older main, so run `python3 scripts/renumber-migrations.py --check`
-again right before merging (after `git fetch`).
+again right before merging (after `git fetch`). For delivered task results the
+host can do this itself: host catalog 2.10.0's `branch.renumber_migrations`
+merges main into the task branch, runs main's copy of the script, commits and
+re-publishes, when the delivery playbook asks for it
+([`docs/implementation/delivery-migration-renumber-rule.md`](docs/implementation/delivery-migration-renumber-rule.md)).
 
 ### Budgets
 
@@ -157,6 +161,8 @@ crate's lib lines may not be higher than on main.
 | `fmt and clippy` | 10 min |
 | Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
+
+**Pull requests run the fast gate; the merge queue runs everything** (owner, 2026-11-29). On `pull_request` the heavy jobs (test archive and shards, feature-on runs, doctests, the smoke, execution, recovery and update-lifecycle suites) are skipped, which GitHub and AQ delivery count as passed; `fmt and clippy` (with migration numbering and the build budget), agent-contract conformance, musl and postgres-only still run. The full suite runs once on the `merge_group` run, which is what guards `main`, and on pushes to `main`. A green pull request therefore proves only the fast gate: run the tests you touched before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):

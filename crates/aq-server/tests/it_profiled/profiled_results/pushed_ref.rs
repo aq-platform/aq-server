@@ -98,6 +98,7 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let socket = directory.path().join("git.sock");
     let at = Arc::new(Mutex::new(None));
     let calls = ref_show_peer(socket.clone(), task_ref.clone(), at.clone());
+    crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -106,8 +107,6 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
                 staging_root: directory.path().join("staging"),
                 git_root: directory.path().join("git"),
                 git_socket: socket,
-                max_staging_bytes: 1048576,
-                max_bundle_bytes: 1048576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,
@@ -424,8 +423,6 @@ fn runtime_at(
                 staging_root: directory.join("staging"),
                 git_root: directory.join("git"),
                 git_socket: socket,
-                max_staging_bytes: 1048576,
-                max_bundle_bytes: 1048576,
                 bulk_concurrency: 1,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,

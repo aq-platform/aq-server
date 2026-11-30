@@ -221,7 +221,7 @@ pub fn step(
     }
     observe_progress(&mut ep, evidence, now);
     if let Some(explanation) = evidence.explanation {
-        let intent = explain(&mut ep, explanation, now);
+        let intent = explain(&mut ep, explanation, policy, now);
         return (ep, intent);
     }
     ep.incident_open = false;
@@ -241,9 +241,26 @@ fn observe_progress(ep: &mut Episode, evidence: &Evidence, now: u64) {
     }
 }
 
-fn explain(ep: &mut Episode, explanation: Explanation, now: u64) -> Option<Intent> {
+fn explain(
+    ep: &mut Episode,
+    explanation: Explanation,
+    policy: &ExecutionPolicy,
+    now: u64,
+) -> Option<Intent> {
     ep.explained_through_ms = Some(now);
-    if explanation == Explanation::ObservationsUnavailable && !ep.incident_open {
+    // No event of any kind from a launched session: the harness or its node hung. Silence
+    // runs from the last observation, or from the episode's start when there never was one.
+    let silent_since = ep.observed_through_ms.unwrap_or(ep.interval_started_ms);
+    if explanation == Explanation::SessionSilent
+        && now.saturating_sub(silent_since) >= policy.silence_bound_ms
+    {
+        return Some(Intent::Stop);
+    }
+    if matches!(
+        explanation,
+        Explanation::ObservationsUnavailable | Explanation::SessionSilent
+    ) && !ep.incident_open
+    {
         ep.incident_open = true;
         ep.incidents += 1;
         let ordinal = ep.incidents;
@@ -498,6 +515,65 @@ mod tests {
         assert!(!intents.iter().any(Intent::is_destructive));
         assert_eq!(ep.rung, Rung::Observing);
         assert!(ep.incident_open);
+    }
+
+    fn silent_evidence() -> Evidence {
+        let mut ev = Evidence::quiet(0);
+        ev.last_progress_ms = None;
+        ev.observed_through_ms = None;
+        ev.explanation = Some(Explanation::SessionSilent);
+        ev
+    }
+
+    #[test]
+    fn silent_session_is_stopped_at_the_bound_then_replaced_on_proof() {
+        let bound = policy().silence_bound_ms;
+        let mut ep = fresh();
+        let mut ev = silent_evidence();
+        // Before the bound: one monitoring incident, nothing destructive.
+        let before = run(&mut ep, &ev, 0, bound - MIN);
+        assert_eq!(before, [Intent::MonitoringIncident { ordinal: 1 }]);
+        // At the bound: a typed stop, once.
+        let at = run(&mut ep, &ev, bound, bound);
+        assert_eq!(at, [Intent::Stop]);
+        assert_eq!(ep.rung, Rung::Stopping);
+        // The stop is provable, and only then is the task offered again.
+        ev.stop_confirmed = true;
+        let after = run(&mut ep, &ev, bound + MIN, bound + 2 * MIN);
+        assert_eq!(after, [Intent::Replace]);
+        assert_eq!(ep.rung, Rung::Replaced);
+    }
+
+    #[test]
+    fn silence_counts_from_the_last_observation_and_unconfirmed_stop_quarantines() {
+        let bound = policy().silence_bound_ms;
+        let mut ep = fresh();
+        let mut ev = silent_evidence();
+        ev.observed_through_ms = Some(10 * MIN);
+        // Observed at minute 10: the bound ends at minute 10 + bound, not at `bound`.
+        let early = run(&mut ep, &ev, 0, bound + 9 * MIN);
+        assert!(!early.contains(&Intent::Stop));
+        let stop = run(&mut ep, &ev, bound + 10 * MIN, bound + 10 * MIN);
+        assert_eq!(stop, [Intent::Stop]);
+        // No stop proof inside the confirmation window: quarantine, never a replacement.
+        let end = bound + 10 * MIN + policy().stop_confirm_ms;
+        let rest = run(&mut ep, &ev, bound + 11 * MIN, end);
+        assert_eq!(
+            rest,
+            [Intent::Quarantine {
+                reason: "stop_uncertain".into()
+            }]
+        );
+        assert_eq!(ep.rung, Rung::Quarantined);
+    }
+
+    #[test]
+    fn unavailable_source_is_never_stopped_for_silence() {
+        let mut ep = fresh();
+        let mut ev = silent_evidence();
+        ev.explanation = Some(Explanation::ObservationsUnavailable);
+        let intents = run(&mut ep, &ev, 0, 3 * policy().silence_bound_ms);
+        assert!(!intents.contains(&Intent::Stop));
     }
 
     #[test]

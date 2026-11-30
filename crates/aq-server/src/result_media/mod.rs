@@ -109,9 +109,19 @@ impl Owner {
         sqlx::query("INSERT INTO result_media_storage(storage_id,root_fingerprint,created_at_ms) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(root.id).bind(&root.fingerprint).bind(now(&state)? as i64).execute(&mut *tx).await.map_err(sql)?;
         let binding:(Uuid,String)=sqlx::query_as("SELECT storage_id,root_fingerprint FROM result_media_storage WHERE singleton FOR SHARE").fetch_one(&mut *tx).await.map_err(sql)?;
+<<<<<<< HEAD
         if binding.0 != root.id
             || (binding.1 != root.fingerprint && binding.1 != root.legacy_fingerprint)
         {
+=======
+        if binding == (root.id, root.legacy_fingerprint.clone()) {
+            sqlx::query("UPDATE result_media_storage SET root_fingerprint=$1 WHERE singleton")
+                .bind(&root.fingerprint)
+                .execute(&mut *tx)
+                .await
+                .map_err(sql)?;
+        } else if binding != (root.id, root.fingerprint.clone()) {
+>>>>>>> refs/remotes/central/main
             return Err(Error::Storage);
         }
         tx.commit().await.map_err(sql)?;

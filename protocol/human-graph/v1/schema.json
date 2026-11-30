@@ -965,6 +965,18 @@
             "type": "string",
             "maxLength": 64
           },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The node the attempt runs on."
+          },
+          "last_event_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "When the server last recorded an observation event of the attempt, in epoch milliseconds; null when none has arrived. A granted attempt with a null or old value is silent: a hung launch or a quiet run."
+          },
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           }
@@ -973,7 +985,9 @@
           "task_id",
           "attempt_id",
           "session_id",
-          "status"
+          "status",
+          "node_id",
+          "last_event_at_ms"
         ],
         "additionalProperties": false
       },
@@ -1843,6 +1857,47 @@
                       "maxLength": 128
                     }
                   },
+                  "balancing": {
+                    "type": "object",
+                    "properties": {
+                      "availability_weight": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      },
+                      "usage_weight": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      },
+                      "hard_ceiling_percent": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      },
+                      "stale_after_ms": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "required_harnesses": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 128
+                        }
+                      },
+                      "required_providers": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 128
+                        }
+                      }
+                    },
+                    "additionalProperties": false
+                  },
                   "lane": {
                     "type": [
                       "string",
@@ -1998,12 +2053,13 @@
       },
       "HumanAttemptRecoveryWait": {
         "type": "object",
-        "description": "The recovery a stopped or closed holding attempt waits for, or the backoff before AQ reoffers a task after repeated verified launch failures.",
+        "description": "The recovery a stopped or closed holding attempt waits for, the backoff before AQ reoffers a task after repeated verified launch failures, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
         "properties": {
-          "code": { "enum": ["closure_does_not_prove_nonstart", "closed_launch_settlement_pending", "stopped_result_recovery_pending", "launch_retry_backoff"] },
+          "code": { "enum": ["closure_does_not_prove_nonstart", "closed_launch_settlement_pending", "stopped_result_recovery_pending", "launch_retry_backoff", "launch_overdue"] },
           "attempt_id": { "type": "string", "format": "uuid" },
+          "node_id": { "type": "string", "format": "uuid" },
           "blocker_owner": { "enum": ["aq_operator", "aq_scheduler", "aq_worker"] },
-          "wake_condition": { "enum": ["original_launch_evidence_reconciled", "closed_launch_settlement", "stopped_result_reconciled", "launch_retry_backoff_elapsed"] },
+          "wake_condition": { "enum": ["original_launch_evidence_reconciled", "closed_launch_settlement", "stopped_result_reconciled", "launch_retry_backoff_elapsed", "launch_overdue_settlement"] },
           "next_check_at_ms": { "type": "integer", "minimum": 1 },
           "message": { "type": "string", "maxLength": 512 }
         },
@@ -2135,7 +2191,7 @@
         "additionalProperties": false
       },
       "HumanOfferRefusalReason": {
-        "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the project's `context_bytes` ceiling (`project_ceiling`); `limiting` says which of the two it is. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
+        "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
         "oneOf": [
           {
             "type": "object",
@@ -2146,6 +2202,19 @@
               "execution_profile": { "type": "string", "minLength": 1, "maxLength": 128 },
               "profile_limit": { "type": "integer", "minimum": 0 },
               "project_ceiling": { "type": "integer", "minimum": 0 },
+              "sources": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "bytes": { "type": "integer", "minimum": 0 }
+                  },
+                  "required": ["source", "bytes"],
+                  "additionalProperties": false
+                }
+              },
               "limiting": { "enum": ["startup_context_bytes", "project_context_bytes"] },
               "message": { "type": "string", "maxLength": 512 },
               "recorded_at_ms": { "type": "integer" }

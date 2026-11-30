@@ -199,6 +199,7 @@ impl Root {
         } else {
             read(&lock, marker.len(), &Digest::of(&marker))?;
         }
+<<<<<<< HEAD
         // Persist only reboot-stable identity. st_dev may change when a virtual
         // disk is reattached; live descriptor checks still compare it normally.
         let m = stat(&dir)?;
@@ -228,6 +229,28 @@ impl Root {
         )
         .as_str()[7..]
             .to_owned();
+=======
+        let m = private(&dir, true)?;
+        let digest = |text: String| Digest::of(text.as_bytes()).as_str()[7..].to_owned();
+        // No st_dev: a host restart can reattach the same disk as another device.
+        let fingerprint = digest(format!(
+            "aq.result-media.root.v2\n{id}\n{}\n{}\n{}\n{}\n",
+            m.ino(),
+            m.uid(),
+            meta.ino(),
+            meta.uid()
+        ));
+        // shortcut: v1 rows are rebound to v2 at startup; delete once every installation runs v2.
+        let legacy_fingerprint = digest(format!(
+            "aq.result-media.root.v1\n{id}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            m.dev(),
+            m.ino(),
+            m.uid(),
+            meta.dev(),
+            meta.ino(),
+            meta.uid()
+        ));
+>>>>>>> refs/remotes/central/main
         let staging = child(&dir, "staging")?;
         let objects = child(&dir, "objects")?;
         let root = Arc::new(Self {

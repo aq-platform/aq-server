@@ -88,9 +88,12 @@ async fn original_proposal_expiry_does_not_limit_new_execution_lease() {
 async fn issued_history_is_immutable_and_changed_request_cannot_replay() {
     let f = prepared(true).await;
     let auth = auth(&f.c).await;
-    let first = phase_execution::prepare(&f.c.env.env.state, &auth, &f.prepared, Uuid::new_v4())
-        .await
-        .unwrap();
+    // A retryable 503 under load changed nothing: the same request is sent again.
+    let first = crate::common::retry::while_retryable(crate::common::retry::busy, || {
+        phase_execution::prepare(&f.c.env.env.state, &auth, &f.prepared, Uuid::new_v4())
+    })
+    .await
+    .unwrap();
     let before = rows(&f.c).await;
     for sql in [
         "UPDATE profiled_phase_execution_grants SET expires_at_ms=expires_at_ms+1",
@@ -113,9 +116,11 @@ async fn issued_history_is_immutable_and_changed_request_cannot_replay() {
             .is_err()
     );
     assert_eq!(before, rows(&f.c).await);
-    let replay = phase_execution::prepare(&f.c.env.env.state, &auth, &f.prepared, Uuid::new_v4())
-        .await
-        .unwrap();
+    let replay = crate::common::retry::while_retryable(crate::common::retry::busy, || {
+        phase_execution::prepare(&f.c.env.env.state, &auth, &f.prepared, Uuid::new_v4())
+    })
+    .await
+    .unwrap();
     assert_eq!(
         first.receipt.digest().unwrap(),
         replay.receipt.digest().unwrap()

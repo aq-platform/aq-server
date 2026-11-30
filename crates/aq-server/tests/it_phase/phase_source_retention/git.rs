@@ -48,6 +48,7 @@ impl Actual {
         };
         config.profiled_execution = Some(Arc::new(profiled));
         c.env.env.state.config = Arc::new(config);
+        crate::common::set_source_limits(&c.env.env.pool, 8 * 1024 * 1024, 1024 * 1024).await;
         c.env.env.state.source_retention = Some(Arc::new(
             aq_server::source_retention::Runtime::new(
                 aq_server::source_retention::SourceRetentionConfig {
@@ -56,8 +57,6 @@ impl Actual {
                     git_root: central.root.clone(),
                     git_socket: central.socket.clone(),
                     staging_root: parent.join("retention-staging"),
-                    max_staging_bytes: 8 * 1024 * 1024,
-                    max_bundle_bytes: 1024 * 1024,
                     bulk_concurrency: 1,
                     incomplete_ttl_secs: 60,
                     git_deadline_ms: 30_000,

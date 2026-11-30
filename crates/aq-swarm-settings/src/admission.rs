@@ -84,18 +84,6 @@ async fn occupancy(conn: &mut PgConnection) -> Result<Vec<(Cell, bool)>, sqlx::E
         });
         out.push((cell, status == "pending"));
     }
-    // Central supervisor generations reserve before dispatch and retain the
-    // pinned admission class even if the owner's supervisor profile changes.
-    let supervisors:Vec<(Option<String>,Option<String>)>=sqlx::query_as("SELECT s.provider,s.intelligence_class FROM central_session_generations g LEFT JOIN swarm_supervisor_admissions s USING(actor_id,generation) WHERE g.state_bytes::jsonb#>>'{data,phase}' NOT IN ('stopped_reported','cancelled_before_start')").fetch_all(&mut *conn).await?;
-    for (provider, class) in supervisors {
-        out.push((
-            Cell {
-                provider: provider.unwrap_or_else(|| "unknown".into()),
-                intelligence_class: class.unwrap_or_else(|| "__unclassified".into()),
-            },
-            false,
-        ));
-    }
     Ok(out)
 }
 fn attempt_cell(row: &sqlx::postgres::PgRow) -> Cell {
@@ -179,6 +167,17 @@ pub(crate) struct Capacity {
 
 impl Capacity {
     pub(crate) async fn load(conn: &mut PgConnection) -> Result<Option<Self>, sqlx::Error> {
+        Self::load_inner(conn, false).await
+    }
+    pub(crate) async fn for_selection(
+        conn: &mut PgConnection,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        Self::load_inner(conn, true).await
+    }
+    async fn load_inner(
+        conn: &mut PgConnection,
+        measure: bool,
+    ) -> Result<Option<Self>, sqlx::Error> {
         if !available(conn).await? {
             return Ok(None);
         }
@@ -193,6 +192,8 @@ impl Capacity {
                 .execute(&mut *conn)
                 .await?;
             Some(occupancy(conn).await?)
+        } else if measure {
+            Some(occupancy(conn).await?)
         } else {
             None
         };
@@ -201,6 +202,28 @@ impl Capacity {
             providers,
             active,
         }))
+    }
+
+    pub(crate) fn measure(&self, input: &mut aq_selection::SelectionInputs) {
+        let snapshot = input.balancing.get_or_insert_with(Default::default);
+        snapshot.policy = self.settings.limits.balancing.clone();
+        let active = self.active.as_deref().unwrap_or_default();
+        for measurement in &mut snapshot.providers {
+            let cell = Cell {
+                provider: measurement.provider.clone(),
+                intelligence_class: input.project.intelligence_profile.clone(),
+            };
+            if let Some((provider, class)) = configured_limits(&self.settings, &cell) {
+                measurement.provider_limit = provider;
+                measurement.cell_limit = class;
+            }
+            measurement.provider_running = active
+                .iter()
+                .filter(|(c, w)| !w && (c.provider == cell.provider || c.provider == "unknown"))
+                .count() as u32;
+            measurement.cell_running =
+                active.iter().filter(|(c, w)| !w && c == &cell).count() as u32;
+        }
     }
 
     pub(crate) fn reason(&self, cell: Option<&Cell>) -> Option<&'static str> {
@@ -213,6 +236,9 @@ impl Capacity {
             } else {
                 UNCLASSIFIED
             });
+        }
+        if !has_limits(&self.settings) {
+            return None;
         }
         let active = self.active.as_ref()?;
         let Some(cell) = cell else {
@@ -374,4 +400,39 @@ pub async fn clear_waiting(conn: &mut PgConnection, task: Uuid) -> Result<(), sq
             .await?;
     }
     Ok(())
+}
+
+/// Supervisors never enter worker occupancy. Session reservations use their
+/// own capacity, serialized with the Settings singleton lock.
+pub async fn supervisor_check(
+    conn: &mut PgConnection,
+    provider: &str,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let settings = crate::lock(conn).await.map_err(|e| match e {
+        crate::Error::Database(e) => e,
+        _ => sqlx::Error::Protocol("invalid swarm settings".into()),
+    })?;
+    let membership = crate::providers::membership(conn).await?;
+    if !crate::providers::includes(membership.as_ref(), provider) {
+        return Ok(Some(PROVIDER_REMOVED));
+    }
+    let total = settings.limits.supervisor_capacity.filter(|n| *n != 0);
+    let provider_limit = settings
+        .limits
+        .supervisor_provider_limits
+        .iter()
+        .find(|p| p.provider == provider)
+        .and_then(|p| p.limit);
+    if total.is_none() && provider_limit.is_none() {
+        return Ok(None);
+    }
+    let active: Vec<Option<String>> = sqlx::query_scalar("SELECT provider FROM supervisor_sessions WHERE phase IN ('starting','running','restarting','stopping')")
+        .fetch_all(conn).await?;
+    let running = active
+        .iter()
+        .filter(|p| p.as_deref().is_none_or(|p| p == provider))
+        .count();
+    Ok((total.is_some_and(|limit| active.len() >= limit as usize)
+        || provider_limit.is_some_and(|limit| running >= limit as usize))
+    .then_some(CEILING))
 }

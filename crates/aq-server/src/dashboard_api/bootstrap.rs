@@ -18,10 +18,9 @@ async fn global_supervisor(pool: &sqlx::PgPool) -> Supervisor {
             reason: "The global supervisor conversation is not provisioned".into(),
         };
     };
-    let bound = crate::agent_access::supervisor_conversation::dispatch::binding(pool, Some(id))
-        .await
-        .is_some();
-    let ready = aq_supervisor_control::connected(pool, id).await;
+    let bound: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_sessions WHERE conversation_id=$1 AND phase IN ('starting','running','restarting'))")
+        .bind(id).fetch_one(pool).await.unwrap_or(false);
+    let ready = !bound && aq_supervisor_control::connected(pool, id).await;
     let (status, reason) = match (bound, ready) {
         (true, _) => ("available", "central_session_active"),
         (false, true) => ("available", "central_service_ready"),
@@ -73,7 +72,7 @@ pub(in crate::dashboard_api) async fn bootstrap(
 async fn pending_operations(runtime: &Runtime, a: &Auth) -> Result<(Vec<Uuid>, bool)> {
     let mut tx = tx(runtime).await?;
     let mut pending: Vec<Uuid> = if a.owner {
-        sqlx::query_scalar("SELECT operation_id FROM (SELECT operation_id,created_at FROM dashboard_operations WHERE principal_id=$1 AND retired_at IS NULL AND disposition IN ('pending','unknown') UNION ALL SELECT n.operation_id,to_timestamp(n.created_at_ms::double precision/1000) AS created_at FROM human_graph_operations n WHERE n.actor_id=$1 AND n.status->>'state' IN ('pending','unknown') AND NOT EXISTS(SELECT 1 FROM dashboard_operations d WHERE d.operation_id=n.operation_id)) pending ORDER BY created_at,operation_id LIMIT 101")
+        sqlx::query_scalar("SELECT operation_id FROM (SELECT operation_id,created_at FROM dashboard_operations WHERE principal_id=$1 AND retired_at IS NULL AND disposition IN ('pending','unknown') AND acknowledged_at IS NULL UNION ALL SELECT n.operation_id,to_timestamp(n.created_at_ms::double precision/1000) AS created_at FROM human_graph_operations n WHERE n.actor_id=$1 AND n.status->>'state' IN ('pending','unknown') AND NOT EXISTS(SELECT 1 FROM dashboard_operations d WHERE d.operation_id=n.operation_id)) pending ORDER BY created_at,operation_id LIMIT 101")
             .bind(a.actor).fetch_all(&mut *tx).await.map_err(|_|Error::Unavailable)?
     } else {
         vec![]

@@ -97,3 +97,29 @@ fn titles_are_read_once_per_task_and_then_served_from_the_cache() {
     finish(held.titles(read));
     assert!(reads.borrow().is_empty());
 }
+
+#[test]
+fn current_provider_split_includes_starting_reservations() {
+    let mut i = input(vec![node(
+        (1, "a"),
+        WorkerHealth::Online,
+        (Some(4), 3),
+        vec![],
+    )]);
+    for (id, provider, phase) in [
+        (5, "anthropic", AgentPhase::Running),
+        (6, "openai", AgentPhase::Starting),
+        (7, "openai", AgentPhase::Running),
+    ] {
+        let mut a = agent(uid(id), "model", phase);
+        a.provider = Some(provider.into());
+        i.agents.push((uid(1), a));
+    }
+    let s = assemble(i).unwrap();
+    assert_eq!(
+        s.provider_split,
+        BTreeMap::from([("anthropic".into(), 1), ("openai".into(), 2)])
+    );
+    let json = serde_json::to_value(s).unwrap();
+    assert_eq!(json["provider_split"]["openai"], 2);
+}

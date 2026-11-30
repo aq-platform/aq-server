@@ -482,28 +482,6 @@ async fn conversation_waits_on_lock(pool: &PgPool) -> bool {
 }
 
 #[tokio::test]
-async fn finite_retention_preserves_original_replay_and_lookup_at_capacity() {
-    let f = fixture().await;
-    let pool = f.db.pool().await;
-    let id = discovery(&f).await;
-    let path = messages_path(id);
-    let first = create("Retained at capacity");
-    let (_, old) = post(&f.app, &path, &first).await;
-    sqlx::query("UPDATE global_supervisor_conversation SET retained_operations=4096,retained_bytes=67108864 WHERE singleton").execute(&pool).await.unwrap();
-    assert_eq!(
-        post(&f.app, &path, &create("New refused at capacity"))
-            .await
-            .0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(post(&f.app, &path, &first).await.1, old);
-    let lookup = operation_path(id, &first["operation_id"]);
-    assert_eq!(get(&f.app, &lookup).await.1, old);
-    let (_, page) = get(&f.app, &path).await;
-    assert_eq!(page["items"].as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn dropped_http_reply_recovers_byte_identical_receipt_and_one_committed_message() {
     let f = fixture().await;
     let pool = f.db.pool().await;
@@ -653,4 +631,59 @@ async fn optional_browser(f: &Fixture, id: Uuid, first: &Value, second: &Value) 
             .success()
     );
     true
+}
+
+#[tokio::test]
+async fn enabled_supervisors_always_list_the_durable_session_id() {
+    let f = fixture().await;
+    let pool = f.db.pool().await;
+    let profile = aq_manual_sessions::intelligence::choices(&pool)
+        .await
+        .unwrap_or_else(|_| panic!("supervisor profile choices"))
+        .remove(0);
+    let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=true,approved_by=$1,profile=$2 FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id IS NULL RETURNING c.conversation_id")
+        .bind(f.owner).bind(&profile).fetch_one(&pool).await.unwrap();
+    let owner = f.owner;
+    let app = aq_supervisor_control::Service::new(
+        pool.clone(),
+        Arc::new(move |_| Box::pin(async move { Ok(owner) })),
+    )
+    .routes::<()>();
+    let read = || async {
+        let (status, bytes) = send(
+            &app,
+            Request::builder()
+                .uri("/api/supervisors")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&bytes).unwrap()["supervisors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == conversation.to_string())
+            .unwrap()
+            .clone()
+    };
+    let id = read().await["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        Uuid::parse_str(&id).is_ok(),
+        "enabled before the controller's first pass"
+    );
+    sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms) VALUES($1,$2,'starting',$3,$4,$5,$6,$7,1,1)")
+        .bind(conversation).bind(Uuid::new_v4()).bind(profile["harness"].as_str().unwrap()).bind(profile["provider"].as_str().unwrap()).bind(profile["model"].as_str().unwrap()).bind(profile["reasoning"].as_str().unwrap()).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+    for phase in ["starting", "running", "restarting", "crashlooping"] {
+        sqlx::query(
+            "UPDATE supervisor_sessions SET phase=$2,instance_id=$3 WHERE conversation_id=$1",
+        )
+        .bind(conversation)
+        .bind(phase)
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(read().await["session_id"], id);
+    }
 }

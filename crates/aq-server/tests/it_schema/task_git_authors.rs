@@ -98,41 +98,6 @@ async fn owner(pool: &PgPool, email: &str) -> Uuid {
     id
 }
 
-async fn supervisor_session(pool: &PgPool) -> Uuid {
-    let actor = Uuid::new_v4();
-    let session = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO central_session_heads (actor_id,conversation_id,authority_id,current_generation)
-         VALUES($1,$2,$3,1)",
-    )
-    .bind(actor)
-    .bind(Uuid::new_v4())
-    .bind(Uuid::new_v4())
-    .execute(pool)
-    .await
-    .unwrap();
-    let state = json!({
-        "document": "state",
-        "data": {"plan": {
-            "subject": {"actor_id": actor},
-            "generation": 1,
-            "session": {"kind": "central", "session_id": session, "generation": 1},
-        }},
-    });
-    sqlx::query(
-        "INSERT INTO central_session_generations
-            (actor_id,generation,session_id,revision,state_bytes,state_digest)
-         VALUES($1,1,$2,1,$3,encode(sha256(convert_to($3,'UTF8')),'hex'))",
-    )
-    .bind(actor)
-    .bind(session)
-    .bind(state.to_string())
-    .execute(pool)
-    .await
-    .unwrap();
-    session
-}
-
 #[tokio::test]
 async fn snapshots_only_confirmed_creations_and_inherits_the_sealed_parent() {
     let db = TestDb::create().await;
@@ -296,7 +261,8 @@ async fn assert_service_descendants_inherit(pool: &PgPool, fixture: &AuthorFixtu
         Uuid::new_v4(),
     );
     let service = Intent {
-        principal: supervisor_session(pool).await,
+        // A service principal, such as a supervisor's actor: no user row.
+        principal: Uuid::new_v4(),
         project,
         workspace,
         operations: &[

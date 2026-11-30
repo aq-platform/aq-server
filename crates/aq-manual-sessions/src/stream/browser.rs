@@ -61,7 +61,7 @@ impl Browser {
     pub(super) async fn run(self, mut output: mpsc::Receiver<Message>, socket: WebSocket) {
         let (mut sink, mut source) = socket.split();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
-        let fixed = self.s.subject == Subject::Attempt;
+        let fixed = self.s.subject.fixed();
         let mut input = InputWindow::new(fixed);
         loop {
             let connected = tokio::select! {

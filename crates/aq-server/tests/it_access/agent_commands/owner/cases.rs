@@ -103,6 +103,11 @@ pub(super) fn mutations(project: &str) -> Vec<(&'static str, String, Value)> {
             format!("/api/human/operations/{}/recover", Uuid::from_u128(83)),
             json!({"operation":Uuid::from_u128(83)}),
         ),
+        (
+            "operation.acknowledge",
+            format!("/api/v1/operations/{}/acknowledge", Uuid::from_u128(84)),
+            json!({"operation":Uuid::from_u128(84)}),
+        ),
     ]
 }
 

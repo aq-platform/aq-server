@@ -165,7 +165,18 @@ pub fn route_from_input(input: &Value, options: &Options, from: Provenance<'_>) 
             detail: r["detail"].as_str().unwrap_or("").into(),
         })
         .collect();
+    let balancing = match input.get("balancing") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let policy: aq_routing::BalancingPolicy = serde_json::from_value(value.clone()).ok()?;
+            if !policy.valid() {
+                return None;
+            }
+            Some(policy)
+        }
+    };
     Some(Route {
+        balancing,
         class,
         harnesses,
         providers,

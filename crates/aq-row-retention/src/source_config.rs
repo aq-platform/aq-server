@@ -1,4 +1,5 @@
 //! Configuration of result-source retention (`[source_retention]` in the server config).
+//! The byte limits are not here: they are the Settings value `source-retention-limits`.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -13,10 +14,6 @@ pub struct SourceRetentionConfig {
     pub staging_root: PathBuf,
     pub git_root: PathBuf,
     pub git_socket: PathBuf,
-    #[serde(default = "default_quota")]
-    pub max_staging_bytes: u64,
-    #[serde(default = "default_bundle")]
-    pub max_bundle_bytes: u64,
     #[serde(default = "default_concurrency")]
     pub bulk_concurrency: usize,
     #[serde(default = "default_ttl")]
@@ -30,12 +27,6 @@ pub const fn default_keep_per_task() -> usize {
 }
 pub const fn default_max_age() -> u64 {
     30 * 86400
-}
-fn default_quota() -> u64 {
-    4 * 1024 * 1024 * 1024
-}
-fn default_bundle() -> u64 {
-    1024 * 1024 * 1024
 }
 fn default_concurrency() -> usize {
     2
@@ -70,8 +61,6 @@ impl SourceRetentionConfig {
     fn valid_limits(&self) -> bool {
         (1..=i64::MAX as u64 / 1000).contains(&self.max_age)
             && (1..=64).contains(&self.bulk_concurrency)
-            && (1..=i64::MAX as u64).contains(&self.max_staging_bytes)
-            && (1..=1024 * 1024 * 1024).contains(&self.max_bundle_bytes)
             && (1..=365 * 86400).contains(&self.incomplete_ttl_secs)
             && (1_000..=300_000).contains(&self.git_deadline_ms)
     }
