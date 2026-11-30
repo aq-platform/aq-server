@@ -383,7 +383,8 @@ async fn owner_mail_is_read_and_acknowledged_through_the_same_scoped_api() {
 /// post, so the owner chat keeps it in order with its attachments.
 #[tokio::test]
 async fn per_turn_replies_stay_in_the_owner_chat_after_the_cutover() {
-    let f = Fixture::new(aq_server::STATE_FORMAT_VERSION - 1).await;
+    // The store as it was just before 0208, the cutover migration.
+    let f = Fixture::new(207).await;
     let first = f.send().await;
     let second = f.send().await;
     let (actor, session) = (Uuid::new_v4(), Uuid::new_v4());

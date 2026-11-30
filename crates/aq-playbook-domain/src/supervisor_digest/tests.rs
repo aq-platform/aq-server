@@ -266,7 +266,8 @@ fn a_merge_waits_past_the_setting_and_names_the_merge_queue_limit() {
     );
 }
 
-/// Idle minutes from `start` to NOW: 4 free slots on 2 machines, 6 tasks ready.
+/// Idle minutes from `start` to NOW: 4 free slots on 2 machines, 6 tasks
+/// ready, 2 of them P's and 4 Q's.
 fn idle_minutes(start: i64) -> Vec<CapacityMinute> {
     (0..)
         .map(|n| start + n * MINUTE_MS)
@@ -274,6 +275,7 @@ fn idle_minutes(start: i64) -> Vec<CapacityMinute> {
         .map(|minute_ms| CapacityMinute {
             minute_ms,
             ready: Some(6),
+            ready_by_project: BTreeMap::from([(P, 2), (Q, 4)]),
             free_slots: 4,
             idle_machines: 2,
         })
@@ -296,16 +298,69 @@ fn idle_slots_while_work_is_ready_are_found_after_the_setting() {
     assert_eq!(found(idle_minutes(NOW - threshold + MINUTE_MS)), None);
     assert_eq!(
         found(idle_minutes(NOW - threshold)).unwrap(),
+<<<<<<< HEAD
         "platform-wide: 4 free slots on 2 machines while 6 tasks are ready, for 30m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): no_admissible_worker (5 poll decisions)"
+=======
+        "4 free slots across the fleet, on 2 machines, while 2 of this project's tasks are ready, for 30m"
+>>>>>>> refs/remotes/central/main
     );
     assert!(found(idle_minutes(NOW - threshold - MINUTE_MS)).is_some());
     // A minute with nothing ready ends the run; a stopped sampler reports nothing.
     let mut broken = idle_minutes(NOW - threshold);
-    broken[5].ready = Some(0);
+    broken[5].ready_by_project.insert(P, 0);
     assert_eq!(found(broken), None);
     let mut stale = idle_minutes(NOW - 2 * threshold);
     stale.truncate(stale.len() - 3);
     assert_eq!(found(stale), None);
+}
+
+/// A project digest carries only its own project's findings; idle slots are
+/// the fleet's, weighed against its own ready tasks. The global digest keeps
+/// the fleet's ready count and waiting reasons.
+#[test]
+fn a_project_digest_excludes_other_projects_and_counts_its_own_ready_tasks() {
+    let hold = |project, task| Hold {
+        project,
+        task: id(task),
+        attempt: id(task + 50),
+        reason: "delivery_policy_held".into(),
+        cause: None,
+        since_ms: NOW - HOUR_MS,
+    };
+    let mut capacity = idle_minutes(NOW - HOUR_MS);
+    let s = Sources {
+        capacity: capacity.clone(),
+        waiting: vec![("delivery_policy_held".into(), 4)],
+        holds: vec![hold(Q, 0x5001)],
+        ..sources()
+    };
+    let findings = project(&s);
+    assert!(of(&findings, Signal::Hold).is_empty(), "{findings:?}");
+    let idle = of(&findings, Signal::IdleSlots);
+    assert_eq!(idle.len(), 1, "{findings:?}");
+    assert!(
+        idle[0].detail.contains("across the fleet"),
+        "{}",
+        idle[0].detail
+    );
+    assert!(
+        idle[0]
+            .detail
+            .contains("while 2 of this project's tasks are ready")
+    );
+    assert!(!idle[0].detail.contains("delivery_policy_held"));
+    let global = global(&s);
+    assert!(
+        of(&global, Signal::IdleSlots)[0].detail.contains(
+            "while 6 tasks are ready, for 1h 0m; waiting reasons: delivery_policy_held (4)"
+        )
+    );
+    // Nothing of P's ready: no idle-slots finding for P, whatever Q has.
+    for minute in &mut capacity {
+        minute.ready_by_project.remove(&P);
+    }
+    let s = Sources { capacity, ..s };
+    assert!(of(&project(&s), Signal::IdleSlots).is_empty());
 }
 
 #[test]
@@ -659,7 +714,11 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
         ..sources()
     };
     let body = render(Scope::Project(P), NOW, &project(&s));
+<<<<<<< HEAD
     assert!(!body.contains("Idle slots while work is ready"), "{body}");
+=======
+    assert!(body.contains("\n\nIdle slots while work is ready:\nfree slots while tasks are ready (1):\n- 4 free slots across the fleet, on 2 machines, while 2 of this project's tasks are ready, for 40m."), "{body}");
+>>>>>>> refs/remotes/central/main
     assert!(
         body.contains("\n\nAttempts that never started:\noffer not accepted (2):"),
         "{body}"

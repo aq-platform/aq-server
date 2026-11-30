@@ -93,12 +93,12 @@ ORDER BY l.offer_expires_at_ms,a.attempt_id LIMIT $2";
 
 /// The capacity sampler's minutes from `$1` to `$2`.
 const CAPACITY: &str = "
-SELECT f.minute_ms,f.ready_count,
+SELECT f.minute_ms,f.ready_count,f.ready_by_project,
  COALESCE(sum(m.free_slots) FILTER (WHERE m.state='online'),0)::bigint AS free_slots,
  count(m.machine_id) FILTER (WHERE m.state='online' AND m.free_slots>0) AS idle_machines
 FROM performance_fleet_minutes f LEFT JOIN performance_machine_minutes m ON m.minute_ms=f.minute_ms
 WHERE f.minute_ms>=$1 AND f.minute_ms<=$2
-GROUP BY f.minute_ms,f.ready_count ORDER BY f.minute_ms";
+GROUP BY f.minute_ms,f.ready_count,f.ready_by_project ORDER BY f.minute_ms";
 
 /// Poll-decision counts and their distinct task IDs in the same recorded minute.
 const WAITING: &str = "
@@ -305,6 +305,9 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
             Ok(CapacityMinute {
                 minute_ms: row.try_get("minute_ms")?,
                 ready: row.try_get("ready_count")?,
+                ready_by_project: row
+                    .try_get::<sqlx::types::Json<BTreeMap<Uuid, i64>>, _>("ready_by_project")?
+                    .0,
                 free_slots: row.try_get("free_slots")?,
                 idle_machines: row.try_get("idle_machines")?,
             })

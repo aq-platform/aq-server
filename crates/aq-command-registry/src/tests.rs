@@ -1,6 +1,36 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[test]
+fn supervisor_mail_forwards_outer_operation_id_in_both_directions() {
+    let registry = Registry::new(&actions()).unwrap();
+    let send = registry.get("message.send").unwrap();
+    let route = send.supervisor.as_ref().unwrap();
+    assert_eq!(route.path, "/v1/supervisor/messages/send");
+    // Global -> project and project -> global use the same recipient kind.
+    for target in [Uuid::from_u128(1), Uuid::from_u128(2)] {
+        let operation = Uuid::new_v4();
+        let mut request = request(json!({
+            "message_id": Uuid::new_v4(), "thread_id": target,
+            "recipient": {"kind": "global_supervisor", "conversation_id": target},
+            "body": "Check stuck work and reply by mail."
+        }));
+        request.operation_id = Some(operation);
+        let mut expected = Value::Object(request.params.clone());
+        expected["operation_id"] = json!(operation);
+        let forwarded = send.forward(route, &request, None).unwrap();
+        assert_eq!(forwarded.body, Some(expected));
+        // A caller that already supplies the body ID retains that identity.
+        let body_operation = Uuid::new_v4();
+        request
+            .params
+            .insert("operation_id".into(), json!(body_operation));
+        let body = send.forward(route, &request, None).unwrap().body.unwrap();
+        assert_eq!(body["operation_id"], json!(body_operation));
+        assert_eq!(body["thread_id"], json!(target));
+    }
+}
+
 fn actions() -> Vec<ActionSpec> {
     vec![
         ActionSpec {

@@ -151,7 +151,9 @@ impl Fixture {
     /// before it records the input or its Stop, so every wait below fails on it.
     fn assert_runnable(&self) {
         if let Ok(refused) = std::fs::read_to_string(self.home().join("refused.log")) {
-            panic!("typed a command the supervisor container cannot run: {refused}");
+            panic!(
+                "the fixture CLI refused (a command the container cannot run, or a blocking dialog): {refused}"
+            );
         }
     }
     async fn wait_input(&self, text: &str) {
@@ -309,6 +311,39 @@ async fn starts_adopts_many_inputs_and_resumes_a_crashed_cli() {
             .lines()
             .any(|l| l == "/exit")
     );
+}
+
+/// Claude Code asks about Bypass Permissions on every launch that does not
+/// carry its skip setting, and takes typed input as the answer. A fresh start
+/// and a crash resume both reach the start line with no key press.
+#[tokio::test]
+async fn first_start_and_resume_reach_the_start_line_without_a_key_press() {
+    let f = Fixture::new("claude").await;
+    std::fs::write(f.config.workspace.join("bypass-prompt"), "").unwrap();
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_input(&f.start_line()).await;
+    f.wait_idle().await;
+    c.step(1001).await.unwrap();
+    f.input("CRASH").await;
+    f.wait_dead().await;
+    c.step(1002).await.unwrap();
+    f.wait_idle().await;
+    let inputs = std::fs::read_to_string(f.home().join("inputs.log")).unwrap();
+    assert_eq!(
+        inputs.lines().filter(|l| *l == f.start_line()).count(),
+        2,
+        "{inputs}"
+    );
+    assert!(
+        std::fs::read_to_string(f.home().join("argv.log"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("--resume ")
+    );
+    f.stop(&mut c, 1003).await;
 }
 
 #[tokio::test]

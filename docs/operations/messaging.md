@@ -112,3 +112,38 @@ known-intent recovery path must authenticate retained node identity and reconcil
 that exact delivery without admitting a new message or restoring agent authority.
 Inbox and body reads recheck credential expiry after database work and before
 returning content; the credential expiry is bounded by the admitted grant.
+
+## Supervisor coordination
+
+Long-running supervisors use `message.send` on the command surface, routed to
+`POST /v1/supervisor/messages/send` with their supervisor credential. The complete
+command request is:
+
+```json
+{
+  "operation_id": "<fresh non-nil UUID>",
+  "params": {
+    "message_id": "<fresh non-nil UUID>",
+    "thread_id": "<target conversation UUID>",
+    "recipient": {"kind": "global_supervisor", "conversation_id": "<target conversation UUID>"},
+    "body": "Check for stuck work; reply by mail with findings, actions and blockers."
+  }
+}
+```
+
+The recipient kind is `global_supervisor` for both global and project supervisors.
+The outer `operation_id` is forwarded into the send body; it may also be supplied
+in `params` for direct route compatibility. Find the target conversation UUID with
+`supervisor.list`. The global supervisor may address any project supervisor. A project supervisor may address the global
+supervisor or its own supervisor inbox, but not another project's supervisor.
+Replies use the original sender's `conversation_id` as both recipient conversation
+and `thread_id`. Preserve operation and message IDs and the entire payload on retry.
+
+This route requires `thread_id` to equal the target conversation UUID. It refuses
+arbitrary correlation threads with `bad_request` explaining the required equality
+and recipient shape. Malformed payloads return `bad_request` listing the required
+send fields and supervisor recipient shape. Stored inbox envelopes and send receipts
+use the target's internal inbox thread; do not copy that thread into a reply.
+Track sweep correlation in the body and supervisor notes. Use `message.inbox`,
+`message.body` and `message.ack` for your own inbox, and `supervisor.post` for the
+owner chat.
