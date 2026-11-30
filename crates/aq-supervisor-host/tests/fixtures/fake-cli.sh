@@ -65,10 +65,31 @@ handle() {
         mv "$AQ_SUPERVISOR_STOP_FILE.tmp" "$AQ_SUPERVISOR_STOP_FILE"
     fi
 }
+# Codex enables bracketed paste and reads fast unbracketed input as a paste
+# burst: an Enter right after it is a newline, so the line is never submitted.
+# Automated input is always fast, so an unbracketed line is a refusal here.
+codex=false
+if [[ " $* " == *" --no-alt-screen "* ]]; then
+    codex=true
+    # The status report is answered after tmux has seen the mode change.
+    printf '\e[?2004h\e[5n'
+    stty -icanon
+    IFS= read -rs -d n _
+    stty icanon
+fi
+codex_line() {
+    if [[ "$line" == $'\e[200~'*$'\e[201~' ]]; then
+        line=${line#$'\e[200~'}
+        line=${line%$'\e[201~'}
+    else
+        printf 'unbracketed line left unsubmitted: %s\n' "$line" >> "$HOME/refused.log"
+        return 1
+    fi
+}
 # The controller's first input is the CLI's initial prompt, the last argument.
 case "${@: -1}" in
     Start:\ *|Renewed\ *) handle "${@: -1}" ;;
 esac
 while IFS= read -r line; do
-    handle "$line"
+    if ! $codex || codex_line; then handle "$line"; fi
 done
