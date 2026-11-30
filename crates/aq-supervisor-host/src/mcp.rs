@@ -141,7 +141,11 @@ impl Bridge {
             }
             "aq_describe" => {
                 let Describe { name } = parse(args)?;
-                tool::execute("commands", Some(&name), &[]).await
+                // Say why a command cannot be described (only the outermost
+                // reason, never the transport detail) instead of the generic text.
+                return tool::execute("commands", Some(&name), &[])
+                    .await
+                    .map_err(|e| CallError::Failed(format!("aq_describe {name}: {e}")));
             }
             "aq_command" => {
                 let Command { name, request } = parse(args)?;

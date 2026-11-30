@@ -29,7 +29,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::MethodRouter,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -259,19 +258,131 @@ fn revision(text: &str) -> Result<i64> {
     text.parse::<i64>()
         .ok()
         .filter(|revision| *revision >= 0)
-        .ok_or_else(|| invalid("Invalid revision"))
+        .ok_or_else(|| {
+            invalid("`expected_revision` must be a non-negative whole number, as show reports it")
+        })
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The body of a `PUT`, with every field checked by name.
 struct Write {
-    #[serde(default)]
     markdown: Option<String>,
-    #[serde(default)]
     selection_defaults: Option<Value>,
-    #[serde(default)]
     limits: Option<Value>,
     expected_revision: String,
     operation_id: Uuid,
+}
+impl Target {
+    /// The one field of a `PUT` body that carries the new value; `None` for a
+    /// route that takes no write.
+    fn value_field(&self) -> Option<&'static str> {
+        match self {
+            Target::Document(..)
+            | Target::RoutingDocument
+            | Target::SupervisorDocument
+            | Target::DeliveryDocument
+            | Target::GlobalSupervisorDocument => Some("markdown"),
+            Target::SelectionDefaults => Some("selection_defaults"),
+            Target::Limits
+            | Target::ObservationLimits
+            | Target::NodeLimits
+            | Target::AuthoringLimits
+            | Target::SourceRetentionLimits
+            | Target::DeliveryLimits
+            | Target::SupervisorLimits => Some("limits"),
+            Target::Documents(_) | Target::Snapshot => None,
+        }
+    }
+}
+/// What a refused field is told about itself: a field of the command request
+/// that does not belong in `params`, or one of another setting.
+fn misplaced(field: &str, takes: &str) -> String {
+    match field {
+        "reason" => "`reason` is a top-level field of the command request (next to `params`); this setting takes no reason in its params".into(),
+        "markdown" | "limits" | "selection_defaults" => {
+            format!("`{field}` is the value of another setting; this one takes `{takes}`")
+        }
+        "revision" | "digest" => {
+            format!("`{field}` is only reported by show and set; send `expected_revision` instead")
+        }
+        _ => format!("`{field}` is not a field of this setting; it takes `{takes}`, `expected_revision` and `operation_id`"),
+    }
+}
+/// Reads the body of a `PUT` for `target`. Every refusal names the field it
+/// is about; a request with several faults names each of them.
+fn write_body(target: &Target, body: Value) -> Result<Write> {
+    let takes = target
+        .value_field()
+        .ok_or_else(|| Error::NotFound("No such settings route".into()))?;
+    let Value::Object(mut fields) = body else {
+        return Err(invalid(&format!(
+            "The request params must be an object with `{takes}`, `expected_revision` and `operation_id`"
+        )));
+    };
+    let unknown: Vec<String> = fields
+        .keys()
+        .filter(|key| {
+            !matches!(key.as_str(), "expected_revision" | "operation_id") && key.as_str() != takes
+        })
+        .map(|key| misplaced(key, takes))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(invalid(&format!("Unknown field: {}", unknown.join("; "))));
+    }
+    let mut missing = Vec::new();
+    if !fields.contains_key(takes) {
+        missing.push(format!("`{takes}`"));
+    }
+    if !fields.contains_key("expected_revision") {
+        missing.push("`expected_revision` (the revision that show reports)".to_owned());
+    }
+    if !fields.contains_key("operation_id") {
+        missing.push(
+            "`operation_id` (a command request carries it at its top level, next to `params`)"
+                .to_owned(),
+        );
+    }
+    if !missing.is_empty() {
+        return Err(invalid(&format!(
+            "Missing required field: {}",
+            missing.join(", ")
+        )));
+    }
+    let expected_revision = match fields.remove("expected_revision") {
+        Some(Value::String(text)) => text,
+        _ => {
+            return Err(invalid(
+                "`expected_revision` must be a decimal string such as \"0\", as show reports it",
+            ));
+        }
+    };
+    let operation_id = fields
+        .remove("operation_id")
+        .and_then(|id| serde_json::from_value(id).ok())
+        .ok_or_else(|| invalid("`operation_id` must be a UUID"))?;
+    let value = fields.remove(takes);
+    let markdown = match (takes, &value) {
+        ("markdown", Some(Value::String(text))) => Some(text.clone()),
+        ("markdown", _) => return Err(invalid("`markdown` must be a string")),
+        _ => None,
+    };
+    if takes != "markdown" && !matches!(value, Some(Value::Object(_))) {
+        return Err(invalid(&format!("`{takes}` must be an object")));
+    }
+    let (selection_defaults, limits) = match takes {
+        "selection_defaults" => (value, None),
+        "limits" => (None, value),
+        _ => (None, None),
+    };
+    Ok(Write {
+        markdown,
+        selection_defaults,
+        limits,
+        expected_revision,
+        operation_id,
+    })
+}
+/// A value of `field` that does not parse, with what serde says is wrong.
+fn field_error(field: &str, error: impl std::fmt::Display) -> Error {
+    invalid(&format!("Invalid `{field}`: {error}"))
 }
 async fn apply(writer: crate::Writer<'_>, mutation: Mutation) -> Result<Value> {
     let receipt = store::apply_referenced(writer, &mutation, None).await?;
@@ -281,13 +392,10 @@ async fn apply(writer: crate::Writer<'_>, mutation: Mutation) -> Result<Value> {
 /// operation_id}`, answered with `{revision, digest}`.
 pub async fn write(writer: crate::Writer<'_>, path: &str, body: Value) -> Result<Value> {
     let bad = || invalid("Invalid settings request");
-    let body: Write = serde_json::from_value(body).map_err(|_| bad())?;
-    let change = match (
-        target(path)?,
-        body.markdown,
-        body.selection_defaults,
-        body.limits,
-    ) {
+    let target = target(path)?;
+    let body = write_body(&target, body)?;
+    let limits = |limits| field_error("limits", limits);
+    let change = match (target, body.markdown, body.selection_defaults, body.limits) {
         (Target::Document(kind, id), Some(markdown), None, None) => {
             Change::Save { kind, id, markdown }
         }
@@ -295,27 +403,27 @@ pub async fn write(writer: crate::Writer<'_>, path: &str, body: Value) -> Result
         (Target::SupervisorDocument, Some(markdown), None, None) => {
             Change::SupervisorDocument(markdown)
         }
-        (Target::ObservationLimits, None, None, Some(limits)) => {
-            Change::ObservationLimits(serde_json::from_value(limits).map_err(|_| bad())?)
+        (Target::ObservationLimits, None, None, Some(value)) => {
+            Change::ObservationLimits(serde_json::from_value(value).map_err(limits)?)
         }
-        (Target::NodeLimits, None, None, Some(limits)) => {
-            Change::NodeLimits(serde_json::from_value(limits).map_err(|_| bad())?)
+        (Target::NodeLimits, None, None, Some(value)) => {
+            Change::NodeLimits(serde_json::from_value(value).map_err(limits)?)
         }
-        (Target::AuthoringLimits, None, None, Some(limits)) => {
-            Change::AuthoringLimits(serde_json::from_value(limits).map_err(|_| bad())?)
+        (Target::AuthoringLimits, None, None, Some(value)) => {
+            Change::AuthoringLimits(serde_json::from_value(value).map_err(limits)?)
         }
-        (Target::SourceRetentionLimits, None, None, Some(limits)) => {
-            Change::SourceRetentionLimits(serde_json::from_value(limits).map_err(|_| bad())?)
+        (Target::SourceRetentionLimits, None, None, Some(value)) => {
+            Change::SourceRetentionLimits(serde_json::from_value(value).map_err(limits)?)
         }
         (Target::DeliveryDocument, Some(markdown), None, None) => {
             Change::DeliveryDocument(markdown)
         }
-        (Target::DeliveryLimits, None, None, Some(limits)) => Change::DeliveryLimits(
-            crate::delivery::DeliveryLimitsChange::from_request(limits).map_err(|_| bad())?,
+        (Target::DeliveryLimits, None, None, Some(value)) => Change::DeliveryLimits(
+            crate::delivery::DeliveryLimitsChange::from_request(value).map_err(limits)?,
         ),
 
-        (Target::SupervisorLimits, None, None, Some(limits)) => Change::SupervisorLimits(
-            crate::supervisor::SupervisorLimitsChange::from_request(limits).map_err(|_| bad())?,
+        (Target::SupervisorLimits, None, None, Some(value)) => Change::SupervisorLimits(
+            crate::supervisor::SupervisorLimitsChange::from_request(value).map_err(limits)?,
         ),
 
         (Target::GlobalSupervisorDocument, Some(markdown), None, None) => {
@@ -328,10 +436,13 @@ pub async fn write(writer: crate::Writer<'_>, path: &str, body: Value) -> Result
             let mut merged = serde_json::to_value(stored).map_err(|_| Error::Internal)?;
             let keys = merged.as_object_mut().ok_or(Error::Internal)?;
             keys.extend(stated);
-            Change::SelectionDefaults(serde_json::from_value(merged).map_err(|_| bad())?)
+            Change::SelectionDefaults(
+                serde_json::from_value(merged)
+                    .map_err(|error| field_error("selection_defaults", error))?,
+            )
         }
-        (Target::Limits, None, None, Some(limits)) => {
-            Change::Limits(serde_json::from_value(limits).map_err(|_| bad())?)
+        (Target::Limits, None, None, Some(value)) => {
+            Change::Limits(serde_json::from_value(value).map_err(limits)?)
         }
         _ => return Err(bad()),
     };
@@ -387,5 +498,97 @@ pub fn respond<E: IntoResponse>(result: Result<Value>, other: impl FnOnce(Error)
             (StatusCode::BAD_REQUEST, Json(body)).into_response()
         }
         Err(error) => other(error).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(path: &str, body: Value) -> String {
+        match write_body(&target(path).unwrap(), body) {
+            Err(Error::Invalid(message)) => message,
+            other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+        }
+    }
+    const LIMITS: &str = "/api/settings/source-retention-limits";
+
+    #[test]
+    fn a_field_in_the_wrong_place_is_named_with_where_it_belongs() {
+        let id = Uuid::new_v4();
+        let message = refusal(
+            LIMITS,
+            json!({"limits": {}, "expected_revision": "0", "operation_id": id, "reason": "why"}),
+        );
+        assert!(
+            message.contains("`reason`") && message.contains("top-level"),
+            "{message}"
+        );
+        let message = refusal(
+            LIMITS,
+            json!({"value": {}, "expected_revision": "0", "operation_id": id}),
+        );
+        assert!(
+            message.contains("`value`") && message.contains("`limits`"),
+            "{message}"
+        );
+        let message = refusal(
+            "/api/settings/routing-document",
+            json!({"limits": {}, "expected_revision": "0", "operation_id": id}),
+        );
+        assert!(
+            message.contains("`limits`") && message.contains("`markdown`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn every_missing_field_is_named() {
+        let message = refusal(LIMITS, json!({}));
+        for field in ["`limits`", "`expected_revision`", "`operation_id`"] {
+            assert!(message.contains(field), "{message}");
+        }
+        let message = refusal(LIMITS, json!({"limits": {}, "expected_revision": "0"}));
+        assert!(
+            message.contains("`operation_id`") && !message.contains("`limits`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_field_of_the_wrong_type_is_named() {
+        let id = Uuid::new_v4();
+        let message = refusal(
+            LIMITS,
+            json!({"limits": {}, "expected_revision": 0, "operation_id": id}),
+        );
+        assert!(message.contains("`expected_revision`"), "{message}");
+        let message = refusal(
+            LIMITS,
+            json!({"limits": "x", "expected_revision": "0", "operation_id": id}),
+        );
+        assert!(message.contains("`limits`"), "{message}");
+        let message = refusal(
+            LIMITS,
+            json!({"limits": {}, "expected_revision": "0", "operation_id": "no"}),
+        );
+        assert!(message.contains("`operation_id`"), "{message}");
+        let message = refusal(
+            "/api/settings/routing-document",
+            json!({"markdown": 1, "expected_revision": "0", "operation_id": id}),
+        );
+        assert!(message.contains("`markdown`"), "{message}");
+    }
+
+    #[test]
+    fn a_complete_body_is_read() {
+        let id = Uuid::new_v4();
+        let body = json!({"limits": {"a": 1}, "expected_revision": "7", "operation_id": id});
+        let read = write_body(&target(LIMITS).unwrap(), body).unwrap();
+        assert_eq!(
+            (read.expected_revision.as_str(), read.operation_id),
+            ("7", id)
+        );
+        assert_eq!(read.limits, Some(json!({"a": 1})));
     }
 }
