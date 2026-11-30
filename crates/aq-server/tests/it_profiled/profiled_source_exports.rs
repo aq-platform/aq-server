@@ -456,30 +456,63 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
                 .header("x-aq-request", "1"),
         )
     };
+    let request = request
+        .header("content-type", "application/json")
+        .body(())
+        .unwrap();
     let saved = app
+        .clone()
         .oneshot(
-            request
-                .header("content-type", "application/json")
-                .body(Body::from(
+            request.clone().map(|()| {
+                Body::from(
                     serde_json::json!({
-                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
+                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 65536_u64},
                         "expected_revision": "0",
                         "operation_id": Uuid::new_v4(),
                     })
                     .to_string(),
-                ))
-                .unwrap(),
+                )
+            }),
         )
         .await
         .unwrap();
     let status = saved.status();
     let body = saved.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
     assert_eq!(read["limits"]["max_staging_bytes"], 68_719_476_736_u64);
+    assert_eq!(read["limits"]["max_bundle_bytes"], 65536_u64);
+    let admitted = source_exports::reserve(&f.state, second.clone()).await;
+    let Ok(Reservation::Pending(token)) = admitted else {
+        panic!("the next reservation must use the saved staging cap")
+    };
+    assert_eq!(token.reserved_bytes(), 65536 + 1_048_576);
+
+    // Change only the bundle cap on the same running server. The next fresh
+    // reservation must charge that value rather than the earlier one.
+    let saved = app
+        .oneshot(
+            request.map(|()| {
+                Body::from(
+                    serde_json::json!({
+                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
+                        "expected_revision": receipt["revision"],
+                        "operation_id": Uuid::new_v4(),
+                    })
+                    .to_string(),
+                )
+            }),
+        )
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    second.operation_id = Uuid::new_v4();
     let admitted = source_exports::reserve(&f.state, second).await;
     let Ok(Reservation::Pending(token)) = admitted else {
-        panic!("the next reservation must use the saved limits")
+        panic!("the next reservation must use the saved bundle cap")
     };
     assert_eq!(token.reserved_bytes(), 32768 + 1_048_576);
 }

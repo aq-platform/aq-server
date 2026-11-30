@@ -117,6 +117,46 @@ above. Repository UUID, identity, generation and base must match the frozen
 assignment. The server does not invent bindings, start the daemon, change
 socket ownership or infer source durability when that service is unavailable.
 
+### Limits still in server TOML (2026-11-30 audit)
+
+The byte-limit move leaves these configurable limits, retention bounds and
+timing values in the server file. They still require a restart;
+this task records them for later migration to Settings.
+
+| TOML prefix | Remaining keys |
+| --- | --- |
+| `source_retention` | `keep_per_task`, `max_age`, `bulk_concurrency`, `incomplete_ttl_secs`, `git_deadline_ms` |
+| `enrollment` | `code_ttl_secs` |
+| `workers` | `heartbeat_interval_secs`, `offline_after_secs` |
+| `workers.heartbeat_log`, `workers.registration_history` | `keep`, `delete_batch` |
+| `workers.limits` | `offer_assemblies`, `preparations`, `material_reads`, `phase_executions`, `source_reads`, `export_reads`, `control_requests`, `general_requests`, `bulk_transfers`, `renewal_requests`, `presence_requests`, `inventory_requests`, `observation_requests`, `observation_read_requests` |
+| `workers.limits` | `connections`, `control_connections`, `renewal_connections`, `presence_connections`, `reserved_acquire_timeout_ms`, `reserved_statement_timeout_ms`, `reserved_lock_timeout_ms`, `reserved_idle_timeout_ms`, `inventory_freshness_ms`, `owner_lock_timeout_ms`, `revoke_drain_wait_ms`, `revoke_drain_tries` |
+| `agent_access` | `credential_ttl_ms` |
+| `supervisor_attachments` | `max_file_bytes`, `max_files_per_message` |
+| `playbooks` | `drive_interval_ms`, `request_bytes` |
+| `playbooks.engine_timeouts` | `statement_ms`, `lock_ms`, `open_ms` |
+| `playbooks.retention` | `keep_finished`, `delete_batch` |
+| `playbooks.engine_retention` | `event_replay_ms`, `admission_replay_ms`, `replay_keep`, `history_keep`, `audit_ms` |
+| `internal_work` | `poll_ms` |
+| `delivery.github` | `request_timeout_secs` |
+| `intelligence.qualified_harnesses[].limits` | `context_bytes`, `max_output_tokens`, `wall_time_ms`, `memory_bytes`, `cpu_millis`, `process_limit` (qualified runtime capabilities) |
+| `profiled_execution.projects[].agent_grants` | `ceiling[].limits.max_created_tasks`, `ceiling[].limits.max_depth`, `add[].limits.max_created_tasks`, `add[].limits.max_depth`, `by_work_kind.<kind>.max_created_tasks` (authority bounds) |
+
+Configured playbook deployments also retain their grant expiry
+(`playbooks.deployments[].expires_at_ms`) and schedule intervals
+(`playbooks.deployments[].schedules[].every_ms`). Definition bodies in
+`profiled_execution.definition_bodies[].body` and playbook `artifact_file`
+contents are versioned artifact policy, which may carry its own execution
+bounds. Collection-size and protocol validation ceilings are defined in code,
+not exposed as TOML limit keys.
+
+The audit follows `Config` in `crates/aq-server/src/config.rs` through its
+nested configuration types, including `SourceRetentionConfig`,
+`aq_machine_control::limits::LaunchLimits`, the playbook host retention and
+timeout types, and `aq_intelligence_config::IntelligenceConfig`.
+`playbook_authoring` is already removed in favour of `authoring-limits`.
+`max_expanded_bytes` is an aq-git bound and is absent from the server config.
+
 ## Reviewing a retained result's exact diff
 
 `POST /v1/agent/results/patch` (command `result.review.patch`, see
