@@ -603,6 +603,23 @@ mod tests {
         assert_ne!(root.legacy_fingerprint, legacy);
         root.check().unwrap();
         drop(root);
+        // Neither descriptor's device number contributes to the binding, even
+        // when only one changes. All other stat fields come from the real root.
+        for directory_changes in [true, false] {
+            let root = Root::open_with_stat(dir.path(), id, |file| {
+                let mut meta = fstat(file.as_raw_fd()).map_err(|_| Error::Storage)?;
+                let is_dir = meta.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR;
+                meta.st_dev = if is_dir == directory_changes {
+                    2128
+                } else {
+                    2112
+                };
+                Ok(meta)
+            })
+            .unwrap();
+            assert_eq!((root.id, root.fingerprint.clone()), binding);
+            root.check().unwrap();
+        }
         assert!(Root::open(dir.path(), Uuid::new_v4()).is_err());
 
         // Keep the old inode allocated to guarantee the replacement differs.

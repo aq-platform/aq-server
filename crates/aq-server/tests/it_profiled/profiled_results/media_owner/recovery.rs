@@ -460,4 +460,11 @@ async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
         Owner::open(f.state.clone(), root.path(), changed_id).await,
         Err(Error::Storage)
     ));
+    let after_refusals: (Uuid, String, i64) = sqlx::query_as(
+        "SELECT storage_id,root_fingerprint,created_at_ms FROM result_media_storage",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after_refusals, before);
 }
