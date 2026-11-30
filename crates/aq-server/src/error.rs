@@ -175,13 +175,23 @@ impl From<IdentityError> for AppError {
     }
 }
 
-/// A database failure: `Busy` when it is row-lock contention, else `Internal`.
+/// A database failure: `Busy` when it is contention a caller may retry (a row
+/// lock timeout, deadlock, statement timeout or an exhausted connection pool),
+/// else `Internal`.
 pub fn db(e: sqlx::Error) -> AppError {
-    if aq_machine_control::is_contention(&e) {
+    if aq_machine_control::is_contention(&e) || is_saturation(&e) {
         return AppError::Busy;
     }
     tracing::warn!(error = %e, "database error");
     AppError::Internal
+}
+/// A statement timeout (SQLSTATE 57014) or no pooled connection within the
+/// acquire timeout: the database is saturated, not the request wrong.
+pub fn is_saturation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::PoolTimedOut)
+        || e.as_database_error()
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == "57014")
 }
 impl From<aq_login_store::Error> for AppError {
     fn from(error: aq_login_store::Error) -> Self {

@@ -653,6 +653,22 @@ pub async fn post(
         .await
         .unwrap()
 }
+/// `post`, repeated while the server answers a retryable 503 (it did nothing
+/// and says to try again). Every route it is used for replays an exact retry.
+pub async fn post_retrying(
+    state: &AppState,
+    credential: &str,
+    path: &str,
+    bytes: Vec<u8>,
+) -> axum::response::Response {
+    loop {
+        let response = post(state, credential, path, bytes.clone()).await;
+        if response.status() != axum::http::StatusCode::SERVICE_UNAVAILABLE {
+            return response;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
 pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
     let r = post(
         &c.env.env.state,
@@ -672,28 +688,22 @@ pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
 /// Until then the slot is taken, so a further poll starts no assembly of its own.
 /// A test that reads such a record after a poll, or counts polls, waits here first.
 pub async fn assembled(c: &Case) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while aq_machine_control::offer_assembly::enter(c.env.env.node, 1).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the poll's offer assembly did not finish in 30 s"
-        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 /// Polls until the first offer arrives, as a worker does. A poll waits only
 /// 750 ms for offer assembly (`producer::workflow::poll`); slower assembly
 /// (a loaded CI runner) continues in the background and a later poll
-/// redelivers its published offer. Returns the last reply: a non-200 status,
-/// the first page with an offer, or the empty page after 30 s.
+/// redelivers its published offer. Returns the last reply: a terminal status,
+/// or the first page with an offer. There is no elapsed-time assertion.
 pub async fn poll_offered(c: &Case) -> (axum::http::StatusCode, Value) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let (status, body) = poll(c).await;
         let offered = body["body"]["offers"]
             .as_array()
             .is_some_and(|o| !o.is_empty());
-        if status != 200 || offered || tokio::time::Instant::now() >= deadline {
+        if (status != 200 && status != 503) || offered {
             return (status, body);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

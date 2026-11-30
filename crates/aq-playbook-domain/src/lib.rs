@@ -127,8 +127,22 @@ impl From<aq_playbook_host::Error> for Error {
     }
 }
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Unknown
+    /// A lock or statement timeout, a deadlock or an exhausted connection pool
+    /// means the statement did not run: the caller may retry (`Overloaded`),
+    /// not "storage unknown".
+    fn from(error: sqlx::Error) -> Self {
+        let statement_timeout = error
+            .as_database_error()
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == "57014");
+        if aq_machine_control::is_contention(&error)
+            || statement_timeout
+            || matches!(error, sqlx::Error::PoolTimedOut)
+        {
+            Self::Overloaded
+        } else {
+            Self::Unknown
+        }
     }
 }
 impl From<serde_json::Error> for Error {
