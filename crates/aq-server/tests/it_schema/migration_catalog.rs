@@ -158,7 +158,8 @@ fn state_format_is_the_latest_migration() {
 #[tokio::test]
 async fn latest_observation_event_has_an_unfiltered_ordered_index() {
     let db = aq_server::test_support::TestDb::create().await;
-    let pool = db.pool().await;
+    let store = db.store().await;
+    let pool = aq_server::test_support::store_pool(&store);
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL enable_seqscan=off")
         .execute(&mut *tx)

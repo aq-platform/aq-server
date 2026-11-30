@@ -74,7 +74,7 @@ The routed admission and SQL-plan regressions require PostgreSQL. Their
 runtime outcomes, and all commands actually run, are reported in the task
 result; they must not be inferred from the existence of these tests.
 
-## Local verification outcomes
+## Local verification outcomes (previous attempt)
 
 All Cargo commands used `export CARGO_TARGET_DIR=/tmp/aq-target` first. Cargo
 registry/download caches and Python bytecode are under `/tmp`; no build output
@@ -102,3 +102,38 @@ provider read, slot advertisement, or post-deployment admission was verified.
 No fetch/merge, commit, push, deployment, AQ result-client submission or task
 state mutation was performed. The source diff was reviewed against saved
 originals because this workspace has no Git metadata.
+
+## Required-check retry
+
+The retained delivery's failed check names
+`migration_catalog::latest_observation_event_has_an_unfiltered_ordered_index`.
+Source inspection identifies a fixture setup defect: `TestDb::create()` creates
+an empty database, and `TestDb::pool()` only connects to it. Neither applies
+migrations, so the test tried to explain a query against an absent
+`observation_events` table. The regression now initializes `TestDb::store()`
+and borrows its migrated pool through `store_pool()`, before opening the
+transaction and checking the query plan. Migration 212 and the query-plan
+assertion are unchanged.
+
+This retry has no Git metadata or `/aq/main` comparison copy, and no PostgreSQL
+installation or `DATABASE_URL`. An attempt to prepare PostgreSQL dependency
+downloads under `/tmp` failed because the sandbox refuses APT's user/group
+switches. No database-backed assertion or production recovery can be claimed
+from this environment. The earlier verification table records the previous
+attempt; retry check outcomes are recorded below.
+
+All retry Cargo commands used `CARGO_TARGET_DIR=/tmp/aq-target`. Downloaded
+Cargo caches and generated Python bytecode were relocated under `/tmp`; no
+build output or cache is retained in the workspace.
+
+| Exact command | Retry outcome |
+| --- | --- |
+| `cargo test -p aq-server --locked --test it_schema migration_catalog::` | Compiled; 5 passed, 2 failed at fixture creation because `DATABASE_URL` is unset (exit 101). The query-plan assertion did not execute. |
+| `cargo test -p aq-server --locked --test it_server admission_lanes::` | Passed: 3 tests, including worker reports progressing while competing request budgets are full (exit 0). |
+| `cargo test -p aq-swarm --locked capacity --lib` | Passed: 8 tests, including provisionable credential availability (exit 0). |
+| `cargo test -p aq-server --locked --test it_native native_offers::routed::routed_task_is_offered_on_the_level_document_of_its_class -- --exact` | Compiled; failed at fixture creation because `DATABASE_URL` is unset (exit 101). Bounded admission and zero-slot assertions did not execute. |
+| `cargo fmt --all --check` | Passed, exit 0. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0. |
+| `python3 scripts/migration_catalog.py` | Passed, exit 0; latest migration 212. |
+| `python3 scripts/build-budget.py` | Passed ceiling checks, exit 0: 74 integration test binaries, 114,606 server library lines. No `origin/main` comparison available. |
+| `python3 scripts/renumber-migrations.py --check` | Unavailable, exit 2: no Git metadata or `origin/main`. |
