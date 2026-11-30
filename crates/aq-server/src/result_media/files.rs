@@ -24,7 +24,7 @@ pub(super) fn render_name(mime: Mime) -> &'static str {
 use nix::{
     errno::Errno,
     fcntl::{Flock, FlockArg, OFlag, RenameFlags, openat, renameat2},
-    sys::stat::{Mode, mkdirat},
+    sys::stat::{FileStat, Mode, fstat, mkdirat},
     unistd::{UnlinkatFlags, unlinkat},
 };
 use std::{
@@ -173,6 +173,15 @@ struct Activity {
 }
 impl Root {
     pub fn open(path: &Path, id: Uuid) -> Result<Arc<Self>> {
+        Self::open_with_stat(path, id, |file| {
+            fstat(file.as_raw_fd()).map_err(|_| Error::Storage)
+        })
+    }
+    fn open_with_stat(
+        path: &Path,
+        id: Uuid,
+        stat: impl Fn(&File) -> Result<FileStat>,
+    ) -> Result<Arc<Self>> {
         if id.is_nil() {
             return Err(Error::Invalid);
         }
@@ -190,25 +199,19 @@ impl Root {
         } else {
             read(&lock, marker.len(), &Digest::of(&marker))?;
         }
-        let m = private(&dir, true)?;
+        let m = stat(&dir)?;
+        let meta = stat(&lock)?;
         let digest = |text: String| Digest::of(text.as_bytes()).as_str()[7..].to_owned();
         // No st_dev: a host restart can reattach the same disk as another device.
         let fingerprint = digest(format!(
             "aq.result-media.root.v2\n{id}\n{}\n{}\n{}\n{}\n",
-            m.ino(),
-            m.uid(),
-            meta.ino(),
-            meta.uid()
+            m.st_ino, m.st_uid, meta.st_ino, meta.st_uid
         ));
-        // shortcut: v1 rows are rebound to v2 at startup; delete once every installation runs v2.
+        // Upgrade v1 only while its hash still matches the live device numbers.
+        // The original device numbers cannot be recovered from a stored hash.
         let legacy_fingerprint = digest(format!(
             "aq.result-media.root.v1\n{id}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            m.dev(),
-            m.ino(),
-            m.uid(),
-            meta.dev(),
-            meta.ino(),
-            meta.uid()
+            m.st_dev, m.st_ino, m.st_uid, meta.st_dev, meta.st_ino, meta.st_uid
         ));
         let staging = child(&dir, "staging")?;
         let objects = child(&dir, "objects")?;
@@ -228,6 +231,14 @@ impl Root {
         });
         root.check()?;
         Ok(root)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn open_with_test_device(path: &Path, id: Uuid, device: u64) -> Result<Arc<Self>> {
+        Self::open_with_stat(path, id, |file| {
+            let mut meta = fstat(file.as_raw_fd()).map_err(|_| Error::Storage)?;
+            meta.st_dev = device;
+            Ok(meta)
+        })
     }
     pub fn check(&self) -> Result<()> {
         let current = root_at(&self.path)?;
@@ -562,6 +573,86 @@ mod tests {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap()
+    }
+
+    #[test]
+    fn root_binding_survives_device_change_but_not_identity_change() {
+        let dir = private_dir();
+        let id = Uuid::new_v4();
+        let root = Root::open_with_test_device(dir.path(), id, 2112).unwrap();
+        let binding = (root.id, root.fingerprint.clone());
+        let legacy = root.legacy_fingerprint.clone();
+        drop(root);
+        let root = Root::open_with_test_device(dir.path(), id, 2128).unwrap();
+        assert_eq!((root.id, root.fingerprint.clone()), binding);
+        assert_ne!(root.legacy_fingerprint, legacy);
+        root.check().unwrap();
+        drop(root);
+        // Neither descriptor's device number contributes to the binding, even
+        // when only one changes. All other stat fields come from the real root.
+        for directory_changes in [true, false] {
+            let root = Root::open_with_stat(dir.path(), id, |file| {
+                let mut meta = fstat(file.as_raw_fd()).map_err(|_| Error::Storage)?;
+                let is_dir = meta.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR;
+                meta.st_dev = if is_dir == directory_changes {
+                    2128
+                } else {
+                    2112
+                };
+                Ok(meta)
+            })
+            .unwrap();
+            assert_eq!((root.id, root.fingerprint.clone()), binding);
+            root.check().unwrap();
+        }
+        assert!(Root::open(dir.path(), Uuid::new_v4()).is_err());
+
+        // Keep the old inode allocated to guarantee the replacement differs.
+        let marker = dir.path().join("owner.lock");
+        let original = dir.path().join("original.lock");
+        std::fs::rename(&marker, &original).unwrap();
+        std::fs::copy(&original, &marker).unwrap();
+        let root = Root::open(dir.path(), id).unwrap();
+        assert_ne!((root.id, root.fingerprint.clone()), binding);
+        drop(root);
+        std::fs::write(
+            &marker,
+            format!("aq.result-media.private.v1\n{}\n", Uuid::new_v4()),
+        )
+        .unwrap();
+        assert!(Root::open(dir.path(), id).is_err());
+    }
+
+    #[test]
+    fn fingerprint_preserves_root_and_lock_inodes_and_uids() {
+        let dir = private_dir();
+        let id = Uuid::new_v4();
+        let root = Root::open(dir.path(), id).unwrap();
+        let fingerprint = root.fingerprint.clone();
+        drop(root);
+        for field in 0..4 {
+            let root = Root::open_with_stat(dir.path(), id, |file| {
+                let mut meta = fstat(file.as_raw_fd()).map_err(|_| Error::Storage)?;
+                if meta.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR {
+                    if field == 0 {
+                        meta.st_ino += 1;
+                    }
+                    if field == 1 {
+                        meta.st_uid += 1;
+                    }
+                } else {
+                    if field == 2 {
+                        meta.st_ino += 1;
+                    }
+                    if field == 3 {
+                        meta.st_uid += 1;
+                    }
+                }
+                Ok(meta)
+            })
+            .unwrap();
+            assert_ne!(root.fingerprint, fingerprint);
+        }
     }
 
     #[test]
