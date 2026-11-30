@@ -404,7 +404,7 @@ async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_avai
 
 /// `max_staging_bytes` is the Settings value `source-retention-limits`: the
 /// setup leaves room for one export, an owner or global supervisor raises
-/// the cap over HTTP, and the very next reservation honours both byte limits.
+/// the cap through HTTP or its registry command, and the next reservation honours both byte limits.
 #[tokio::test]
 async fn a_staging_cap_saved_in_settings_applies_to_the_next_reservation() {
     for supervisor in [false, true] {
@@ -437,17 +437,21 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
                 f.state.clone(),
                 aq_server::build_admin_router(f.state.clone()),
             ),
-            format!("/v1/supervisor/owner{PATH}"),
+            "/api/v1/commands/settings.source_retention_limits.set".to_owned(),
         );
         #[cfg(not(feature = "supervisor_full_access"))]
         let (app, path) = (
             aq_server::build_worker_router(f.state.clone()),
             format!("/v1/supervisor/admin{PATH}"),
         );
-        (
-            app,
-            Request::put(path).header("authorization", format!("Bearer {token}")),
-        )
+        (app, {
+            let request = if cfg!(feature = "supervisor_full_access") {
+                Request::post(path)
+            } else {
+                Request::put(path)
+            };
+            request.header("authorization", format!("Bearer {token}"))
+        })
     } else {
         (
             aq_server::build_admin_router(f.state.clone()),
@@ -460,20 +464,23 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
         .header("content-type", "application/json")
         .body(())
         .unwrap();
+    let write_body = |params: serde_json::Value| {
+        let value = if supervisor && cfg!(feature = "supervisor_full_access") {
+            serde_json::json!({"params": params})
+        } else {
+            params
+        };
+        Body::from(value.to_string())
+    };
     let saved = app
         .clone()
-        .oneshot(
-            request.clone().map(|()| {
-                Body::from(
-                    serde_json::json!({
-                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 65536_u64},
-                        "expected_revision": "0",
-                        "operation_id": Uuid::new_v4(),
-                    })
-                    .to_string(),
-                )
-            }),
-        )
+        .oneshot(request.clone().map(|()| {
+            write_body(serde_json::json!({
+                "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 65536_u64},
+                "expected_revision": "0",
+                "operation_id": Uuid::new_v4(),
+            }))
+        }))
         .await
         .unwrap();
     let status = saved.status();
@@ -492,18 +499,13 @@ async fn save_staging_cap_and_reserve(supervisor: bool) {
     // Change only the bundle cap on the same running server. The next fresh
     // reservation must charge that value rather than the earlier one.
     let saved = app
-        .oneshot(
-            request.map(|()| {
-                Body::from(
-                    serde_json::json!({
-                        "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
-                        "expected_revision": receipt["revision"],
-                        "operation_id": Uuid::new_v4(),
-                    })
-                    .to_string(),
-                )
-            }),
-        )
+        .oneshot(request.map(|()| {
+            write_body(serde_json::json!({
+                "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
+                "expected_revision": receipt["revision"],
+                "operation_id": Uuid::new_v4(),
+            }))
+        }))
         .await
         .unwrap();
     let status = saved.status();

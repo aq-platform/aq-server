@@ -1161,3 +1161,5 @@ mod platform_diagnostics {
         blocked.await.unwrap();
     }
 }
+
+mod settings;

@@ -112,6 +112,7 @@ mod dashboard;
 mod identity;
 mod operations;
 mod results;
+mod settings;
 mod tasks;
 
 pub fn catalog() -> Vec<CommandSpec> {
@@ -125,6 +126,7 @@ pub fn catalog() -> Vec<CommandSpec> {
         automation::COMMANDS,
     ]
     .concat();
+    commands.extend(settings::commands());
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {

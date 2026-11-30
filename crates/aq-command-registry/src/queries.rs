@@ -415,7 +415,18 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect
         "/api/settings/intelligence-profiles"
+        | "/api/settings/selection-defaults"
+        | "/api/settings/profiles/limits"
         | "/api/settings/routing-document"
+        | "/api/settings/observation-limits"
+        | "/api/settings/node-limits"
+        | "/api/settings/authoring-limits"
+        | "/api/settings/source-retention-limits"
+        | "/api/settings/supervisor-document"
+        | "/api/settings/delivery-document"
+        | "/api/settings/delivery-limits"
+        | "/api/settings/supervisor-limits"
+        | "/api/settings/global-supervisor-document"
         | "/api/intelligence/registry" => NONE,
         // repository_onboarding.rs::show; profiled_execution/disposition.rs::read;
         // aq-supervisor-control api.rs::operation
