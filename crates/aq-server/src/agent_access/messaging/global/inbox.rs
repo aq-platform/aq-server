@@ -469,14 +469,18 @@ pub(super) async fn send(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<Value>> {
-    let request: super::super::Send = parse(&bytes)?;
+    let request: super::super::Send = parse(&bytes).map_err(|_| AppError::BadRequest(
+        "message.send requires operation_id, message_id, thread_id, recipient and body; supervisor recipient is {kind: global_supervisor, conversation_id: TARGET}; thread_id must equal TARGET".into(),
+    ))?;
     if request.message_id.is_nil()
         || request.thread_id.is_nil()
         || request.body.trim().is_empty()
         || request.body.len() > 16384
         || request.body.contains('\0')
     {
-        return Err(invalid());
+        return Err(AppError::BadRequest(
+            "message.send requires non-nil message_id and thread_id, and a nonblank body of at most 16384 bytes without NUL".into(),
+        ));
     }
     let at = stamp(&state)?;
     let mut tx = service.tx().await?;
@@ -497,7 +501,9 @@ pub(super) async fn send(
         return Ok(Json(response));
     };
     if request.thread_id != conversation_id {
-        return Err(invalid());
+        return Err(AppError::BadRequest(
+            "supervisor message.send requires thread_id to equal recipient.conversation_id; use recipient {kind: global_supervisor, conversation_id: TARGET} and thread_id TARGET, including for replies".into(),
+        ));
     }
     let target = aq_supervisor_control::project(&mut tx, conversation_id)
         .await
