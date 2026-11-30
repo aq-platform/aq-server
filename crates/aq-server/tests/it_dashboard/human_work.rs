@@ -610,11 +610,7 @@ async fn disabled_and_missing_roles_hold_their_tasks(x: &Fixture, review: Uuid, 
 async fn work_execution_shows_node_and_last_event_time() {
     let x = setup().await;
     let (held, pool) = (x.held(), x.pool().await);
-    x.graph
-        .nodes
-        .lock()
-        .unwrap()
-        .insert(held, task(held, x.w(), "Held", "active"));
+    x.put_context(held, alone(&task(held, x.w(), "Held", "active")));
     let attempt = x.f.profiled.offer.binding.attempt_id;
     let node: Uuid =
         sqlx::query_scalar("SELECT node_id FROM execution_attempts WHERE attempt_id=$1")
