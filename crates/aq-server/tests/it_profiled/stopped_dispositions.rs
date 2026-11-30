@@ -62,6 +62,96 @@ async fn stopped_attempt() -> (Fixture, aq_admission::started::Request) {
 }
 
 #[tokio::test]
+async fn successive_abandons_release_the_same_task_and_keep_current_reads() {
+    let (mut f, mut start) = stopped_attempt().await;
+    let task = f.selection.lineage.task_id;
+    let pool = f.db.pool().await;
+    let mut receipts = Vec::new();
+    for generation in 1..=2 {
+        let attempt = start.binding.attempt_id;
+        // Task-based supervisor reads must see this attempt even after its
+        // predecessor was abandoned. The clock never advances in this test.
+        for view in ["supervisor_hold_waits_recorded", "supervisor_hold_waits"] {
+            let current: Uuid =
+                sqlx::query_scalar(&format!("SELECT attempt_id FROM {view} WHERE task_id=$1"))
+                    .bind(task)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(current, attempt);
+        }
+        let request = request();
+        let (status, receipt) = call(&f, attempt, "POST", json!(request), "owner@localhost").await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["attempt_id"], json!(attempt));
+        assert_eq!(receipt["task_id"], json!(task));
+        assert!(!held(&f, attempt).await);
+        assert_eq!(
+            replacement::assess_task(&f.state, task, common::profiled::NOW)
+                .await
+                .unwrap(),
+            replacement::Assessment::Fresh
+        );
+        let waits: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM supervisor_hold_waits WHERE task_id=$1")
+                .bind(task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(waits, 0);
+        receipts.push((attempt, request, receipt));
+
+        // Admit the task's next attempt using the existing synthetic native
+        // fixture, preserving its task, node and project and increasing generation.
+        let attempt = Uuid::new_v4();
+        let session = aq_session_protocol::SessionIdentity::Remote {
+            node_id: f.node.node_id,
+            boot_id: f.node.boot_id,
+            attempt_id: attempt,
+            assignment_generation: generation + 1,
+            session_id: Uuid::new_v4(),
+        };
+        let offer = &mut f.profiled.offer;
+        offer.binding.session = session.clone();
+        offer.binding.attempt_id = attempt;
+        offer.binding.offer_id = Uuid::new_v4();
+        offer.binding.assignment_generation = generation + 1;
+        offer.manifest.bindings.session = session;
+        offer.manifest.bindings.attempt_id = attempt;
+        offer.manifest.bindings.assignment_generation = generation + 1;
+        offer.binding.launch_manifest_digest =
+            aq_session_protocol::canonical_digest(&offer.manifest).unwrap();
+        f.decision = Uuid::new_v4();
+        (f, start) = common::native_started::setup_fixture(f, true, true, None).await;
+        start.operation_id = Uuid::new_v4();
+        assert!(held(&f, attempt).await, "the task has a new attempt");
+        let auth = context(&f).await;
+        started::record(&f.state, &auth, &start).await.unwrap();
+        let mut stop = stop_request(&start);
+        stop.evidence.stop_operation_id = Uuid::new_v4();
+        stopped::record(&f.state, &auth, &stop).await.unwrap();
+    }
+    let current: Uuid =
+        sqlx::query_scalar("SELECT attempt_id FROM supervisor_hold_waits WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(current, start.binding.attempt_id);
+    // Both dispositions survive; old operation replays and attempt reads stay exact.
+    for (attempt, request, receipt) in receipts {
+        assert_eq!(
+            call(&f, attempt, "GET", Value::Null, "owner@localhost").await,
+            (StatusCode::OK, receipt.clone())
+        );
+        assert_eq!(
+            call(&f, attempt, "POST", json!(request), "owner@localhost").await,
+            (StatusCode::OK, receipt)
+        );
+    }
+}
+
+#[tokio::test]
 async fn owner_disposes_stopped_unsettled_attempt_and_preserves_unresolved_evidence() {
     let (mut f, start) = setup(true).await;
     let auth = context(&f).await;
@@ -214,7 +304,7 @@ async fn disposition_and_claim_release_roll_back_together_and_sql_rejects_bypass
         call(&f, attempt, "POST", json!(request), "owner@localhost")
             .await
             .0,
-        500
+        409
     );
     assert!(held(&f, attempt).await);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_stopped_dispositions")

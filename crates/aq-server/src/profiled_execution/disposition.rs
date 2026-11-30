@@ -37,7 +37,7 @@ pub struct Receipt {
 
 fn db(error: sqlx::Error) -> AppError {
     tracing::error!(%error, "stopped disposition storage failure");
-    AppError::Internal
+    AppError::Conflict("stopped disposition storage unavailable; retry the same operation".into())
 }
 fn conflict() -> AppError {
     AppError::Conflict(
@@ -69,6 +69,28 @@ fn replay(
 /// Uses the same node -> attempt/hot locks as results, cancellation and
 /// settlement. Historical receipts replay exactly, including after restart.
 pub async fn abandon(
+    state: &AppState,
+    actor: &User,
+    attempt: Uuid,
+    request: &Request,
+) -> Result<Receipt, AppError> {
+    // Shared authorization and launch helpers also perform database I/O and can
+    // return Internal. Keep their failures within this operation's refusal contract.
+    abandon_inner(state, actor, attempt, request)
+        .await
+        .map_err(|error| {
+            if matches!(error, AppError::Internal) {
+                tracing::error!(?error, "stopped disposition dependency failure");
+                AppError::Conflict(
+                    "stopped disposition unavailable; retry the same operation".into(),
+                )
+            } else {
+                error
+            }
+        })
+}
+
+async fn abandon_inner(
     state: &AppState,
     actor: &User,
     attempt: Uuid,
