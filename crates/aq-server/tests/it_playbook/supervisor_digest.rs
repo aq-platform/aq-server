@@ -185,6 +185,19 @@ async fn a_hold_a_repeated_failure_and_a_stuck_operation_make_one_digest_in_thre
     // Nothing changed and the interval has not passed: nothing is delivered.
     assert_eq!(tick(&pool, NOW + MINUTE).await, Tick::default());
     assert_eq!(inbox(&pool, conversation).await.len(), 1);
+
+    // After each interval the findings are older, but still the same set.
+    // Recording those compositions must not enqueue another wake.
+    for now in [NOW + INTERVAL, NOW + 2 * INTERVAL] {
+        assert_eq!(
+            tick(&pool, now).await,
+            Tick {
+                composed: 1,
+                delivered: 0
+            }
+        );
+        assert_eq!(inbox(&pool, conversation).await.len(), 1);
+    }
 }
 
 #[tokio::test]

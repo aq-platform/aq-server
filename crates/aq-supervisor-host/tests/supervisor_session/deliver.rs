@@ -230,7 +230,7 @@ async fn delivered_mail_never_wakes_again_at_later_stop_events() {
 }
 
 #[tokio::test]
-async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
+async fn owner_mail_bypasses_exhausted_budget_and_system_mail_waits_across_adoption() {
     let f = Fixture::new("claude").await;
     f.limits(|l| {
         l.inputs_per_hour = 1;
@@ -247,15 +247,10 @@ async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
     f.wait_idle().await;
     f.mail(false).await;
     c.step(2001).await.unwrap();
+    assert_eq!(f.input_lines().len(), 2, "system mail waits");
     f.mail(true).await;
     c.step(2002).await.unwrap();
-    assert_eq!(f.input_lines().len(), 2);
-    drop(c);
-    let mut c = f.controller();
-    c.step(2099).await.unwrap();
-    assert_eq!(f.input_lines().len(), 2);
-    c.step(2100).await.unwrap();
-    // Owner mail after the first delivered message; all internal mail.
+    // The next idle step delivers owner mail, including the pending system mail.
     f.wait_input(&format!(
         "2 new messages (1 owner). Run: {}",
         f.inbox(1 << 64)
@@ -263,16 +258,33 @@ async fn rate_limit_coalesces_without_dropping_mail_and_survives_adoption() {
     .await;
     f.wait_idle().await;
     assert_eq!(f.input_lines().len(), 3);
+
+    let system = f.mail(false).await;
+    c.step(2003).await.unwrap();
+    assert_eq!(f.input_lines().len(), 3);
+    drop(c);
+    let mut c = f.controller();
+    c.step(2101).await.unwrap();
+    assert_eq!(f.input_lines().len(), 3, "adoption preserves the throttle");
+    c.step(2102).await.unwrap();
+    let read = tool(
+        "message.body",
+        json!({"recipient":aq_supervisor_control::wire::recipient(f.config.conversation_id),"message_id":system,"offset":"0","max_bytes":16384}),
+    );
+    f.wait_input(&format!("Mail {system} from system. Read it: {read}"))
+        .await;
+    f.wait_idle().await;
+    assert_eq!(f.input_lines().len(), 4);
     f.limits(|l| l.digest_interval_ms = 7_200_000).await;
     let next = f.mail(true).await;
-    c.step(3_602_100).await.unwrap();
+    c.step(3_602_102).await.unwrap();
     f.wait_input(&f.owner_pointer(next)).await;
     assert_eq!(
         f.input_lines().len(),
-        4,
+        5,
         "the hour rolls even with a longer digest interval"
     );
-    f.stop(&mut c, 3_602_101).await;
+    f.stop(&mut c, 3_602_103).await;
 }
 
 #[tokio::test]
