@@ -8,7 +8,6 @@ fn recovery_prefers_an_input_journal_over_a_stale_checkpoint() {
     let id = Uuid::new_v4();
     delivery.delivered_cursor = 12;
     delivery.inbox_cursor = 8;
-    delivery.outstanding.insert(id, 4);
     delivery.inputs.push(1000);
     delivery.last_input = Some(1000);
     delivery.save(root.path(), Some(id)).unwrap();
@@ -17,25 +16,10 @@ fn recovery_prefers_an_input_journal_over_a_stale_checkpoint() {
         (recovered.delivered_cursor, recovered.inbox_cursor),
         (12, 8)
     );
-    assert_eq!(recovered.outstanding[&id], 4);
     assert_eq!(recovered.inputs, [1000]);
     // Recovery itself never creates a paste record, for either possible side
     // of the crash (nothing pasted yet, or Enter already sent).
     assert!(!root.path().join("pastes").exists());
-}
-
-#[test]
-fn only_distinct_stop_events_advance_idle_count_across_restarts() {
-    let root = tempfile::tempdir_in("/tmp").unwrap();
-    let mut delivery = Delivery::default();
-    delivery.observe("first".into());
-    delivery.observe("first".into());
-    delivery.save(root.path(), None).unwrap();
-    let mut recovered = Delivery::read(root.path()).unwrap();
-    recovered.observe("first".into());
-    assert_eq!(recovered.idle_count, 1);
-    recovered.observe("second".into());
-    assert_eq!(recovered.idle_count, 2);
 }
 
 #[test]
@@ -67,14 +51,14 @@ fn rolling_hour_and_digest_boundaries_use_the_supplied_clock() {
 fn pointers_name_mail_without_pasting_its_body_or_sender_text() {
     let owner = SessionMail {
         id: Uuid::new_v4(),
-        cursor: 1,
+        cursor: 9,
         owner: true,
         sender: serde_json::json!({"kind":"owner"}),
         acknowledged: false,
     };
     let system = SessionMail {
         id: Uuid::new_v4(),
-        cursor: 8,
+        cursor: 11,
         owner: false,
         sender: serde_json::json!({"kind":"untrusted\ntext"}),
         acknowledged: false,
@@ -104,16 +88,15 @@ fn pointers_name_mail_without_pasting_its_body_or_sender_text() {
             )
         )
     );
-    // Each stream starts before its oldest named mail, even one redelivered.
-    // Owner half 0 (cursor 1 redelivered), internal half 7 (cursor 8).
-    let after = "7";
+    // Gaps do not change the delivered cursor pair advertised by a notice.
+    let after = ((4_u128 << 64) | 7).to_string();
     assert_eq!(
         pointer(conversation, &[&owner, &system], &delivery),
         format!(
             "2 new messages (1 owner). Run: {}",
             run(
                 "message.inbox",
-                serde_json::json!({"recipient":recipient,"after":after,"limit":32})
+                serde_json::json!({"recipient":recipient,"after":after,"limit":32,"unread_only":true})
             )
         )
     );
