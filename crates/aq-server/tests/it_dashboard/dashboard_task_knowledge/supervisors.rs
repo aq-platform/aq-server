@@ -314,3 +314,85 @@ async fn supervisor_creates_graph_with_dependencies_idempotently() {
         401
     );
 }
+
+#[tokio::test]
+async fn dependency_add_checks_project_scope_for_owner_and_supervisor() {
+    for supervisor in [false, true] {
+        let x = setup().await;
+        let token = if supervisor {
+            Some(supervisor_token(&x).await)
+        } else {
+            None
+        };
+        let (task, blocker, elsewhere, shared_workspace, missing) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        x.put(node(task, x.workspace(), "task", 1));
+        let mut same = node(blocker, x.workspace(), "task", 1);
+        same["metadata"]["aq:project_id"] = json!(x.project());
+        x.put(same);
+        let other_project = Uuid::new_v4();
+        let mut other = node(elsewhere, Uuid::new_v4(), "task", 1);
+        other["metadata"]["aq:project_id"] = json!(other_project);
+        x.put(other);
+        let mut shared = node(shared_workspace, x.workspace(), "task", 1);
+        shared["metadata"]["aq:project_id"] = json!(other_project);
+        x.put(shared);
+        let request = |blocker, resume_held| {
+            x.route_action(
+                "task.dependency.add",
+                (task, "1"),
+                json!({"blocker_id":blocker,"resume_held":resume_held}),
+            )
+        };
+        let act = async |action: &Value| {
+            if let Some(token) = &token {
+                machine(&x, token, "/api/v1/actions", Some(action)).await
+            } else {
+                x.act(action).await
+            }
+        };
+        // Cross-workspace, same-workspace/different-project and absent IDs all
+        // receive an actionable refusal before recording an edge or a hold override.
+        for blocker in [elsewhere, shared_workspace, missing] {
+            for resume in [false, true] {
+                let action = request(blocker, resume);
+                let (status, body) = act(&action).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                assert_eq!(body["code"], "blocker_not_in_project", "{body}");
+                assert_eq!(body["retryable"], false);
+                let retained: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM dashboard_operations WHERE operation_id=$1",
+                )
+                .bind(
+                    action["operation_id"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<Uuid>()
+                        .unwrap(),
+                )
+                .fetch_one(&x.f.db.pool().await)
+                .await
+                .unwrap();
+                assert_eq!(retained, 0, "refusal precedes intent retention");
+            }
+        }
+        assert!(x.posts().is_empty());
+        let action = request(blocker, false);
+        let edge_id = action["operation_id"].as_str().unwrap().parse().unwrap();
+        x.reply(
+            200,
+            change_set(vec![edge(edge_id, x.workspace(), blocker, task)]),
+        );
+        let (status, body) = act(&action).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+        assert_eq!(x.posts().len(), 1);
+        assert_eq!(x.posts()[0]["operations"][0]["source"], json!(blocker));
+        assert_eq!(x.posts()[0]["operations"][0]["target"], json!(task));
+    }
+}
