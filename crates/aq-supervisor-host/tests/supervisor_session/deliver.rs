@@ -91,7 +91,17 @@ impl Fixture {
 
 #[tokio::test]
 async fn owner_mail_is_one_pointer_without_a_new_process() {
-    let f = Fixture::new("claude").await;
+    owner_mail_is_one_pointer("claude").await;
+}
+
+/// The Codex fixture leaves an unbracketed line unsubmitted, as Codex does.
+#[tokio::test]
+async fn codex_submits_owner_mail_as_one_pointer() {
+    owner_mail_is_one_pointer("codex").await;
+}
+
+async fn owner_mail_is_one_pointer(harness: &str) {
+    let f = Fixture::new(harness).await;
     let mut c = f.controller();
     c.step(1000).await.unwrap();
     f.wait_idle().await;
