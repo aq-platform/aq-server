@@ -282,6 +282,7 @@ impl GitHubAdapter for GitHubApp {
         }
         let reported = s.reported_checks(head_sha).await?;
         let (state, failed) = checks::evaluate(&requirements, &reported);
+        let state = checks::unblocked(state, requirements.is_empty(), &pull_request);
         Ok(Checks {
             state,
             failed,
