@@ -366,28 +366,80 @@ async fn default_branch_observations_roll_per_project_under_mail_retention() {
 }
 
 #[tokio::test]
-async fn a_project_digest_leaves_out_other_projects_and_counts_its_own_ready_tasks() {
+async fn scheduling_observations_keep_poll_units_and_distinct_task_ids_in_one_minute() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let tasks = [Uuid::from_u128(41), Uuid::from_u128(42)];
+    for (at, reason, count) in [
+        (NOW - MINUTE, "old_reason", 99_i64),
+        (NOW, "zero_available_slots", 37),
+        (NOW, "project_node_ineligible", 4),
+        (NOW, "dropped_observation", 100),
+    ] {
+        sqlx::query(
+            "INSERT INTO performance_scheduling_minute(minute_ms,reason,count) VALUES($1,$2,$3)",
+        )
+        .bind(at)
+        .bind(reason)
+        .bind(count)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (task, at) in [
+        (tasks[0], NOW),
+        (tasks[0], NOW + 1),
+        (tasks[1], NOW + 2),
+        (Uuid::nil(), NOW + 3),
+        (Uuid::new_v4(), NOW - MINUTE),
+    ] {
+        sqlx::query("INSERT INTO performance_scheduling_decisions(operation_id,task_id,reason,observed_at_ms) VALUES($1,$2,'project_node_ineligible',$3)")
+            .bind(Uuid::new_v4()).bind(task).bind(at).execute(&pool).await.unwrap();
+    }
+    let sources = store::gather(&pool, NOW + 10, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        sources.waiting,
+        vec![
+            ("project_node_ineligible".into(), 4, tasks.to_vec()),
+            ("zero_available_slots".into(), 37, vec![]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_project_digest_leaves_out_other_projects_and_fleet_capacity() {
     let db = TestDb::create().await;
     let _store = db.store().await;
     let pool = db.pool().await;
     let (project, conversation) = supervised(&pool).await;
-    let (other, _) = supervised(&pool).await;
+    let (other, other_conversation) = supervised(&pool).await;
     let t = trouble(&pool, other).await;
-    // 40 sampled minutes of 3 free slots, 9 ready tasks, 2 of them this
-    // project's. The digest reads the last 32 (the Setting plus two).
-    sqlx::query("INSERT INTO performance_fleet_minutes(minute_ms,observed_at_ms,inventory_complete,ready_count,ready_accuracy,ready_by_project) SELECT m,m,true,9,'exact',jsonb_build_object($2::text,2,$3::text,7) FROM generate_series($1-40*60000,$1,60000) m")
+    // 40 sampled minutes of 3 free slots and 9 ready tasks, all belonging
+    // to the other project. The digest reads the last 32 minutes.
+    sqlx::query("INSERT INTO performance_fleet_minutes(minute_ms,observed_at_ms,inventory_complete,ready_count,ready_accuracy,ready_by_project) SELECT m,m,true,9,'exact',jsonb_build_object($2::text,0,$3::text,9) FROM generate_series($1-40*60000,$1,60000) m")
         .bind(NOW).bind(project).bind(other).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO performance_machine_minutes(minute_ms,machine_id,label,state,enabled_slots,occupied_slots,free_slots,enabled_occupied_slots) SELECT minute_ms,'m1','m1','online',4,1,3,1 FROM performance_fleet_minutes")
         .execute(&pool).await.unwrap();
     tick(&pool, NOW).await;
     let mail = inbox(&pool, conversation).await;
-    assert_eq!(mail.len(), 1);
-    let body = &mail[0].1;
-    assert!(
-        body.contains("3 free slots across the fleet, on 1 machines, while 2 of this project's tasks are ready, for 32m"),
-        "{body}"
-    );
+    assert!(mail.is_empty(), "{mail:?}");
+    // Findings from the other project still reach its own supervisor.
+    let findings: serde_json::Value =
+        sqlx::query_scalar("SELECT findings FROM supervisor_digests WHERE conversation_id=$1")
+            .bind(conversation)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(findings, json!([]));
+    let other_mail = inbox(&pool, other_conversation).await;
+    assert_eq!(other_mail.len(), 1);
     for task in [t.held, t.refused, t.stuck] {
-        assert!(!body.contains(&task.to_string()), "{body}");
+        assert!(
+            other_mail[0].1.contains(&task.to_string()),
+            "{other_mail:?}"
+        );
     }
 }

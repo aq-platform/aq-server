@@ -164,8 +164,10 @@ pub struct Sources {
     pub unstarted: Vec<UnstartedOffer>,
     /// Oldest first.
     pub capacity: Vec<CapacityMinute>,
-    /// The newest scheduling minute's waiting reasons, most frequent first.
-    pub waiting: Vec<(String, i64)>,
+    /// Poll decisions in the newest scheduling minute, node ineligibility first.
+    /// Counts are observations, including repeated polls, not ready tasks.
+    /// The final field lists distinct observed task IDs (poll-level reasons have none).
+    pub waiting: Vec<(String, i64, Vec<Uuid>)>,
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
@@ -294,7 +296,7 @@ fn finding(
 }
 
 /// The findings of one digest. A project digest holds its project's findings
-/// and idle fleet slots against its own ready tasks. The global digest holds the fleet's, those of projects
+/// only. The global digest holds the fleet's, those of projects
 /// without a supervisor of their own, supervisor liveness, repeated
 /// overrides, and a count line for each supervised project with findings.
 pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -> Vec<Finding> {
@@ -309,8 +311,8 @@ pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -
     };
     let mut out = Vec::new();
     project_findings(&mut out, now, settings, sources, &mine);
-    fleet_findings(&mut out, now, settings, sources, scope);
     if scope == Scope::Global {
+        fleet_findings(&mut out, now, settings, sources);
         supervisor_findings(&mut out, now, &settings.limits, sources);
         project_counts(&mut out, now, settings, sources);
     }
@@ -538,48 +540,34 @@ fn throughput(
     ));
 }
 
-fn fleet_findings(
-    out: &mut Vec<Finding>,
-    now: i64,
-    settings: &Settings,
-    sources: &Sources,
-    scope: Scope,
-) {
-    // Slots are shared by the fleet; ready work is counted for the scope.
-    let ready = |m: &CapacityMinute| match scope {
-        Scope::Global => m.ready,
-        Scope::Project(project) => m.ready_by_project.get(&project).copied(),
-    };
-    if let Some((start, newest)) = idle_run(now, &sources.capacity, ready)
+fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
+    if let Some((start, newest)) = idle_run(now, &sources.capacity)
         && reached(now, start, settings.limits.digest_no_progress_ms)
     {
-        let tasks = ready(newest).unwrap_or(0);
-        let detail = match scope {
-            // The waiting reasons are the fleet's, not attributed to a project.
-            Scope::Project(_) => format!(
-                "{} free slots across the fleet, on {} machines, while {tasks} of this project's tasks are ready, for {}",
-                newest.free_slots,
-                newest.idle_machines,
-                age(now - start)
-            ),
-            Scope::Global => {
-                let reasons: Vec<String> = sources
-                    .waiting
-                    .iter()
-                    .take(5)
-                    .map(|(reason, count)| format!("{} ({count})", clean(reason)))
-                    .collect();
-                let reasons = match reasons.is_empty() {
-                    true => String::new(),
-                    false => format!("; waiting reasons: {}", reasons.join(", ")),
+        let reasons: Vec<String> = sources
+            .waiting
+            .iter()
+            .take(5)
+            .map(|(reason, count, tasks)| {
+                let explanation = match reason.as_str() {
+                    "zero_available_slots" => "; constraint: the polling node advertised zero available slots; fleet free slots may belong to other nodes or polls",
+                    "project_node_ineligible" => "; constraint: the polling node is excluded by the project node/group eligibility policy",
+                    _ => "",
                 };
-                format!(
-                    "{} free slots on {} machines while {tasks} tasks are ready, for {}{reasons}",
-                    newest.free_slots,
-                    newest.idle_machines,
-                    age(now - start)
-                )
-            }
+                let tasks = if tasks.is_empty() {
+                    String::new()
+                } else {
+                    format!("; observed task IDs: {}", tasks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+                };
+                format!("{} ({count} poll decisions{explanation}{tasks})", clean(reason))
+            })
+            .collect();
+        let reasons = match reasons.is_empty() {
+            true => String::new(),
+            false => format!(
+                "; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): {}",
+                reasons.join(", ")
+            ),
         };
         out.push(finding(
             Signal::IdleSlots,
@@ -587,27 +575,27 @@ fn fleet_findings(
             None,
             "fleet",
             (u64::try_from(newest.free_slots).unwrap_or(0), start),
-            detail,
+            format!(
+                "platform-wide: {} free slots on {} machines while {} tasks are ready, for {}{reasons}",
+                newest.free_slots,
+                newest.idle_machines,
+                newest.ready.unwrap_or(0),
+                age(now - start)
+            ),
         ));
     }
-    if scope == Scope::Global {
-        let (recent, baseline) = sources
-            .completions
-            .iter()
-            .fold((0, 0), |(r, b), c| (r + c.recent, b + c.baseline));
-        throughput(out, None, (recent, baseline), &settings.limits);
-    }
+    let (recent, baseline) = sources
+        .completions
+        .iter()
+        .fold((0, 0), |(r, b), c| (r + c.recent, b + c.baseline));
+    throughput(out, None, (recent, baseline), &settings.limits);
 }
 
 /// The run of minutes, ending at the newest sample, in which online machines
 /// had free slots while tasks were `ready`: its start and its newest minute.
 /// A sampler that stopped more than two minutes ago reports nothing.
-fn idle_run(
-    now: i64,
-    minutes: &[CapacityMinute],
-    ready: impl Fn(&CapacityMinute) -> Option<i64>,
-) -> Option<(i64, &CapacityMinute)> {
-    let idle = |m: &CapacityMinute| m.free_slots > 0 && ready(m).is_some_and(|r| r > 0);
+fn idle_run(now: i64, minutes: &[CapacityMinute]) -> Option<(i64, &CapacityMinute)> {
+    let idle = |m: &CapacityMinute| m.free_slots > 0 && m.ready.is_some_and(|r| r > 0);
     let newest = minutes.last().filter(|m| idle(m))?;
     if now.saturating_sub(newest.minute_ms) > 2 * MINUTE_MS {
         return None;

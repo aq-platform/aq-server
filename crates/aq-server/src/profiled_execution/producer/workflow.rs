@@ -646,7 +646,25 @@ async fn offers(
             let record =
                 on_heap(|| crate::project_bindings::current(state, policy.project_id)).await?;
             if !(record.binding).eligible_node(&state.config.projects, auth.id()) {
-                diagnostics.record(None, "project_node_ineligible");
+                // Keep the rejected project's observed ready task IDs so the
+                // global digest can explain which work this node cannot run.
+                // A diagnostic read failure must not block other projects.
+                if diagnostics.capture.is_some()
+                    && let Ok(ready) = on_heap(|| {
+                        graph.scheduling_ready_for_project(
+                            &record.binding,
+                            8,
+                            None,
+                            state.clock.as_ref(),
+                            &state.store.pool,
+                        )
+                    })
+                    .await
+                {
+                    for task in ready.items {
+                        diagnostics.record(Some(task.revision.task_id), "project_node_ineligible");
+                    }
+                }
                 continue;
             }
             // The head page first, as ever. When nothing on it can be offered
