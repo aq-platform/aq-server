@@ -10,6 +10,8 @@ pub struct Anchor {
     pub predecessor: Option<Uuid>,
     pub released: bool,
     pub overridden: bool,
+    pub created_at: DateTime<Utc>,
+    pub checks: i32,
 }
 
 pub async fn available(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
@@ -61,10 +63,10 @@ pub async fn anchor(pool: &PgPool, operation: Uuid) -> Result<Option<Anchor>, sq
         return Ok(None);
     }
     sqlx::query(
-        "SELECT project_revision,predecessor,released_at IS NOT NULL AS released,
+        "SELECT project_revision,predecessor,released_at IS NOT NULL AS released,d.created_at,i.checks,
            EXISTS(SELECT 1 FROM task_limit_overrides o WHERE o.operation_id=i.operation_id
              AND o.task_id=i.task_id AND o.attempt_id=i.predecessor) AS overridden
-         FROM owner_task_retry_intents i WHERE i.operation_id=$1",
+         FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id) WHERE i.operation_id=$1",
     )
     .bind(operation)
     .try_map(|row| {
@@ -73,6 +75,8 @@ pub async fn anchor(pool: &PgPool, operation: Uuid) -> Result<Option<Anchor>, sq
             predecessor: row.try_get("predecessor")?,
             released: row.try_get("released")?,
             overridden: row.try_get("overridden")?,
+            created_at: row.try_get("created_at")?,
+            checks: row.try_get("checks")?,
         })
     })
     .fetch_optional(&mut *conn)
@@ -91,7 +95,8 @@ pub async fn authorized(
            JOIN owner_task_retry_intents i ON i.project_id=b.project_id AND i.project_revision=b.revision
            JOIN dashboard_operations d ON d.operation_id=i.operation_id
            JOIN users u ON u.id=d.principal_id AND u.role='owner'
-           WHERE i.operation_id=$1 AND i.task_id=$2 AND i.predecessor=$3 FOR SHARE OF b,u
+           WHERE i.operation_id=$1 AND i.task_id=$2 AND i.predecessor=$3
+             AND d.disposition IN ('pending','unknown') FOR SHARE OF b,u,d
          )",
     )
     .bind(operation)
@@ -162,6 +167,13 @@ pub async fn released(
 }
 
 impl Anchor {
+    /// Evidence may never arrive (for example an unretained source). Stop waiting
+    /// after ten minutes or seven scheduled checks, including interrupted checks.
+    /// A committed release/override must be replayed before consulting this bound.
+    pub fn expired(&self, now: DateTime<Utc>) -> bool {
+        self.checks >= 7 || now.signed_duration_since(self.created_at).num_seconds() >= 600
+    }
+
     pub async fn matches(
         &self,
         pool: &PgPool,
@@ -198,8 +210,7 @@ pub async fn claim_due<Request: DeserializeOwned, Receipt: DeserializeOwned>(
            SET checks=LEAST(checks+1,7),next_check_at=$1+make_interval(secs=>LEAST(300,10 << checks))
            FROM due WHERE i.operation_id=due.operation_id RETURNING i.operation_id,i.request
          )
-         SELECT d.principal_id,c.request,d.response FROM claimed c JOIN dashboard_operations d USING(operation_id)
-         JOIN users u ON u.id=d.principal_id AND u.role='owner' ",
+         SELECT d.principal_id,c.request,d.response FROM claimed c JOIN dashboard_operations d USING(operation_id)",
     )
     .bind(now)
     .fetch_optional(&mut *conn)
@@ -229,4 +240,28 @@ pub async fn due_terminations(
     .bind(after)
     .fetch_all(pool)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_wait_is_bounded_by_age_and_interrupted_checks() {
+        let created_at = DateTime::from_timestamp(1_000, 0).unwrap();
+        let mut anchor = Anchor {
+            project_revision: 1,
+            predecessor: Some(Uuid::new_v4()),
+            released: false,
+            overridden: false,
+            created_at,
+            checks: 0,
+        };
+        assert!(!anchor.expired(created_at + chrono::Duration::seconds(599)));
+        assert!(anchor.expired(created_at + chrono::Duration::seconds(600)));
+        anchor.checks = 6;
+        assert!(!anchor.expired(created_at));
+        anchor.checks = 7;
+        assert!(anchor.expired(created_at));
+    }
 }

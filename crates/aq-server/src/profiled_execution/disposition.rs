@@ -195,8 +195,47 @@ pub async fn abandon(
     // Close launch-scoped access; retained source and unresolved effects keep
     // their existing owner records and are never declared quiescent here.
     super::journal::revoke(&mut tx, attempt).await?;
+    refuse_abandoned_retries(&mut tx, attempt, (state.clock)()).await?;
     tx.commit().await.map_err(db)?;
     Ok(receipt)
+}
+
+/// End approvals of this predecessor in the same transaction as abandonment.
+/// Otherwise their derived owner_retry_pending hold survives the ended lineage.
+async fn refuse_abandoned_retries(
+    tx: &mut sqlx::PgConnection,
+    attempt: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), AppError> {
+    use crate::dashboard_api::actions::{Operation, Outcome};
+    if !aq_machine_control::owner_retry::available(tx)
+        .await
+        .map_err(db)?
+    {
+        return Ok(());
+    }
+    let responses: Vec<sqlx::types::Json<Operation>> = sqlx::query_scalar(
+        "SELECT d.response FROM dashboard_operations d JOIN owner_task_retry_intents i USING(operation_id)
+         WHERE i.predecessor=$1 AND i.released_at IS NULL
+         AND d.disposition IN ('pending','unknown') FOR UPDATE OF d",
+    )
+    .bind(attempt)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    for sqlx::types::Json(original) in responses {
+        let completed = original
+            .with_outcome(
+                Outcome::refused("retry_predecessor_abandoned"),
+                now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                aq_machine_control::holds::valid_code,
+            )
+            .ok_or(AppError::Internal)?;
+        sqlx::query("UPDATE dashboard_operations SET disposition='rejected',response=$2,updated_at=GREATEST(updated_at,$3) WHERE operation_id=$1")
+            .bind(original.operation_id).bind(json!(completed)).bind(now)
+            .execute(&mut *tx).await.map_err(db)?;
+    }
+    Ok(())
 }
 
 pub fn routes(state: AppState) -> Router<AppState> {

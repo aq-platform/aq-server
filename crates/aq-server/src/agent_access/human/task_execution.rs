@@ -205,6 +205,54 @@ fn stale_or_overridden(task: Uuid, overridden: bool) -> Outcome {
     }
 }
 
+/// Serialize the terminal deadline receipt with release authorization, which
+/// takes a shared lock on the operation. Re-read effects after acquiring it:
+/// a release committed by another checker must win over an expired wait.
+async fn expire_retry(state: &AppState, operation: Uuid, task: Uuid) -> Result<Outcome> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let original: sqlx::types::Json<actions::Operation> = sqlx::query_scalar(
+        "SELECT response FROM dashboard_operations WHERE operation_id=$1 FOR UPDATE",
+    )
+    .bind(operation)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    if !original.disposition.unresolved() {
+        return Ok(Outcome::unknown()); // finish replays the existing terminal receipt.
+    }
+    let (released, predecessor, overridden): (bool, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT i.released_at IS NOT NULL,i.predecessor,EXISTS(
+           SELECT 1 FROM task_limit_overrides o WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id)
+         FROM owner_task_retry_intents i WHERE i.operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let outcome = || {
+        if let Some(predecessor) = predecessor.filter(|_| released) {
+            self::released(predecessor)
+        } else if overridden {
+            override_confirmed(task)
+        } else {
+            Outcome::refused("owner_retry_evidence_wait_expired")
+        }
+    };
+    let now = (state.clock)();
+    let completed = original
+        .with_outcome(
+            outcome(),
+            now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            holds::valid_code,
+        )
+        .ok_or(AppError::Internal)?;
+    sqlx::query("UPDATE dashboard_operations SET response=$2,disposition=$3,updated_at=GREATEST(updated_at,$4) WHERE operation_id=$1")
+        .bind(operation).bind(json!(completed)).bind(serde_json::to_value(completed.disposition).map_err(|_| AppError::Internal)?.as_str())
+        .bind(now).execute(&mut *tx).await.map_err(crate::error::db)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(outcome())
+}
+
 pub async fn check_retry(state: &AppState, runtime: &ReadRuntime) -> Result<()> {
     let Some(due) = owner_retry::claim_due::<ActionRequest, actions::Operation>(
         &state.store.pool,
@@ -436,6 +484,12 @@ async fn execute(
             return Ok(released(previous));
         }
         let prior_override = anchor.as_ref().is_some_and(|a| a.overridden);
+        if anchor.as_ref().is_some_and(|a| a.expired((state.clock)())) {
+            return expire_retry(state, p.operation_id, task).await;
+        }
+        if user.role != crate::store::Role::Owner {
+            return Ok(Outcome::pending());
+        }
         let (task, raw, revision, workspace) = match fresh(state, runtime, user, request, &p).await
         {
             Ok(Ok(fresh)) => fresh,
@@ -530,6 +584,21 @@ async fn execute(
             }
 
             replacement::Assessment::Fresh => {
+                // Abandonment ends the old lineage. Retry acknowledges the fresh
+                // start without releasing anything or manufacturing an attempt.
+                if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
+                    let abandoned: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2)",
+                    )
+                    .bind(predecessor)
+                    .bind(task)
+                    .fetch_one(&state.store.pool)
+                    .await
+                    .map_err(crate::error::db)?;
+                    if abandoned {
+                        return Ok(override_confirmed(task));
+                    }
+                }
                 return Ok(Outcome::refused("task_has_no_attempt"));
             }
         };

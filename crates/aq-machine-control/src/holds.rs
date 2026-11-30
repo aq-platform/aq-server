@@ -161,6 +161,17 @@ pub async fn record_override(
     }
     let mut tx = conn.begin().await?;
     lock_budget(&mut tx, task).await?;
+    // A replay records nothing, even after its owner retry reached a terminal disposition
+    // (which ends that retry's authorization for new effects).
+    let replay: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_limit_overrides WHERE operation_id=$1)",
+    )
+    .bind(o.operation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if replay {
+        return Ok(());
+    }
     if super::owner_retry::available(&mut tx).await?
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM owner_task_retry_intents WHERE operation_id=$1)",

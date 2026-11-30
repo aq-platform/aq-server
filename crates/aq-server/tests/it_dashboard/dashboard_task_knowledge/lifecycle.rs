@@ -1,5 +1,206 @@
 use super::*;
 
+async fn stopped_retry_fixture() -> (Fixture, aq_admission::started::Request) {
+    use aq_server::profiled_execution::{started, stopped};
+    let (f, start) = common::native_started::setup(true).await;
+    let auth = common::native_started::context(&f).await;
+    started::record(&f.state, &auth, &start).await.unwrap();
+    stopped::record(
+        &f.state,
+        &auth,
+        &common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    let x = setup_runtime(f).await;
+    x.put(node(
+        x.f.selection.lineage.task_id,
+        x.workspace(),
+        "task",
+        1,
+    ));
+    stamp_offered_predecessor(&x.f.db.pool().await, start.binding.attempt_id).await;
+    (x, start)
+}
+
+fn retry_request(x: &Fixture) -> Value {
+    action(
+        "task.retry",
+        Subject::Task(x.f.selection.lineage.task_id, "1"),
+        json!({"operation_id":Uuid::new_v4(),"project_id":x.project(),"expected_version":"1"}),
+    )
+}
+
+async fn live_claims(x: &Fixture) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1 AND holds_task")
+        .bind(x.f.selection.lineage.task_id)
+        .fetch_one(&x.f.db.pool().await)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn owner_retry_after_abandonment_confirms_a_fresh_start_without_an_attempt() {
+    use aq_server::profiled_execution::{disposition, replacement};
+    let (x, start) = stopped_retry_fixture().await;
+    let pool = x.f.db.pool().await;
+    let task = x.f.selection.lineage.task_id;
+    let old = retry_request(&x);
+    let (status, body) = x.act(&old).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["disposition"], "pending");
+    assert!(
+        aq_human_work::owner_retry_wait(&pool, x.project(), task)
+            .await
+            .is_some()
+    );
+    assert_eq!(live_claims(&x).await, 1);
+
+    let actor = x.f.state.store.find_user(x.f.actor).await.unwrap().unwrap();
+    disposition::abandon(
+        &x.f.state,
+        &actor,
+        start.binding.attempt_id,
+        &disposition::Request {
+            operation_id: Uuid::new_v4(),
+            reason: "discard stopped unretained work".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_claims(&x).await, 0);
+    assert!(
+        aq_human_work::owner_retry_wait(&pool, x.project(), task)
+            .await
+            .is_none()
+    );
+    let old_id = old["operation_id"].as_str().unwrap().parse().unwrap();
+    let settled = receipt(&pool, old_id).await;
+    assert_eq!(settled["disposition"], "rejected", "{settled}");
+    assert_eq!(settled["reason"], "retry_predecessor_abandoned");
+    assert_eq!(
+        x.act(&old).await.1["data"],
+        settled,
+        "old approval cannot run again"
+    );
+
+    // Concurrent owner decisions create no attempts and cannot restore old authority.
+    let (a, b) = (retry_request(&x), retry_request(&x));
+    let (a, b) = tokio::join!(x.act(&a), x.act(&b));
+    for (status, body) in [a, b] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    }
+    assert_eq!(live_claims(&x).await, 0);
+    assert_eq!(
+        replacement::assess_task(&x.f.state, task, common::profiled::NOW)
+            .await
+            .unwrap(),
+        replacement::Assessment::Fresh,
+        "scheduler offers a first attempt from current source"
+    );
+    assert!(
+        sqlx::query("UPDATE execution_attempts SET holds_task=true WHERE attempt_id=$1")
+            .bind(start.binding.attempt_id)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "abandoned attempt cannot become live again"
+    );
+}
+
+#[tokio::test]
+async fn owner_retry_with_pending_recovery_and_unretained_source_reaches_a_bounded_refusal() {
+    let (x, start) = stopped_retry_fixture().await;
+    let pool = x.f.db.pool().await;
+    let task = x.f.selection.lineage.task_id;
+    let hot = common::native_started::state(&x.f, &start).await;
+    assert_eq!(hot["stop"]["kind"], "stopped");
+    assert_ne!(hot["retention"]["kind"], "retained");
+    assert_ne!(hot["effects"]["kind"], "quiescent");
+    let request = retry_request(&x);
+    let (status, body) = x.act(&request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["disposition"], "pending");
+    let operation: Uuid = request["operation_id"].as_str().unwrap().parse().unwrap();
+    let waiting = aq_human_work::owner_retry_wait(&pool, x.project(), task)
+        .await
+        .unwrap();
+    assert_eq!(waiting["hold_reason"], "replacement_effects_unreconciled");
+    assert_eq!(live_claims(&x).await, 1, "waiting retains the only claim");
+
+    // Advance the injected clock; never sleep for the evidence deadline.
+    x.f.time
+        .store(common::profiled::NOW as i64 + 600_000, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE owner_task_retry_intents SET next_check_at=to_timestamp(1) WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let sweep = tokio::spawn(aq_server::profiled_execution::expiry::run(
+        x.f.state.clone(),
+        receiver,
+    ));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        loop {
+            let result = receipt(&pool, operation).await;
+            if result["disposition"] == "rejected" {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let _ = stop.send(true);
+    sweep.await.unwrap();
+    let result = result.expect("retry terminates on the first due check after its deadline");
+    assert_eq!(result["reason"], "owner_retry_evidence_wait_expired");
+    assert!(
+        aq_human_work::owner_retry_wait(&pool, x.project(), task)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        live_claims(&x).await,
+        1,
+        "refusal never releases uncertain effects/source"
+    );
+    let duplicate = sqlx::query(
+        "INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state,kind)
+         SELECT $1,task_id,node_id,$2,$3,true,state,kind FROM execution_attempts WHERE attempt_id=$4",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(start.binding.attempt_id)
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        duplicate.as_database_error().and_then(|e| e.constraint()),
+        Some("execution_one_unsettled_task"),
+        "a competing live attempt is rejected by the task-claim constraint"
+    );
+    let releases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        releases, 0,
+        "no replacement can compete with the held predecessor"
+    );
+    assert_eq!(
+        x.act(&request).await.1["data"],
+        result,
+        "terminal refusal replays exactly"
+    );
+}
+
 #[tokio::test]
 async fn task_retry_creates_replacement_attempt() {
     let x = setup().await;
@@ -613,6 +814,13 @@ async fn seed_offered_predecessor(
     predecessor: Uuid,
 ) -> aq_server::execution::authority::hot::HotState {
     use aq_server::execution::authority::hot::HotState;
+    stamp_offered_predecessor(pool, predecessor).await;
+    let hot = HotState::from_compat(&x.f.profiled).unwrap();
+    sqlx::query("INSERT INTO profiled_authority_hot(attempt_id,state,record_revision,authority_revision,grant_revision) VALUES($1,$2,1,1,0)").bind(predecessor).bind(json!(hot)).execute(pool).await.unwrap();
+    hot
+}
+
+async fn stamp_offered_predecessor(pool: &sqlx::PgPool, predecessor: Uuid) {
     // Synthetic B4 history: the fixture launch was offered at NOW.
     sqlx::query("ALTER TABLE profiled_launches DISABLE TRIGGER profiled_launch_guard")
         .execute(pool)
@@ -624,9 +832,6 @@ async fn seed_offered_predecessor(
         .execute(pool)
         .await
         .unwrap();
-    let hot = HotState::from_compat(&x.f.profiled).unwrap();
-    sqlx::query("INSERT INTO profiled_authority_hot(attempt_id,state,record_revision,authority_revision,grant_revision) VALUES($1,$2,1,1,0)").bind(predecessor).bind(json!(hot)).execute(pool).await.unwrap();
-    hot
 }
 
 async fn settle_predecessor(
