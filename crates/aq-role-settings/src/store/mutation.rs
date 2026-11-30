@@ -38,16 +38,17 @@ pub async fn apply_referenced(
     };
     let current = change.stage(&mutation.change, &mut tx).await?;
     if current != mutation.expected_revision {
-        return Err(conflict(
-            "This changed since it was read; reload before saving",
-        ));
+        return Err(conflict(&format!(
+            "This changed since it was read; reload before saving. Its current revision is {current}, not the expected_revision {} you sent",
+            mutation.expected_revision
+        )));
     }
     change
         .check_references(&mutation.change, references, &mut tx)
         .await?;
     let snapshot = change.snapshot(&mutation.change)?;
     persist(&mut tx, &mutation.change, &change).await?;
-    let receipt = change.activate(&mut tx, snapshot).await?;
+    let receipt = change.activate(&mut tx, &mutation.change, snapshot).await?;
     operation
         .record(&mut tx, &receipt, change.state.limits.operations_kept)
         .await?;
@@ -299,9 +300,41 @@ impl Candidate {
         }
         Ok(())
     }
+    /// What `change` stores for its group, tagged with the group; `None` for a
+    /// document change, which is identified by the active snapshot.
+    fn stored_value(&self, change: &Change) -> Result<Option<serde_json::Value>> {
+        fn tagged<T: serde::Serialize>(
+            group: &str,
+            value: &T,
+        ) -> Result<Option<serde_json::Value>> {
+            serde_json::to_value(value)
+                .map(|value| Some(serde_json::json!({"group": group, "value": value})))
+                .map_err(|_| Error::Internal)
+        }
+        match change {
+            Change::Save { .. } | Change::Delete { .. } => Ok(None),
+            Change::SelectionDefaults(value) => tagged("selection_defaults", value),
+            Change::Limits(value) => tagged("limits", value),
+            Change::RoutingDocument(value) => tagged("routing_document", value),
+            Change::ObservationLimits(value) => tagged("observation_limits", value),
+            Change::NodeLimits(value) => tagged("node_limits", value),
+            Change::AuthoringLimits(value) => tagged("authoring_limits", value),
+            Change::SourceRetentionLimits(value) => tagged("source_retention_limits", value),
+            Change::SupervisorDocument(value) => tagged("supervisor_document", value),
+            Change::DeliveryDocument(value) => tagged("delivery_document", value),
+            Change::DeliveryLimits(_) => tagged("delivery_limits", &self.state.delivery_limits),
+            Change::SupervisorLimits(_) => {
+                tagged("supervisor_limits", &self.state.supervisor_limits)
+            }
+            Change::GlobalSupervisorDocument(value) => tagged("global_supervisor_document", value),
+            #[cfg(feature = "project_environments")]
+            Change::EnvironmentLimits(value) => tagged("environment_limits", value),
+        }
+    }
     async fn activate(
         &self,
         conn: &mut PgConnection,
+        change: &Change,
         snapshot: Option<Snapshot>,
     ) -> Result<Receipt> {
         let digest = match snapshot {
@@ -310,6 +343,12 @@ impl Candidate {
                 snapshot.digest().to_owned()
             }
             None => self.state.active_digest.clone().unwrap_or_default(),
+        };
+        // A setting that is not a document identifies its stored value, not the
+        // snapshot that happens to be active.
+        let digest = match self.stored_value(change)? {
+            Some(stored) => aq_profiles::digest(&stored).map_err(|_| Error::Internal)?,
+            None => digest,
         };
         Ok(Receipt {
             revision: self.version.revision,

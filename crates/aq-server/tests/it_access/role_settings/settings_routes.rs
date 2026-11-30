@@ -20,8 +20,9 @@ async fn the_routing_document_is_saved_replayed_and_fenced_over_http() {
     let before = f.active().await;
     let (status, saved) = f.owner_write().put(PATH, put.clone()).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    // Saving it compiles nothing: the same snapshot stays active.
-    assert_eq!(saved["digest"], json!(before.1));
+    // Saving it compiles nothing: the same snapshot stays active, and the digest
+    // names the stored text, not that snapshot.
+    assert_ne!(saved["digest"], json!(before.1));
     assert_eq!(f.active().await.1, before.1);
     let (_, read) = f.owner().get(PATH).await;
     assert_eq!(
@@ -151,8 +152,9 @@ async fn the_delivery_document_is_saved_replayed_and_fenced_over_http() {
     let before = f.active().await;
     let (status, saved) = f.owner_write().put(PATH, put.clone()).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    // Saving it compiles nothing: the same snapshot stays active.
-    assert_eq!(saved["digest"], json!(before.1));
+    // Saving it compiles nothing: the same snapshot stays active, and the digest
+    // names the stored text, not that snapshot.
+    assert_ne!(saved["digest"], json!(before.1));
     assert_eq!(f.active().await.1, before.1);
     let (_, read) = f.owner().get(PATH).await;
     assert_eq!(
@@ -701,4 +703,144 @@ async fn delivery_reporting_preferences_are_owner_only_revisioned_and_replayable
     assert_eq!(body["revision"], 2);
     assert_eq!(body["effective_definition"]["kind"], "confirmed_completion");
     assert_eq!(f.owner().get(&class).await.1, body);
+}
+
+#[tokio::test]
+async fn a_setting_refuses_a_misplaced_field_by_name_and_says_what_is_missing() {
+    const PATH: &str = "/api/settings/source-retention-limits";
+    let f = started().await;
+    let limits = json!({"max_bundle_bytes": 1073741824u64, "max_staging_bytes": 73014444032u64});
+    let operation = Uuid::new_v4();
+    let refused = |body: Value| {
+        let f = &f;
+        async move {
+            let (status, answer) = f.owner_write().put(PATH, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            answer["message"].as_str().unwrap().to_owned()
+        }
+    };
+    // `reason` belongs at the top of a command request, not in params.
+    let message = refused(json!({"limits": limits, "expected_revision": "0",
+        "operation_id": operation, "reason": "why"}))
+    .await;
+    assert!(
+        message.contains("`reason`") && message.contains("top-level"),
+        "{message}"
+    );
+    // The value of another setting, and a field no setting has.
+    let message = refused(json!({"value": limits, "expected_revision": "0",
+        "operation_id": operation}))
+    .await;
+    assert!(
+        message.contains("`value`") && message.contains("`limits`"),
+        "{message}"
+    );
+    let message = refused(
+        json!({"markdown": "x", "limits": limits, "expected_revision": "0",
+        "operation_id": operation}),
+    )
+    .await;
+    assert!(
+        message.contains("`markdown`") && message.contains("`limits`"),
+        "{message}"
+    );
+    // Every missing field is named.
+    let message = refused(json!({})).await;
+    for field in ["`limits`", "`expected_revision`", "`operation_id`"] {
+        assert!(message.contains(field), "{message}");
+    }
+    let message = refused(json!({"limits": limits, "operation_id": operation})).await;
+    assert!(
+        message.contains("`expected_revision`") && !message.contains("`limits`"),
+        "{message}"
+    );
+    let message = refused(json!({"limits": limits, "expected_revision": "0"})).await;
+    assert!(
+        message.contains("`operation_id`") && message.contains("top level"),
+        "{message}"
+    );
+    // A field of the wrong type, and a fault inside the value.
+    let message = refused(json!({"limits": limits, "expected_revision": 0,
+        "operation_id": operation}))
+    .await;
+    assert!(message.contains("`expected_revision`"), "{message}");
+    let message = refused(json!({"limits": "many", "expected_revision": "0",
+        "operation_id": operation}))
+    .await;
+    assert!(message.contains("`limits`"), "{message}");
+    let message = refused(
+        json!({"limits": {"max_bundle_bytes": "1", "max_staging_bytes": 2},
+        "expected_revision": "0", "operation_id": operation}),
+    )
+    .await;
+    assert!(
+        message.contains("`limits`") && message.contains("invalid type"),
+        "{message}"
+    );
+    let message = refused(
+        json!({"limits": {"max_bundle_bytes": 1, "max_staging_bytes": 2,
+        "extra": 3}, "expected_revision": "0", "operation_id": operation}),
+    )
+    .await;
+    assert!(
+        message.contains("`limits`") && message.contains("extra"),
+        "{message}"
+    );
+    // A markdown setting names `markdown` the same way.
+    let (status, answer) = f
+        .owner_write()
+        .put(
+            "/api/settings/routing-document",
+            json!({"markdown": 1, "expected_revision": "0", "operation_id": operation}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer["message"].as_str().unwrap().contains("`markdown`"),
+        "{answer}"
+    );
+    // Nothing was applied.
+    let (_, read) = f.owner().get(PATH).await;
+    assert_eq!(read["revision"], "0");
+}
+
+#[tokio::test]
+async fn a_setting_digest_names_its_stored_value_and_show_gives_the_revision_a_set_needs() {
+    const PATH: &str = "/api/settings/source-retention-limits";
+    let f = started().await;
+    let set = |expected: &Value, staging: u64| {
+        let f = &f;
+        let body = json!({"limits": {"max_bundle_bytes": 1073741824u64, "max_staging_bytes": staging},
+            "expected_revision": expected, "operation_id": Uuid::new_v4()});
+        async move { f.owner_write().put(PATH, body).await }
+    };
+    // A group that was never set shows revision 0, which is what its first set expects.
+    let (_, shown) = f.owner().get(PATH).await;
+    assert_eq!(shown["revision"], "0");
+    let (status, first) = set(&shown["revision"], 73014444032).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // The set's revision is the store-wide one, so it is not 1: show now reports it.
+    let (_, shown) = f.owner().get(PATH).await;
+    assert_eq!(shown["revision"], first["revision"]);
+    assert_ne!(first["revision"], "0");
+    // A stale revision (the 0 that was shown before) is a conflict naming the current one.
+    let (status, stale) = set(&json!("0"), 68719476736).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let current = first["revision"].as_str().unwrap();
+    assert!(
+        stale["message"].as_str().unwrap().contains(current),
+        "{stale}"
+    );
+    let (_, unchanged) = f.owner().get(PATH).await;
+    assert_eq!(unchanged, shown);
+    // Another value is another digest; the first value again is the first digest.
+    let (status, second) = set(&shown["revision"], 68719476736).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(second["digest"], first["digest"]);
+    let (status, third) = set(&second["revision"], 73014444032).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert_eq!(third["digest"], first["digest"]);
+    assert_ne!(third["revision"], first["revision"]);
+    // The digest is not the active snapshot's.
+    assert_ne!(first["digest"], json!(f.active().await.1));
 }
