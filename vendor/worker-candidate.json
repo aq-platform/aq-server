@@ -1,10 +1,10 @@
 {
   "candidate_format": 1,
   "source_repository": "aq-worker",
-  "source_revision": "9cc66526be39a4b19cc50d87a48400ed6ad24af6",
+  "source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
   "version": "0.5.1",
   "archive": "aq-worker-source.tar.gz",
-  "archive_sha256": "c900e3c9d47032660217c1d7660c7b8a864a9158fb1041bfaa8afd0a9f2b992c",
+  "archive_sha256": "84bcc2560aa5d0aed074942a64e791d9260d347345f6373ebd818973c83c10ec",
   "lockfile_sha256": "3e7c4b42bc0cd0ba6cf222a8d454468703fb64bd9446ec09a23187b6c8d3d3a2",
   "foundation_protocol": 1,
   "execution_protocol": 2,
