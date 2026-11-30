@@ -518,3 +518,32 @@ fn documents_round_trip() {
         assert_eq!(written, d.text, "{}", d.label);
     }
 }
+
+#[test]
+fn source_export_orphan_age_defaults_without_digest_changes_and_is_bounded() {
+    let snapshot = compile(&default_documents(), &defaults(), &limits()).unwrap();
+    let content: serde_json::Value = serde_json::from_slice(snapshot.canonical_bytes()).unwrap();
+    assert!(
+        content["selection_defaults"]
+            .get("source_export_orphan_age_ms")
+            .is_none()
+    );
+    let stored = Snapshot::from_stored_bytes(snapshot.canonical_bytes()).unwrap();
+    let mut selection = stored.selection_defaults().clone();
+    assert_eq!(selection.source_export_orphan_age_ms, 3_600_000);
+    selection.source_export_orphan_age_ms = 1234;
+    assert!(selection.check().is_ok());
+    assert_eq!(
+        serde_json::to_value(&selection).unwrap()["source_export_orphan_age_ms"],
+        1234
+    );
+    for invalid in [0, 7 * 24 * 3_600_000 + 1] {
+        selection.source_export_orphan_age_ms = invalid;
+        assert!(
+            selection
+                .check()
+                .unwrap_err()
+                .contains("source export orphan age")
+        );
+    }
+}

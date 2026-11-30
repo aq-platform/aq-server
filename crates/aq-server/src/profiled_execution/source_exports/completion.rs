@@ -48,8 +48,10 @@ pub async fn finalize(
         if !verified.matches(&row) {
             return Err(unavailable());
         }
-    } else {
+    } else if row.state == "pending" {
         verified.save(&mut tx, operation).await.map_err(database)?;
+    } else {
+        return Err(unavailable());
     }
     tx.commit().await.map_err(database)?;
     Ok(())

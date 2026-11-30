@@ -135,14 +135,15 @@ async fn configured_runtime_closes_offline_offer_and_obeys_shutdown() {
 }
 
 #[tokio::test]
-async fn unconfigured_runtime_returns_without_closing_fixture_claims() {
+async fn unconfigured_runtime_keeps_housekeeping_alive_without_closing_fixture_claims() {
     let (f, attempt, pool) = setup().await;
     assert!(f.state.config.profiled_execution.is_none());
     f.time.store((NOW + 30000) as i64, Ordering::SeqCst);
-    let (_stop, receiver) = tokio::sync::watch::channel(false);
-    tokio::time::timeout(Duration::from_secs(1), expiry::run(f.state, receiver))
-        .await
-        .unwrap();
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let mut runtime = Box::pin(expiry::run(f.state, receiver));
+    assert!(futures_util::poll!(runtime.as_mut()).is_pending());
+    stop.send(true).unwrap();
+    runtime.await;
     assert!(held(&pool, attempt).await);
 }
 

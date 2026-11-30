@@ -9,6 +9,32 @@ use serde_json::json;
 use sqlx::Row;
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 use uuid::Uuid;
+
+#[test]
+fn exhausted_database_pool_is_retryable_not_unknown() {
+    assert_eq!(Error::from(sqlx::Error::PoolTimedOut), Error::Overloaded);
+}
+
+/// Inject the database outcomes directly, without waiting for any timeout.
+#[tokio::test]
+async fn database_contention_is_retryable_and_other_failures_remain_unknown() {
+    let db = aq_server::test_support::TestDb::create().await;
+    let pool = db.pool().await;
+    for (code, expected) in [
+        ("55P03", Error::Overloaded),
+        ("57014", Error::Overloaded),
+        ("40P01", Error::Overloaded),
+        ("40001", Error::Overloaded),
+        ("P0001", Error::Unknown),
+    ] {
+        let sql = format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'injected database refusal' USING ERRCODE='{code}'; END $$"
+        );
+        let error = sqlx::raw_sql(&sql).execute(&pool).await.unwrap_err();
+        assert_eq!(Error::from(error), expected, "{code}");
+    }
+}
+
 struct Env {
     f: Fixture,
     service: Service,
@@ -84,28 +110,33 @@ async fn setup_with(graph_events: bool) -> Env {
         Service::new(&f.state, namespace, Arc::new(keys)).await
     }
     .unwrap();
-    service.initialize(f.actor).await.unwrap();
+    // Under load the bridge refuses a step as overloaded (nothing was done);
+    // each setup step repeats until it is accepted.
+    use common::retry::{overloaded, while_retryable};
+    while_retryable(overloaded, || service.initialize(f.actor))
+        .await
+        .unwrap();
     let recipient = Recipient::Task {
         workspace_id: f.selection.lineage.workspace_id,
         project_id: f.selection.lineage.project_id,
         task_id: f.selection.lineage.task_id,
     };
     let grant = Uuid::new_v4();
-    service
-        .grant(
-            f.actor,
-            grant,
-            GrantScope {
-                workspace_id: f.selection.lineage.workspace_id,
-                project_id: f.selection.lineage.project_id,
-                recipients: vec![recipient.clone()],
-                capabilities: BTreeSet::from(["message.send".into()]),
-            },
-            NOW as i64 + 10_000,
-        )
+    let scope = GrantScope {
+        workspace_id: f.selection.lineage.workspace_id,
+        project_id: f.selection.lineage.project_id,
+        recipients: vec![recipient.clone()],
+        capabilities: BTreeSet::from(["message.send".into()]),
+    };
+    while_retryable(overloaded, || {
+        service.grant(f.actor, grant, scope.clone(), NOW as i64 + 10_000)
+    })
+    .await
+    .unwrap();
+    let runtime_id = Uuid::new_v4();
+    let runtime = while_retryable(overloaded, || service.adopt_runtime(runtime_id, 0))
         .await
         .unwrap();
-    let runtime = service.adopt_runtime(Uuid::new_v4(), 0).await.unwrap();
     Env {
         f,
         service,
