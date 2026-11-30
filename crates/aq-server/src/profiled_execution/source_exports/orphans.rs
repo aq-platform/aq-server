@@ -35,12 +35,21 @@ pub async fn own_offer(
 ) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
     let mut owner = own_operation(state, operation).await?;
     loop {
-        let released: Option<i64> = sqlx::query_scalar(
-            "SELECT released_at_ms FROM profiled_source_exports WHERE operation_id=$1 AND state='released'",
-        ).bind(operation).fetch_optional(&mut *owner).await.map_err(crate::error::db)?;
-        let Some(released) = released else {
+        // Historical stores cannot have released rows or the release columns.
+        // Inspect the state before reading the receipt added by the migration.
+        let released: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM profiled_source_exports WHERE operation_id=$1 AND state='released')",
+        ).bind(operation).fetch_one(&mut *owner).await.map_err(crate::error::db)?;
+        if !released {
             return Ok((owner, operation));
-        };
+        }
+        let released: i64 = sqlx::query_scalar(
+            "SELECT released_at_ms FROM profiled_source_exports WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&mut *owner)
+        .await
+        .map_err(crate::error::db)?;
         operation = Uuid::new_v5(&operation, &released.to_be_bytes());
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
             .bind(operation.to_string())

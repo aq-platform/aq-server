@@ -513,8 +513,17 @@ async fn orphan_reservation_reaper_uses_setting_clock_and_durable_release() {
     let (f, request, _dir) = setup().await;
     let pool = f.db.pool().await;
     // Exercise a nondefault Setting, without sleeping or waiting on wall time.
-    sqlx::query("UPDATE role_settings SET selection_defaults=jsonb_set(COALESCE(selection_defaults,'{}'::JSONB),'{source_export_orphan_age_ms}','1234'::JSONB)")
-        .execute(&pool).await.unwrap();
+    aq_role_settings::startup(&pool, NOW as i64).await.unwrap();
+    let settings = aq_role_settings::settings(&pool).await.unwrap();
+    let mut defaults = settings.selection_defaults;
+    defaults.source_export_orphan_age_ms = 1234;
+    aq_role_settings::save_selection_defaults(
+        aq_role_settings::Writer::new(&pool, f.actor, NOW as i64)
+            .edit(settings.selection_defaults_revision, Uuid::new_v4()),
+        &defaults,
+    )
+    .await
+    .unwrap();
     let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
         .await
         .unwrap()
@@ -645,5 +654,91 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
             .await
             .unwrap()["items"][0]["operation_id"],
         serde_json::json!(request.operation_id)
+    );
+}
+
+#[tokio::test]
+async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_execution_services() {
+    let (mut f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    let mut retention = f.state.source_retention.as_ref().unwrap().config.clone();
+    retention.max_staging_bytes *= 2;
+    f.state.source_retention = Some(Arc::new(Runtime::new(retention).unwrap()));
+    source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap();
+    let mut live = request.clone();
+    live.operation_id = Uuid::new_v4();
+    let owner = source_exports::orphans::own_operation(&f.state, live.operation_id)
+        .await
+        .unwrap();
+    source_exports::reserve(&f.state, live.clone())
+        .await
+        .unwrap();
+
+    // Synchronize with committed releases rather than sleeping or polling.
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .unwrap();
+    listener.listen("source_export_released").await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_source_export_release_notify() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_notify('source_export_released',NEW.operation_id::TEXT); RETURN NEW; END $$;
+         CREATE TRIGGER test_source_export_release_notify AFTER UPDATE ON profiled_source_exports
+         FOR EACH ROW WHEN (NEW.state='released') EXECUTE FUNCTION test_source_export_release_notify();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    f.time.store((NOW + 3_600_000) as i64, Ordering::SeqCst);
+    let mut config = (*f.state.config).clone();
+    config.profiled_execution = None;
+    f.state.config = Arc::new(config);
+    f.state.source_retention = None;
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(aq_server::profiled_execution::expiry::run(
+        f.state, receiver,
+    ));
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.payload(), request.operation_id.to_string());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM profiled_source_exports WHERE operation_id=$1"
+        )
+        .bind(live.operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "pending"
+    );
+    owner.rollback().await.unwrap();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(second.payload(), live.operation_id.to_string());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM profiled_source_exports WHERE state='released' AND charged_bytes=0 AND release_actor='reaper'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        2
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT holds_task FROM execution_attempts WHERE attempt_id=$1"
+        )
+        .bind(f.profiled.offer.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
     );
 }
