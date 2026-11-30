@@ -18,6 +18,13 @@ fn groups() -> Vec<(&'static str, &'static str)> {
 #[tokio::test]
 async fn global_supervisor_can_show_and_set_every_settings_value() {
     let o = owner().await;
+    // The supervisor fixture uses a historical store profile, which skips
+    // Settings startup. Selection defaults and profile limits validate the
+    // whole role set, so install it as a running server does before saving.
+    let startup = aq_role_settings::startup(&o.f.pool, 1_000_000)
+        .await
+        .unwrap();
+    assert!(startup.problems.is_empty(), "{:?}", startup.problems);
     for (show, path) in groups() {
         let (status, value) = o.command(show, json!({"params":{}})).await;
         assert_eq!(status, StatusCode::OK, "{show}: {value}");
@@ -36,6 +43,12 @@ async fn global_supervisor_can_show_and_set_every_settings_value() {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{set}: {saved}");
+        let (status, read) = o.command(show, json!({"params":{}})).await;
+        assert_eq!(status, StatusCode::OK, "{show}: {read}");
+        let mut expected = value.clone();
+        expected["revision"] = saved["revision"].clone();
+        assert_ne!(expected["revision"], value["revision"], "{set}");
+        assert_eq!(read, expected, "{set}");
         let (status, stale) = o
             .command(
                 &set,
@@ -45,6 +58,9 @@ async fn global_supervisor_can_show_and_set_every_settings_value() {
             )
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{set}: {stale}");
+        let (status, after) = o.command(show, json!({"params":{}})).await;
+        assert_eq!(status, StatusCode::OK, "{show}: {after}");
+        assert_eq!(after, read, "{set}: stale write changed the value");
     }
 
     let show = "settings.source_retention_limits.show";
