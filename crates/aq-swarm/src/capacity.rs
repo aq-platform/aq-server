@@ -2,7 +2,9 @@
 //! provider-account availability. Pure over already-read facts.
 use crate::{TimeError, exact, timestamp};
 use aq_dashboard_contract::*;
-use aq_selection::{ArtifactRef, NodeCeiling};
+use aq_selection::{
+    ArtifactRef, DeliveryCapability, ExecutionTarget, NodeCeiling, ProvisioningReadiness,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -11,6 +13,10 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
+    pub target: Option<ExecutionTarget>,
+    #[serde(default)]
+    pub material_delivery: Option<DeliveryCapability>,
+    #[serde(default)]
     pub observed_at_ms: Option<u64>,
     pub expires_at_ms: u64,
     #[serde(default)]
@@ -18,6 +24,10 @@ pub struct Snapshot {
 }
 #[derive(Deserialize)]
 pub struct Binding {
+    #[serde(default)]
+    pub credential_revision: u64,
+    #[serde(default)]
+    pub preparation: Option<ProvisioningReadiness>,
     pub credential_profile: ArtifactRef,
     pub available: bool,
     pub observed_at_ms: u64,
@@ -199,7 +209,7 @@ pub struct AccountInput {
 }
 
 /// Per configured account: available while an unrevoked node holds an
-/// unexpired, available binding for one of the account's credential profiles.
+/// unexpired installed or provisionable binding for an account credential profile.
 pub fn provider_availability(
     accounts: Vec<AccountInput>,
     live: &[&Snapshot],
@@ -214,10 +224,15 @@ pub fn provider_availability(
                     .credential_bindings
                     .iter()
                     .filter(|b| {
-                        b.expires_at_ms > now_ms && account.profiles.contains(&b.credential_profile)
+                        b.observed_at_ms <= now_ms
+                            && b.expires_at_ms > now_ms
+                            && account.profiles.contains(&b.credential_profile)
                     })
                     .collect();
-                if bindings.iter().any(|b| b.available) {
+                if bindings
+                    .iter()
+                    .any(|b| b.available || provisionable(snapshot, b, now_ms))
+                {
                     available_nodes += 1;
                 }
                 reported.extend(bindings);
@@ -254,11 +269,37 @@ pub fn provider_availability(
                     .transpose()?,
                 fresh_until: reported
                     .iter()
-                    .map(|b| b.expires_at_ms)
+                    .map(|b| {
+                        b.preparation
+                            .as_ref()
+                            .filter(|_| !b.available)
+                            .map_or(b.expires_at_ms, |p| b.expires_at_ms.min(p.expires_at_ms))
+                    })
                     .max()
                     .map(timestamp)
                     .transpose()?,
             })
         })
         .collect()
+}
+
+// Inventory deliberately sets `available=false` for per-attempt delivery. Match
+// the preparation, target and adapter fences used by selection before counting it.
+fn provisionable(snapshot: &Snapshot, binding: &Binding, now: u64) -> bool {
+    let (Some(prepared), Some(delivery), Some(target)) = (
+        &binding.preparation,
+        &snapshot.material_delivery,
+        &snapshot.target,
+    ) else {
+        return false;
+    };
+    prepared.credential_profile == binding.credential_profile
+        && prepared.credential_revision == binding.credential_revision
+        && prepared.target == *target
+        && matches!(target, ExecutionTarget::Worker { .. })
+        && prepared.delivery.adapter == delivery.adapter
+        && prepared.delivery.version == 1
+        && delivery.version == 1
+        && prepared.observed_at_ms <= now
+        && now < prepared.expires_at_ms
 }
