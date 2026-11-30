@@ -199,58 +199,20 @@ impl Root {
         } else {
             read(&lock, marker.len(), &Digest::of(&marker))?;
         }
-<<<<<<< HEAD
-        // Persist only reboot-stable identity. st_dev may change when a virtual
-        // disk is reattached; live descriptor checks still compare it normally.
         let m = stat(&dir)?;
-        let lock_meta = stat(&lock)?;
-        let fingerprint = Digest::of(
-            format!(
-                "aq.result-media.root.v2\n{}\n{}\n{}\n{}\n{}\n",
-                String::from_utf8_lossy(&marker),
-                m.st_ino,
-                m.st_uid,
-                lock_meta.st_ino,
-                lock_meta.st_uid
-            )
-            .as_bytes(),
-        )
-        .as_str()[7..]
-            .to_owned();
-        // Keep unchanged legacy installations readable. This cannot recover a
-        // legacy binding after its device has already changed: the stored hash
-        // contains no recoverable copy of the original device numbers.
-        let legacy_fingerprint = Digest::of(
-            format!(
-                "aq.result-media.root.v1\n{id}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-                m.st_dev, m.st_ino, m.st_uid, lock_meta.st_dev, lock_meta.st_ino, lock_meta.st_uid
-            )
-            .as_bytes(),
-        )
-        .as_str()[7..]
-            .to_owned();
-=======
-        let m = private(&dir, true)?;
+        let meta = stat(&lock)?;
         let digest = |text: String| Digest::of(text.as_bytes()).as_str()[7..].to_owned();
         // No st_dev: a host restart can reattach the same disk as another device.
         let fingerprint = digest(format!(
             "aq.result-media.root.v2\n{id}\n{}\n{}\n{}\n{}\n",
-            m.ino(),
-            m.uid(),
-            meta.ino(),
-            meta.uid()
+            m.st_ino, m.st_uid, meta.st_ino, meta.st_uid
         ));
-        // shortcut: v1 rows are rebound to v2 at startup; delete once every installation runs v2.
+        // Upgrade v1 only while its hash still matches the live device numbers.
+        // The original device numbers cannot be recovered from a stored hash.
         let legacy_fingerprint = digest(format!(
             "aq.result-media.root.v1\n{id}\n{}\n{}\n{}\n{}\n{}\n{}\n",
-            m.dev(),
-            m.ino(),
-            m.uid(),
-            meta.dev(),
-            meta.ino(),
-            meta.uid()
+            m.st_dev, m.st_ino, m.st_uid, meta.st_dev, meta.st_ino, meta.st_uid
         ));
->>>>>>> refs/remotes/central/main
         let staging = child(&dir, "staging")?;
         let objects = child(&dir, "objects")?;
         let root = Arc::new(Self {

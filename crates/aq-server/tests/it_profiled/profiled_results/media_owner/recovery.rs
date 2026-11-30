@@ -383,7 +383,6 @@ async fn intent_row(pool: &sqlx::PgPool, id: Uuid) -> serde_json::Value {
         .unwrap()
 }
 
-<<<<<<< HEAD
 #[tokio::test]
 async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
     let (f, _report, _revision, owner, root, _actor) = setup().await;
@@ -420,7 +419,56 @@ async fn media_reopen_after_device_change_keeps_exact_storage_binding() {
     .unwrap();
     runtime.shutdown().await.unwrap();
     drop(runtime);
-=======
+    assert!(
+        Owner::open(f.state.clone(), root.path(), Uuid::new_v4())
+            .await
+            .is_err()
+    );
+    let other = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    std::fs::copy(
+        root.path().join("owner.lock"),
+        other.path().join("owner.lock"),
+    )
+    .unwrap();
+    assert!(matches!(
+        Owner::open(f.state.clone(), other.path(), before.0).await,
+        Err(Error::Storage)
+    ));
+    let marker = root.path().join("owner.lock");
+    let original = root.path().join("original.lock");
+    std::fs::rename(&marker, &original).unwrap();
+    std::fs::copy(&original, &marker).unwrap();
+    assert!(matches!(
+        Owner::open(f.state.clone(), root.path(), before.0).await,
+        Err(Error::Storage)
+    ));
+    let changed_id = Uuid::new_v4();
+    std::fs::write(
+        &marker,
+        format!("aq.result-media.private.v1\n{changed_id}\n"),
+    )
+    .unwrap();
+    assert!(
+        Owner::open(f.state.clone(), root.path(), before.0)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        Owner::open(f.state.clone(), root.path(), changed_id).await,
+        Err(Error::Storage)
+    ));
+    let after_refusals: (Uuid, String, i64) = sqlx::query_as(
+        "SELECT storage_id,root_fingerprint,created_at_ms FROM result_media_storage",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after_refusals, before);
+}
+
 /// The root fingerprint the server must persist: identity without st_dev,
 /// optionally with a (simulated) device number for the retired v1 form.
 fn root_fingerprint(root: &std::path::Path, storage: Uuid, dev: Option<u64>) -> String {
@@ -516,57 +564,11 @@ async fn media_actual_other_marker_or_copied_root_is_refused() {
     std::fs::write(&marker, &original).unwrap();
 
     // Another storage id is refused by the stored binding.
->>>>>>> refs/remotes/central/main
     assert!(
         Owner::open(f.state.clone(), root.path(), Uuid::new_v4())
             .await
             .is_err()
     );
-<<<<<<< HEAD
-    let other = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
-    std::fs::copy(
-        root.path().join("owner.lock"),
-        other.path().join("owner.lock"),
-    )
-    .unwrap();
-    assert!(matches!(
-        Owner::open(f.state.clone(), other.path(), before.0).await,
-        Err(Error::Storage)
-    ));
-    let marker = root.path().join("owner.lock");
-    let original = root.path().join("original.lock");
-    std::fs::rename(&marker, &original).unwrap();
-    std::fs::copy(&original, &marker).unwrap();
-    assert!(matches!(
-        Owner::open(f.state.clone(), root.path(), before.0).await,
-        Err(Error::Storage)
-    ));
-    let changed_id = Uuid::new_v4();
-    std::fs::write(
-        &marker,
-        format!("aq.result-media.private.v1\n{changed_id}\n"),
-    )
-    .unwrap();
-    assert!(
-        Owner::open(f.state.clone(), root.path(), before.0)
-            .await
-            .is_err()
-    );
-    assert!(matches!(
-        Owner::open(f.state.clone(), root.path(), changed_id).await,
-        Err(Error::Storage)
-    ));
-    let after_refusals: (Uuid, String, i64) = sqlx::query_as(
-        "SELECT storage_id,root_fingerprint,created_at_ms FROM result_media_storage",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(after_refusals, before);
-=======
 
     // A copy with the right marker has new root and lock inodes.
     let moved = root.path().with_extension("moved");
@@ -584,5 +586,4 @@ async fn media_actual_other_marker_or_copied_root_is_refused() {
     Owner::open(f.state.clone(), root.path(), storage)
         .await
         .unwrap();
->>>>>>> refs/remotes/central/main
 }
