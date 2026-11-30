@@ -52,6 +52,13 @@ fn ready_page(
         .map_err(|_| SchedulingReadError::InvalidResponse)
 }
 
+pub(crate) fn exclude_delivery_waits(page: &mut ReadyPage, waiting: &[Uuid]) {
+    page.items
+        .retain(|item| !waiting.contains(&item.revision.task_id));
+    // Keep Graph's cursor: even an empty filtered page can have ready work
+    // behind it, and the scheduler must continue scanning those pages.
+}
+
 impl Runtime {
     async fn scheduling_get_clock(
         &self,
@@ -241,9 +248,20 @@ impl Runtime {
         let evidence = project
             .map(|_| first_ready::take(&mut value, stamp.received_at_ms))
             .unwrap_or_default();
-        let page = ready_page(workspace, limit, cursor, value, stamp)?;
+        let mut page = ready_page(workspace, limit, cursor, value, stamp)?;
         if let Some((pool, project_id)) = project {
             first_ready::enqueue(pool, project_id, workspace, evidence);
+            if !page.items.is_empty() {
+                let tasks: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|item| item.revision.task_id)
+                    .collect();
+                let waiting = aq_profiled_state::replacement_sql::delivery_waits(pool, &tasks)
+                    .await
+                    .map_err(|_| SchedulingReadError::Unavailable)?;
+                exclude_delivery_waits(&mut page, &waiting);
+            }
         }
         Ok(page)
     }
