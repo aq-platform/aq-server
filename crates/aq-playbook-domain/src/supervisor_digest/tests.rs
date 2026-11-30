@@ -606,8 +606,12 @@ fn an_unchanged_finding_set_gives_no_delivery() {
     assert_ne!(first[0].detail, later[0].detail);
     assert_eq!(finding_set(&later).unwrap(), held);
     assert_ne!(held, quiet);
-    // Findings are repeated with their age; the all-clear is told once.
-    assert!(should_deliver(&first, &held, Some(&held)));
+    // An unchanged finding set is not a new wake; a changed one and the
+    // all-clear are told once.
+    assert!(should_deliver(&first, &held, None));
+    assert!(!should_deliver(&first, &held, Some(&held)));
+    assert!(!should_deliver(&later, &held, Some(&held)));
+    assert!(should_deliver(&first, &held, Some(&quiet)));
     assert!(should_deliver(&[], &quiet, Some(&held)));
     let body = render(Scope::Project(P), NOW, &[]);
     assert!(body.ends_with("no findings. What the last digest reported has cleared."));

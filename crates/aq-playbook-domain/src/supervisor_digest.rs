@@ -750,12 +750,17 @@ pub fn finding_set(findings: &[Finding]) -> Result<String> {
     crate::digest(&("aq.supervisor.digest", set))
 }
 
-/// Whether to deliver a digest whose finding set is `digest`. A digest with
-/// findings is delivered, so a finding that persists is repeated with its age.
-/// One without findings is delivered only when the last delivered digest had
-/// some: a quiet project costs nothing.
+/// Whether to deliver a digest whose finding set is `digest`. A digest is a
+/// wake of the supervisor, so one whose finding set is the last delivered one
+/// is not delivered, with or without findings: its ages would be the only news
+/// and the supervisor already has the findings. One without findings is
+/// delivered only when the last delivered digest had some: a quiet project
+/// costs nothing.
 pub fn should_deliver(findings: &[Finding], digest: &str, last_delivered: Option<&str>) -> bool {
-    !findings.is_empty() || last_delivered.is_some_and(|last| last != digest)
+    match last_delivered {
+        Some(last) => last != digest,
+        None => !findings.is_empty(),
+    }
 }
 
 /// The digest as one inbox message, grouped by signal and cause. Lines are cut

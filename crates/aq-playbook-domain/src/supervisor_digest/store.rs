@@ -1,7 +1,7 @@
 //! The digest's source rows and its tick. The tick runs beside the hold sweep
 //! (`aq-server` `row_retention.rs`): each enabled supervisor whose last digest
 //! is `digest_interval_ms` old gets a new one composed, and delivered to its
-//! inbox unless [`should_deliver`] says a quiet digest would only repeat itself.
+//! inbox unless [`should_deliver`] says the digest would only repeat the last one.
 use super::*;
 use crate::Error;
 use sqlx::{Acquire, PgPool, Postgres, Row, Transaction, postgres::PgRow};
