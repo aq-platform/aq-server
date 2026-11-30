@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "tag": "v0.1.8",
+  "version": "0.1.8",
+  "source_revision": "e6af47d8bb13d1bf5fece8925450def9705d309e",
+  "asset_url": "https://github.com/aq-platform/aq-dashboard/releases/download/v0.1.8/aq-dashboard-v0.1.8.tar.gz",
+  "archive_sha256": "78580996cfd1e8d0af9cb5a302260d37ec69db5232ef86c8c05a3771b132afaa",
+  "dashboard_digest": "sha256:0bbb328ebd81f5084e146c7b3135bfcd108e563d45bca048f5891dde593bacbc",
+  "manifest_schema_version": 2
+}
