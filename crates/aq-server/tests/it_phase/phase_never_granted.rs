@@ -147,6 +147,25 @@ async fn settings_revision_change_does_not_keep_expired_preparation_or_slot_held
         retained, stored,
         "expiry never rewrites immutable provenance"
     );
+    // The 10s preparation outlives the fixture's 5s availability freshness.
+    // Renew health through its owner before asking for a new eligible offer.
+    let mut observation = f.c.env.manual.clone();
+    observation["operation_id"] = serde_json::json!(Uuid::new_v4());
+    observation["sequence"] = serde_json::json!(3);
+    observation["expected_revision"] = serde_json::json!(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM intelligence_registry WHERE singleton")
+            .fetch_one(&f.c.env.env.pool)
+            .await
+            .unwrap()
+    );
+    let (status, body) = common::selection::call(
+        &aq_server::build_admin_router(f.c.env.env.state.clone()),
+        "/api/intelligence/observations",
+        Some(observation),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
     let (status, body) = common::native_offer::poll_offered(&f.c).await;
     assert_eq!(status, 200, "{body}");
     let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
