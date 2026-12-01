@@ -63,7 +63,7 @@ pub async fn retain(
         || counted.proof.rendered_bytes != counted.bytes.len() as u64
         || counted.bytes != text.rendered.as_bytes()
     {
-        return Err(refused());
+        return Err(refused("startup renderer/proof mismatch"));
     }
     let mut reconstructed = Vec::new();
     let mut spans = Vec::new();
@@ -78,16 +78,19 @@ pub async fn retain(
         reconstructed.extend_from_slice(bytes);
         let (artifact, owner) = match part {
             StartupPart::Reporting => {
-                let reporting = prepared.reporting.as_ref().ok_or_else(|| refused())?;
+                let reporting = prepared
+                    .reporting
+                    .as_ref()
+                    .ok_or_else(|| refused("reporting instruction missing"))?;
                 if bytes != reporting.text.as_bytes() {
-                    return Err(refused());
+                    return Err(refused("reporting instruction bytes mismatch"));
                 }
                 reports += 1;
                 (reporting.artifact.clone(), OwnerKind::Startup)
             }
             StartupPart::Task => {
                 if bytes != projection.bytes {
-                    return Err(refused());
+                    return Err(refused("task startup bytes mismatch"));
                 }
                 tasks += 1;
                 (projection.artifact.clone(), OwnerKind::GraphSnapshot)
@@ -105,10 +108,11 @@ pub async fn retain(
             .instructions
             .iter()
             .find(|b| b.instruction_index == index)
-            .ok_or_else(|| refused())?;
+            .ok_or_else(|| refused("instruction artifact missing"))?;
         contexts.push(ContextRef {
             artifact: artifact.clone(),
-            provenance: Text::new(provenance(*part, origin)).map_err(|_| refused())?,
+            provenance: Text::new(provenance(*part, origin))
+                .map_err(|_| refused("context provenance text"))?,
             delivery: ContextDelivery::Startup,
             bytes: bytes.len() as u64,
             tokens: bound.tokens_upper_bound,
@@ -124,7 +128,7 @@ pub async fn retain(
         reporting.validate_rendered(reports, &counted.bytes)?;
     }
     if tasks != 1 || reconstructed != counted.bytes {
-        return Err(refused());
+        return Err(refused("startup reconstruction/task count mismatch"));
     }
     let payload = reference("aq.rendered-startup", &counted.bytes)?;
     let artifact_body = ArtifactBody::new(ArtifactKind::Context, payload.clone(), &counted.bytes);
@@ -153,8 +157,10 @@ pub async fn retain(
     };
     descriptor
         .verify_payload(&counted.bytes)
-        .map_err(|_| refused())?;
-    let descriptor_ref = descriptor.artifact().map_err(|_| refused())?;
+        .map_err(|error| super::refused_validation("startup descriptor payload", error))?;
+    let descriptor_ref = descriptor
+        .artifact()
+        .map_err(|error| super::refused_validation("startup descriptor artifact", error))?;
     let descriptor_bytes = canonical(&descriptor)?;
     let artifact_body = ArtifactBody::new(
         ArtifactKind::Definition,
@@ -173,7 +179,10 @@ pub async fn retain(
             startup_token_budget: counted.proof.input_tokens_upper_bound,
             startup_byte_budget: counted.proof.rendered_bytes,
             reserved_output_tokens: counted.proof.reserved_output_tokens,
-            context_window_tokens: counted.proof.window_tokens().ok_or_else(|| refused())?,
+            context_window_tokens: counted
+                .proof
+                .window_tokens()
+                .ok_or_else(|| refused("context token window missing"))?,
         },
         modules,
     })

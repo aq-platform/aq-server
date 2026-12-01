@@ -46,7 +46,7 @@ impl Compiled {
     pub fn launch(&self) -> Result<roles::Launch<'_>, AppError> {
         self.snapshot
             .resolve(&self.role, &self.level)
-            .map_err(|_| refused())
+            .map_err(|_| refused("role/intelligence snapshot resolution"))
     }
 }
 /// The level a task runs on: the class it was routed to (a level's id is the
@@ -76,12 +76,14 @@ pub async fn compile(
     let binding = &record.binding;
     let active = crate::role_settings::active(&state.store.pool)
         .await?
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("active role snapshot missing"))?;
     let role = aq_role_settings::tasks::effective_role(metadata, &binding.default_role).id;
     let level = level(route, &binding.default_intelligence);
-    let launch = active.resolve(&role, &level).map_err(|_| refused())?;
+    let launch = active
+        .resolve(&role, &level)
+        .map_err(|_| refused("effective role/intelligence resolution"))?;
     if !launch.role.enabled {
-        return Err(refused());
+        return Err(refused("role disabled"));
     }
     let execution = launch.execution;
     #[cfg(not(feature = "project_environments"))]
@@ -115,7 +117,7 @@ pub async fn compile(
         }
     };
     if !binding.allowed_environments.contains(&environment) {
-        return Err(refused());
+        return Err(refused("environment not allowed by project"));
     }
     let eligibility = crate::project_bindings::check_workspace_eligibility(
         state,
@@ -161,10 +163,10 @@ pub async fn compile(
         &effective,
         now(state)?,
     )
-    .map_err(|_| refused())?;
+    .map_err(|_| refused("graph policy projection"))?;
     // Additional opaque project context references need an owned delivery policy.
     if !binding.context.is_empty() {
-        return Err(refused());
+        return Err(refused("opaque project context unsupported"));
     }
     let mut harnesses = snapshot
         .harnesses
@@ -191,9 +193,10 @@ pub async fn compile(
         return Err(unlisted(state, task, project, &environment).await);
     }
     if harnesses.is_empty() || harnesses.len() > 16 {
-        return Err(refused());
+        return Err(refused("harness count outside 1..16"));
     }
-    let task = String::from_utf8(projection.bytes.clone()).map_err(|_| refused())?;
+    let task = String::from_utf8(projection.bytes.clone())
+        .map_err(|_| refused("task projection UTF-8"))?;
     let work_kind =
         aq_agent_grants::store::ensured_work(&state.store.pool, &context.context["node"], project)
             .await
@@ -258,7 +261,7 @@ pub async fn compile(
                 let ceiling = startup_limits.ceiling_bytes;
                 let Some(refusal) = refusals::of_startup(&error, execution, ceiling, &environment)
                 else {
-                    return Err(refused());
+                    return Err(refused("startup admission refused"));
                 };
                 let task = context.revision.task_id;
                 return Err(
@@ -282,7 +285,7 @@ pub async fn compile(
         };
         policy
             .validate_context(&projection.context)
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("project policy context"))?;
         let launch_digest = aq_selection::digest(&(
             active.digest(),
             (&role, &level, &execution.id),

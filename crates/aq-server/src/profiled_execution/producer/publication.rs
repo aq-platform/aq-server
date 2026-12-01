@@ -46,7 +46,7 @@ pub(super) async fn publish(
         || fact.bundle_bytes() == 0
         || !digests.insert(fact.bundle_digest().clone())
     {
-        return Err(refused());
+        return Err(refused("source descriptor count/digest mismatch"));
     }
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
@@ -75,16 +75,16 @@ pub(super) async fn publish(
     crate::worker_api::lock_current_node(&mut tx, auth).await?;
     let (node, boot) = match built.decision.inputs.node.target {
         ExecutionTarget::Worker { node_id, boot_id } => (node_id, boot_id),
-        _ => return Err(refused()),
+        _ => return Err(refused("selection target must be worker")),
     };
     if node != auth.id() {
-        return Err(refused());
+        return Err(refused("authenticated publication node mismatch"));
     }
     let runtime = registration::current_runtime_locked(state, &mut tx, node, boot).await?;
     if runtime.runtime != built.runtime.runtime
         || runtime.qualification != built.runtime.qualification
     {
-        return Err(refused());
+        return Err(refused("runtime qualification changed"));
     }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
@@ -100,7 +100,7 @@ pub(super) async fn publish(
         aq_machine_control::recent::forget(node).await;
         return Ok(Outcome::Unavailable);
     } else if task_held {
-        return Err(refused());
+        return Err(refused("task already held"));
     }
     crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision).await?;
     // A project paused since the poll admits no new attempt.
@@ -134,13 +134,13 @@ pub(super) async fn publish(
                 .await?
             && !repins_retained(&mut tx, predecessor, export.request()).await?
         {
-            return Err(refused());
+            return Err(refused("replacement source pin mismatch"));
         }
     }
-    let expected_generation=sqlx::query_scalar::<_,Option<i64>>("SELECT max(COALESCE((state#>>'{offer,binding,assignment_generation}')::BIGINT,(state#>>'{offer,attempt,generation}')::BIGINT)) FROM execution_attempts WHERE task_id=$1").bind(built.spec.task.task_id).fetch_one(&mut *tx).await.map_err(db)?.unwrap_or(0).checked_add(1).ok_or_else(|| refused())?;
+    let expected_generation=sqlx::query_scalar::<_,Option<i64>>("SELECT max(COALESCE((state#>>'{offer,binding,assignment_generation}')::BIGINT,(state#>>'{offer,attempt,generation}')::BIGINT)) FROM execution_attempts WHERE task_id=$1").bind(built.spec.task.task_id).fetch_one(&mut *tx).await.map_err(db)?.unwrap_or(0).checked_add(1).ok_or_else(|| refused("assignment generation overflow"))?;
     let binding = &built.state.offer.binding;
     if expected_generation as u64 != binding.assignment_generation {
-        return Err(refused());
+        return Err(refused("assignment generation changed"));
     }
     let m = &built.state.offer.manifest;
     let (project, workspace, task) = (
@@ -151,7 +151,8 @@ pub(super) async fn publish(
     #[cfg(feature = "project_environments")]
     {
         use crate::agent_access::human::graph_actions::needs;
-        let version = i64::try_from(built.spec.task.version).map_err(|_| refused())?;
+        let version = i64::try_from(built.spec.task.version)
+            .map_err(|_| refused("task version outside database range"))?;
         if aq_machine_control::task_needs::blocks_observation(&mut tx, (project, task, version))
             .await
             .map_err(db)?
@@ -183,20 +184,20 @@ pub(super) async fn publish(
     built
         .read_provenance
         .validate_at(time)
-        .map_err(|_| refused())?;
+        .map_err(|_| refused("offer read provenance"))?;
     if time >= built.deadline
         || time < built.source.admission.observed_at_ms
         || time >= built.source.admission.expires_at_ms
         || time < inspection.observed_at_ms()
         || time >= inspection.expires_at_ms()
     {
-        return Err(refused());
+        return Err(refused("source inspection/deadline stale"));
     }
     // Final publication clock is sampled after locks, while absolute original
     // expiry is fixed. No persisted original is later retimed on replay.
     let mut native = built.native.clone();
-    native.offered.clock =
-        aq_admission::transport::DeliveryClock::new(time, built.deadline).map_err(|_| refused())?;
+    native.offered.clock = aq_admission::transport::DeliveryClock::new(time, built.deadline)
+        .map_err(|error| super::refused_validation("publication delivery clock", error))?;
     let delivery = OfferDelivery {
         native,
         git_author,
@@ -208,26 +209,26 @@ pub(super) async fn publish(
         native_offer: delivery.clone(),
     }
     .value()
-    .map_err(|_| refused())?;
+    .map_err(|_| refused("stored original offer encoding"))?;
     let session_id = match binding.session {
         aq_session_protocol::SessionIdentity::Remote { session_id, .. } => session_id,
-        _ => return Err(refused()),
+        _ => return Err(refused("launch session must be remote")),
     };
     sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state) VALUES($1,$2,$3,$4,$5,'profiled_v1',$6)").bind(binding.attempt_id).bind(built.spec.task.task_id).bind(node).bind(binding.offer_id).bind(session_id).bind(serde_json::to_value(&built.state).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
     crate::task_workspace_resume::freeze(&mut tx, binding.attempt_id, scope).await?;
     if let Some(git) = &built.git {
         let record = aq_delivery::git_grant::record_locked(&mut tx, binding.attempt_id, git);
-        record.await.map_err(|_| refused())?;
+        record.await.map_err(|_| refused("Git grant recording"))?;
     }
     let observation_id = Uuid::new_v5(&binding.attempt_id, b"native-source-admission-v1");
-    sqlx::query("INSERT INTO admission_source_observations(observation_id,project_id,source_policy_revision,observation,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6)").bind(observation_id).bind(built.source.admission.project_id).bind(state.config.profiled_execution.as_ref().ok_or_else(|| refused())?.revision as i64).bind(serde_json::to_value(&built.source.admission).map_err(|_|AppError::Internal)?).bind(built.source.admission.observed_at_ms as i64).bind(built.source.admission.expires_at_ms as i64).execute(&mut *tx).await.map_err(db)?;
+    sqlx::query("INSERT INTO admission_source_observations(observation_id,project_id,source_policy_revision,observation,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6)").bind(observation_id).bind(built.source.admission.project_id).bind(state.config.profiled_execution.as_ref().ok_or_else(|| refused("profiled configuration missing"))?.revision as i64).bind(serde_json::to_value(&built.source.admission).map_err(|_|AppError::Internal)?).bind(built.source.admission.observed_at_ms as i64).bind(built.source.admission.expires_at_ms as i64).execute(&mut *tx).await.map_err(db)?;
     sqlx::query("INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(binding.attempt_id).bind(built.decision.decision_id).bind(observation_id).bind(serde_json::to_value(binding).map_err(|_|AppError::Internal)?).bind(serde_json::to_value(&built.state.offer.manifest).map_err(|_|AppError::Internal)?).bind(binding.launch_manifest_digest.as_str()).bind(serde_json::to_value(&built.spec).map_err(|_|AppError::Internal)?).bind(binding.execution_spec_digest.as_str()).bind(original).bind(serde_json::to_value(&built.state.source).map_err(|_|AppError::Internal)?).bind(built.deadline as i64).execute(&mut *tx).await.map_err(db)?;
     let selection = built
         .decision
         .outcome
         .resolved
         .as_ref()
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("selection unresolved"))?;
     sqlx::query("INSERT INTO intelligence_attempt_selections(attempt_id,selection_digest,selection) VALUES($1,$2,$3)").bind(binding.attempt_id).bind(aq_selection::digest(selection).map_err(|_|AppError::Internal)?.as_str()).bind(serde_json::to_value(selection).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
     // Spec 0014 §7.1: what the attempt ran with is part of its record, and
     // its snapshot stays while the record does.
@@ -247,7 +248,7 @@ pub(super) async fn publish(
             .map_err(crate::role_settings::error)?;
     }
     let hot = crate::execution::authority::hot::HotState::from_compat(&built.state)
-        .map_err(|_| refused())?;
+        .map_err(|_| refused("hot authority projection"))?;
     sqlx::query("INSERT INTO profiled_authority_hot(attempt_id,state,record_revision,authority_revision,grant_revision) VALUES($1,$2,1,1,0)").bind(binding.attempt_id).bind(serde_json::to_value(hot).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
     let ids = built
         .retained
@@ -263,7 +264,7 @@ pub(super) async fn publish(
     let linked = artifacts::link_locked(&mut tx, scope, &ids).await?;
     if canonical_descriptors(&linked)? != canonical_descriptors(&delivery.native.offered.artifacts)?
     {
-        return Err(refused());
+        return Err(refused("linked artifact descriptors mismatch"));
     }
     on_heap(|| {
         source_exports::link_locked(
@@ -302,7 +303,7 @@ pub(super) async fn publish(
     .await?;
     let end = now(state)?;
     if end >= built.deadline || end >= inspection.expires_at_ms() {
-        return Err(refused());
+        return Err(refused("offer/source expired before publication"));
     }
     super::load_original_offer_locked(&mut tx, binding.attempt_id).await?;
     super::super::closure::history::for_attempt_locked(&mut tx, binding).await?;

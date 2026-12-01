@@ -94,6 +94,87 @@ async fn actual_refresh_accepted_without_grant_expires_and_replays_fixed_absence
     assert_eq!(counts.started, 0);
     assert_eq!(counts.never_granted, 1);
 }
+
+#[tokio::test]
+async fn settings_revision_change_does_not_keep_expired_preparation_or_slot_held() {
+    use aq_admission::control::{ControlReply, decode_reply};
+    use aq_server::profiled_execution::expiry::Sweep;
+    use uuid::Uuid;
+
+    let mut f = Box::pin(terminal::prepared_terminal()).await;
+    let attempt = f.p.original.offered.offer.binding.attempt_id;
+    let pool = &f.c.env.env.pool;
+    let actor: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (original, mut revision) =
+        aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+    let mut raised = original;
+    raised.max_staging_bytes += 4 * 1024 * 1024 * 1024;
+    for limits in [raised, original] {
+        let receipt = aq_role_settings::http::write(
+            aq_role_settings::Writer::new(pool, actor, (f.c.env.env.state.clock)().timestamp_millis()),
+            "/api/settings/source-retention-limits",
+            serde_json::json!({"limits":limits,"expected_revision":revision.to_string(),"operation_id":Uuid::new_v4()}),
+        ).await.unwrap();
+        revision = receipt["revision"].as_str().unwrap().parse().unwrap();
+    }
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT proposal FROM profiled_v2_proposals WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    expire(&mut f);
+    let progress = Sweep::default().tick(&f.c.env.env.state).await.unwrap();
+    assert_eq!((progress.closed, progress.refused), (1, 0));
+    let (held, valid): (bool, bool) = sqlx::query_as(
+        "SELECT holds_task,profiled_never_granted_valid(attempt_id) FROM execution_attempts WHERE attempt_id=$1",
+    ).bind(attempt).fetch_one(&f.c.env.env.pool).await.unwrap();
+    assert!(!held);
+    assert!(valid);
+    let retained: serde_json::Value =
+        sqlx::query_scalar("SELECT proposal FROM profiled_v2_proposals WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&f.c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        retained, stored,
+        "expiry never rewrites immutable provenance"
+    );
+    // The 10s preparation outlives the fixture's 5s availability freshness.
+    // Renew health through its owner before asking for a new eligible offer.
+    let mut observation = f.c.env.manual.clone();
+    observation["operation_id"] = serde_json::json!(Uuid::new_v4());
+    observation["sequence"] = serde_json::json!(3);
+    observation["expected_revision"] = serde_json::json!(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM intelligence_registry WHERE singleton")
+            .fetch_one(&f.c.env.env.pool)
+            .await
+            .unwrap()
+    );
+    let (status, body) = common::selection::call(
+        &aq_server::build_admin_router(f.c.env.env.state.clone()),
+        "/api/intelligence/observations",
+        Some(observation),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = common::native_offer::poll_offered(&f.c).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("expected a fresh offer: {body}");
+    };
+    assert_eq!(page.offers.len(), 1);
+    assert_ne!(page.offers[0].offered.offer.binding.attempt_id, attempt);
+}
 #[tokio::test]
 async fn actual_refresh_issued_phase_grant_never_uses_absence_release() {
     let mut f = Box::pin(terminal::prepared_terminal()).await;

@@ -29,6 +29,66 @@ async fn setup() -> Case {
         request,
     }
 }
+
+#[tokio::test]
+async fn settings_change_and_restore_allows_ready_task_offer_and_attempt_start() {
+    let ready = Box::pin(crate::common::presence::setup()).await;
+    let pool = &ready.c.env.env.pool;
+    let actor: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (original, mut revision) =
+        aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+    let mut raised = original;
+    raised.max_staging_bytes += 4 * 1024 * 1024 * 1024;
+    for limits in [raised, original] {
+        let receipt = aq_role_settings::http::write(
+            aq_role_settings::Writer::new(
+                pool,
+                actor,
+                (ready.c.env.env.state.clock)().timestamp_millis(),
+            ),
+            "/api/settings/source-retention-limits",
+            serde_json::json!({
+                "limits": limits,
+                "expected_revision": revision.to_string(),
+                "operation_id": Uuid::new_v4(),
+            }),
+        )
+        .await
+        .unwrap();
+        let next = receipt["revision"].as_str().unwrap().parse().unwrap();
+        assert!(next > revision);
+        revision = next;
+    }
+    assert_eq!(
+        aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap(),
+        (original, revision)
+    );
+    // This fixture polls a ready task, proposes, accepts and obtains materials
+    // through the actual owners. Its runtime/Running proof is synthetic.
+    let f = Box::pin(terminal::prepared_terminal_from_presence(ready)).await;
+    let execution = terminal::issue(&f).await;
+    let request = terminal::started_request(&f, &execution);
+    let receipt = started::record(&f.c.env.env.state, &terminal::auth(&f).await, &request)
+        .await
+        .unwrap();
+    receipt.validate_for(&request).unwrap();
+    let running: bool = sqlx::query_scalar(
+        "SELECT state#>>'{stop,kind}'='running' FROM profiled_authority_hot WHERE attempt_id=$1",
+    )
+    .bind(f.p.original.offered.offer.binding.attempt_id)
+    .fetch_one(&f.c.env.env.pool)
+    .await
+    .unwrap();
+    assert!(running);
+}
 async fn audit(c: &Case) -> Value {
     sqlx::query_scalar("SELECT jsonb_build_object('hot',(SELECT to_jsonb(h) FROM profiled_authority_hot h),'journal',(SELECT to_jsonb(j) FROM profiled_owner_journals j),'started',(SELECT jsonb_agg(to_jsonb(s)) FROM profiled_started_receipts s),'stopped',(SELECT count(*) FROM profiled_stopped_receipts),'closure',(SELECT count(*) FROM profiled_launch_closures),'holds',(SELECT holds_task FROM execution_attempts LIMIT 1))").fetch_one(&c.f.c.env.env.pool).await.unwrap()
 }

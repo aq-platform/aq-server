@@ -69,15 +69,19 @@ async fn runtime(
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     crate::worker_api::lock_current_node(&mut tx, auth).await?;
     if auth.id() != request.identity.node_id {
-        return Err(refused());
+        return Err(refused("authenticated poll node mismatch"));
     }
     let version: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
-    if version.parse::<u32>().map_err(|_| refused())? < 27 {
-        return Err(refused());
+    if version
+        .parse::<u32>()
+        .map_err(|_| refused("state format version parse"))?
+        < 27
+    {
+        return Err(refused("state format predates native offers"));
     }
     let runtime =
         registration::current_runtime_locked(state, &mut tx, auth.id(), request.identity.boot_id)
@@ -88,16 +92,16 @@ async fn runtime(
         .config
         .profiled_execution
         .as_ref()
-        .ok_or_else(|| refused())?
+        .ok_or_else(|| refused("profiled configuration missing"))?
         .qualified(&admitted.request)
-        .map_err(|_| refused())?;
+        .map_err(|_| refused("runtime qualification"))?;
     for feature in [
         aq_admission::transport::Feature::ArtifactTransferV1,
         aq_admission::transport::Feature::ServerMaterialV1,
         aq_admission::transport::Feature::DurableHostJournalV1,
     ] {
         if !admitted.request.features.contains(&feature) || !qualified.features.contains(&feature) {
-            return Err(refused());
+            return Err(refused("runtime transport features missing"));
         }
     }
     let has = |cap: &str| {
@@ -118,7 +122,7 @@ async fn runtime(
         "aq.harness.stop",
     ] {
         if !has(cap) {
-            return Err(refused());
+            return Err(refused("runtime capability missing"));
         }
     }
     // Assembly rechecks the confinement mode pinned by the manifest.
@@ -130,17 +134,17 @@ async fn runtime(
     .filter(|cap| has(cap))
     .collect();
     if modes.is_empty() {
-        return Err(refused());
+        return Err(refused("runtime confinement capability missing"));
     }
     let row = sqlx::query("SELECT boot_id,sequence,snapshot FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE").bind(auth.id()).fetch_optional(&mut *tx).await.map_err(db)?;
     // No usable inventory is a wait of its own, not an unexplained refusal: when the
     // node's latest inventory was rejected (e.g. at `commit_inventory`) the poll says so.
     let Some(row) = row else {
         diagnostics.record(None, inventory_reason(state, auth, "inventory_missing"));
-        return Err(refused());
+        return Err(refused("node inventory missing"));
     };
-    let snapshot: CapabilitySnapshot =
-        serde_json::from_value(row.get("snapshot")).map_err(|_| refused())?;
+    let snapshot: CapabilitySnapshot = serde_json::from_value(row.get("snapshot"))
+        .map_err(|_| refused("node inventory JSON shape"))?;
     if row.get::<Uuid, _>("boot_id") != request.identity.boot_id
         || (row.get::<i64, _>("sequence") as u64) < request.inventory_sequence
         || snapshot.target
@@ -151,7 +155,7 @@ async fn runtime(
         || now(state)? >= snapshot.expires_at_ms
     {
         diagnostics.record(None, inventory_reason(state, auth, "inventory_stale"));
-        return Err(refused());
+        return Err(refused("node inventory boot/sequence/target/expiry"));
     }
     tx.commit().await.map_err(db)?;
     Ok((runtime, snapshot, modes))
@@ -180,7 +184,7 @@ async fn reservation(
         project,
         now(state)?
             .checked_add(7 * 86_400_000)
-            .ok_or_else(|| refused())?,
+            .ok_or_else(|| refused("source reservation retention deadline overflow"))?,
     );
     let artifact_body = ArtifactBody::new(
         ArtifactKind::Context,
@@ -519,7 +523,8 @@ pub(super) async fn poll_slot(
         // against; that is the reason, not the zero it then reports.
         let reason = inventory_rejection_reason(state, auth).unwrap_or("zero_available_slots");
         diagnostics.record(None, reason);
-        page.validate_for(request).map_err(|_| refused())?;
+        page.validate_for(request)
+            .map_err(|error| super::refused_validation("cancellation page validation", error))?;
         return Ok(page);
     }
     // Retain one assembler per node/slot across polls.
@@ -609,12 +614,18 @@ async fn offers(
         }
         page.server_time_ms = native.native.offered.clock.server_time_ms;
         page.offers.push(native);
-        page.validate_for(request).map_err(|_| refused())?;
+        page.validate_for(request)
+            .map_err(|error| super::refused_validation("redelivery page validation", error))?;
         return Ok(page);
     }
-    let mut gate = state.store.pool.acquire().await.map_err(|_| refused())?;
+    let mut gate = state
+        .store
+        .pool
+        .acquire()
+        .await
+        .map_err(|_| refused("offer gate connection"))?;
     let hold = aq_machine_control::recent::offer_hold(&mut gate, auth.id());
-    if let Some(reason) = hold.await.map_err(|_| refused())? {
+    if let Some(reason) = hold.await.map_err(|_| refused("node offer hold lookup"))? {
         diagnostics.record(None, "node_offer_hold");
         tracing::info!(node_id = %auth.id(), "{reason}; no new offers");
         return Ok(page);
@@ -634,11 +645,16 @@ async fn offers(
         .config
         .profiled_execution
         .as_ref()
-        .ok_or_else(|| refused())?;
-    let mut conn = state.store.pool.acquire().await.map_err(|_| refused())?;
+        .ok_or_else(|| refused("profiled configuration missing"))?;
+    let mut conn = state
+        .store
+        .pool
+        .acquire()
+        .await
+        .map_err(|_| refused("staging limits connection"))?;
     let staging = if state.source_retention.is_some() {
         let limits = crate::source_retention::limits(&mut conn).await;
-        let limits = limits.map_err(|_| refused())?;
+        let limits = limits.map_err(|_| refused("source retention limits lookup"))?;
         Some((limits.max_staging_bytes, limits.max_bundle_bytes))
     } else {
         None
@@ -650,7 +666,7 @@ async fn offers(
         aq_history_caps::Snapshot::new(now(state)?, staging),
     )
     .await
-    .map_err(|_| refused())?;
+    .map_err(|_| refused("history admission gate"))?;
     drop(conn);
     if let Some(h) = &gate.stop {
         diagnostics.record(None, "history_capacity_hold");
@@ -687,7 +703,10 @@ async fn offers(
         let held = crate::project_bindings::pause::paused_among(state, &ids).await?;
         candidates.retain(|c| !held.contains(&c.project_id));
     }
-    let graph = state.agent_access.as_ref().ok_or_else(|| refused())?;
+    let graph = state
+        .agent_access
+        .as_ref()
+        .ok_or_else(|| refused("Graph access unavailable"))?;
     let polled_at = now(state)?;
     let recorded = on_heap(|| fairness::recorded(&state.store.pool))
         .await
@@ -719,7 +738,7 @@ async fn offers(
                 .projects
                 .iter()
                 .find(|p| p.project_id == candidate.project_id)
-                .ok_or_else(|| refused())?;
+                .ok_or_else(|| refused("project policy missing"))?;
             if recorded {
                 on_heap(|| fairness::record(&state.store.pool, policy.project_id, polled_at))
                     .await
@@ -772,7 +791,7 @@ async fn offers(
                         rotation::set(policy.project_id, None);
                         break;
                     }
-                    Err(_) => return Err(refused()),
+                    Err(_) => return Err(refused("Graph ready page read")),
                 };
                 let next = ready.next_cursor.clone();
                 for candidate in &mut ready.items {
@@ -973,7 +992,7 @@ async fn offers(
         let metadata = (ready.items.iter())
             .find(|r| r.revision == task)
             .map(|r| r.node["metadata"].clone())
-            .ok_or_else(|| refused())?;
+            .ok_or_else(|| refused("ready task metadata missing"))?;
         #[cfg(feature = "project_environments")]
         let metadata = {
             let mut metadata = metadata;
@@ -982,6 +1001,7 @@ async fn offers(
         };
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
+<<<<<<< HEAD
             .map_err(|_| refused())?;
         if context_withheld(
             state,
@@ -993,6 +1013,20 @@ async fn offers(
         )
         .await
         {
+=======
+            .map_err(|_| refused("Graph task context read"))?;
+        if diagnostics.context_truncated(task.task_id, context.truncated) {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                aq_role_settings::refusals::RefusedTask {
+                    task: task.task_id,
+                    project: policy.project_id,
+                },
+                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+>>>>>>> refs/remotes/central/main
             skipped.insert(task.task_id);
             continue;
         }
@@ -1033,13 +1067,13 @@ async fn offers(
             compiled.projection.artifact.digest.clone(),
             now(state)?,
         )
-        .map_err(|_| refused())?;
+        .map_err(|_| refused("captured read provenance"))?;
         let original_ready_node = canonical(
             &ready
                 .items
                 .iter()
                 .find(|r| r.revision == task)
-                .ok_or_else(|| refused())?
+                .ok_or_else(|| refused("ready task missing from page"))?
                 .node,
         )?;
         let decision = on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
@@ -1050,15 +1084,15 @@ async fn offers(
             .outcome
             .resolved
             .as_ref()
-            .ok_or_else(|| refused())?;
+            .ok_or_else(|| refused("selection unresolved"))?;
         compiled
             .prepared
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
-            .ok_or_else(|| refused())?;
+            .ok_or_else(|| refused("selected launch missing"))?;
         let policy_record = config
             .project_policy_record(policy.project_id)
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("project policy record"))?;
         let handoff = match &replacement {
             Some(r) => {
                 on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?
@@ -1142,7 +1176,7 @@ async fn offers(
                     &task,
                     config
                         .project_policy_ref(policy.project_id)
-                        .map_err(|_| refused())?,
+                        .map_err(|_| refused("project policy reference"))?,
                     frozen,
                 )
                 .map_err(|_| AppError::Internal)?;
@@ -1198,20 +1232,21 @@ async fn offers(
         }
         let ready = on_heap(|| graph.scheduling_task_ready_current(&task, state.clock.as_ref()))
             .await
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("Graph ready task recheck"))?;
         if canonical(
             &ready
                 .items
                 .iter()
                 .find(|r| r.revision == task)
-                .ok_or_else(|| refused())?
+                .ok_or_else(|| refused("task missing from ready recheck"))?
                 .node,
         )? != original_ready_node
         {
-            return Err(refused());
+            return Err(refused("ready task node changed"));
         }
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
+<<<<<<< HEAD
             .map_err(|_| refused())?;
         if context_withheld(
             state,
@@ -1223,6 +1258,20 @@ async fn offers(
         )
         .await
         {
+=======
+            .map_err(|_| refused("Graph context recheck"))?;
+        if diagnostics.context_truncated(task.task_id, context.truncated) {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                aq_role_settings::refusals::RefusedTask {
+                    task: task.task_id,
+                    project: policy.project_id,
+                },
+                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+>>>>>>> refs/remotes/central/main
             skipped.insert(task.task_id);
             continue;
         }
@@ -1317,7 +1366,7 @@ async fn offers(
                 .iter()
                 .any(|c| c.version == 1 && modes.contains(&c.id.as_str()))
             {
-                return Err(refused());
+                return Err(refused("manifest confinement capability mismatch"));
             }
             let need = &built.native.offered.offer.manifest.resources;
             let need = Slot::new(need.cpu_millis, need.memory_bytes, fact.bundle_bytes());
@@ -1327,7 +1376,7 @@ async fn offers(
                 diagnostics.record(Some(task.task_id), "slot_resources_insufficient");
                 crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &short)
                     .await;
-                return Err(refused());
+                return Err(refused("slot resources insufficient"));
             }
             let inspection =
                 on_heap(|| profiled_base::inspect_retained(state, &token, &fact)).await?;
@@ -1387,7 +1436,8 @@ async fn offers(
         }
         page.server_time_ms = offer.native.offered.clock.server_time_ms;
         page.offers.push(offer);
-        page.validate_for(request).map_err(|_| refused())?;
+        page.validate_for(request)
+            .map_err(|error| super::refused_validation("published offer page validation", error))?;
         return Ok(page);
     }
 }
