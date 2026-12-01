@@ -126,15 +126,29 @@ pub async fn lineage_quarantined(
     conn: &mut sqlx::PgConnection,
     task: uuid::Uuid,
 ) -> Result<bool, aq_machine_control::Error> {
-    if format(conn).await? < STALL_QUARANTINE_FORMAT {
+    let version = format(conn).await?;
+    if version < STALL_QUARANTINE_FORMAT {
         return Ok(false);
     }
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stall_quarantines WHERE lineage_id=$1)")
-            .bind(task)
-            .fetch_one(&mut *conn)
-            .await?,
-    )
+    // An explicit retry acknowledges only quarantines that already existed,
+    // through its anchored predecessor. Later attempts remain quarantinable.
+    let sql = if version >= aq_machine_control::holds::OVERRIDES_FORMAT {
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM stall_quarantines q JOIN execution_attempts a USING(attempt_id) WHERE q.lineage_id=$1",
+            " AND NOT EXISTS(SELECT 1 FROM task_limit_overrides o JOIN execution_attempts x ON x.attempt_id=o.attempt_id",
+            " WHERE o.task_id=q.lineage_id AND o.hold_code='stall_quarantined' AND o.recorded_at_ms>=q.created_at_ms AND ",
+            aq_machine_control::current_lineage_sql!(generation "x"),
+            ">=",
+            aq_machine_control::current_lineage_sql!(generation "a"),
+            "))"
+        )
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM stall_quarantines WHERE lineage_id=$1)"
+    };
+    Ok(sqlx::query_scalar(sql)
+        .bind(task)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 /// Whether a result of this task was refused because its delivery was definitively not
 /// published. A store at an earlier migration prefix has no automatic settlement table and so

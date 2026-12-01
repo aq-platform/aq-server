@@ -82,6 +82,7 @@ fn a_task_without_progress_is_found_at_the_setting() {
             attempt: id(2),
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
+            observation_enrolled: true,
         }],
         ..sources()
     };
@@ -900,4 +901,25 @@ fn truncated_context_is_visible_in_its_project_digest_without_capacity_samples()
     assert!(text.contains(&task.to_string()));
     assert!(text.contains("readiness unknown"));
     assert!(compose(Scope::Project(Q), NOW, &settings(), &s).is_empty());
+}
+
+#[test]
+fn missing_observation_source_is_a_gap_not_a_stall() {
+    let sources = Sources {
+        active: vec![ActiveAttempt {
+            project: P,
+            task: id(1),
+            attempt: id(2),
+            active_at_ms: NOW - limits().digest_no_progress_ms as i64,
+            stall_rung: Some("observing".into()),
+            observation_enrolled: false,
+        }],
+        ..Sources::default()
+    };
+    for findings in [project(&sources), global(&sources)] {
+        assert!(of(&findings, Signal::NoProgress).is_empty());
+        let gap = of(&findings, Signal::ObservationGap)[0];
+        assert_eq!(gap.cause, "no_observation_source");
+        assert!(gap.detail.contains("progress is unknown"));
+    }
 }

@@ -208,6 +208,12 @@ pub fn step(
     if blocker.is_some() {
         return (ep, None);
     }
+    // Missing telemetry also holds recovery already under way. In particular,
+    // an old silence stop must not become a quarantine after its source is lost.
+    if evidence.explanation == Some(Explanation::ObservationsUnavailable) {
+        let intent = explain(&mut ep, Explanation::ObservationsUnavailable, policy, now);
+        return (ep, intent);
+    }
     match ep.rung {
         Rung::Stopping => return stopping(ep, evidence, policy, now),
         Rung::Replacing => {
@@ -574,6 +580,21 @@ mod tests {
         ev.explanation = Some(Explanation::ObservationsUnavailable);
         let intents = run(&mut ep, &ev, 0, 3 * policy().silence_bound_ms);
         assert!(!intents.contains(&Intent::Stop));
+    }
+
+    #[test]
+    fn losing_observations_during_recovery_never_quarantines() {
+        for rung in [Rung::Stopping, Rung::Replacing] {
+            let mut ep = fresh();
+            ep.rung = rung;
+            ep.stop_requested_ms = Some(0);
+            ep.blocked = Some("stop_uncertain".into());
+            let mut ev = silent_evidence();
+            ev.explanation = Some(Explanation::ObservationsUnavailable);
+            let intents = run(&mut ep, &ev, 0, 3 * policy().silence_bound_ms);
+            assert_eq!(intents, [Intent::MonitoringIncident { ordinal: 1 }]);
+            assert_eq!(ep.rung, rung);
+        }
     }
 
     #[test]

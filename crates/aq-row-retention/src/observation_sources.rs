@@ -21,15 +21,20 @@ pub async fn release_ended(
     grace_ms: i64,
     node: Option<Uuid>,
 ) -> sqlx::Result<u64> {
-    // shortcut: scans every source that has no release, so each ended source is
-    // read once; index the unreleased ones if a ledger reaches millions of rows.
+    // The release's foreign key takes KEY SHARE on the attempt. Acquire that
+    // lock without waiting before inserting: an ended attempt locked by
+    // settlement must not block enrollment (which holds the node ledger lock)
+    // or the sweep. A later tick releases skipped attempts.
     let sql = format!(
-        "INSERT INTO observation_source_releases(node_id,source_id,generation,attempt_id,released_at_ms,accept_until_ms) \
-         SELECT s.node_id,s.source_id,s.generation,s.attempt_id,$1,$1+$2 FROM observation_sources s \
+        "WITH ended AS MATERIALIZED (\
+         SELECT s.node_id,s.source_id,s.generation,s.attempt_id FROM observation_sources s \
          JOIN execution_attempts a USING(attempt_id) LEFT JOIN profiled_authority_hot h USING(attempt_id) \
          WHERE ($3::uuid IS NULL OR s.node_id=$3) AND {ENDED_SQL} \
          AND NOT EXISTS(SELECT 1 FROM observation_source_releases r WHERE r.node_id=s.node_id \
-          AND r.source_id=s.source_id AND r.generation=s.generation) ON CONFLICT DO NOTHING"
+          AND r.source_id=s.source_id AND r.generation=s.generation) \
+         FOR KEY SHARE OF a SKIP LOCKED) \
+         INSERT INTO observation_source_releases(node_id,source_id,generation,attempt_id,released_at_ms,accept_until_ms) \
+         SELECT node_id,source_id,generation,attempt_id,$1,$1+$2 FROM ended ON CONFLICT DO NOTHING"
     );
     let done = sqlx::query(&sql)
         .bind(now_ms)

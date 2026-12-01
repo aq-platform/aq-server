@@ -838,6 +838,14 @@ async fn worker_route_requires_node_credentials_and_rejects_wrong_packet_scope()
 }
 
 async fn successor(f: &mut Fixture, previous: &OwnerSource) -> OwnerSource {
+    let source = unenrolled_successor(f, previous).await;
+    observations::register_source(&f.state, &source)
+        .await
+        .unwrap();
+    source
+}
+
+async fn unenrolled_successor(f: &mut Fixture, previous: &OwnerSource) -> OwnerSource {
     use aq_server::execution::profiled::{Effects, Retention};
     use aq_session_protocol::canonical_digest;
     let old = f.profiled.clone();
@@ -892,9 +900,6 @@ async fn successor(f: &mut Fixture, previous: &OwnerSource) -> OwnerSource {
     source.binding = aq_admission::transport::lifecycle_binding(&next.offer).unwrap();
     source.source_id = Uuid::new_v4();
     f.profiled = next;
-    observations::register_source(&f.state, &source)
-        .await
-        .unwrap();
     source
 }
 
@@ -1321,6 +1326,109 @@ mod accounting {
     };
     use aq_server::observations::{budget, catalog};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn configured_but_unenrolled_source_never_stops_or_quarantines() {
+        use aq_server::stall::{
+            engine::{self, Ports, Target},
+            evidence::Explanation,
+            freshness::{self, State},
+            ladder::Intent,
+            policy::ExecutionPolicy,
+            ports::DbPorts,
+            store,
+        };
+        let (mut f, source) = seeded(Some(true)).await;
+        install(&mut f, aq_selection::CredentialKind::ApiKey, vec![]);
+        let target = Target {
+            attempt_id: source.binding.attempt_id,
+            session_id: match source.binding.session {
+                SessionIdentity::Remote { session_id, .. } => session_id,
+                _ => unreachable!(),
+            },
+            task_id: source.binding.task_id,
+            project_id: source.binding.project_id,
+            workspace_id: f.selection.lineage.workspace_id,
+            generation: 1,
+        };
+        assert!(
+            catalog::source_for_attempt(&f.state, target.attempt_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let pool = f.db.pool().await;
+        let facts = observations::freshness(&pool, &[target.session_id])
+            .await
+            .unwrap();
+        let policy = ExecutionPolicy::v1();
+        assert_eq!(
+            freshness::state(&facts[&target.session_id], &policy, NOW),
+            (State::Unknown, Some("no_observation_source"))
+        );
+        let ports = DbPorts {
+            state: f.state.clone(),
+        };
+        assert_eq!(
+            ports
+                .evidence(&target, &policy, NOW)
+                .await
+                .unwrap()
+                .explanation,
+            Some(Explanation::ObservationsUnavailable)
+        );
+        for elapsed in [
+            0,
+            policy.silence_bound_ms - 1,
+            policy.silence_bound_ms,
+            policy.silence_bound_ms + policy.stop_confirm_ms,
+            3 * policy.silence_bound_ms,
+        ] {
+            engine::tick(
+                &pool,
+                &ports,
+                &target,
+                engine::Tick::new(&policy, NOW + elapsed),
+            )
+            .await
+            .unwrap();
+        }
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM stall_actions")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kinds, ["monitoring_incident"]);
+        // A destructive intent retained from before the source went missing also waits.
+        let ep = store::open(&pool, &target, &policy, NOW).await.unwrap();
+        let intent = Intent::Quarantine {
+            reason: "stop_uncertain".into(),
+        };
+        let action = engine::Action::new(Uuid::new_v4(), &intent);
+        assert!(
+            store::commit(&pool, (&ep, ep.revision), Some(action), NOW)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            engine::tick(&pool, &ports, &target, engine::Tick::new(&policy, NOW))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stall_quarantines")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            store::pending(&pool, ep.episode_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 
     fn layout() -> Layout {
         Layout {
@@ -2117,6 +2225,55 @@ mod state_limits_and_release {
             panic!("the node is over its byte limit")
         };
         assert!(refusal.contains("max_retained_bytes_per_node"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn release_skips_locked_attempt_without_blocking_node_observations() {
+        let (mut f, first) = setup().await;
+        send(&f, vec![progress(&first, 1)]).await.unwrap();
+        let next = unenrolled_successor(&mut f, &first).await;
+        let pool = f.db.pool().await;
+        let mut settlement = pool.begin().await.unwrap();
+        sqlx::query("SELECT attempt_id FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+            .bind(first.binding.attempt_id)
+            .fetch_one(&mut *settlement)
+            .await
+            .unwrap();
+        let mut release = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout='100ms'")
+            .execute(&mut *release)
+            .await
+            .unwrap();
+        assert_eq!(
+            aq_row_retention::observation_sources::release_ended(
+                &mut release,
+                NOW as i64,
+                1000,
+                Some(f.node.node_id)
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        release.commit().await.unwrap();
+        // Enrollment runs the same release scan while holding the node ledger.
+        observations::register_source(&f.state, &next)
+            .await
+            .unwrap();
+        // The live source continues beyond the reported 19s and 1h failures.
+        for (sequence, elapsed) in [(2, 20_000), (3, 60_000), (4, 3_600_000), (5, 7_200_000)] {
+            f.time.store((NOW + elapsed) as i64, Ordering::SeqCst);
+            send(&f, vec![progress(&next, sequence)]).await.unwrap();
+            assert_eq!(
+                one(&f, session(&next), NOW + elapsed).await.1,
+                (State::Working, None)
+            );
+        }
+        settlement.rollback().await.unwrap();
+        assert_eq!(observations::release_ended(&f.state).await.unwrap(), 1);
+        assert_eq!(observations::release_ended(&f.state).await.unwrap(), 0);
+        send(&f, vec![progress(&next, 6)]).await.unwrap();
+        assert_eq!(counts(&f).await, (6, 6));
     }
 
     #[tokio::test]

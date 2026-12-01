@@ -134,7 +134,7 @@ pub async fn retry_hold(
     )
 }
 
-/// An owner's explicit retry overrides the limit hold `code` of `task` (owner decision
+/// An owner's explicit retry overrides a limit hold or an acknowledged quarantine of `task` (owner decision
 /// 2026-11-18) and assesses it again, in one transaction: the override is recorded only when
 /// the task can then be offered, so it is never one the offer path would still refuse. Every
 /// budget starts again; what happened to the task refuses as before.
@@ -149,8 +149,8 @@ pub async fn override_budget(
     let at = (state.clock)();
     let now = u64::try_from(o.recorded_at_ms).map_err(internal)?;
     let mut tx = state.store.pool.begin().await.map_err(internal)?;
-    let known =
-        holds::is_budget_hold(code) && holds::has_overrides(&mut tx).await.map_err(internal)?;
+    let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
+        && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let latest = holds::latest_attempt(&mut tx, task)
         .await
         .map_err(internal)?;
@@ -168,7 +168,7 @@ pub async fn override_budget(
         .map_err(internal)?;
     if !matches!(again, Assessment::Blocked(_)) {
         tx.commit().await.map_err(internal)?;
-        tracing::info!(%task, hold = code, actor = o.actor, "owner overrode a limit hold; the task's budgets start again");
+        tracing::info!(%task, hold = code, actor = o.actor, "owner overrode a retry hold; the task's budgets start again");
         holds::post_override(
             &state.store.pool,
             aq_task_comments::Thread {

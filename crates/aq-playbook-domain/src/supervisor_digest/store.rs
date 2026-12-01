@@ -28,7 +28,7 @@ SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_
   (SELECT max(e.recorded_at_ms) FROM observation_events e WHERE e.attempt_id=a.attempt_id AND {progress}),
   (SELECT max(c.recorded_at_ms) FROM command_audit c WHERE c.attempt_id=a.attempt_id),
   performance_started_at(s.receipt_bytes)) AS active_at_ms,
- se.rung
+ se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled
 FROM execution_attempts a
 JOIN profiled_launches l ON l.attempt_id=a.attempt_id
 JOIN profiled_started_receipts s ON s.attempt_id=a.attempt_id
@@ -203,6 +203,7 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
                 attempt: row.try_get("attempt_id")?,
                 active_at_ms: row.try_get::<Option<i64>, _>("active_at_ms")?.unwrap_or(0),
                 stall_rung: row.try_get("rung")?,
+                observation_enrolled: row.try_get("observation_enrolled")?,
             })
         })
         .fetch_all(&mut *db)
