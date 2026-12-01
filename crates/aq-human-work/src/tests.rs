@@ -853,6 +853,48 @@ fn aggregate_resolves_120_blockers_and_preserves_the_omitted_blocker_identity() 
 }
 
 #[test]
+fn aggregate_overrides_sampled_blocker_states_and_keeps_known_titles() {
+    use aq_profiled_state::graph_readiness::BlockerReadiness;
+    let sampled = Uuid::new_v4();
+    let omitted = Uuid::new_v4();
+    let observed = vec![json!({"id":sampled,"edge_id":Uuid::new_v4(),
+        "title":"Sampled prerequisite","task_state":"active","satisfied":false})];
+    for missing in [vec![], vec![sampled], vec![omitted]] {
+        let aggregate = BlockerReadiness {
+            ready: missing.is_empty(),
+            total_blockers: 120,
+            satisfied_blockers: 120 - missing.len() as u64,
+            unsatisfied_blocker_ids: missing.clone(),
+            unsatisfied_blockers_truncated: false,
+        };
+        aggregate.validate().unwrap();
+        let view = readiness(
+            Some("active"),
+            None,
+            vec![],
+            TaskDependencies::new(observed.clone(), true).with_aggregate(&aggregate),
+        );
+        assert_eq!(
+            view["state"],
+            if missing.is_empty() {
+                "ready"
+            } else {
+                "waiting"
+            }
+        );
+        assert!(view["reasons"].as_array().unwrap().is_empty());
+        assert_eq!(view["blockers"].as_array().unwrap().len(), missing.len());
+        if let Some(id) = missing.first() {
+            assert_eq!(view["blockers"][0]["id"], json!(id));
+            assert_eq!(view["blockers"][0]["satisfied"], false);
+            if *id == sampled {
+                assert_eq!(view["blockers"][0]["title"], "Sampled prerequisite");
+            }
+        }
+    }
+}
+
+#[test]
 fn truncated_neighborhood_reports_exact_total_and_per_type_omissions() {
     let id = Uuid::new_v4();
     let raw = json!({"node":{"id":id,"kind":"task"},"nodes":[],"edges":[],

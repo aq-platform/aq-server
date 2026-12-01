@@ -85,7 +85,22 @@ fn route_document(uri: &Uri, mode: u8) -> Value {
         assert_eq!(query["direction"], "both");
         assert!(["8", "2", "200"].contains(&query["limit"].as_str()));
         assert!(["4096", "16384"].contains(&query["max_bytes"].as_str()));
-        json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3 || (18..=20).contains(&mode)})
+        let mut context = json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3 || (18..=20).contains(&mode)});
+        if (18..=19).contains(&mode) {
+            // Context was sampled before this prerequisite completed. Only the
+            // aggregate can establish the current state of all 120 blockers.
+            let mut sampled = node(id(1));
+            sampled["id"] = json!(id(3));
+            context["nodes"] = json!([sampled]);
+            context["edges"] = json!([{
+                "id":id(4),"workspace_id":id(1),"source":id(3),"target":id(2),
+                "edge_type":"blocks","source_revision":null,"target_revision":null,
+                "version":1,"deleted":false,"created_at":"2026-01-01T00:00:00Z",
+                "description":null
+            }]);
+            context["omitted_relationships"] = json!({"blocks":119,"parent-child":0});
+        }
+        context
     }
 }
 fn apply_edge_fixture(value: &mut Value, mode: u8) {
@@ -363,7 +378,12 @@ async fn aggregate_evaluates_120_blockers_independently_of_truncated_context() {
             .await
             .unwrap();
         assert!(context.truncated);
-        let mut deps = aq_human_work::TaskDependencies::new(vec![], false);
+        let sampled = aq_human_work::blockers(&context.context, expected().task_id).unwrap();
+        assert_eq!(sampled.len(), usize::from(mode != 20));
+        if mode != 20 {
+            assert_eq!(sampled[0]["satisfied"], false);
+        }
+        let mut deps = aq_human_work::TaskDependencies::new(sampled, false);
         if let Some(aggregate) = &context.readiness {
             assert_eq!(aggregate.blockers.total_blockers, 120);
             deps.complete = true;

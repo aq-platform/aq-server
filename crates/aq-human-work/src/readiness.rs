@@ -32,8 +32,9 @@ pub fn readiness(
     dependencies: TaskDependencies,
 ) -> Value {
     let mut dependencies = dependencies;
-    // Recorded truncation observations are informational; the current Context
-    // determines completeness, rather than turning an unknown task into held.
+    // Recorded truncation observations are informational; current Graph reads,
+    // including the blocker aggregate, determine completeness. A saved
+    // observation must not turn an unknown task into held.
     let mut held: Vec<_> = held
         .into_iter()
         .filter(|r| r["code"] != "context_truncated")

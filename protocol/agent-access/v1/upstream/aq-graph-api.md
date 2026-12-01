@@ -168,9 +168,10 @@ The suite applies real migrations and creates a fresh workspace and credentials 
 ## Blocker completeness and relationship paging (8f53acb3272d9d64cd23b935a1252eb82568575a)
 
 The task contract supplied these additions from aq-graph `docs/openapi.json`
-and `docs/api.md`. The vendored OpenAPI was updated by hand because the configured
-example service host could not be resolved in the task sandbox; a byte-for-byte
-comparison with the upstream document remains a CI/deployment check.
+and `docs/api.md`. The vendored OpenAPI was updated by hand using that contract.
+This sandbox has no configured Graph endpoint, and the development endpoint at
+`http://127.0.0.1:8741/openapi.json` refused the connection; a byte-for-byte
+comparison with the upstream document remains unverified.
 
 - `GET /v1/workspaces/{workspace}/nodes/{id}/relationships` accepts `edge_type`,
   `direction`, `limit` (1–200), and `cursor` (exclusive edge UUID). It returns
