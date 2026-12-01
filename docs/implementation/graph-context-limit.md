@@ -36,7 +36,14 @@ per edge type), `omitted.edges` (including them) and `omitted.edges_total`.
 Graph's `GET .../relationships` pages the edges themselves; the work and graph
 reads do not need it.
 
-Not covered: the delivery playbook's prerequisite-merge ancestry
-(`aq-delivery` `OfferAncestry`) still waits with `GraphContextIncomplete` for a
-truncated Context, because it needs every prerequisite's merge, not only the
-blocker aggregate.
+The offer path accepts such a truncated Context end to end. Its read
+provenance is valid when the `truncated` flag matches Graph's response, and the
+launch's graph access policy accepts `partial` coverage whose only reason is
+`edge_budget` (every record and edge it holds stays in the exact scope). The
+first-offer prerequisite-merge ancestry (`aq-delivery` `OfferAncestry`) needs
+every completed blocker, not only the aggregate. For a truncated Context the
+scheduler therefore pages `GET .../relationships?edge_type=blocks&direction=incoming`
+(200 per page, at most 10,000 blockers, every page must make progress) and
+uses that list only when it matches the page `total` and Graph's aggregate
+says `ready` with the same `total_blockers`. Otherwise the offer waits with
+`GraphContextIncomplete`, as before.

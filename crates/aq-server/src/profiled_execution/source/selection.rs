@@ -209,7 +209,7 @@ impl Selected {
         };
         let state = reader.state;
         let binding = &reader.project.project.binding;
-        use aq_delivery::main_sync::{OfferAncestry, Scope};
+        use aq_delivery::main_sync::Scope;
         let task = offer.revision.task_id;
         let project_id = binding.project_id;
         let repository = aq_delivery::commands::GitTarget {
@@ -235,7 +235,7 @@ impl Selected {
         let follower =
             aq_delivery::main_sync::MainFollower::new(pool, &runtime.config.git_socket, clock);
         let verified = async {
-            OfferAncestry::load(pool, repository, task, &offer.context)
+            offer_ancestry(state, repository, offer)
                 .await?
                 .verify_or_refresh(&follower, &object.hex, moving.as_ref())
                 .await
@@ -247,6 +247,34 @@ impl Selected {
             Err(wait) => Err(ancestry_wait(state, project_id, task, wait).await),
         }
     }
+}
+/// The merges an offer's base must contain: those of the task's completed
+/// blockers. A Context that omitted relationships cannot list every blocker,
+/// so Graph's relationship pages list them, checked against its aggregate.
+async fn offer_ancestry(
+    state: &AppState,
+    repository: aq_delivery::commands::GitTarget,
+    offer: &TaskContext,
+) -> std::result::Result<aq_delivery::main_sync::OfferAncestry, DeliveryAncestryWait> {
+    use aq_delivery::main_sync::OfferAncestry;
+    let (pool, task) = (&state.store.pool, offer.revision.task_id);
+    if !offer.truncated {
+        return OfferAncestry::load(pool, repository, task, &offer.context).await;
+    }
+    let graph = state.agent_access.as_deref();
+    let listed = match graph {
+        Some(graph) => {
+            graph
+                .scheduling_completed_blockers(&offer.revision, state.clock.as_ref())
+                .await
+        }
+        None => return Err(DeliveryAncestryWait::GraphContextIncomplete),
+    };
+    let blockers = listed.map_err(|error| {
+        tracing::warn!(%task, ?error, "listing the task's blockers from Graph failed");
+        DeliveryAncestryWait::GraphContextIncomplete
+    })?;
+    OfferAncestry::of_completed(pool, repository, task, blockers).await
 }
 fn sha1(hex: String) -> ObjectId {
     ObjectId {
@@ -273,10 +301,12 @@ async fn sync_current(
     let follower = aq_delivery::main_sync::MainFollower::new(pool, socket, clock);
     if let Some(offer) = offer {
         let task = offer.revision.task_id;
-        match follower
-            .dependent_current(&scope, task, &offer.context)
-            .await
-        {
+        let required = offer_ancestry(state, (&scope).into(), offer).await;
+        let synced = match required {
+            Ok(required) => follower.dependent_on(&scope, &required).await,
+            Err(wait) => Err(wait),
+        };
+        match synced {
             Ok(synced) => Ok(synced),
             Err(wait) => Err(ancestry_wait(state, binding.project_id, task, wait).await),
         }
