@@ -6,7 +6,7 @@ Routes:
 
 - `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...`
 - `GET /api/human/projects/{project}/tasks/{task}`
-- `GET /api/human/projects/{project}/tasks/{task}/graph?limit=63`
+- `GET /api/human/projects/{project}/tasks/{task}/graph?limit=200`
 - `GET /api/human/projects/{project}/tasks/{task}/work`
 - `GET /api/human/projects/{project}/tasks/{task}/history?cursor=...`
 - `GET /api/human/projects/{project}/tasks/{task}/summary`
@@ -18,7 +18,7 @@ Every success has `{contract, project:{id,name,revision,workspace_id}, observed_
 
 Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursors <=4096 bytes. Authenticated encrypted cursors bind actor, project, project revision, workspace, kind, limit and search, expire after 30 seconds and become invalid after router restart. They do not grant access and never expose the upstream cursor. Knowledge history listing is deferred, while an exact content revision is supported.
 
-Graph view is depth 1 with <=64 task nodes, <=256 retained edges and a 262144-byte upstream budget. It filters cross-kind nodes/edges and reports truncation when the neighborhood cannot be represented. Nodes and edges retain exact graph-owned revisions. Full response <=1 MiB. Four running requests (twelve more wait up to 2 seconds, then 503) and a separate four-connection read pool bound this API; total handler timeout 5 seconds. Reads never hold database locks across Graph HTTP.
+Graph view is depth 1 with up to `limits.graph.context_relationship_limit` nodes (default and maximum 200, set through `settings.profiles.limits.set`), <=256 retained edges and a 262144-byte upstream budget. It filters cross-kind nodes/edges and reports truncation when the neighborhood cannot be represented. Nodes and edges retain exact graph-owned revisions. Full response <=1 MiB. Four running requests (twelve more wait up to 2 seconds, then 503) and a separate four-connection read pool bound this API; total handler timeout 5 seconds. Reads never hold database locks across Graph HTTP.
 
 Ordinary errors use existing AQ `{error,message}` semantics: invalid bounds 400, unauthorized human 401/403, absent project/node 404, cursor/binding/authorization drift 409, unavailable/unsupported upstream 503. AQ rechecks the human role and project binding before response delivery. No automatic fallback to mock data or machine routes exists.
 
@@ -51,7 +51,7 @@ These additions serve the dashboard Work view. Counts are decimal strings.
 
   `hierarchy` (added 2026-11-21, optional; absent when empty, so older readers see the shape they know) names the hierarchy relationships that keep an active task out of Graph's runnable queue, as `{relationship,level,id,title,task_state,retired,edge_id,code}`: nearest ancestor first, then at most 16 live children. `relationship` is `ancestor` (`level` 1 is the parent, 2 the grandparent, Graph's three-level maximum) or `child`. `code` is `ancestor_draft` or `ancestor_retired` (the ancestor `id` must be activated or restored; a draft epic keeps its human approval) or `has_live_children` (the task is a container, not a leaf; its children run instead). Ancestors above the parent come from one extra bounded incoming Context read, made only when the task has a parent; when it fails or is truncated, `complete` is false and a task that would be `ready` is `unknown`. It is computed only for an active task.
 
-  `reasons` (at most 4, empty unless a stopped attempt holds the task, in any state, or the active task has a `task_held` hold) explains a hold as `{code,attempt_id,status,message}` (plus `hold_reason` for `task_held`). `code` is one of:
+  `reasons` explains an incomplete Context or a hold. `context_truncated` is `{code,message}` and is always present when `complete` is false, so `unknown` never has empty reasons. A hold is shown as `{code,attempt_id,status,message}` (plus `hold_reason` for `task_held`). `code` is one of:
   - `cancelled_attempt_holds_task`: the attempt was cancelled (B3) and has stopped. A cancelled attempt keeps its retained source for a replacement (B4), so it keeps the claim until the task is retried or the owner abandons the attempt. This is a known limitation.
   - `attempt_stopped_not_released`: the attempt finished and stopped; the claim stays until its result is settled, the task is retried or the attempt is abandoned.
   - `attempt_finished_stop_unconfirmed`: the attempt finished but no stop proof is recorded yet.

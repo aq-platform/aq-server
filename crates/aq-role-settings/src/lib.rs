@@ -16,6 +16,7 @@ pub mod delivery;
 pub mod driver;
 #[cfg(feature = "project_environments")]
 pub mod environments;
+pub mod graph;
 pub mod http;
 pub mod node;
 pub mod observation;
@@ -29,7 +30,7 @@ pub mod supervisor;
 pub mod tasks;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
-    delete, document_of, driver_limits, get, install_defaults, list, node_limits,
+    delete, document_of, driver_limits, get, graph_limits, install_defaults, list, node_limits,
     observation_limits, pin, release_finished_pins, routing_document, save, save_limits,
     save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
     settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
@@ -103,6 +104,9 @@ pub struct StoreLimits {
     /// ([`startup`]).
     #[serde(default)]
     pub startup: startup::StartupLimits,
+    /// Graph Context relationship bounds, read at each request.
+    #[serde(default)]
+    pub graph: graph::GraphLimits,
 }
 fn default_refusals_kept() -> u32 {
     1000
@@ -116,6 +120,7 @@ impl Default for StoreLimits {
             refusals_kept: default_refusals_kept(),
             driver: driver::DriverLimits::default(),
             startup: startup::StartupLimits::default(),
+            graph: graph::GraphLimits::default(),
         }
     }
 }

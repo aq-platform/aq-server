@@ -282,15 +282,9 @@ impl Observation {
         let (graph, retention) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::try_join!(
                 async {
-                    rt.scheduling_context_current(
-                        &original.task,
-                        1,
-                        64,
-                        1048576,
-                        state.clock.as_ref(),
-                    )
-                    .await
-                    .map_err(|_| changed())
+                    rt.scheduling_context_current(&original.task, 1, 1048576, state)
+                        .await
+                        .map_err(|_| changed())
                 },
                 source_retention::result_retention::inspect_current(state, &original.source)
             )

@@ -45,7 +45,7 @@ pub(super) async fn expected_revision(
     let rebased = async {
         let rt = state.agent_access.as_deref()?;
         let original = original?;
-        let read = rt.scheduling_context_latest(pinned, state.clock.as_ref());
+        let read = rt.scheduling_context_latest(pinned, state);
         let current = tokio::time::timeout(std::time::Duration::from_secs(3), read)
             .await
             .ok()?

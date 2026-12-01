@@ -314,6 +314,14 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         })
         .fetch_all(&mut *db)
         .await?;
+    let context_truncated = sqlx::query_as(
+        "SELECT project_id,task_id,recorded_at_ms FROM task_offer_refusals
+         WHERE refusal->>'code'='context_truncated'
+         ORDER BY recorded_at_ms,task_id LIMIT $1",
+    )
+    .bind(ROWS)
+    .fetch_all(&mut *db)
+    .await?;
     let waiting = sqlx::query_as(WAITING)
         .bind(now)
         .fetch_all(&mut *db)
@@ -387,6 +395,7 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         unstarted,
         capacity,
         waiting,
+        context_truncated,
         completions,
         supervisors,
         retries,

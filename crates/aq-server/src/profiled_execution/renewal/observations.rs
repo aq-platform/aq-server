@@ -98,7 +98,7 @@ async fn binding(state: &AppState, p: &Pinned) -> Result<FrozenProjectBinding, A
 async fn task(state: &AppState, p: &Pinned) -> Result<Task, AppError> {
     let graph = state.agent_access.as_ref().ok_or_else(unavailable)?;
     let current = graph
-        .scheduling_context_current(&p.spec.task, 0, 1, 1_048_576, state.clock.as_ref())
+        .scheduling_context_current(&p.spec.task, 0, 1_048_576, state)
         .await
         .map_err(|error| match error {
             crate::agent_access::scheduling::SchedulingReadError::Unavailable => unavailable(),

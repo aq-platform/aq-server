@@ -223,6 +223,10 @@ impl Candidate {
     fn snapshot(&mut self, change: &Change) -> Result<Option<Snapshot>> {
         if let Change::Limits(limits) = change {
             limits
+                .graph
+                .validate()
+                .map_err(|message| invalid(&message))?;
+            limits
                 .driver
                 .validate()
                 .map_err(|message| invalid(&message))?;

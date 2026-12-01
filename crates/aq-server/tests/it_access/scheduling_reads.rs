@@ -69,7 +69,7 @@ fn route_document(uri: &Uri, mode: u8) -> Value {
         );
         assert_eq!(query["depth"], "1");
         assert_eq!(query["direction"], "both");
-        assert!(["8", "2"].contains(&query["limit"].as_str()));
+        assert!(["8", "2", "200"].contains(&query["limit"].as_str()));
         assert!(["4096", "16384"].contains(&query["max_bytes"].as_str()));
         json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3})
     }
@@ -317,4 +317,22 @@ async fn context_bounds_and_edge_pin_association_follow_the_actual_request() {
         context.context["pinned_revisions"][0]["id"],
         id(3).to_string()
     );
+}
+
+#[tokio::test]
+async fn context_accepts_graph_maximum_and_rejects_larger_limits_before_requesting() {
+    let f = fixture().await;
+    f.runtime
+        .scheduling_context(&expected(), 1, 200, 4096)
+        .await
+        .unwrap();
+    let calls = f.peer.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        f.runtime
+            .scheduling_context(&expected(), 1, 201, 4096)
+            .await
+            .unwrap_err(),
+        Error::InvalidRequest
+    );
+    assert_eq!(f.peer.calls.load(Ordering::SeqCst), calls);
 }
