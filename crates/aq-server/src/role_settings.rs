@@ -274,3 +274,13 @@ pub(crate) async fn ran_with(
         false => Ok(None),
     }
 }
+
+/// Shared Context limits, including defaults for historical test stores.
+pub(crate) async fn graph_limits(
+    state: &AppState,
+) -> aq_role_settings::Result<aq_role_settings::graph::GraphLimits> {
+    if !tables(state) {
+        return Ok(Default::default());
+    }
+    aq_role_settings::graph_limits(&state.store.pool).await
+}

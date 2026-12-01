@@ -3,7 +3,7 @@
   "major": 1,
   "status": "Finite daemon gateway implemented and locally qualified; full product/harness integration and production client qualification remain pending. No release/deployment claim.",
   "inventory_algorithm": "SHA256 of canonical sorted JSON map of relative paths to SHA256 and byte size; excludes MANIFEST.json and Python caches",
-  "inventory_sha256": "f775bfab3706e018479b498fce72b5fca0e8149874245deb3c8ead4fc8c328c1",
+  "inventory_sha256": "06b985e24c15185c6d7c485c39db9f4f36e15664f769d403a597285826a2912a",
   "files": {
     ".gitignore": {
       "sha256": "e99f6ee4eb88882ea6589ecb717e10a41401763241b246b6821bc091cfe2227e",
@@ -78,20 +78,20 @@
       "bytes": 58424
     },
     "v1/generate.py": {
-      "sha256": "8ba6faa07823f0f4e515a2ef20eb37c2a34c01cfdd0c0e0ef0af2d8367907177",
-      "bytes": 31106
+      "sha256": "de31c819e1bf2d26204b42f28a71fb1a503029118135ea3952e7a9ab4ec8607f",
+      "bytes": 31109
     },
     "v1/openapi.json": {
-      "sha256": "15283e41729c074e1791f2f5d13a4aa5f84cb11c82af9ab9a4e34aec8e84e1f7",
-      "bytes": 207381
+      "sha256": "1f91b9033f111ef114163a1ab2d56a522878a13c667515cbaae973cddaf32d26",
+      "bytes": 207384
     },
     "v1/requirements-dev.txt": {
       "sha256": "e5d8aad6444e49bf2726aa35af230a27c9e754aa5e539bbd85f96aae54b4a878",
       "bytes": 235
     },
     "v1/schema.json": {
-      "sha256": "a60c144cfd9ab909192d7de15b957d4388cc6ebea02608508e1868ee3b8671c9",
-      "bytes": 100501
+      "sha256": "1db96d8f4fd7412b07467b91a93132bd40a8d33e557fd26be5c3a081a5457c89",
+      "bytes": 100504
     },
     "v1/test_conformance.py": {
       "sha256": "e33ef1d2e21a0c7738b3eeb1c5d6f3f55c2e58b934336646f7f8af084d62c1b0",

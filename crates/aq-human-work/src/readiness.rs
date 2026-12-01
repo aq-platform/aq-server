@@ -31,7 +31,12 @@ pub fn readiness(
     dependencies: TaskDependencies,
 ) -> Value {
     let mut dependencies = dependencies;
-    let mut held: Vec<_> = held.into_iter().collect();
+    // Recorded truncation observations are informational; the current Context
+    // determines completeness, rather than turning an unknown task into held.
+    let mut held: Vec<_> = held
+        .into_iter()
+        .filter(|r| r["code"] != "context_truncated")
+        .collect();
     if task_state != Some("active") {
         held.clear();
         dependencies.hierarchy.clear();
@@ -67,11 +72,14 @@ pub fn readiness(
         hierarchy,
         complete,
     } = dependencies;
-    let reasons: Vec<Value> = hold
+    let mut reasons: Vec<Value> = hold
         .and_then(Hold::reason)
         .into_iter()
         .chain(held)
         .collect();
+    if !complete {
+        reasons.push(json!({"code":"context_truncated", "message":"Graph Context is incomplete; readiness cannot be fully determined."}));
+    }
     let mut out = json!({"state":state,"blockers":blockers,"complete":complete,"reasons":reasons});
     if !hierarchy.is_empty() {
         out["hierarchy"] = Value::Array(hierarchy);

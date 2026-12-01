@@ -82,6 +82,7 @@ pub struct Neighborhood {
     pub id: Uuid,
     pub parent: Value,
     pub limit: u16,
+    pub max_limit: u16,
 }
 
 /// Project the bounded Work neighborhood with the caller’s public node policy.
@@ -99,8 +100,8 @@ pub fn neighborhood(
     let (edges, hidden_edges) = nodes.edges(raw["edges"].as_array()?)?;
     let hidden_tasks: u64 = nodes.hidden_tasks.values().filter_map(Value::as_u64).sum();
     let shown = (nodes.shown.len() - 1) as u64;
-    let expansion = if hidden_tasks > 0 && view.limit < 63 {
-        json!({"limit": (shown + hidden_tasks).min(63).to_string()})
+    let expansion = if hidden_tasks > 0 && view.limit < view.max_limit {
+        json!({"limit": (shown + hidden_tasks).min(u64::from(view.max_limit)).to_string()})
     } else {
         Value::Null
     };

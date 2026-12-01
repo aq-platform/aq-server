@@ -187,7 +187,8 @@ pub fn project(
     let extra = raw["nodes"].as_array().ok_or(Error::Invalid)?;
     let pins = raw["pinned_revisions"].as_array().ok_or(Error::Invalid)?;
     let edges = raw["edges"].as_array().ok_or(Error::Invalid)?;
-    if extra.len() >= 64 || pins.len() > 64 || edges.len() > 256 {
+    let maximum = usize::from(aq_role_settings::graph::CONTEXT_MAX);
+    if extra.len() >= maximum || pins.len() > 8 * maximum || edges.len() > 4 * maximum {
         return Err(Error::Invalid);
     }
     // An agent is told about its own task (spec 0014 §6.3). The tasks this
@@ -399,6 +400,22 @@ mod tests {
         assert_eq!(projected.artifact.digest, Digest::of(&projected.bytes));
         assert!(aq_agent_api::valid("ContextSnapshot", &projected.context));
     }
+    #[test]
+    fn a_complete_context_above_the_old_limit_projects_up_to_the_graph_maximum() {
+        let mut input = observation(false);
+        input.context["nodes"] = json!((4..203).map(|n| raw_node(n, "task")).collect::<Vec<_>>());
+        refresh(&mut input);
+        let projected = project(&input, uid(1), uid(41), uid(2), &permissions(), 2000).unwrap();
+        assert_eq!(projected.context["nodes"].as_array().unwrap().len(), 200);
+        assert_eq!(projected.scope.record_ids.len(), 200);
+        input.context["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(raw_node(203, "task"));
+        refresh(&mut input);
+        assert!(project(&input, uid(1), uid(41), uid(2), &permissions(), 2000).is_err());
+    }
+
     #[test]
     fn mixed_context_never_expands_task_only_or_knowledge_only_permission() {
         for operation in ["task.read", "knowledge.read"] {

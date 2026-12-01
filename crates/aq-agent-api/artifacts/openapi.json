@@ -4862,7 +4862,7 @@
               "$ref": "#/components/schemas/ScopedNode"
             },
             "minItems": 0,
-            "maxItems": 64
+            "maxItems": 200
           },
           "edges": {
             "type": "array",
@@ -4870,7 +4870,7 @@
               "$ref": "#/components/schemas/ScopedEdge"
             },
             "minItems": 0,
-            "maxItems": 256
+            "maxItems": 800
           },
           "pinned_revisions": {
             "type": "array",
@@ -4878,7 +4878,7 @@
               "$ref": "#/components/schemas/ScopedNode"
             },
             "minItems": 0,
-            "maxItems": 64
+            "maxItems": 1600
           },
           "coverage": {
             "$ref": "#/components/schemas/Coverage"

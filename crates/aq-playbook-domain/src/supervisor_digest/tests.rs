@@ -884,3 +884,20 @@ fn an_inventory_commit_refusal_is_named_in_the_idle_slots_finding() {
         idle[0].detail
     );
 }
+
+#[test]
+fn truncated_context_is_visible_in_its_project_digest_without_capacity_samples() {
+    let task = id(0xabc);
+    let s = Sources {
+        context_truncated: vec![(P, task, NOW)],
+        ..sources()
+    };
+    let findings = project(&s);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].cause, "context_truncated");
+    let text = render(Scope::Project(P), NOW, &findings);
+    assert!(text.contains("context_truncated"));
+    assert!(text.contains(&task.to_string()));
+    assert!(text.contains("readiness unknown"));
+    assert!(compose(Scope::Project(Q), NOW, &settings(), &s).is_empty());
+}
