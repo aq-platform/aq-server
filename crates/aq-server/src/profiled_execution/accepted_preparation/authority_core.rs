@@ -76,10 +76,11 @@ pub(super) async fn current_policy_locked(
     .await
     .map_err(db)?;
     if stored != value(&pin)?
+        || proposal.negotiation.contract != phase::policy_contract(&proposal.policy).map_err(|_| refused())?
         || value(&proposal.policy)? != value(&policy.phase)?
         || value(&proposal.owners)? != value(&policy.owners)?
     {
-        return Err(refused());
+        return Err(super::proposal::refused_check("current_policy_locked: policy/contract/owners changed"));
     }
     let config = state
         .config

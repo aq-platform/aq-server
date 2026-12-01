@@ -16,14 +16,19 @@ use sqlx::Row;
 #[track_caller]
 pub(super) fn refused_check(check: &'static str) -> AppError {
     super::super::producer::log_validation_refusal(check, &aq_admission::Invalid(check));
-    refused()
+    super::refused()
 }
 
 #[track_caller]
 pub(super) fn validate_proposal(proposal: &Proposal) -> Result<(), AppError> {
     proposal.validate().map_err(|error| {
-        super::super::producer::log_validation_refusal("Proposal::validate", &error);
-        refused()
+        tracing::warn!(target: "aq_refusal",
+            attempt_id = %proposal.original.offered.offer.binding.attempt_id,
+            contract_id = proposal.negotiation.contract.id.as_str(),
+            contract_digest = proposal.negotiation.contract.digest.as_str(),
+            check = "Proposal::validate", reason = %error,
+            "profiled validation refused");
+        super::refused()
     })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,7 +40,24 @@ pub struct ProposalRequest {
 }
 impl ProposalRequest {
     fn validate_for_node(&self, authenticated_node: uuid::Uuid) -> Result<(), AppError> {
-        self.negotiation.validate().map_err(|_| refused())?;
+        self.negotiation.validate().map_err(|error| {
+            super::super::producer::log_validation_refusal(
+                "proposal negotiation validation",
+                &error,
+            );
+            super::refused()
+        })?;
+        if self.negotiation.contract
+            != phase::contract_artifact()
+                .map_err(|_| refused_check("current short contract artifact"))?
+            && self.negotiation.contract
+                != phase::long_contract_artifact()
+                    .map_err(|_| refused_check("current long contract artifact"))?
+        {
+            return Err(refused_check(
+                "proposal request: unsupported current contract",
+            ));
+        }
         self.identity
             .validate()
             .map_err(|_| AppError::BadRequest("invalid proposal identity".into()))?;
@@ -63,8 +85,9 @@ impl ProposalRequest {
 
 fn pin(id: String, version: u64, digest: Digest) -> Result<ArtifactRef, AppError> {
     Ok(ArtifactRef {
-        id: Text::new(id).map_err(|_| refused())?,
-        version: Text::new(version.to_string()).map_err(|_| refused())?,
+        id: Text::new(id).map_err(|_| refused_check("artifact id text"))?,
+        version: Text::new(version.to_string())
+            .map_err(|_| refused_check("artifact version text"))?,
         digest,
     })
 }
@@ -90,7 +113,7 @@ pub(super) async fn build_locked(
     )
     .await?;
     if registered.request.identity != request.identity {
-        return Err(refused());
+        return Err(refused_check("registered runtime identity mismatch"));
     }
     let (policy_ref, policy) = policy_for(state, &runtime.runtime, &runtime.qualification)?;
     let view =
@@ -102,13 +125,13 @@ pub(super) async fn build_locked(
         || view.grant_id.is_some()
         || view.status != crate::execution::profiled::Status::Offered
     {
-        return Err(refused());
+        return Err(refused_check("attempt not available for proposal"));
     }
     let original =
         super::super::native_offer::load_original_offer_locked(tx, request.binding.attempt_id)
             .await?;
     if original.offered.offer.binding != request.binding {
-        return Err(refused());
+        return Err(refused_check("original offer binding mismatch"));
     }
     let row = sqlx::query(
         "SELECT execution_spec,decision_id,graph_task_observation FROM profiled_launches WHERE attempt_id=$1 FOR SHARE",
@@ -117,10 +140,11 @@ pub(super) async fn build_locked(
         .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
-    let spec: ProfiledExecutionSpec =
-        serde_json::from_value(row.get("execution_spec")).map_err(|_| refused())?;
+    let spec: ProfiledExecutionSpec = serde_json::from_value(row.get("execution_spec"))
+        .map_err(|_| refused_check("execution spec JSON shape"))?;
     let stored: super::super::native_offer::observation::StoredOffer =
-        serde_json::from_value(row.get("graph_task_observation")).map_err(|_| refused())?;
+        serde_json::from_value(row.get("graph_task_observation"))
+            .map_err(|_| refused_check("stored offer JSON shape"))?;
     let decision: resolver::Decision = serde_json::from_value(
         sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT decision FROM intelligence_decisions WHERE decision_id=$1 FOR SHARE",
@@ -130,13 +154,13 @@ pub(super) async fn build_locked(
         .await
         .map_err(db)?,
     )
-    .map_err(|_| refused())?;
+    .map_err(|_| refused_check("selection decision JSON shape"))?;
     resolver::fence_for_preparation(state, tx, &decision, &request.binding).await?;
     let selected = decision
         .outcome
         .resolved
         .as_ref()
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused_check("selection unresolved"))?;
     let registry = registry_pin_locked(tx).await?;
     validate_registry_at_proposal(&decision, &registry)?;
     let principal = principal_pin_locked(tx, decision.decision_id).await?;
@@ -154,9 +178,9 @@ pub(super) async fn build_locked(
             credential_profile: selected.choice.credential_profile.clone(),
             credential_revision: selected.credential_revision,
             account_reference: Text::new(&selected.choice.account_reference)
-                .map_err(|_| refused())?,
+                .map_err(|_| refused_check("account reference text"))?,
             endpoint_reference: Text::new(&selected.choice.endpoint_reference)
-                .map_err(|_| refused())?,
+                .map_err(|_| refused_check("endpoint reference text"))?,
             model: original.offered.offer.manifest.model.clone(),
             harness: original.offered.offer.manifest.harness.clone(),
             // The attempt's own time window: its execution profile's wall time.
@@ -174,10 +198,10 @@ pub(super) async fn build_locked(
             &proposal.original.offered.offer.manifest.harness.adapter,
         )?
     {
-        return Err(refused());
+        return Err(refused_check("long policy adapter unsupported"));
     }
     if now(state)? >= proposal.original.offered.clock.expires_at_ms {
-        return Err(refused());
+        return Err(refused_check("original offer expired"));
     }
     Ok((policy_ref, proposal))
 }
@@ -192,7 +216,7 @@ async fn registry_pin_locked(tx: &mut Transaction<'_, Postgres>) -> Result<Artif
         "aq.intelligence-registry".into(),
         reg.get::<i64, _>("revision") as u64,
         serde_json::from_value(serde_json::json!(reg.get::<String, _>("config_digest")))
-            .map_err(|_| refused())?,
+            .map_err(|_| refused_check("registry config digest shape"))?,
     )
 }
 
@@ -234,11 +258,11 @@ pub async fn propose(
         if row.get::<serde_json::Value, _>("policy") != value(&policy)?
             || row.get::<serde_json::Value, _>("proposal") != value(&proposal)?
             || row.get::<String, _>("proposal_digest")
-                != proposal.digest().map_err(|_| refused())?.as_str()
+                != proposal.digest().map_err(|_| refused_check("stored proposal digest validation"))?.as_str()
             || row.get::<uuid::Uuid, _>("node_id") != auth.id()
             || row.get::<uuid::Uuid, _>("boot_id") != request.identity.boot_id
         {
-            return Err(refused());
+            return Err(refused_check("stored proposal policy/body/digest/node/boot mismatch"));
         }
     } else {
         let proposal_value = value(&proposal)?;
@@ -253,7 +277,7 @@ pub async fn propose(
             .map_err(db)?;
         quota(&mut tx, auth.id(), size as u64, true).await?;
         if now(state)? >= proposal.original.offered.clock.expires_at_ms {
-            return Err(refused());
+            return Err(refused_check("original offer expired before proposal publication"));
         }
         sqlx::query(
             "INSERT INTO profiled_v2_proposals(attempt_id,node_id,boot_id,policy,proposal,proposal_digest,published_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7)",
@@ -263,7 +287,7 @@ pub async fn propose(
             .bind(request.identity.boot_id)
             .bind(policy_value)
             .bind(proposal_value)
-            .bind(proposal.digest().map_err(|_| refused())?.as_str())
+            .bind(proposal.digest().map_err(|_| refused_check("proposal digest before publication"))?.as_str())
             .bind(now(state)? as i64)
             .execute(&mut *tx)
             .await
@@ -296,7 +320,7 @@ mod tests {
         // also accepts it. Both instantiate this test from the shared source.
         proposal.choice.registry.id = Text::new("aq.intelligence-registry").unwrap();
         validate_proposal(&proposal).unwrap();
-        proposal.schema_version = 0;
+        proposal.negotiation.contract.digest = Digest::of(b"unsupported historical contract");
         let error = validate_proposal(&proposal).unwrap_err();
         assert!(matches!(error, AppError::Conflict(_)));
         let (logs, _, _) = crate::platform_diagnostics::LogRing::global().recent(10_000);
@@ -304,7 +328,7 @@ mod tests {
             line.level == "WARN"
                 && line.target == "aq_refusal"
                 && line.text.contains("Proposal::validate")
-                && line.text.contains("phase proposal version")
+                && line.text.contains("unsupported exact phase contract")
         }));
     }
 
@@ -329,6 +353,10 @@ mod tests {
         };
         let authenticated_node = request.identity.node_id;
         request.validate_for_node(authenticated_node).unwrap();
+        let mut historical = request.clone();
+        historical.negotiation.contract = phase::legacy_long_contract_artifact().unwrap();
+        historical.negotiation.validate().unwrap();
+        assert!(historical.validate_for_node(authenticated_node).is_err());
         assert!(request.validate_for_node(uuid::Uuid::new_v4()).is_err());
         for field in ["node", "boot", "attempt"] {
             let mut changed = request.clone();

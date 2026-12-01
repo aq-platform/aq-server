@@ -105,7 +105,8 @@ pub struct Negotiation {
 impl Negotiation {
     pub fn validate(&self) -> Result<()> {
         require(
-            self.contract == contract_artifact()? || self.contract == long_contract_artifact()?,
+            self.contract == contract_artifact()? || self.contract == long_contract_artifact()?
+                || self.contract == legacy_long_contract_artifact()?,
             "unsupported exact phase contract",
         )?;
         require(
@@ -237,7 +238,9 @@ impl Proposal {
         require(self.schema_version == 2, "phase proposal version")?;
         self.negotiation.validate()?;
         self.policy.validate()?;
-        require(self.negotiation.contract == policy_contract(&self.policy)?,
+        let historical_long = self.negotiation.contract == legacy_long_contract_artifact()?;
+        require(self.negotiation.contract == policy_contract(&self.policy)?
+                || (historical_long && self.policy.schema_version == 3),
             "exact phase policy contract selection")?;
         self.original.validate()?;
         self.spec.validate_retained(
@@ -253,6 +256,14 @@ impl Proposal {
         self.choice.digest()?;
         let m = &self.original.offered.offer.manifest;
         self.policy.validate_for_manifest(m)?;
+        if historical_long {
+            require(self.policy.maximum_execution_lease_ms <= 3_600_000
+                && m.terminal.input_enabled
+                && m.harness.harness.as_str() == "codex"
+                && m.harness.cli_version.as_str() == "0.166.0"
+                && m.harness.adapter.id.as_str() == "aq.codex-result-local-adapter",
+                "historical interactive one-hour policy/manifest")?;
+        }
         require(
             self.choice.permission_digest == Digest::of(&bytes(&m.permissions)?),
             "phase original permission digest",
@@ -947,7 +958,12 @@ impl Document {
             }
             Self::ExecutionDelivery(v) => {
                 Document::Execution(Box::new(v.receipt.clone())).validate_shape()?;
-                if v.receipt.negotiation.contract == long_contract_artifact()? {
+                if v.receipt.negotiation.contract == legacy_long_contract_artifact()? {
+                    require(v.delivery.clock.valid_for_ms <= 3_600_000,
+                        "historical interactive one-hour delivery")?;
+                }
+                if v.receipt.negotiation.contract == long_contract_artifact()?
+                    || v.receipt.negotiation.contract == legacy_long_contract_artifact()? {
                     v.delivery.clock.validate_interactive_session()?;
                 } else { v.delivery.clock.validate()?; }
                 id(v.delivery.nonce)?;
@@ -1017,6 +1033,21 @@ pub fn long_contract_artifact() -> Result<ArtifactRef> {
     Ok(ARTIFACT
         .get_or_init(|| build_long_contract_artifact().expect("static bounded interactive phase schema artifact"))
         .clone())
+}
+
+/// The published one-hour dialect, retained for immutable history and expiry.
+/// New server requests must still select `policy_contract` exactly. Never
+/// substitute a current digest into recorded proposals or their receipt chain.
+pub fn legacy_long_contract_artifact() -> Result<ArtifactRef> {
+    let mut contract = long_contract_artifact()?;
+    let digest = match $contract_id {
+        "aq.admission.preparation-v2-contract" => "8e60c64136ecc6653bf9d1488b98832f02eb841bd3ceef462662a098dd13e599",
+        "aq.admission.preparation-registry-refresh-v1-contract" => "bd9abe1d9ef02970beb7946c007418de90a6066a146698ac0c075da1c1f2a28f",
+        _ => unreachable!("private phase profile"),
+    };
+    contract.digest = serde_json::from_value(serde_json::json!(digest))
+        .map_err(|_| Invalid("historical phase contract digest"))?;
+    Ok(contract)
 }
 pub fn policy_contract(policy: &PhasePolicy) -> Result<ArtifactRef> {
     policy.validate()?;

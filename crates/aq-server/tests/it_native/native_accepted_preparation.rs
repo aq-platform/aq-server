@@ -164,6 +164,11 @@ async fn settings_change_and_restore_allows_offer_proposal_and_attempt_preparati
     let mut c = native_offer::setup().await;
     configure(&mut c).await;
     let pool = &c.env.env.pool;
+    let actor: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
     let (original, mut revision) =
         aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
             .await
@@ -174,7 +179,7 @@ async fn settings_change_and_restore_allows_offer_proposal_and_attempt_preparati
         let receipt = aq_role_settings::http::write(
             aq_role_settings::Writer::new(
                 pool,
-                Uuid::new_v4(),
+                actor,
                 (c.env.env.state.clock)().timestamp_millis(),
             ),
             "/api/settings/source-retention-limits",
