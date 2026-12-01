@@ -19,6 +19,9 @@ async fn slow_offer_keeps_export_but_waits_for_new_inventory_instead_of_publishi
     let (status, page) = native_offer::poll(&c).await;
     assert_eq!(status, 200, "{page}");
     assert!(page["body"]["offers"].as_array().unwrap().is_empty());
+    // A poll answers after 750 ms even while assembly goes on; what the assembly
+    // keeps (the export) and spends (no attempt) is readable only once it ended.
+    native_offer::assembled(&c).await;
     let verified: i64 =
         sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports WHERE state='verified'")
             .fetch_one(&c.env.env.pool)
