@@ -2,7 +2,7 @@
 use super::{
     artifacts::{ArtifactBody, RetainedSet, canonical, reference},
     compose::Compiled,
-    now, on_heap, refused, startup,
+    now, on_heap, refused, refused_validation, startup,
 };
 use crate::{
     AppState,
@@ -513,9 +513,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         review,
         required_checks: vec![],
     };
-    outcome.validate().map_err(|_| refused())?;
-    let outcome_ref = outcome.artifact().map_err(|_| refused())?;
-    let outcome_bytes = outcome.canonical_bytes().map_err(|_| refused())?;
+    outcome
+        .validate()
+        .map_err(|error| refused_validation("outcome.validate", error))?;
+    let outcome_ref = outcome
+        .artifact()
+        .map_err(|error| refused_validation("outcome.artifact", error))?;
+    let outcome_bytes = outcome
+        .canonical_bytes()
+        .map_err(|error| refused_validation("outcome.canonical_bytes", error))?;
     on_heap(|| {
         let artifact_body =
             ArtifactBody::new(ArtifactKind::Outcome, outcome_ref.clone(), &outcome_bytes);
@@ -535,9 +541,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         task_context: compiled.projection.artifact.clone(),
         selection_digest: aq_selection::digest(selected).map_err(|_| AppError::Internal)?,
     };
-    outcome.validate_against(&spec).map_err(|_| refused())?;
-    let spec_ref = spec.artifact().map_err(|_| refused())?;
-    let spec_bytes = spec.canonical_bytes().map_err(|_| refused())?;
+    outcome
+        .validate_against(&spec)
+        .map_err(|error| refused_validation("outcome.validate_against", error))?;
+    let spec_ref = spec
+        .artifact()
+        .map_err(|error| refused_validation("spec.artifact", error))?;
+    let spec_bytes = spec
+        .canonical_bytes()
+        .map_err(|error| refused_validation("spec.canonical_bytes", error))?;
     on_heap(|| {
         let artifact_body =
             ArtifactBody::new(ArtifactKind::Composition, spec_ref.clone(), &spec_bytes);
@@ -685,9 +697,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         },
         startup: startup.descriptor,
     };
-    native.validate().map_err(|_| refused())?;
+    native
+        .validate()
+        .map_err(|error| refused_validation("native.validate", error))?;
     spec.validate_retained(&offer, &native.offered.artifacts, time)
-        .map_err(|_| refused())?;
+        .map_err(|error| refused_validation("spec.validate_retained", error))?;
     let source_binding = aq_worker_protocol::SourceBinding {
         repository_id: source.admission.repository_id,
         binding_generation: source.admission.repository_binding_generation,

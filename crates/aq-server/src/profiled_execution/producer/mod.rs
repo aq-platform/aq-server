@@ -60,6 +60,18 @@ pub(super) fn refused() -> AppError {
     AppError::Conflict("native offer admission requirements unavailable".into())
 }
 
+/// Admission errors contain static check names, never proposal or credential bodies.
+#[track_caller]
+pub(super) fn log_validation_refusal(check: &'static str, error: &aq_admission::Invalid) {
+    tracing::warn!(target: "aq_refusal", at = %std::panic::Location::caller(), check, reason = %error, "profiled validation refused");
+}
+
+#[track_caller]
+fn refused_validation(check: &'static str, error: aq_admission::Invalid) -> AppError {
+    log_validation_refusal(check, &error);
+    refused()
+}
+
 /// Actual configured whole adapter definitions, not runtime labels, select the
 /// one supported long interactive factory.
 pub(super) fn interactive_runtime(

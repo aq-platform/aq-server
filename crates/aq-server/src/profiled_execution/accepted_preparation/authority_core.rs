@@ -19,24 +19,32 @@ pub(super) async fn proposal_locked(
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?
-        .ok_or_else(|| refused())?;
-    let proposal: Proposal = serde_json::from_value(row.get("proposal")).map_err(|_| refused())?;
-    proposal.validate().map_err(|_| refused())?;
-    if (row.get::<i64, _>("published_at_ms") as u64)
-        < proposal.original.offered.clock.server_time_ms
-        || (row.get::<i64, _>("published_at_ms") as u64)
-            >= proposal.original.offered.clock.expires_at_ms
-        || proposal.original.offered.offer.binding != *binding
-        || proposal.digest().map_err(|_| refused())?.as_str()
-            != row.get::<String, _>("proposal_digest")
-        || !matches!(
+        .ok_or_else(|| super::proposal::refused_check("proposal_locked: proposal row missing"))?;
+    let proposal: Proposal = serde_json::from_value(row.get("proposal"))
+        .map_err(|_| super::proposal::refused_check("proposal_locked: proposal JSON shape"))?;
+    super::proposal::validate_proposal(&proposal)?;
+    let published = row.get::<i64, _>("published_at_ms");
+    let digest = proposal.digest().map_err(|error| {
+        super::super::producer::log_validation_refusal("Proposal::digest", &error);
+        refused()
+    })?;
+    for (check, valid) in [
+        ("proposal_locked: publication before original offer", published >= 0
+            && published as u64 >= proposal.original.offered.clock.server_time_ms),
+        ("proposal_locked: publication after original expiry", (published as u64)
+            < proposal.original.offered.clock.expires_at_ms),
+        ("proposal_locked: launch binding mismatch", proposal.original.offered.offer.binding == *binding),
+        ("proposal_locked: proposal digest mismatch", digest.as_str() == row.get::<String, _>("proposal_digest")),
+        ("proposal_locked: node/boot scope mismatch", matches!(
             binding.session,
             aq_admission::SessionIdentity::Remote { node_id, boot_id, .. }
                 if row.get::<uuid::Uuid, _>("node_id") == node_id
                     && row.get::<uuid::Uuid, _>("boot_id") == boot_id
-        )
-    {
-        return Err(refused());
+        )),
+    ] {
+        if !valid {
+            return Err(super::proposal::refused_check(check));
+        }
     }
     Ok(proposal)
 }

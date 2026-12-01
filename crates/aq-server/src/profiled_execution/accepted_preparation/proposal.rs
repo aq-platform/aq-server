@@ -12,6 +12,20 @@ use aq_admission::{
 use aq_session_protocol::Validate;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+
+#[track_caller]
+pub(super) fn refused_check(check: &'static str) -> AppError {
+    super::super::producer::log_validation_refusal(check, &aq_admission::Invalid(check));
+    refused()
+}
+
+#[track_caller]
+pub(super) fn validate_proposal(proposal: &Proposal) -> Result<(), AppError> {
+    proposal.validate().map_err(|error| {
+        super::super::producer::log_validation_refusal("Proposal::validate", &error);
+        refused()
+    })
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalRequest {
@@ -153,7 +167,7 @@ pub(super) async fn build_locked(
         full_context_digest: stored.read_provenance.context_response_digest,
         owners: policy.owners,
     };
-    proposal.validate().map_err(|_| refused())?;
+    validate_proposal(&proposal)?;
     if proposal.policy.schema_version == 3
         && !super::super::producer::interactive_adapter(
             state,
@@ -262,6 +276,37 @@ pub async fn propose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_refusal_logs_the_failing_validation_check() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let subscriber =
+            tracing_subscriber::registry().with(crate::platform_diagnostics::RingLayer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../aq-admission/artifacts/preparation-v2.fixture.json"
+        ))
+        .unwrap();
+        let mut proposal: Proposal = serde_json::from_value(fixture["proposal"].clone()).unwrap();
+        proposal.negotiation = Negotiation {
+            contract: phase::contract_artifact().unwrap(),
+            features: phase::required_features(),
+        };
+        // The refresh profile requires this owner identity; the frozen profile
+        // also accepts it. Both instantiate this test from the shared source.
+        proposal.choice.registry.id = Text::new("aq.intelligence-registry").unwrap();
+        validate_proposal(&proposal).unwrap();
+        proposal.schema_version = 0;
+        let error = validate_proposal(&proposal).unwrap_err();
+        assert!(matches!(error, AppError::Conflict(_)));
+        let (logs, _, _) = crate::platform_diagnostics::LogRing::global().recent(10_000);
+        assert!(logs.iter().any(|line| {
+            line.level == "WARN"
+                && line.target == "aq_refusal"
+                && line.text.contains("Proposal::validate")
+                && line.text.contains("phase proposal version")
+        }));
+    }
 
     #[test]
     fn proposal_scope_requires_the_authenticated_node_boot_and_attempt() {
