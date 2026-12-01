@@ -103,6 +103,12 @@ async fn setup_with_functional_clock(
 ) -> (Case, phase::Proposal, AcceptRequest) {
     let mut c = native_offer::setup().await;
     configure(&mut c).await;
+    setup_case(c, freeze_phase_clock).await
+}
+async fn setup_case(
+    mut c: Case,
+    freeze_phase_clock: bool,
+) -> (Case, phase::Proposal, AcceptRequest) {
     let (status, body) = native_offer::poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
@@ -151,6 +157,64 @@ async fn setup_with_functional_clock(
         original,
     };
     (c, p, request)
+}
+
+#[tokio::test]
+async fn settings_change_and_restore_allows_offer_proposal_and_attempt_preparation() {
+    let mut c = native_offer::setup().await;
+    configure(&mut c).await;
+    let pool = &c.env.env.pool;
+    let actor: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE role='owner' ORDER BY id LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (original, mut revision) =
+        aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+    let mut raised = original;
+    raised.max_staging_bytes += 4 * 1024 * 1024 * 1024;
+    for limits in [raised, original] {
+        let receipt = aq_role_settings::http::write(
+            aq_role_settings::Writer::new(
+                pool,
+                actor,
+                (c.env.env.state.clock)().timestamp_millis(),
+            ),
+            "/api/settings/source-retention-limits",
+            serde_json::json!({
+                "limits": limits,
+                "expected_revision": revision.to_string(),
+                "operation_id": Uuid::new_v4(),
+            }),
+        )
+        .await
+        .unwrap();
+        let next = receipt["revision"].as_str().unwrap().parse().unwrap();
+        assert!(next > revision);
+        revision = next;
+    }
+    assert_eq!(
+        aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap(),
+        (original, revision)
+    );
+    let (c, proposal, request) = setup_case(c, true).await;
+    let accepted = owner::accept(&c.env.env.state, &auth(&c).await, &request, Uuid::new_v4())
+        .await
+        .unwrap();
+    accepted
+        .validate_for(&request, &proposal, accepted.delivery.nonce)
+        .unwrap();
+    let hot: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(proposal.original.offered.offer.binding.attempt_id)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(hot["status"], "preparing");
 }
 #[tokio::test]
 async fn real_timed_accept_retains_independent_lease_and_exact_replay() {

@@ -2,7 +2,7 @@
 use super::{
     artifacts::{ArtifactBody, RetainedSet, canonical, reference},
     compose::Compiled,
-    now, on_heap, refused, startup,
+    now, on_heap, refused, refused_validation, startup,
 };
 use crate::{
     AppState,
@@ -46,8 +46,8 @@ pub struct Built {
 }
 fn scope(p: &aq_session_api::Permission) -> Result<wire::Scope, AppError> {
     Ok(wire::Scope {
-        operation: Text::new(&p.operation).map_err(|_| refused())?,
-        resource: Text::new(&p.scope_reference).map_err(|_| refused())?,
+        operation: Text::new(&p.operation).map_err(|_| refused("permission operation text"))?,
+        resource: Text::new(&p.scope_reference).map_err(|_| refused("permission scope text"))?,
     })
 }
 /// Offer capabilities; `[2..]` is the manifest's harness list, which carries
@@ -63,7 +63,7 @@ fn capabilities(mode: aq_selection::ConfinementMode) -> Result<Vec<wire::Capabil
     .into_iter()
     .map(|id| {
         Ok(wire::Capability {
-            id: Text::new(id).map_err(|_| refused())?,
+            id: Text::new(id).map_err(|_| refused("capability id text"))?,
             version: 1,
         })
     })
@@ -73,17 +73,19 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
     let root = context["nodes"]
         .as_array()
         .and_then(|a| a.iter().find(|n| n["id"] == task.to_string()))
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("root task missing from context"))?;
     let acceptance = root["acceptance_criteria"]
         .as_str()
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("task acceptance criteria missing"))?;
     let body = if acceptance.trim().is_empty() {
-        root["body"].as_str().ok_or_else(|| refused())?
+        root["body"]
+            .as_str()
+            .ok_or_else(|| refused("task body missing"))?
     } else {
         acceptance
     };
     if body.trim().is_empty() || body.len() > 16384 {
-        return Err(refused());
+        return Err(refused("task criterion blank or oversized"));
     }
     let mut result = Vec::new();
     let mut rest = body;
@@ -94,7 +96,7 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         }
         result.push(Criterion {
             id: aq_admission::Label::new(format!("authorized-task-text-{}", result.len() + 1))
-                .map_err(|_| refused())?,
+                .map_err(|_| refused("criterion label"))?,
             text: rest[..end].into(),
         });
         rest = &rest[end..];
@@ -121,8 +123,8 @@ async fn snapshot_definitions(
     let launch = compiled.launch()?;
     let bytes = snapshot.canonical_bytes();
     let catalog = ArtifactRef {
-        id: Text::new("aq.role-snapshot").map_err(|_| refused())?,
-        version: Text::new(snapshot.digest()).map_err(|_| refused())?,
+        id: Text::new("aq.role-snapshot").map_err(|_| refused("role snapshot id"))?,
+        version: Text::new(snapshot.digest()).map_err(|_| refused("role snapshot version"))?,
         digest: Digest::of(bytes),
     };
     let artifact_body = ArtifactBody::new(ArtifactKind::Definition, catalog.clone(), bytes);
@@ -151,16 +153,16 @@ async fn snapshot_definitions(
     ] {
         let bytes = canonical(&value)?;
         let r = ArtifactRef {
-            id: Text::new(format!("{kind}:{id}")).map_err(|_| refused())?,
-            version: Text::new(snapshot.digest()).map_err(|_| refused())?,
+            id: Text::new(format!("{kind}:{id}")).map_err(|_| refused("definition id"))?,
+            version: Text::new(snapshot.digest()).map_err(|_| refused("definition version"))?,
             digest: Digest::of(&bytes),
         };
         let artifact_body = ArtifactBody::new(ArtifactKind::Definition, r.clone(), &bytes);
         set.retain(state, OwnerKind::Catalog, artifact_body).await?;
         out.push(r);
     }
-    let [role, intelligence, execution] =
-        <[ArtifactRef; 3]>::try_from(out).map_err(|_| refused())?;
+    let [role, intelligence, execution] = <[ArtifactRef; 3]>::try_from(out)
+        .map_err(|_| refused("role/intelligence/execution definition count"))?;
     Ok(Profiles {
         catalog,
         role,
@@ -198,7 +200,7 @@ fn confinement_mode(
         .confinement
         .execution_confinement();
     aq_selection::admit_confinement(decision.inputs.placement.as_ref(), &confinement, harness)
-        .map_err(|_| refused())
+        .map_err(|_| refused("selected confinement admission"))
 }
 pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     let Assembly {
@@ -222,7 +224,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .outcome
         .resolved
         .as_ref()
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("selection unresolved"))?;
     if (decision.inputs.budget.attempts_started != 0 && decision.inputs.replacement.is_none())
         || decision
             .inputs
@@ -230,7 +232,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             .ceilings
             .require_hard_cost_enforcement
     {
-        return Err(refused());
+        return Err(refused(
+            "replacement budget or hard cost enforcement unsupported",
+        ));
     }
     // A named ref is admitted as the exact commit it resolved to at offer time:
     // that commit is frozen into the export operation key, and the workflow
@@ -240,13 +244,13 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     if let SourceSelection::NamedRef { .. } = &source.admission.selection
         && source.admission.resolved_object.format != aq_admission::ObjectFormat::Sha1
     {
-        return Err(refused());
+        return Err(refused("named-ref source must resolve to SHA-1"));
     }
     let index = compiled
         .prepared
         .iter()
         .position(|p| p.launch.digest == selected.choice.launch_digest)
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("selected launch missing from prepared set"))?;
     let prepared = compiled.prepared.swap_remove(index);
     let policy = prepared.policy.clone();
     #[cfg_attr(feature = "project_environments", allow(unused_variables))]
@@ -254,14 +258,14 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .config
         .profiled_execution
         .as_ref()
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("profiled configuration missing"))?;
     let (counted, renderer) =
         crate::profiled_execution::context_budget::count(&prepared.startup, selected)
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("startup context budget count"))?;
     let until = (now(state)? / 86_400_000)
         .checked_add(8)
         .and_then(|n| n.checked_mul(86_400_000))
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("retention deadline overflow"))?;
     let mut set = RetainedSet::new(source.admission.project_id, until);
     let harness = decision
         .inputs
@@ -274,7 +278,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
                 && h.adapter == selected.choice.adapter
                 && h.environment == selected.choice.environment
         })
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("selected harness missing from project policy"))?;
     let mut needed = vec![
         runtime.runtime.clone(),
         runtime.qualification.clone(),
@@ -285,9 +289,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     ];
     let project = &compiled.frozen.project.binding;
     let validation = ArtifactRef {
-        id: Text::new(&project.policy.identity).map_err(|_| refused())?,
-        version: Text::new(&project.policy.revision).map_err(|_| refused())?,
-        digest: serde_json::from_value(json!(project.policy.digest)).map_err(|_| refused())?,
+        id: Text::new(&project.policy.identity).map_err(|_| refused("project policy id"))?,
+        version: Text::new(&project.policy.revision)
+            .map_err(|_| refused("project policy revision"))?,
+        digest: serde_json::from_value(json!(project.policy.digest))
+            .map_err(|_| refused("project policy digest"))?,
     };
     needed.push(validation.clone());
     let mut unique = Vec::new();
@@ -299,12 +305,12 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             .iter()
             .any(|old: &ArtifactRef| old.id == r.id && old.version == r.version && old != &r)
         {
-            return Err(refused());
+            return Err(refused("conflicting definition with same id/version"));
         }
     }
     let node = match selected.target {
         aq_selection::ExecutionTarget::Worker { node_id, boot_id } => (node_id, boot_id),
-        _ => return Err(refused()),
+        _ => return Err(refused("selection target must be worker")),
     };
     let attempt_id = Uuid::new_v5(
         &source_operation,
@@ -329,11 +335,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         aq_admission::outcome::ReviewRequirement::PolicyActor
     } else {
         let review = body(&validation).map(super::super::settlement::review_requirement);
-        review.ok_or_else(|| refused())?
+        review.ok_or_else(|| refused("review policy unavailable"))?
     };
     // Check every required actual body before writing any retained artifact.
     let definitions = (unique.iter())
-        .map(|r| body(r).map(|b| (r, b)).ok_or_else(|| refused()))
+        .map(|r| {
+            body(r)
+                .map(|b| (r, b))
+                .ok_or_else(|| refused("required definition body missing"))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let staged = aq_history_caps::offer_stage::open(
         &state.store.pool,
@@ -372,7 +382,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     })
     .await?;
     let mut modules = startup.modules;
-    let policy_ref = policy.artifact().map_err(|_| refused())?;
+    let policy_ref = policy
+        .artifact()
+        .map_err(|_| refused("graph policy artifact"))?;
     let policy_bytes = canonical(&policy)?;
     on_heap(|| {
         let artifact_body =
@@ -387,8 +399,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     if let Some(entry) =
         accounting.and_then(|a| a.source(&selected.choice.provider, &selected.choice.harness))
     {
-        let (module, bytes) =
-            aq_admission::observation_source::module(&entry.reference).map_err(|_| refused())?;
+        let (module, bytes) = aq_admission::observation_source::module(&entry.reference)
+            .map_err(|_| refused("accounting observation source module"))?;
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
         on_heap(|| {
             let artifact_body = ArtifactBody::new(kind, module.clone(), &bytes);
@@ -416,13 +428,21 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
                 },
             },
         )
-        .map_err(|_| refused())?;
+        .map_err(|_| refused("effective graph profile generation"))?;
     let profile_bytes = canonical(&profile)?;
     let profile_ref = ArtifactRef {
-        id: Text::new(profile["profile_id"].as_str().ok_or_else(|| refused())?)
-            .map_err(|_| refused())?,
-        version: Text::new(profile["revision"].as_str().ok_or_else(|| refused())?)
-            .map_err(|_| refused())?,
+        id: Text::new(
+            profile["profile_id"]
+                .as_str()
+                .ok_or_else(|| refused("graph profile id missing"))?,
+        )
+        .map_err(|_| refused("graph profile id text"))?,
+        version: Text::new(
+            profile["revision"]
+                .as_str()
+                .ok_or_else(|| refused("graph profile revision missing"))?,
+        )
+        .map_err(|_| refused("graph profile revision text"))?,
         digest: Digest::of(&profile_bytes),
     };
     on_heap(|| {
@@ -470,7 +490,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             })
             .is_none_or(|n| n > 16_777_216)
     {
-        return Err(refused());
+        return Err(refused("retained artifact size exceeds bound"));
     }
     set.entries.push((source_retention_id, source_retained));
     let session = wire::SessionIdentity::Remote {
@@ -488,7 +508,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             task.workspace_id,
             task.task_id,
         )
-        .map_err(|_| refused())?,
+        .map_err(|_| refused("task lineage identity"))?,
         attempt_id,
         attempt_generation: generation,
         session: session.clone(),
@@ -513,9 +533,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         review,
         required_checks: vec![],
     };
-    outcome.validate().map_err(|_| refused())?;
-    let outcome_ref = outcome.artifact().map_err(|_| refused())?;
-    let outcome_bytes = outcome.canonical_bytes().map_err(|_| refused())?;
+    outcome
+        .validate()
+        .map_err(|error| refused_validation("outcome.validate", error))?;
+    let outcome_ref = outcome
+        .artifact()
+        .map_err(|error| refused_validation("outcome.artifact", error))?;
+    let outcome_bytes = outcome
+        .canonical_bytes()
+        .map_err(|error| refused_validation("outcome.canonical_bytes", error))?;
     on_heap(|| {
         let artifact_body =
             ArtifactBody::new(ArtifactKind::Outcome, outcome_ref.clone(), &outcome_bytes);
@@ -535,9 +561,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         task_context: compiled.projection.artifact.clone(),
         selection_digest: aq_selection::digest(selected).map_err(|_| AppError::Internal)?,
     };
-    outcome.validate_against(&spec).map_err(|_| refused())?;
-    let spec_ref = spec.artifact().map_err(|_| refused())?;
-    let spec_bytes = spec.canonical_bytes().map_err(|_| refused())?;
+    outcome
+        .validate_against(&spec)
+        .map_err(|error| refused_validation("outcome.validate_against", error))?;
+    let spec_ref = spec
+        .artifact()
+        .map_err(|error| refused_validation("spec.artifact", error))?;
+    let spec_bytes = spec
+        .canonical_bytes()
+        .map_err(|error| refused_validation("spec.canonical_bytes", error))?;
     on_heap(|| {
         let artifact_body =
             ArtifactBody::new(ArtifactKind::Composition, spec_ref.clone(), &spec_bytes);
@@ -558,7 +590,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
                 .iter()
                 .any(|e| e.operation == p.operation && e.scope_reference == p.scope_reference)
         })
-        .map(|p| Text::new(format!("project_ceiling:{}", p.operation)).map_err(|_| refused()))
+        .map(|p| {
+            Text::new(format!("project_ceiling:{}", p.operation))
+                .map_err(|_| refused("project ceiling permission text"))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mode = confinement_mode(&compiled, &decision, harness)?;
     let required_caps = capabilities(mode)?;
@@ -572,9 +607,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
                         .ceilings
                         .currency
                         .as_ref()
-                        .ok_or_else(|| refused())?,
+                        .ok_or_else(|| refused("spending budget currency missing"))?,
                 )
-                .map_err(|_| refused())?,
+                .map_err(|_| refused("spending budget currency text"))?,
                 basis: wire::BudgetBasis::TaskCumulativeEstimatedCost,
                 limit_microunits: limit,
             })
@@ -601,22 +636,27 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             graph_access_profile: profile_ref.clone(),
         },
         model: wire::ModelSettings {
-            provider: Text::new(&selected.choice.provider).map_err(|_| refused())?,
-            model: Text::new(&selected.choice.model).map_err(|_| refused())?,
-            reasoning: Text::new(&selected.choice.native_reasoning).map_err(|_| refused())?,
+            provider: Text::new(&selected.choice.provider)
+                .map_err(|_| refused("model provider text"))?,
+            model: Text::new(&selected.choice.model).map_err(|_| refused("model name text"))?,
+            reasoning: Text::new(&selected.choice.native_reasoning)
+                .map_err(|_| refused("model reasoning text"))?,
             max_output_tokens: selected.choice.max_output_tokens,
             spending_budget,
         },
         harness: wire::HarnessSettings {
-            harness: Text::new(&selected.choice.harness).map_err(|_| refused())?,
-            cli_version: Text::new(&selected.choice.cli_version).map_err(|_| refused())?,
+            harness: Text::new(&selected.choice.harness)
+                .map_err(|_| refused("harness name text"))?,
+            cli_version: Text::new(&selected.choice.cli_version)
+                .map_err(|_| refused("harness CLI version text"))?,
             adapter: selected.choice.adapter.clone(),
             environment: selected.choice.environment.clone(),
             required_capabilities: required_caps[2..].to_vec(),
         },
         credentials: vec![wire::SecretRef {
             credential_profile: selected.choice.credential_profile.clone(),
-            purpose: Text::new("model-authentication").map_err(|_| refused())?,
+            purpose: Text::new("model-authentication")
+                .map_err(|_| refused("credential purpose text"))?,
         }],
         permissions: wire::PermissionPlan {
             requested,
@@ -650,7 +690,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         attempt_id,
         assignment_generation: generation,
         execution_spec_digest: spec_ref.digest,
-        launch_manifest_digest: wire::canonical_digest(&manifest).map_err(|_| refused())?,
+        launch_manifest_digest: wire::canonical_digest(&manifest)
+            .map_err(|_| refused("manifest canonical digest"))?,
         graph_access_profile_digest: profile_ref.digest.clone(),
     };
     let offer = wire::ProfiledOffer {
@@ -660,7 +701,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     };
     let time = now(state)?;
     let deadline = [
-        time.checked_add(30000).ok_or_else(|| refused())?,
+        time.checked_add(30000)
+            .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
         selected.expires_at_ms,
         ready.stamp.expires_at_ms,
@@ -668,13 +710,14 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     ]
     .into_iter()
     .min()
-    .ok_or_else(|| refused())?;
+    .ok_or_else(|| refused("offer deadline missing"))?;
     let native = NativeOffer {
         schema_version: 1,
         offered: OfferedLaunch {
             lifecycle_binding: spec.lifecycle.clone(),
             offer: offer.clone(),
-            clock: DeliveryClock::new(time, deadline).map_err(|_| refused())?,
+            clock: DeliveryClock::new(time, deadline)
+                .map_err(|_| refused("offer delivery clock"))?,
             reservation_ttl_ms: 120000,
             required_features: vec![
                 Feature::ArtifactTransferV1,
@@ -685,9 +728,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         },
         startup: startup.descriptor,
     };
-    native.validate().map_err(|_| refused())?;
+    native
+        .validate()
+        .map_err(|error| refused_validation("native.validate", error))?;
     spec.validate_retained(&offer, &native.offered.artifacts, time)
-        .map_err(|_| refused())?;
+        .map_err(|error| refused_validation("spec.validate_retained", error))?;
     let source_binding = aq_worker_protocol::SourceBinding {
         repository_id: source.admission.repository_id,
         binding_generation: source.admission.repository_binding_generation,
@@ -701,11 +746,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         workspace_id: task.workspace_id,
         profile_id: profile["profile_id"]
             .as_str()
-            .ok_or_else(|| refused())?
+            .ok_or_else(|| refused("profile id missing from effective profile"))?
             .into(),
         profile_revision: profile["revision"]
             .as_str()
-            .ok_or_else(|| refused())?
+            .ok_or_else(|| refused("profile revision missing from effective profile"))?
             .into(),
         profile_digest: profile_ref.digest.as_str().into(),
         context_digest: compiled.projection.artifact.digest.as_str().into(),
@@ -724,14 +769,16 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         retention: Retention::Pending,
         effects: Effects::Unknown,
     };
-    state_projection.validate().map_err(|_| refused())?;
+    state_projection
+        .validate()
+        .map_err(|_| refused("profiled state projection"))?;
     let read_provenance = super::observation::ReadProvenance::capture(
         task,
         aq_profiled_state::native_offer::GraphReads { ready, context },
         compiled.projection.artifact.digest.clone(),
         time,
     )
-    .map_err(|_| refused())?;
+    .map_err(|_| refused("offer read provenance"))?;
     Ok(Built {
         runtime: runtime.clone(),
         native,
