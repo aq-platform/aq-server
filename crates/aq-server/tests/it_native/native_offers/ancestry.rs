@@ -103,7 +103,9 @@ impl Fixture {
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
         let graph =
             axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
-                let reply = if uri.path().ends_with("/ready") {
+                let reply = if uri.path().ends_with("/readiness") {
+                    json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false})
+                } else if uri.path().ends_with("/ready") {
                     let mut items = vec![&root];
                     items.extend(sibling_ready.then_some(&sibling_node));
                     json!({"items":items,"next_cursor":null})

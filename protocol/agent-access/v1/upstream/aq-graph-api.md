@@ -164,3 +164,23 @@ AQ_GRAPH_TEST_DATABASE_URL=postgres://aqgraph@127.0.0.1:5432/aq_graph_test cargo
 ```
 
 The suite applies real migrations and creates a fresh workspace and credentials per test. It fails clearly if the environment variable is missing or PostgreSQL is unavailable; it never silently skips database assertions. `tests/shared_nodes.rs` exercises the common fields, filter boundaries, summaries and draft previews, successor integrity, and protected structural endpoints for both kinds. `tests/unified_versions.rs` applies the same exact-snapshot, owned-link restore, lifecycle flags, CAS, replay, scope, and atomic rollback assertions to tasks and knowledge. Tests cover workspace/capability isolation, revocation, JSON/body errors, selective history and pagination, restore, competing updates, concurrent same-key retries, both structural cycle races, readiness semantics, draft rollback/application/staleness, atomic batch rollback, restart persistence, pinned content, deletion/search exclusion, and context limits. Transport unit tests cover overload, deadline cancellation/admission release, and serialized response caps.
+
+## Blocker completeness and relationship paging (8f53acb3272d9d64cd23b935a1252eb82568575a)
+
+The task contract supplied these additions from aq-graph `docs/openapi.json`
+and `docs/api.md`. The vendored OpenAPI was updated by hand using that contract.
+This sandbox has no configured Graph endpoint, and the development endpoint at
+`http://127.0.0.1:8741/openapi.json` refused the connection; a byte-for-byte
+comparison with the upstream document remains unverified.
+
+- `GET /v1/workspaces/{workspace}/nodes/{id}/relationships` accepts `edge_type`,
+  `direction`, `limit` (1–200), and `cursor` (exclusive edge UUID). It returns
+  `{items: [Edge], next_cursor, total}`.
+- `GET /v1/workspaces/{workspace}/nodes/{id}/readiness?limit=200` returns
+  `{ready, total_blockers, satisfied_blockers, unsatisfied_blocker_ids,
+  unsatisfied_blockers_truncated}`. Counts cover every blocker, independently
+  of Context bounds; the limit bounds only the unsatisfied ID list.
+- Context includes `omitted_relationships`, exact omitted counts by edge type.
+  Task graph views retain these counts and show total edges even for partial
+  neighborhoods. Blocker readiness uses the aggregate; `context_truncated`
+  remains the fallback when that read is unavailable.

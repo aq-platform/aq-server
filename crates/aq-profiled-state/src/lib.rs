@@ -3,6 +3,7 @@
 pub mod authority_cache;
 pub mod continuation_policy;
 pub mod graph_completion;
+pub mod graph_readiness;
 pub mod hot;
 pub mod inline_artifact;
 pub mod reconciliation;

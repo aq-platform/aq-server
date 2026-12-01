@@ -106,12 +106,28 @@ pub fn neighborhood(
         Value::Null
     };
     let truncated = upstream_truncated || !nodes.hidden.is_empty() || hidden_edges > 0;
-    Some(
-        json!({"root_id":view.id,"parent":view.parent,"nodes":nodes.shown,"edges":edges,"truncated":truncated,
+    let mut out = json!({"root_id":view.id,"parent":view.parent,"nodes":nodes.shown,"edges":edges,"truncated":truncated,
         "omitted":{"tasks":hidden_tasks.to_string(),"tasks_by_state":decimal(nodes.hidden_tasks),
             "other_nodes":nodes.hidden_other.to_string(),"edges":hidden_edges.to_string(),"exact":!upstream_truncated},
-        "expansion":expansion}),
-    )
+        "expansion":expansion});
+    if let Some(counts) = raw["omitted_relationships"].as_object() {
+        let omitted = counts
+            .values()
+            .try_fold(0u64, |sum, n| sum.checked_add(n.as_u64()?))?;
+        out["total_edges"] = json!(
+            (raw["edges"].as_array()?.len() as u64)
+                .checked_add(omitted)?
+                .to_string()
+        );
+        out["omitted_relationships"] = Value::Object(
+            counts
+                .iter()
+                .map(|(k, v)| Some((k.clone(), json!(v.as_u64()?.to_string()))))
+                .collect::<Option<_>>()?,
+        );
+        out["omitted"]["edges"] = json!(hidden_edges.checked_add(omitted)?.to_string());
+    }
+    Some(out)
 }
 
 struct VisibleNodes {

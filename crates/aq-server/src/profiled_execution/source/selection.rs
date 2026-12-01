@@ -235,10 +235,15 @@ impl Selected {
         let follower =
             aq_delivery::main_sync::MainFollower::new(pool, &runtime.config.git_socket, clock);
         let verified = async {
-            OfferAncestry::load(pool, repository, task, &offer.context)
-                .await?
-                .verify_or_refresh(&follower, &object.hex, moving.as_ref())
-                .await
+            OfferAncestry::load(
+                pool,
+                repository,
+                task,
+                &ancestry_context(state, offer).await?,
+            )
+            .await?
+            .verify_or_refresh(&follower, &object.hex, moving.as_ref())
+            .await
         }
         .await;
         match verified {
@@ -273,14 +278,29 @@ async fn sync_current(
     let follower = aq_delivery::main_sync::MainFollower::new(pool, socket, clock);
     if let Some(offer) = offer {
         let task = offer.revision.task_id;
-        match follower
-            .dependent_current(&scope, task, &offer.context)
-            .await
-        {
+        let context = match ancestry_context(state, offer).await {
+            Ok(context) => context,
+            Err(wait) => return Err(ancestry_wait(state, binding.project_id, task, wait).await),
+        };
+        match follower.dependent_current(&scope, task, &context).await {
             Ok(synced) => Ok(synced),
             Err(wait) => Err(ancestry_wait(state, binding.project_id, task, wait).await),
         }
     } else {
         follower.current(&scope).await.map_err(|_| refused())
     }
+}
+
+async fn ancestry_context(
+    state: &AppState,
+    offer: &TaskContext,
+) -> std::result::Result<Value, aq_role_settings::refusals::DeliveryAncestryWait> {
+    let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
+    state
+        .agent_access
+        .as_ref()
+        .ok_or(aq_role_settings::refusals::DeliveryAncestryWait::GraphContextIncomplete)?
+        .scheduling_ancestry_context(offer, now)
+        .await
+        .map_err(|_| aq_role_settings::refusals::DeliveryAncestryWait::GraphContextIncomplete)
 }

@@ -13,7 +13,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
-    /// A bounded Graph Context omitted relationships; no offer can be composed.
+    /// The blocker aggregate is unavailable; Context alone cannot admit an offer.
     ContextTruncated,
     /// The assembled startup text is `bytes` long; `limit` is the smaller of
     /// the execution profile's `startup_context_bytes` (`profile_limit`) and
@@ -196,7 +196,9 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
-            Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
+            Self::ContextTruncated => {
+                "Graph blocker readiness is unavailable; readiness is unknown.".into()
+            }
             Self::StartupOverLimit {
                 bytes,
                 limit,

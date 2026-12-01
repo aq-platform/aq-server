@@ -11,10 +11,11 @@ impl GraphAccessPolicy {
             "graph policy context digest/shape",
         )?;
         ensure(
-            context["root_ids"] == serde_json::json!([self.scope.task_id])
-                && context["coverage"]["status"] == "complete",
+            context["root_ids"] == serde_json::json!([self.scope.task_id]),
             "graph policy required context coverage",
         )?;
+        // Coverage describes the bounded observation; the grant still covers
+        // exactly these observed records, including when neighbors were omitted.
         let mut actual = BTreeSet::new();
         let resource = format!("project:{}", self.project_binding_id);
         for key in ["nodes", "pinned_revisions"] {

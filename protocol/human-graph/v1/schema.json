@@ -180,6 +180,17 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "total_edges": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,18})$"
+          },
+          "omitted_relationships": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,18})$"
+            }
           }
         },
         "required": [
@@ -1103,8 +1114,12 @@
                   "type": "object",
                   "properties": {
                     "edge_id": {
-                      "type": "string",
-                      "format": "uuid"
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "description": "Null when the aggregate identifies a blocker whose edge was omitted from Context."
                     },
                     "id": {
                       "type": "string",
@@ -1223,6 +1238,9 @@
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/HumanContextTruncatedReason"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HumanGraphNotReadyReason"
                     },
                     {
                       "$ref": "#/components/schemas/HumanHoldReason"
@@ -1639,9 +1657,18 @@
         ],
         "additionalProperties": false
       },
+      "HumanGraphNotReadyReason": {
+        "type": "object",
+        "properties": {
+          "code": { "const": "graph_not_ready" },
+          "message": { "type": "string", "minLength": 1 }
+        },
+        "required": ["code", "message"],
+        "additionalProperties": false
+      },
       "HumanContextTruncatedReason": {
         "type": "object",
-        "description": "The current Context or ancestry observation is incomplete; unknown readiness always includes this reason.",
+        "description": "The blocker aggregate or hierarchy observation is unavailable or incomplete; unknown readiness always includes this reason.",
         "properties": {
           "code": { "const": "context_truncated" },
           "message": { "type": "string", "minLength": 1 }

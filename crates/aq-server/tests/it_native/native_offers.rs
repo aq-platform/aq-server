@@ -826,3 +826,37 @@ async fn performance_first_route_uses_published_offer_clock() {
     assert_eq!(route["recorded_at_ms"], published_at);
     assert_eq!(route["clock_basis"], "offer_publication");
 }
+
+#[tokio::test]
+async fn context_with_120_completed_blockers_is_offered_using_aggregate_and_paged_ancestry() {
+    let c = setup().await;
+    c.mode.store(14, Ordering::SeqCst);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    assert_eq!(page.offers.len(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn aggregate_blocks_an_omitted_incomplete_prerequisite_and_failure_records_truncation() {
+    for mode in [15, 16] {
+        let c = setup().await;
+        c.mode.store(mode, Ordering::SeqCst);
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+        else {
+            panic!("{body}")
+        };
+        assert!(page.offers.is_empty());
+        if mode == 16 {
+            let reason = aq_role_settings::refusals::shown(&c.env.env.pool, c.env.lineage.task_id)
+                .await
+                .unwrap();
+            assert_eq!(reason["code"], "context_truncated");
+        }
+    }
+}

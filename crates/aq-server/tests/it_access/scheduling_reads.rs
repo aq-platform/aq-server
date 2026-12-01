@@ -58,6 +58,20 @@ fn route_document(uri: &Uri, mode: u8) -> Value {
     }
     let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
     let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+    if uri.path().ends_with("/relationships") {
+        assert_eq!(query["edge_type"], "blocks");
+        assert_eq!(query["direction"], "incoming");
+        let offset = if query.contains_key("cursor") { 60 } else { 0 };
+        let items:Vec<_> = (offset..offset+60).map(|n| json!({"id":id(1000+n),"workspace_id":id(1),"source":id(2000+n),"target":id(2),"edge_type":"blocks","source_revision":null,"target_revision":null,"version":1,"deleted":false,"created_at":"2026-01-01T00:00:00Z","description":null})).collect();
+        return json!({"items":items,"next_cursor":if offset == 0 {Some(id(1059))} else {None},"total":120});
+    }
+    if uri.path().ends_with("/readiness") {
+        assert_eq!(query["limit"], "200");
+        if mode == 20 {
+            return json!({"ready":true});
+        }
+        return json!({"ready":mode != 19,"total_blockers":120,"satisfied_blockers":if mode == 19 {119} else {120},"unsatisfied_blocker_ids":if mode == 19 {vec![id(120)]} else {vec![]},"unsatisfied_blockers_truncated":false});
+    }
     if uri.path().ends_with("/ready") {
         assert_eq!(uri.path(), format!("/v1/workspaces/{}/ready", id(1)));
         assert_eq!(query["limit"], "1");
@@ -71,7 +85,22 @@ fn route_document(uri: &Uri, mode: u8) -> Value {
         assert_eq!(query["direction"], "both");
         assert!(["8", "2", "200"].contains(&query["limit"].as_str()));
         assert!(["4096", "16384"].contains(&query["max_bytes"].as_str()));
-        json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3})
+        let mut context = json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3 || (18..=20).contains(&mode)});
+        if (18..=19).contains(&mode) {
+            // Context was sampled before this prerequisite completed. Only the
+            // aggregate can establish the current state of all 120 blockers.
+            let mut sampled = node(id(1));
+            sampled["id"] = json!(id(3));
+            context["nodes"] = json!([sampled]);
+            context["edges"] = json!([{
+                "id":id(4),"workspace_id":id(1),"source":id(3),"target":id(2),
+                "edge_type":"blocks","source_revision":null,"target_revision":null,
+                "version":1,"deleted":false,"created_at":"2026-01-01T00:00:00Z",
+                "description":null
+            }]);
+            context["omitted_relationships"] = json!({"blocks":119,"parent-child":0});
+        }
+        context
     }
 }
 fn apply_edge_fixture(value: &mut Value, mode: u8) {
@@ -335,4 +364,64 @@ async fn context_accepts_graph_maximum_and_rejects_larger_limits_before_requesti
         Error::InvalidRequest
     );
     assert_eq!(f.peer.calls.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn aggregate_evaluates_120_blockers_independently_of_truncated_context() {
+    let f = fixture().await;
+    let page = f.runtime.scheduling_ready(id(1), 1, None).await.unwrap();
+    for (mode, expected_state) in [(18, "ready"), (19, "waiting"), (20, "unknown")] {
+        f.peer.mode.store(mode, Ordering::SeqCst);
+        let context = f
+            .runtime
+            .scheduling_context(&expected(), 1, 8, 4096)
+            .await
+            .unwrap();
+        assert!(context.truncated);
+        let sampled = aq_human_work::blockers(&context.context, expected().task_id).unwrap();
+        assert_eq!(sampled.len(), usize::from(mode != 20));
+        if mode != 20 {
+            assert_eq!(sampled[0]["satisfied"], false);
+        }
+        let mut deps = aq_human_work::TaskDependencies::new(sampled, false);
+        if let Some(aggregate) = &context.readiness {
+            assert_eq!(aggregate.blockers.total_blockers, 120);
+            deps.complete = true;
+            deps = deps.with_aggregate(&aggregate.blockers);
+        }
+        let view = aq_human_work::readiness(Some("active"), None, vec![], deps);
+        assert_eq!(view["state"], expected_state);
+        if mode == 18 {
+            assert!(
+                context.allows_partial_at(context.readiness.as_ref().unwrap().stamp.received_at_ms)
+            );
+            let ancestry = f
+                .runtime
+                .scheduling_ancestry_context(
+                    &context,
+                    context.readiness.as_ref().unwrap().stamp.received_at_ms,
+                )
+                .await
+                .unwrap();
+            assert_eq!(ancestry["edges"].as_array().unwrap().len(), 120);
+            assert_eq!(ancestry["nodes"].as_array().unwrap().len(), 120);
+            assert_eq!(ancestry["truncated"], false);
+            use aq_profiled_state::native_offer::{GraphReads, ReadProvenance};
+            ReadProvenance::capture(
+                &expected(),
+                GraphReads {
+                    ready: &page,
+                    context: &context,
+                },
+                aq_admission::Digest::of(b"authorized partial context"),
+                context.readiness.as_ref().unwrap().stamp.received_at_ms,
+            )
+            .unwrap();
+        } else if mode == 19 {
+            assert_eq!(view["blockers"][0]["id"], json!(id(120)));
+            assert_eq!(view["blockers"][0]["satisfied"], false);
+        } else {
+            assert_eq!(view["reasons"][0]["code"], "context_truncated");
+        }
+    }
 }

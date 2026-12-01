@@ -21,7 +21,8 @@ impl TaskDependencies {
 /// attempt executes; `held` when it has stopped but keeps the task claim, or
 /// an active task has a server-side hold ([`crate::task_hold`]); `waiting` for an
 /// unsatisfied blocker or a hierarchy relationship ([`crate::hierarchy`]) that keeps
-/// the task out of the runnable queue; `unknown` for a truncated Context;
+/// the task out of the runnable queue; `unknown` when dependency or hierarchy
+/// completeness cannot be established;
 /// otherwise `ready`. `reasons` explains a stopped attempt's hold in any
 /// state, then the task's hold.
 pub fn readiness(
@@ -31,8 +32,9 @@ pub fn readiness(
     dependencies: TaskDependencies,
 ) -> Value {
     let mut dependencies = dependencies;
-    // Recorded truncation observations are informational; the current Context
-    // determines completeness, rather than turning an unknown task into held.
+    // Recorded truncation observations are informational; current Graph reads,
+    // including the blocker aggregate, determine completeness. A saved
+    // observation must not turn an unknown task into held.
     let mut held: Vec<_> = held
         .into_iter()
         .filter(|r| r["code"] != "context_truncated")
@@ -78,7 +80,7 @@ pub fn readiness(
         .chain(held)
         .collect();
     if !complete {
-        reasons.push(json!({"code":"context_truncated", "message":"Graph Context is incomplete; readiness cannot be fully determined."}));
+        reasons.push(json!({"code":"context_truncated", "message":"Graph readiness observation is unavailable or incomplete; readiness cannot be fully determined."}));
     }
     let mut out = json!({"state":state,"blockers":blockers,"complete":complete,"reasons":reasons});
     if !hierarchy.is_empty() {
@@ -88,6 +90,34 @@ pub fn readiness(
 }
 
 impl TaskDependencies {
+    /// Replace bounded blocker evidence with Graph's complete aggregate.
+    pub fn with_aggregate(
+        mut self,
+        aggregate: &aq_profiled_state::graph_readiness::BlockerReadiness,
+    ) -> Self {
+        let observed = std::mem::take(&mut self.blockers);
+        self.blockers = observed
+            .iter()
+            .filter(|b| {
+                b["satisfied"] == true
+                    && !aggregate
+                        .unsatisfied_blocker_ids
+                        .iter()
+                        .any(|id| b["id"] == json!(id))
+            })
+            .cloned()
+            .collect();
+        for id in &aggregate.unsatisfied_blocker_ids {
+            let mut blocker = observed
+                .iter()
+                .find(|b| b["id"] == json!(id))
+                .cloned()
+                .unwrap_or_else(|| json!({"id":id,"edge_id":null,"title":null,"task_state":null}));
+            blocker["satisfied"] = json!(false);
+            self.blockers.push(blocker);
+        }
+        self
+    }
     fn state<'a>(&self, task_state: Option<&'a str>, running: bool, held: bool) -> &'a str {
         let waiting =
             !self.hierarchy.is_empty() || self.blockers.iter().any(|b| b["satisfied"] != true);

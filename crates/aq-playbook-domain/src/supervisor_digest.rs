@@ -333,7 +333,7 @@ fn project_findings(
         out.push(finding(
             Signal::NoProgress, "context_truncated", Some(project), task.to_string(),
             (1, since),
-            format!("task {task}: context_truncated; readiness unknown because the last Graph Context omitted relationships (observed {since})"),
+            format!("task {task}: context_truncated; readiness unknown because the last Graph readiness observation was unavailable or incomplete (observed {since})"),
         ));
     }
     let limits = &settings.limits;

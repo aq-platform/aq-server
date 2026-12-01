@@ -22,6 +22,8 @@ use uuid::Uuid;
 #[derive(Clone, Default)]
 struct Graph {
     nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
+    readiness: Arc<Mutex<HashMap<Uuid, Value>>>,
+    ready: Arc<Mutex<HashMap<Uuid, Value>>>,
     contexts: Arc<Mutex<HashMap<Uuid, Value>>>,
     trees: Arc<Mutex<HashMap<Uuid, Value>>>,
     cursors: Arc<Mutex<Vec<Option<String>>>>,
@@ -51,6 +53,30 @@ async fn read_node(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) ->
 }
 async fn read_context(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.contexts.lock().unwrap().get(&id))
+}
+async fn read_ready(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
+    found(g.ready.lock().unwrap().get(&id))
+}
+async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
+    if let Some(aggregate) = g.readiness.lock().unwrap().get(&id) {
+        return reply(200, aggregate);
+    }
+    let contexts = g.contexts.lock().unwrap();
+    let Some(context) = contexts.get(&id).filter(|raw| raw["truncated"] == false) else {
+        return found(None);
+    };
+    let blockers = aq_human_work::blockers(context, id).unwrap();
+    let unsatisfied: Vec<_> = blockers
+        .iter()
+        .filter(|b| b["satisfied"] != true)
+        .map(|b| b["id"].clone())
+        .collect();
+    reply(
+        200,
+        &json!({"ready":unsatisfied.is_empty(),"total_blockers":blockers.len(),
+        "satisfied_blockers":blockers.len()-unsatisfied.len(),"unsatisfied_blocker_ids":unsatisfied,
+        "unsatisfied_blockers_truncated":false}),
+    )
 }
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
@@ -174,9 +200,14 @@ impl Drop for Fixture {
 }
 fn fake_graph(graph: &Graph) -> Router {
     Router::new()
+        .route("/v1/workspaces/{w}/ready/{id}", get(read_ready))
         .route("/v1/workspaces/{w}/nodes", get(list_nodes))
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
         .route("/v1/workspaces/{w}/nodes/{id}/context", get(read_context))
+        .route(
+            "/v1/workspaces/{w}/nodes/{id}/readiness",
+            get(read_readiness),
+        )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
@@ -1039,4 +1070,146 @@ async fn task_reads_show_the_needs() {
             assert_eq!(found["needs"], needs, "{found}");
         }
     }
+}
+
+#[tokio::test]
+async fn truncated_work_uses_all_120_blockers_and_graph_reports_true_counts() {
+    let x = setup().await;
+    let w = x.w();
+    let id = Uuid::new_v4();
+    let root = task(id, w, "Large dependency set", "active");
+    let mut raw = context(&root, vec![], vec![], true);
+    raw["omitted_relationships"] = json!({"blocks":120,"parent-child":0});
+    x.put_context(id, raw);
+    let missing = Uuid::new_v4();
+    for blocked in [false, true] {
+        x.graph.readiness.lock().unwrap().insert(
+            id,
+            json!({"ready":!blocked,
+            "total_blockers":120,"satisfied_blockers":if blocked {119} else {120},
+            "unsatisfied_blocker_ids":if blocked {vec![missing]} else {vec![]},
+            "unsatisfied_blockers_truncated":false}),
+        );
+        let work = x.work(id).await;
+        assert_eq!(
+            work["readiness"]["state"],
+            if blocked { "waiting" } else { "ready" }
+        );
+        assert_eq!(work["readiness"]["complete"], true);
+        if blocked {
+            assert_eq!(work["readiness"]["blockers"][0]["id"], json!(missing));
+        }
+    }
+    let graph = x.get(&format!("/tasks/{id}/graph")).await;
+    assert_eq!(graph["total_edges"], "120");
+    assert_eq!(graph["omitted_relationships"]["blocks"], "120");
+    assert_eq!(graph["omitted"]["edges"], "120");
+    assert_eq!(graph["truncated"], true);
+    x.graph.readiness.lock().unwrap().remove(&id);
+    // Failed aggregate preserves the explicit context_truncated fallback.
+    let fallback = x.work(id).await;
+    assert_eq!(fallback["readiness"]["state"], "unknown");
+    assert_eq!(
+        fallback["readiness"]["reasons"][0]["code"],
+        "context_truncated"
+    );
+}
+
+#[test]
+fn aggregate_readiness_and_exact_counts_match_the_human_schema_without_sql() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let mut work: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/examples/work.json"
+    ))
+    .unwrap();
+    let missing = Uuid::new_v4();
+    let aggregate = aq_profiled_state::graph_readiness::BlockerReadiness {
+        ready: false,
+        total_blockers: 120,
+        satisfied_blockers: 119,
+        unsatisfied_blocker_ids: vec![missing],
+        unsatisfied_blockers_truncated: false,
+    };
+    work["data"]["readiness"] = aq_human_work::readiness(
+        Some("active"),
+        None,
+        vec![],
+        aq_human_work::TaskDependencies::new(vec![], true).with_aggregate(&aggregate),
+    );
+    assert_eq!(
+        work["data"]["readiness"]["blockers"][0]["edge_id"],
+        Value::Null
+    );
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    work["data"]["readiness"]["reasons"] =
+        json!([{"code":"graph_not_ready","message":"Graph reports a hierarchy wait."}]);
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    let mut graph: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/examples/task.json"
+    ))
+    .unwrap();
+    let id = graph["data"]["id"].as_str().unwrap().parse().unwrap();
+    let raw = json!({"node":graph["data"],"nodes":[],"edges":[],"truncated":true,
+        "omitted_relationships":{"blocks":120}});
+    graph["data"] = aq_human_work::projection::neighborhood(
+        &raw,
+        aq_human_work::projection::Neighborhood {
+            id,
+            parent: Value::Null,
+            limit: 8,
+            max_limit: 200,
+        },
+        |node| Some(node.clone()),
+    )
+    .unwrap();
+    assert_eq!(graph["data"]["total_edges"], "120");
+    assert!(aq_agent_api::check(&schema, &schema, &graph), "{graph}");
+}
+
+#[tokio::test]
+async fn failed_aggregate_cannot_make_complete_context_look_schedulable() {
+    let x = setup().await;
+    let id = Uuid::new_v4();
+    x.put_context(
+        id,
+        alone(&task(id, x.w(), "Aggregate unavailable", "active")),
+    );
+    x.graph.readiness.lock().unwrap().insert(id, json!({}));
+    let work = x.work(id).await;
+    assert_eq!(work["readiness"]["state"], "unknown");
+    assert_eq!(work["readiness"]["reasons"][0]["code"], "context_truncated");
+}
+
+#[tokio::test]
+async fn omitted_hierarchy_uses_exact_graph_readiness_instead_of_unknown() {
+    let x = setup().await;
+    let id = Uuid::new_v4();
+    let root = task(id, x.w(), "Hidden parent", "active");
+    let mut raw = context(&root, vec![], vec![], true);
+    raw["omitted_relationships"] = json!({"blocks":120,"parent-child":1});
+    x.put_context(id, raw);
+    x.graph.readiness.lock().unwrap().insert(id, json!({"ready":true,"total_blockers":120,
+        "satisfied_blockers":120,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}));
+    for runnable in [true, false] {
+        x.graph.ready.lock().unwrap().insert(
+            id,
+            json!({"items":if runnable {vec![root.clone()]} else {vec![]},"next_cursor":null}),
+        );
+        let work = x.work(id).await;
+        assert_eq!(
+            work["readiness"]["state"],
+            if runnable { "ready" } else { "waiting" }
+        );
+        assert_eq!(work["readiness"]["complete"], true);
+        if !runnable {
+            assert_eq!(work["readiness"]["reasons"][0]["code"], "graph_not_ready");
+        }
+    }
+    x.graph.ready.lock().unwrap().remove(&id);
+    let work = x.work(id).await;
+    assert_eq!(work["readiness"]["state"], "unknown");
+    assert_eq!(work["readiness"]["reasons"][0]["code"], "context_truncated");
 }
