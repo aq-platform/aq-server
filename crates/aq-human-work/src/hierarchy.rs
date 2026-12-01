@@ -8,9 +8,16 @@ pub struct Hierarchy {
     /// Relationships that keep the task out of the runnable queue, ancestors
     /// nearest first, then live children (at most [`MAX_HIERARCHY_CHILDREN`]).
     pub blocking: Vec<Value>,
-    /// False when a Context was truncated, an ancestor could not be read, or
+    /// False when hierarchy relationships were omitted, an ancestor could not be read, or
     /// the ancestry was needed but not supplied.
     pub complete: bool,
+}
+
+fn hierarchy_complete(context: &Value) -> bool {
+    context["truncated"] == false
+        || context["omitted_relationships"]
+            .as_object()
+            .is_some_and(|counts| counts.get("parent-child").is_none_or(|count| count == 0))
 }
 
 fn live_parent_edge(e: &Value) -> bool {
@@ -18,9 +25,9 @@ fn live_parent_edge(e: &Value) -> bool {
 }
 
 /// Whether the hierarchy above `task` has to be read from a deeper incoming
-/// Context: the depth-1 Context shows a live parent, or it was truncated.
+/// Context: the depth-1 Context shows a live parent, or omitted hierarchy links.
 pub fn needs_ancestry(context: &Value, task: Uuid) -> bool {
-    context["truncated"] != false
+    !hierarchy_complete(context)
         || context["edges"].as_array().is_some_and(|edges| {
             edges
                 .iter()
@@ -40,8 +47,8 @@ pub fn hierarchy(
     task: Uuid,
     max_levels: u32,
 ) -> Option<Hierarchy> {
-    let complete = context["truncated"] == false
-        && incoming.is_none_or(|c| c["truncated"] == false)
+    let complete = hierarchy_complete(context)
+        && incoming.is_none_or(hierarchy_complete)
         && (incoming.is_some() || !needs_ancestry(context, task));
     let graph = Context::read(context, incoming)?;
     let mut hierarchy = Hierarchy {

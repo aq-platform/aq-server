@@ -146,6 +146,7 @@ mod tests {
             context,
             digest: String::new(),
             truncated: false,
+            readiness: None,
             stamp: GraphReadStamp {
                 requested_at_ms: 1,
                 received_at_ms: 2,

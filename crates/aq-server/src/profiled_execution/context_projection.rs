@@ -128,8 +128,8 @@ fn validate_observation(
         .any(Uuid::is_nil)
         || observation.revision.workspace_id != workspace_id
         || observation.revision.validate().is_err()
-        || observation.truncated
-        || observation.context["truncated"] != false
+        || ((observation.truncated || observation.context["truncated"] != false)
+            && !observation.allows_partial_at(now_ms))
         || observation.raw_json.len() > 1_048_576
         || permissions.len() > 128
     {
@@ -245,6 +245,10 @@ pub fn project(
     .ok_or(Error::Invalid)?
     .to_rfc3339();
     let mut context = json!({"observed_at":observed,"projection":"authorized_scope","root_ids":[observation.revision.task_id],"nodes":nodes,"edges":projected_edges,"pinned_revisions":pinned,"coverage":{"status":"complete","complete_for":"authorized_projection","reasons":[]}});
+    if observation.truncated {
+        context["coverage"]["status"] = json!("partial");
+        context["coverage"]["reasons"] = json!(["scan_budget"]);
+    }
     if !aq_agent_api::valid("ContextSnapshot", &context) {
         return Err(Error::Invalid);
     }
@@ -354,6 +358,7 @@ mod tests {
             raw_json,
             digest: digest.clone(),
             truncated: false,
+            readiness: None,
             stamp: GraphReadStamp {
                 requested_at_ms: 1000,
                 received_at_ms: 1100,
@@ -443,6 +448,30 @@ mod tests {
             project(&observation(false), uid(1), uid(41), uid(2), &alias, 2000),
             Err(Error::Permission)
         ));
+    }
+    #[test]
+    fn partial_context_projects_only_with_fresh_ready_aggregate() {
+        use aq_profiled_state::native_offer::ReadinessObservation;
+        let mut input = observation(false);
+        input.truncated = true;
+        input.context["truncated"] = json!(true);
+        refresh(&mut input);
+        let raw_json = json!({"ready":true,"total_blockers":120,"satisfied_blockers":120,
+            "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false})
+        .to_string();
+        input.readiness = Some(ReadinessObservation {
+            blockers: serde_json::from_str(&raw_json).unwrap(),
+            stamp: aq_profiled_state::native_offer::GraphReadStamp {
+                response_digest: Digest::of(raw_json.as_bytes()).as_str().into(),
+                ..input.stamp.clone()
+            },
+            raw_json,
+        });
+        let projected = project(&input, uid(1), uid(41), uid(2), &permissions(), 2000).unwrap();
+        assert_eq!(projected.context["coverage"]["status"], "partial");
+        assert_eq!(projected.scope.record_ids, vec![uid(3)]);
+        input.readiness.as_mut().unwrap().stamp.expires_at_ms = 2000;
+        assert!(project(&input, uid(1), uid(41), uid(2), &permissions(), 2000).is_err());
     }
     #[test]
     fn expired_partial_forged_and_foreign_observations_refuse() {

@@ -255,6 +255,16 @@ mod tests {
     };
 
     #[test]
+    fn partial_context_grants_only_its_exact_observed_record_scope() {
+        let mut context = context();
+        context["coverage"]["status"] = serde_json::json!("partial");
+        context["coverage"]["reasons"] = serde_json::json!(["node_budget"]);
+        let sealed = policy(&context, vec![Uuid::from_u128(3)]);
+        sealed.validate_context(&context).unwrap();
+        let broader = policy(&context, vec![Uuid::from_u128(3), Uuid::from_u128(9)]);
+        assert!(broader.validate_context(&context).is_err());
+    }
+    #[test]
     fn two_models_share_one_policy_and_resolve_distinct_profiles() {
         let context = context();
         let policy = policy(&context, vec![Uuid::from_u128(3)]);

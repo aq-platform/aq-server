@@ -10,7 +10,8 @@ fn canonical(value: &impl Serialize) -> Result<Vec<u8>> {
     value.sort_all_objects();
     serde_json::to_vec(&value).map_err(|_| Invalid("offer encoding"))
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphReadStamp {
     pub requested_at_ms: u64,
     pub received_at_ms: u64,
@@ -99,6 +100,28 @@ pub fn graph_ready_page(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessObservation {
+    pub blockers: crate::graph_readiness::BlockerReadiness,
+    pub raw_json: String,
+    pub stamp: GraphReadStamp,
+}
+impl ReadinessObservation {
+    pub fn ready_at(&self, now: u64) -> bool {
+        Digest::of(self.raw_json.as_bytes()).as_str() == self.stamp.response_digest
+            && serde_json::from_str::<crate::graph_readiness::BlockerReadiness>(&self.raw_json)
+                .is_ok_and(|v| v == self.blockers)
+            && self.blockers.validate().is_ok()
+            && self.blockers.ready
+            && fresh_read(
+                self.stamp.requested_at_ms,
+                self.stamp.received_at_ms,
+                self.stamp.expires_at_ms,
+                now,
+            )
+    }
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskContext {
     pub revision: TaskRevision,
@@ -106,6 +129,7 @@ pub struct TaskContext {
     pub raw_json: String,
     pub digest: String,
     pub truncated: bool,
+    pub readiness: Option<ReadinessObservation>,
     pub stamp: GraphReadStamp,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +146,8 @@ pub struct ReadProvenance {
     pub context_received_at_ms: u64,
     pub context_expires_at_ms: u64,
     pub authorized_context_digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<ReadinessObservation>,
 }
 pub struct GraphReads<'a> {
     pub ready: &'a ReadyPage,
@@ -145,16 +171,20 @@ impl GraphReads<'_> {
     }
 }
 impl TaskContext {
+    /// A partial Context is usable for an offer only with a fresh blocker aggregate.
+    pub fn allows_partial_at(&self, now: u64) -> bool {
+        self.readiness.as_ref().is_some_and(|r| r.ready_at(now))
+    }
     fn validate_response(&self) -> Result<()> {
         let digest = &self.stamp.response_digest;
         let byte_digest = Digest::of(self.raw_json.as_bytes());
         let consistent = digest == byte_digest.as_str() && &self.digest == digest;
-        if self.truncated || !consistent {
+        if (self.truncated && self.readiness.is_none()) || !consistent {
             return Err(Invalid("invalid Graph read provenance"));
         }
         let value = serde_json::from_str::<Value>(&self.raw_json)
             .map_err(|_| Invalid("invalid Graph read provenance"))?;
-        if value != self.context {
+        if value != self.context || value["truncated"].as_bool() != Some(self.truncated) {
             return Err(Invalid("invalid Graph read provenance"));
         }
         Ok(())
@@ -187,6 +217,7 @@ impl ReadProvenance {
             context_received_at_ms: context.stamp.received_at_ms,
             context_expires_at_ms: context.stamp.expires_at_ms,
             authorized_context_digest: authorized,
+            readiness: context.readiness.clone(),
         };
         result.validate_at(now)?;
         Ok(result)
@@ -194,6 +225,9 @@ impl ReadProvenance {
     pub fn validate_at(&self, now: u64) -> Result<()> {
         if self.schema_version != 1 || now == 0 {
             return Err(Invalid("invalid Graph read provenance"));
+        }
+        if self.readiness.as_ref().is_some_and(|r| !r.ready_at(now)) {
+            return Err(Invalid("invalid Graph readiness provenance"));
         }
         self.task
             .validate()
@@ -280,6 +314,7 @@ mod tests {
                 raw_json,
                 digest: stamp.response_digest.clone(),
                 truncated: false,
+                readiness: None,
                 stamp,
             },
         )
@@ -326,5 +361,38 @@ mod tests {
         assert!(capture(&task, &ready, &context, &digest).is_err());
         ready.stamp.expires_at_ms = 30111;
         assert!(capture(&task, &ready, &context, &digest).is_err());
+    }
+}
+
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+    #[test]
+    fn aggregate_must_be_ready_fresh_and_match_the_observed_response() {
+        let raw_json = serde_json::json!({"ready":true,"total_blockers":120,
+            "satisfied_blockers":120,"unsatisfied_blocker_ids":[],
+            "unsatisfied_blockers_truncated":false})
+        .to_string();
+        let mut read = ReadinessObservation {
+            blockers: serde_json::from_str(&raw_json).unwrap(),
+            stamp: GraphReadStamp {
+                requested_at_ms: 100,
+                received_at_ms: 110,
+                expires_at_ms: 30100,
+                response_digest: Digest::of(raw_json.as_bytes()).as_str().into(),
+            },
+            raw_json,
+        };
+        assert!(read.ready_at(120));
+        assert!(!read.ready_at(30100));
+        read.blockers.satisfied_blockers = 119;
+        assert!(!read.ready_at(120));
+        // A negative ready flag can also reflect an intrinsic hierarchy wait.
+        read.blockers.satisfied_blockers = 120;
+        read.blockers.ready = false;
+        read.blockers.validate().unwrap();
+        read.raw_json = serde_json::to_string(&read.blockers).unwrap();
+        read.stamp.response_digest = Digest::of(read.raw_json.as_bytes()).as_str().into();
+        assert!(!read.ready_at(120));
     }
 }

@@ -819,3 +819,57 @@ fn blockers_beyond_the_previous_context_limit_still_prevent_readiness() {
     assert_eq!(r["state"], "waiting");
     assert_eq!(r["blockers"][69]["satisfied"], false);
 }
+
+#[test]
+fn aggregate_resolves_120_blockers_and_preserves_the_omitted_blocker_identity() {
+    use aq_profiled_state::graph_readiness::BlockerReadiness;
+    let missing = Uuid::new_v4();
+    for blocked in [false, true] {
+        let aggregate = BlockerReadiness {
+            ready: !blocked,
+            total_blockers: 120,
+            satisfied_blockers: if blocked { 119 } else { 120 },
+            unsatisfied_blocker_ids: if blocked { vec![missing] } else { vec![] },
+            unsatisfied_blockers_truncated: false,
+        };
+        aggregate.validate().unwrap();
+        let raw =
+            json!({"nodes":[],"edges":[],"truncated":true,"omitted_relationships":{"blocks":120}});
+        let hierarchy = crate::hierarchy(&raw, None, Uuid::new_v4(), 5).unwrap();
+        assert!(hierarchy.complete);
+        let deps = TaskDependencies::new(vec![], hierarchy.complete).with_aggregate(&aggregate);
+        let view = readiness(
+            Some("active"),
+            None,
+            vec![json!({"code":"context_truncated"})],
+            deps,
+        );
+        assert_eq!(view["state"], if blocked { "waiting" } else { "ready" });
+        assert!(view["reasons"].as_array().unwrap().is_empty());
+        if blocked {
+            assert_eq!(view["blockers"][0]["id"], json!(missing));
+        }
+    }
+}
+
+#[test]
+fn truncated_neighborhood_reports_exact_total_and_per_type_omissions() {
+    let id = Uuid::new_v4();
+    let raw = json!({"node":{"id":id,"kind":"task"},"nodes":[],"edges":[],
+        "truncated":true,"omitted_relationships":{"blocks":120,"parent-child":1}});
+    let view = crate::projection::neighborhood(
+        &raw,
+        crate::projection::Neighborhood {
+            id,
+            parent: Value::Null,
+            limit: 63,
+            max_limit: 200,
+        },
+        |node| Some(node.clone()),
+    )
+    .unwrap();
+    assert_eq!(view["total_edges"], "121");
+    assert_eq!(view["omitted"]["edges"], "121");
+    assert_eq!(view["omitted_relationships"]["blocks"], "120");
+    assert_eq!(view["omitted"]["exact"], false); // Node counts are still bounded.
+}

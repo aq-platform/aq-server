@@ -60,6 +60,131 @@ pub(crate) fn exclude_delivery_waits(page: &mut ReadyPage, waiting: &[Uuid]) {
 }
 
 impl Runtime {
+    /// Complete prerequisite IDs for delivery ancestry, independent of startup Context.
+    pub async fn scheduling_ancestry_context(
+        &self,
+        context: &TaskContext,
+        now: u64,
+    ) -> Result<Value> {
+        if !context.truncated {
+            return Ok(context.context.clone());
+        }
+        if !context.allows_partial_at(now) {
+            return Err(SchedulingReadError::Unavailable);
+        }
+        let aggregate = &context
+            .readiness
+            .as_ref()
+            .ok_or(SchedulingReadError::Unavailable)?
+            .blockers;
+        let (workspace, task) = (context.revision.workspace_id, context.revision.task_id);
+        let mut cursor: Option<String> = None;
+        let mut edges = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        let mut total = None;
+        loop {
+            let mut query = vec![
+                ("edge_type".into(), "blocks".into()),
+                ("direction".into(), "incoming".into()),
+                ("limit".into(), "200".into()),
+            ];
+            if let Some(cursor) = &cursor {
+                query.push(("cursor".into(), cursor.clone()));
+            }
+            let page = self
+                .human_get(
+                    &format!("/v1/workspaces/{workspace}/nodes/{task}/relationships"),
+                    &query,
+                    1_048_576,
+                )
+                .await
+                .map_err(|_| SchedulingReadError::Unavailable)?;
+            if !contract::upstream_valid("RelationshipPage", &page) {
+                return Err(SchedulingReadError::InvalidResponse);
+            }
+            let count = page["total"]
+                .as_u64()
+                .ok_or(SchedulingReadError::InvalidResponse)?;
+            if total.is_some_and(|previous| previous != count) || count != aggregate.total_blockers
+            {
+                return Err(SchedulingReadError::StaleTask);
+            }
+            total = Some(count);
+            for edge in page["items"]
+                .as_array()
+                .ok_or(SchedulingReadError::InvalidResponse)?
+            {
+                if edge["workspace_id"] != workspace.to_string()
+                    || edge["target"] != task.to_string()
+                    || edge["edge_type"] != "blocks"
+                    || edge["deleted"] != false
+                    || !ids.insert(
+                        edge["id"]
+                            .as_str()
+                            .ok_or(SchedulingReadError::InvalidResponse)?
+                            .to_owned(),
+                    )
+                {
+                    return Err(SchedulingReadError::InvalidResponse);
+                }
+                edges.push(edge.clone());
+            }
+            let next = page["next_cursor"].as_str().map(str::to_owned);
+            if next.as_ref().is_some_and(|n| {
+                cursor.as_ref().is_some_and(|c| n <= c)
+                    || edges.last().is_none_or(|e| e["id"] != *n)
+            }) {
+                return Err(SchedulingReadError::InvalidResponse);
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if edges.len() as u64 != aggregate.total_blockers {
+            return Err(SchedulingReadError::InvalidResponse);
+        }
+        let nodes: Vec<_> = edges.iter().map(|edge| serde_json::json!({"id":edge["source"], "kind":"task", "task_state":"completed", "deleted":false})).collect();
+        Ok(serde_json::json!({"nodes":nodes, "edges":edges, "truncated":false}))
+    }
+
+    pub async fn scheduling_blocker_readiness(
+        &self,
+        workspace: Uuid,
+        task: Uuid,
+    ) -> Result<aq_profiled_state::native_offer::ReadinessObservation> {
+        self.blocker_readiness_clock(workspace, task, &now).await
+    }
+    async fn blocker_readiness_clock(
+        &self,
+        workspace: Uuid,
+        task: Uuid,
+        clock: &(dyn Fn() -> Result<u64> + Sync),
+    ) -> Result<aq_profiled_state::native_offer::ReadinessObservation> {
+        let (value, stamp, bytes) = self
+            .scheduling_get_clock(
+                &format!("/v1/workspaces/{workspace}/nodes/{task}/readiness"),
+                &[("limit".into(), "200".into())],
+                65536,
+                clock,
+                false,
+            )
+            .await?;
+        if !contract::upstream_valid("BlockerReadiness", &value) {
+            return Err(SchedulingReadError::InvalidResponse);
+        }
+        let blockers: aq_profiled_state::graph_readiness::BlockerReadiness =
+            serde_json::from_value(value).map_err(|_| SchedulingReadError::InvalidResponse)?;
+        blockers
+            .validate()
+            .map_err(|_| SchedulingReadError::InvalidResponse)?;
+        Ok(aq_profiled_state::native_offer::ReadinessObservation {
+            blockers,
+            raw_json: String::from_utf8(bytes).map_err(|_| SchedulingReadError::InvalidResponse)?,
+            stamp,
+        })
+    }
+
     async fn scheduling_get_clock(
         &self,
         path: &str,
@@ -448,9 +573,16 @@ impl Runtime {
         if actual_pins != expected_pins {
             return Err(SchedulingReadError::InvalidResponse);
         }
+        // Preserve a failed aggregate as an explicit scheduler fallback, rather
+        // than interpreting an incomplete neighborhood as blocker evidence.
+        let readiness = self
+            .blocker_readiness_clock(expected.workspace_id, expected.task_id, clock)
+            .await
+            .ok();
         let digest = stamp.response_digest.clone();
         Ok(TaskContext {
             revision,
+            readiness,
             truncated: value["truncated"]
                 .as_bool()
                 .ok_or(SchedulingReadError::InvalidResponse)?,

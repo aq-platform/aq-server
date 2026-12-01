@@ -43,6 +43,21 @@ async fn hierarchy_of(s: &AppState, w: Uuid, id: Uuid, raw: &Value) -> Result<(V
     Ok((found.blocking, found.complete))
 }
 
+/// Graph's exact ready query also evaluates hierarchy beyond Context bounds.
+async fn graph_runnable(s: &AppState, w: Uuid, id: Uuid, root: &Value) -> Result<bool> {
+    let page = runtime(s)?
+        .human_get(&format!("/v1/workspaces/{w}/ready/{id}"), &[], 1_048_576)
+        .await?;
+    if !contract::upstream_valid("NodePage", &page) || !page["next_cursor"].is_null() {
+        return Err(unavailable());
+    }
+    let rows = page["items"].as_array().ok_or_else(unavailable)?;
+    if rows.len() > 1 || rows.iter().any(|node| node != root) {
+        return Err(unavailable());
+    }
+    Ok(!rows.is_empty())
+}
+
 struct TaskWork<'a> {
     state: &'a AppState,
     pool: &'a PgPool,
@@ -174,6 +189,11 @@ pub(super) async fn work(
         record: &a.record,
     };
     let open = root["task_state"] == "active" && root["retired"] != true;
+    let aggregate = if open {
+        runtime(&s)?.scheduling_blocker_readiness(w, id).await.ok()
+    } else {
+        None
+    };
     let held = task.recorded_hold(open).await?;
     let role_hold = task.role_hold(&raw["node"]).await?;
     let offer_hold = task.offer_hold(open, &execution).await;
@@ -221,16 +241,48 @@ pub(super) async fn work(
         true => hierarchy_of(&s, w, id, &raw).await?,
         false => (Vec::new(), complete),
     };
+    // A known blocker determines waiting even if other hierarchy links were
+    // omitted. Otherwise Graph's exact ready query resolves hidden hierarchy.
+    let mut complete = if open {
+        aggregate
+            .as_ref()
+            .is_some_and(|a| complete || !hierarchy.is_empty() || !a.blockers.ready)
+    } else {
+        complete
+    };
+    let mut graph_not_ready = aggregate
+        .as_ref()
+        .is_some_and(|a| !a.blockers.ready && a.blockers.unsatisfied_blocker_ids.is_empty());
+    if open
+        && aggregate.is_some()
+        && !complete
+        && let Ok(runnable) = graph_runnable(&s, w, id, &raw["node"]).await
+    {
+        complete = true;
+        graph_not_ready = !runnable;
+    }
+    let mut dependencies = aq_human_work::TaskDependencies {
+        blockers,
+        hierarchy,
+        complete,
+    };
+    if let Some(aggregate) = &aggregate {
+        dependencies = dependencies.with_aggregate(&aggregate.blockers);
+    }
     let mut readiness = aq_human_work::readiness(
         root["task_state"].as_str(),
         hold.as_ref(),
         held,
-        aq_human_work::TaskDependencies {
-            blockers,
-            hierarchy,
-            complete,
-        },
+        dependencies,
     );
+    if graph_not_ready {
+        if readiness["state"] == "ready" {
+            readiness["state"] = json!("waiting");
+        }
+        readiness["reasons"].as_array_mut().ok_or_else(unavailable)?.push(json!({
+            "code":"graph_not_ready", "message":"Graph does not consider this task intrinsically runnable."
+        }));
+    }
     aq_swarm_settings::admission::show_task_wait(
         &mut readiness,
         &r.pool,

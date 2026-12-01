@@ -943,7 +943,16 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused())?;
-        if diagnostics.context_truncated(task.task_id, context.truncated) {
+        if context
+            .readiness
+            .as_ref()
+            .is_some_and(|r| !r.blockers.ready)
+        {
+            diagnostics.record(Some(task.task_id), "dependencies_unsatisfied");
+            skipped.insert(task.task_id);
+            continue;
+        }
+        if diagnostics.context_truncated(task.task_id, !context.allows_partial_at(now(state)?)) {
             aq_role_settings::refusals::record(
                 &state.store.pool,
                 aq_role_settings::refusals::RefusedTask {
@@ -1174,7 +1183,16 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused())?;
-        if diagnostics.context_truncated(task.task_id, context.truncated) {
+        if context
+            .readiness
+            .as_ref()
+            .is_some_and(|r| !r.blockers.ready)
+        {
+            diagnostics.record(Some(task.task_id), "dependencies_unsatisfied");
+            skipped.insert(task.task_id);
+            continue;
+        }
+        if diagnostics.context_truncated(task.task_id, !context.allows_partial_at(now(state)?)) {
             aq_role_settings::refusals::record(
                 &state.store.pool,
                 aq_role_settings::refusals::RefusedTask {

@@ -169,6 +169,7 @@ async fn setup_with(
                 let value = match path {
                     "ready" | "nodes" => json!({"items":[node],"next_cursor":null}),
                     path if path.starts_with("ready/") => json!({"items":[node],"next_cursor":null}),
+                    path if path.ends_with("/readiness") => json!({"ready":true,"total_blockers":0,"satisfied_blockers":0,"unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}),
                     path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false}),
                     _ => node,
                 };
@@ -201,7 +202,15 @@ async fn setup_with(
                 // AQ completed the task.
                 node["task_state"] = json!("completed");
             }
-            let value = if uri.path().ends_with("/ready") {
+            let value = if uri.path().ends_with("/readiness") {
+                if mode == 16 { json!({}) } else {
+                    json!({"ready":mode != 15,"total_blockers":if (14..=16).contains(&mode) {120} else {0},"satisfied_blockers":if mode == 15 {119} else if mode == 14 {120} else {0},"unsatisfied_blocker_ids":if mode == 15 {vec![Uuid::from_u128(120)]} else {vec![]},"unsatisfied_blockers_truncated":false})
+                }
+            } else if uri.path().ends_with("/relationships") {
+                let offset = if uri.query().is_some_and(|q| q.contains("cursor=")) {60} else {0};
+                let items: Vec<_> = (offset..offset+60).map(|n| json!({"id":Uuid::from_u128(1000+n),"workspace_id":workspace,"source":Uuid::from_u128(2000+n),"target":task,"edge_type":"blocks","source_revision":null,"target_revision":null,"version":1,"deleted":false,"created_at":"2026-01-01T00:00:00Z","description":null})).collect();
+                json!({"items":items,"next_cursor":if offset == 0 {Some(Uuid::from_u128(1059))} else {None},"total":120})
+            } else if uri.path().ends_with("/ready") {
                 // Mode 11: two pages, the second task behind a cursor.
                 let behind = uri.query().is_some_and(|q| q.contains("cursor=page-2"));
                 let items = match mode {
@@ -238,7 +247,7 @@ async fn setup_with(
                 if mode == 2 {
                     node["body"] = json!("different content without ready CAS");
                 }
-                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false})
+                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":(14..=16).contains(&mode),"omitted_relationships":{"blocks":if (14..=16).contains(&mode) {120} else {0},"parent-child":0}})
             } else {
                 json!({"items":[],"next_cursor":null})
             };
