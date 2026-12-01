@@ -723,6 +723,7 @@ async fn retry_on_a_quarantined_task_requires_a_reason_and_releases_once() {
     );
 }
 
+#[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
 async fn global_supervisor_can_retry_quarantine_with_a_reason() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
@@ -735,11 +736,26 @@ async fn global_supervisor_can_retry_quarantine_with_a_reason() {
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor).bind(task).bind(Uuid::new_v4()).execute(pool).await.unwrap();
     let token = crate::common::supervisor::supervisor_token(&c.env.env.state, pool, None).await;
-    let request = serde_json::json!({"operation_id":Uuid::new_v4(),"reason":"observation gap repaired",
+    let operation = Uuid::new_v4();
+    let request = serde_json::json!({"operation_id":operation,"reason":"observation gap repaired",
         "params":{"project_id":project,"task_id":task,"expected_version":"1"}});
-    let body = supervisor_command(&c, &token, "task.retry", &request).await;
-    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    for _ in 0..2 {
+        let body = supervisor_command(&c, &token, "task.retry", &request).await;
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    }
     assert!(!holds_claim(&c, predecessor).await);
+    let mut conn = pool.acquire().await.unwrap();
+    let recorded = holds::overrides(&mut conn, task).await.unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].operation_id, operation);
+    assert_eq!(recorded[0].attempt_id, predecessor);
+    assert_eq!(recorded[0].hold_code, "stall_quarantined");
+    assert_eq!(recorded[0].reason, "observation gap repaired");
+    assert!(
+        !aq_profiled_state::replacement_sql::lineage_quarantined(&mut conn, task)
+            .await
+            .unwrap()
+    );
 }
 
 /// I1, I3, M7: a hold is recorded only against the attempt count its decision saw, racing
@@ -1417,7 +1433,15 @@ async fn resume_held_waits_on_the_blocker_and_the_poll_replaces_the_task_once_it
 
 /// A command as a supervisor sends it, on the machine listener's command surface.
 async fn supervisor_command(c: &Case, token: &str, name: &str, request: &Value) -> Value {
-    let res = aq_server::build_worker_router(c.env.env.state.clone())
+    let state = c.env.env.state.clone();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = aq_server::build_worker_router(state);
+    #[cfg(feature = "supervisor_full_access")]
+    let machine = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state),
+    );
+    let res = machine
         .oneshot(
             axum::http::Request::post(format!("/api/v1/commands/{name}"))
                 .header("authorization", format!("Bearer {token}"))
