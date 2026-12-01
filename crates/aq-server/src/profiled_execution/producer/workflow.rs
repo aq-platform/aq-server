@@ -959,16 +959,9 @@ async fn offers(
             workspace.apply_service_needs(&mut metadata);
             metadata
         };
-<<<<<<< HEAD
-        let context = on_heap(|| {
-            graph.scheduling_context_current(&task, 1, 64, 1_048_576, state.clock.as_ref())
-        })
-        .await
-        .map_err(|_| refused("Graph task context read"))?;
-=======
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("Graph task context read"))?;
         if diagnostics.context_truncated(task.task_id, context.truncated) {
             aq_role_settings::refusals::record(
                 &state.store.pool,
@@ -983,7 +976,6 @@ async fn offers(
             skipped.insert(task.task_id);
             continue;
         }
->>>>>>> refs/remotes/central/main
         let compile = || {
             compose::compile(
                 state,
@@ -1198,16 +1190,9 @@ async fn offers(
         {
             return Err(refused("ready task node changed"));
         }
-<<<<<<< HEAD
-        let context = on_heap(|| {
-            graph.scheduling_context_current(&task, 1, 64, 1_048_576, state.clock.as_ref())
-        })
-        .await
-        .map_err(|_| refused("Graph context recheck"))?;
-=======
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("Graph context recheck"))?;
         if diagnostics.context_truncated(task.task_id, context.truncated) {
             aq_role_settings::refusals::record(
                 &state.store.pool,
@@ -1222,7 +1207,6 @@ async fn offers(
             skipped.insert(task.task_id);
             continue;
         }
->>>>>>> refs/remotes/central/main
         let compile = || {
             compose::compile(
                 state,
