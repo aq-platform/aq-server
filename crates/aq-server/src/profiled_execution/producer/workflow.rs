@@ -1001,8 +1001,7 @@ async fn offers(
         };
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
-<<<<<<< HEAD
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("Graph task context read"))?;
         if context_withheld(
             state,
             graph,
@@ -1013,20 +1012,6 @@ async fn offers(
         )
         .await
         {
-=======
-            .map_err(|_| refused("Graph task context read"))?;
-        if diagnostics.context_truncated(task.task_id, context.truncated) {
-            aq_role_settings::refusals::record(
-                &state.store.pool,
-                aq_role_settings::refusals::RefusedTask {
-                    task: task.task_id,
-                    project: policy.project_id,
-                },
-                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
-                (state.clock)().timestamp_millis(),
-            )
-            .await;
->>>>>>> refs/remotes/central/main
             skipped.insert(task.task_id);
             continue;
         }
@@ -1246,8 +1231,7 @@ async fn offers(
         }
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
-<<<<<<< HEAD
-            .map_err(|_| refused())?;
+            .map_err(|_| refused("Graph context recheck"))?;
         if context_withheld(
             state,
             graph,
@@ -1258,20 +1242,6 @@ async fn offers(
         )
         .await
         {
-=======
-            .map_err(|_| refused("Graph context recheck"))?;
-        if diagnostics.context_truncated(task.task_id, context.truncated) {
-            aq_role_settings::refusals::record(
-                &state.store.pool,
-                aq_role_settings::refusals::RefusedTask {
-                    task: task.task_id,
-                    project: policy.project_id,
-                },
-                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
-                (state.clock)().timestamp_millis(),
-            )
-            .await;
->>>>>>> refs/remotes/central/main
             skipped.insert(task.task_id);
             continue;
         }
