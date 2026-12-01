@@ -277,6 +277,46 @@ fn inventory_reason(
     inventory_rejection_reason(state, auth).unwrap_or(otherwise)
 }
 
+/// Whether a truncated Graph Context keeps `task` out of this offer. A bounded
+/// Context cannot show every blocker, so Graph's aggregate decides: a task
+/// whose blockers are all complete is offered (its startup context is marked
+/// partial), another is skipped as blocked. Only when the aggregate read fails
+/// does the truncation itself refuse the offer, and it is recorded for the
+/// task's work read.
+async fn context_withheld(
+    state: &AppState,
+    graph: &crate::agent_access::Runtime,
+    diagnostics: &PollDiagnostics<'_>,
+    project: Uuid,
+    task: &aq_admission::TaskRevision,
+    context: &aq_profiled_state::native_offer::TaskContext,
+) -> bool {
+    if !context.truncated {
+        return false;
+    }
+    match on_heap(|| graph.scheduling_readiness_current(task, state.clock.as_ref())).await {
+        Ok(summary) if summary.ready => false,
+        Ok(_) => {
+            diagnostics.record(Some(task.task_id), "blocked");
+            true
+        }
+        Err(_) => {
+            diagnostics.context_truncated(task.task_id, true);
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                aq_role_settings::refusals::RefusedTask {
+                    task: task.task_id,
+                    project,
+                },
+                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+            true
+        }
+    }
+}
+
 struct PollDiagnostics<'a> {
     capture: Option<&'a crate::scheduling_diagnostics::Capture>,
     clock: &'a crate::Clock,
@@ -962,17 +1002,16 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
-        if diagnostics.context_truncated(task.task_id, context.truncated) {
-            aq_role_settings::refusals::record(
-                &state.store.pool,
-                aq_role_settings::refusals::RefusedTask {
-                    task: task.task_id,
-                    project: policy.project_id,
-                },
-                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
-                (state.clock)().timestamp_millis(),
-            )
-            .await;
+        if context_withheld(
+            state,
+            graph,
+            &diagnostics,
+            policy.project_id,
+            &task,
+            &context,
+        )
+        .await
+        {
             skipped.insert(task.task_id);
             continue;
         }
@@ -1193,17 +1232,16 @@ async fn offers(
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph context recheck"))?;
-        if diagnostics.context_truncated(task.task_id, context.truncated) {
-            aq_role_settings::refusals::record(
-                &state.store.pool,
-                aq_role_settings::refusals::RefusedTask {
-                    task: task.task_id,
-                    project: policy.project_id,
-                },
-                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
-                (state.clock)().timestamp_millis(),
-            )
-            .await;
+        if context_withheld(
+            state,
+            graph,
+            &diagnostics,
+            policy.project_id,
+            &task,
+            &context,
+        )
+        .await
+        {
             skipped.insert(task.task_id);
             continue;
         }

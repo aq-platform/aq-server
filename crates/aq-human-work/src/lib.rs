@@ -132,7 +132,7 @@ pub use holds::{
 };
 pub use holds::{delivery_hold, result_waiting};
 mod readiness;
-pub use readiness::{TaskDependencies, readiness};
+pub use readiness::{BlockerSummary, TaskDependencies, readiness};
 mod changes;
 pub use changes::{changes, predecessor};
 mod task_edit;

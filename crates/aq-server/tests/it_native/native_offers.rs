@@ -33,6 +33,8 @@ mod lost;
 mod placement;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/truncated_context.rs"]
+mod truncated_context;
 
 #[tokio::test]
 async fn offered_window_preserves_five_seconds_of_fresh_facts_and_allows_delayed_accept() {

@@ -87,7 +87,7 @@ impl CreatingGraph {
             .filter(|n| n.0 != id)
             .map(|n| self.node(&n.0, "Draft fixture", json!({})))
             .collect();
-        json!({"node":root,"nodes":nodes,"edges":fixture.edges,"pinned_revisions":[],"truncated":false})
+        json!({"node":root,"nodes":nodes,"edges":fixture.edges,"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
     }
     fn mutate(&self, body: &Bytes) -> Value {
         let request: Value = serde_json::from_slice(body).unwrap();

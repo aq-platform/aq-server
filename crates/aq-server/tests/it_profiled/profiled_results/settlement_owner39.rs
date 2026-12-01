@@ -45,7 +45,7 @@ pub(super) fn graph_context(f: &Fixture) -> Value {
     node["workspace_id"] = json!(f.selection.lineage.workspace_id);
     node["version"] = json!(f.profiled.offer.manifest.bindings.task_revision);
     node["content_revision"] = json!(1);
-    json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false})
+    json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
 }
 pub(super) fn context_bytes(f: &Fixture) -> Vec<u8> {
     let raw = graph_context(f);

@@ -1,5 +1,93 @@
 use super::Hold;
 use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// Graph's aggregate of every live `blocks` edge that targets a task
+/// (`GET .../nodes/{id}/readiness`), independent of any Context bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockerSummary {
+    /// Graph's own runnable verdict: active, not retired, a leaf, no draft or
+    /// retired ancestor and every blocker satisfied.
+    pub ready: bool,
+    pub total: u64,
+    pub satisfied: u64,
+    /// Unsatisfied blockers in UUID order, bounded by the request's limit.
+    pub unsatisfied: Vec<Uuid>,
+    pub unsatisfied_truncated: bool,
+}
+impl BlockerSummary {
+    /// The aggregate from a Graph response; None when it contradicts itself.
+    pub fn parse(value: &Value) -> Option<Self> {
+        let count = |k: &str| value[k].as_u64().filter(|n| *n <= i64::MAX as u64);
+        let (total, satisfied) = (count("total_blockers")?, count("satisfied_blockers")?);
+        let unsatisfied: Vec<Uuid> = value["unsatisfied_blocker_ids"]
+            .as_array()?
+            .iter()
+            .map(|id| id.as_str()?.parse().ok())
+            .collect::<Option<_>>()?;
+        let distinct: std::collections::BTreeSet<_> = unsatisfied.iter().collect();
+        let open = total.checked_sub(satisfied)?;
+        let truncated = value["unsatisfied_blockers_truncated"].as_bool()?;
+        let ready = value["ready"].as_bool()?;
+        (distinct.len() == unsatisfied.len()
+            && unsatisfied.len() as u64 <= open
+            && (truncated || unsatisfied.len() as u64 == open)
+            && !(ready && open > 0))
+            .then_some(Self {
+                ready,
+                total,
+                satisfied,
+                unsatisfied,
+                unsatisfied_truncated: truncated,
+            })
+    }
+    /// Blockers that are not satisfied, named or not.
+    pub fn unsatisfied_count(&self) -> u64 {
+        self.total - self.satisfied
+    }
+    /// The counts as decimal strings, the wire form.
+    pub fn counts(&self) -> Value {
+        json!({"total":self.total.to_string(),"satisfied":self.satisfied.to_string(),
+            "unsatisfied":self.unsatisfied_count().to_string()})
+    }
+    /// The blockers of `blockers` (from a bounded Context) settled by this
+    /// aggregate, plus every unsatisfied blocker the Context left out, named by
+    /// id with an unknown edge. A blocker whose source the Context did not hold
+    /// is satisfied unless named here (when the named list was not truncated).
+    pub fn settle(&self, blockers: Vec<Value>, limit: usize) -> Vec<Value> {
+        let open: std::collections::BTreeSet<String> =
+            self.unsatisfied.iter().map(Uuid::to_string).collect();
+        let mut out: Vec<Value> = blockers
+            .into_iter()
+            .map(|mut b| {
+                let named = b["id"].as_str().is_some_and(|id| open.contains(id));
+                if named {
+                    b["satisfied"] = json!(false);
+                } else if b["satisfied"].is_null() && !self.unsatisfied_truncated {
+                    b["satisfied"] = json!(true);
+                }
+                b
+            })
+            .collect();
+        let known: std::collections::BTreeSet<String> = out
+            .iter()
+            .filter_map(|b| b["id"].as_str().map(str::to_owned))
+            .collect();
+        for id in self
+            .unsatisfied
+            .iter()
+            .filter(|id| !known.contains(&id.to_string()))
+        {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(
+                json!({"edge_id":null,"id":id,"title":null,"task_state":null,"satisfied":false}),
+            );
+        }
+        out
+    }
+}
 
 /// Graph relationships and completeness observed for the task.
 pub struct TaskDependencies {

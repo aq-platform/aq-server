@@ -149,7 +149,11 @@ impl TaskContext {
         let digest = &self.stamp.response_digest;
         let byte_digest = Digest::of(self.raw_json.as_bytes());
         let consistent = digest == byte_digest.as_str() && &self.digest == digest;
-        if self.truncated || !consistent {
+        // A truncated Context is a valid read: the scheduler decides blocker
+        // completeness from Graph's aggregate, and the startup projection
+        // marks the Context partial. Its flag must still match the response.
+        let flagged = self.context["truncated"].as_bool() == Some(self.truncated);
+        if !flagged || !consistent {
             return Err(Invalid("invalid Graph read provenance"));
         }
         let value = serde_json::from_str::<Value>(&self.raw_json)
@@ -314,6 +318,22 @@ mod tests {
         assert!(capture(&task, &ready, &changed, &authorized).is_err());
         assert!(original.validate_at(30110).is_err());
         assert!(original.validate_at(109).is_err());
+    }
+    #[test]
+    fn a_truncated_context_is_valid_provenance_only_when_its_flag_matches_the_response() {
+        let (task, ready, mut context) = reads();
+        let digest = Digest::of(b"authorized");
+        context.context["truncated"] = json!(true);
+        context.context["omitted_relationships"] = json!({"blocks":120});
+        context.raw_json = String::from_utf8(canonical(&context.context).unwrap()).unwrap();
+        let raw = Digest::of(context.raw_json.as_bytes()).as_str().to_owned();
+        (context.digest, context.stamp.response_digest) = (raw.clone(), raw);
+        assert!(capture(&task, &ready, &context, &digest).is_err());
+        context.truncated = true;
+        assert!(capture(&task, &ready, &context, &digest).is_ok());
+        let (_, _, mut whole) = reads();
+        whole.truncated = true;
+        assert!(capture(&task, &ready, &whole, &digest).is_err());
     }
     #[test]
     fn each_read_has_its_own_freshness_and_workspace() {

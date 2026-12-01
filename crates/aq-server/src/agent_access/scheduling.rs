@@ -2,6 +2,7 @@
 //! claim a task, reserve capacity, mutate graph state or grant execution.
 mod first_ready;
 pub(super) mod parse;
+mod readiness;
 use super::{Runtime, contract};
 use aq_admission::TaskRevision;
 pub use aq_profiled_state::native_offer::{GraphReadStamp, ReadyPage, ReadyTask, TaskContext};

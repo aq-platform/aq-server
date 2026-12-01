@@ -32,6 +32,9 @@ pub struct Case {
     pub observation_entered: Arc<tokio::sync::Semaphore>,
     pub observation_resume: Arc<tokio::sync::Semaphore>,
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
+    /// Modes 14-16 truncate the task's Context, which omits its 120 or more
+    /// blockers: Graph's aggregate says all are complete (14), that
+    /// [`open_blocker`] is not (15), or does not answer (16).
     pub second_task: Uuid,
     /// The task's Graph metadata (outside mode 5). A Graph `update_node` replaces it.
     pub metadata: Arc<std::sync::Mutex<Value>>,
@@ -47,6 +50,10 @@ impl Drop for Case {
             t.abort();
         }
     }
+}
+/// The one incomplete blocker Graph's aggregate names for `task` in mode 15.
+pub fn open_blocker(task: Uuid) -> Uuid {
+    Uuid::new_v5(&task, b"aq.test.open-blocker")
 }
 fn art(id: &str, body: &str) -> ArtifactRef {
     super::profiled::artifact(id, body.as_bytes())
@@ -169,7 +176,7 @@ async fn setup_with(
                 let value = match path {
                     "ready" | "nodes" => json!({"items":[node],"next_cursor":null}),
                     path if path.starts_with("ready/") => json!({"items":[node],"next_cursor":null}),
-                    path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false}),
+                    path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}}),
                     _ => node,
                 };
                 return ([("X-AQ-Graph-API-Version", "1")], axum::Json(value));
@@ -226,11 +233,41 @@ async fn setup_with(
             } else if uri.path().ends_with("/context")
                 && uri.path().contains(&second_task.to_string())
             {
-                json!({"node":second,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false})
+                json!({"node":second,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
             } else if uri.path().ends_with(&format!("/nodes/{task}")) {
                 node
             } else if uri.path().ends_with(&format!("/nodes/{second_task}")) {
                 second
+            } else if uri.path().ends_with(&format!("/nodes/{task}/readiness"))
+                && [14, 15].contains(&mode)
+            {
+                // Graph's blocker aggregate: 120 completed blockers, plus one
+                // open one in mode 15. Other modes answer no aggregate.
+                let open: Vec<Uuid> = (mode == 15).then(|| open_blocker(task)).into_iter().collect();
+                json!({"ready":open.is_empty(),"total_blockers":120 + open.len(),"satisfied_blockers":120,
+                    "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
+            } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))
+                && mode == 14
+            {
+                // The 120 completed blockers' `blocks` edges, 50 to a page,
+                // each page after the edge its cursor names.
+                let edges: Vec<Value> = (0..120u128)
+                    .map(|n| {
+                        let id = Uuid::from_u128(n + 1);
+                        json!({"id":id,"workspace_id":workspace,"source":Uuid::new_v5(&task, &n.to_be_bytes()),
+                            "target":task,"edge_type":"blocks","source_revision":null,"target_revision":null,
+                            "version":1,"deleted":false,"created_at":"2026-01-01T00:00:00Z","description":null})
+                    })
+                    .collect();
+                let after = uri.query().and_then(|q| {
+                    q.split('&').find_map(|kv| kv.strip_prefix("cursor="))
+                });
+                let start = after.map_or(0, |c| {
+                    edges.iter().position(|e| e["id"] == c).unwrap() + 1
+                });
+                let page: Vec<Value> = edges.iter().skip(start).take(50).cloned().collect();
+                let next = (start + page.len() < edges.len()).then(|| page.last().unwrap()["id"].clone());
+                json!({"items":page,"next_cursor":next,"total":edges.len()})
             } else if uri.path().ends_with("/context") {
                 if mode == 1 {
                     node["version"] = json!(2);
@@ -238,7 +275,14 @@ async fn setup_with(
                 if mode == 2 {
                     node["body"] = json!("different content without ready CAS");
                 }
-                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false})
+                // Modes 14-16: the bounded Context leaves out the task's blockers.
+                let omitted = match mode {
+                    14 | 16 => json!({"blocks":120}),
+                    15 => json!({"blocks":121}),
+                    _ => json!({}),
+                };
+                let truncated = !omitted.as_object().unwrap().is_empty();
+                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":truncated,"omitted_relationships":omitted})
             } else {
                 json!({"items":[],"next_cursor":null})
             };

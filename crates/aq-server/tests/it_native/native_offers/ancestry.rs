@@ -93,11 +93,11 @@ impl Fixture {
             edge(task, outgoing, "blocks"),
         ];
         let sibling_context = json!({"node":sibling_node, "nodes":[nodes[4]],
-            "edges":[edge(parent, sibling, "parent-child")], "pinned_revisions":[], "truncated":false});
+            "edges":[edge(parent, sibling, "parent-child")], "pinned_revisions":[], "truncated":false,"omitted_relationships":{}});
         let full_context = json!({"node":root, "nodes":nodes, "edges":edges,
-            "pinned_revisions":[], "truncated":false});
+            "pinned_revisions":[], "truncated":false,"omitted_relationships":{}});
         let initial_context = json!({"node":root, "nodes":[], "edges":[],
-            "pinned_revisions":[], "truncated":false});
+            "pinned_revisions":[], "truncated":false,"omitted_relationships":{}});
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());

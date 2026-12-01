@@ -285,6 +285,21 @@ mod tests {
     }
 
     #[test]
+    fn only_an_edge_budget_may_leave_the_sealed_context_partial() {
+        let coverage = |status: &str, reasons: serde_json::Value| {
+            let mut context = context();
+            context["coverage"]["status"] = serde_json::json!(status);
+            context["coverage"]["reasons"] = reasons;
+            let sealed = policy(&context, vec![Uuid::from_u128(3)]);
+            sealed.validate_context(&context)
+        };
+        assert!(coverage("complete", serde_json::json!([])).is_ok());
+        assert!(coverage("partial", serde_json::json!(["edge_budget"])).is_ok());
+        assert!(coverage("partial", serde_json::json!(["node_budget"])).is_err());
+        assert!(coverage("partial", serde_json::json!(["edge_budget", "node_budget"])).is_err());
+    }
+
+    #[test]
     fn a_context_record_needs_its_typed_read_permission_at_the_owned_scope() {
         let mut context = context();
         let mut knowledge = context["nodes"][0].clone();

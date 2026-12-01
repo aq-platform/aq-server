@@ -10,9 +10,15 @@ impl GraphAccessPolicy {
                 && digest(context)? == self.context_digest,
             "graph policy context digest/shape",
         )?;
+        // A Context that omitted relationships only for its edge budget is
+        // partial: the task's blockers were settled from Graph's aggregate,
+        // and every record and edge it holds is still in the exact scope.
+        let coverage = &context["coverage"];
+        let edge_budget = coverage["status"] == "partial"
+            && coverage["reasons"] == serde_json::json!(["edge_budget"]);
         ensure(
             context["root_ids"] == serde_json::json!([self.scope.task_id])
-                && context["coverage"]["status"] == "complete",
+                && (coverage["status"] == "complete" || edge_budget),
             "graph policy required context coverage",
         )?;
         let mut actual = BTreeSet::new();

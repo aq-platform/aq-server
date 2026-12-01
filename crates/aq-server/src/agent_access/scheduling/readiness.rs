@@ -1,0 +1,113 @@
+//! Graph's blocker aggregate for one task. A bounded Context cannot say that
+//! every blocker is complete; this read covers all of them.
+use super::{Result, Runtime, SchedulingReadError, contract, now, observed_now};
+use aq_admission::TaskRevision;
+use aq_human_work::BlockerSummary;
+
+/// The longest list of unsatisfied blocker ids Graph returns.
+const NAMED_LIMIT: u16 = 200;
+/// Graph's largest relationship page.
+const PAGE_LIMIT: u16 = 200;
+/// The most blockers one task's offer pages through.
+const MAX_BLOCKERS: u64 = 10_000;
+
+impl Runtime {
+    /// The task's blockers, aggregated by Graph regardless of Context bounds.
+    pub async fn scheduling_readiness(&self, task: &TaskRevision) -> Result<BlockerSummary> {
+        self.scheduling_readiness_clock(task, &now).await
+    }
+    /// As [`Self::scheduling_readiness`], timed by the daemon's clock.
+    pub(crate) async fn scheduling_readiness_current(
+        &self,
+        task: &TaskRevision,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<BlockerSummary> {
+        let observed_now = || observed_now(clock);
+        self.scheduling_readiness_clock(task, &observed_now).await
+    }
+    async fn scheduling_readiness_clock(
+        &self,
+        task: &TaskRevision,
+        clock: &(dyn Fn() -> Result<u64> + Sync),
+    ) -> Result<BlockerSummary> {
+        let (value, ..) = self
+            .scheduling_get_clock(
+                &format!(
+                    "/v1/workspaces/{}/nodes/{}/readiness",
+                    task.workspace_id, task.task_id
+                ),
+                &[("limit".into(), NAMED_LIMIT.to_string())],
+                65_536,
+                clock,
+                false,
+            )
+            .await?;
+        if !contract::upstream_valid("ReadinessSummary", &value) {
+            return Err(SchedulingReadError::InvalidResponse);
+        }
+        BlockerSummary::parse(&value).ok_or(SchedulingReadError::InvalidResponse)
+    }
+    /// Every live `blocks` edge into the task, paged from Graph's relationship
+    /// reads, as the ids of their sources. A bounded Context cannot list them.
+    /// The list must match Graph's aggregate, which must say every one is
+    /// complete; otherwise the read fails.
+    pub(crate) async fn scheduling_completed_blockers(
+        &self,
+        task: &TaskRevision,
+        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+    ) -> Result<Vec<uuid::Uuid>> {
+        let observed_now = || observed_now(clock);
+        let path = format!(
+            "/v1/workspaces/{}/nodes/{}/relationships",
+            task.workspace_id, task.task_id
+        );
+        let (workspace, target) = (task.workspace_id.to_string(), task.task_id.to_string());
+        let mut blockers = std::collections::BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        let total = loop {
+            let mut query = vec![
+                ("edge_type".to_owned(), "blocks".to_owned()),
+                ("direction".to_owned(), "incoming".to_owned()),
+                ("limit".to_owned(), PAGE_LIMIT.to_string()),
+            ];
+            query.extend(cursor.take().map(|c| ("cursor".to_owned(), c)));
+            let (page, ..) = self
+                .scheduling_get_clock(&path, &query, 1_048_576, &observed_now, false)
+                .await?;
+            if !contract::upstream_valid("RelationshipPage", &page) {
+                return Err(SchedulingReadError::InvalidResponse);
+            }
+            let total = page["total"].as_u64().filter(|n| *n <= MAX_BLOCKERS);
+            let total = total.ok_or(SchedulingReadError::InvalidResponse)?;
+            let before = blockers.len();
+            for edge in page["items"].as_array().into_iter().flatten() {
+                let source = edge["source"].as_str().and_then(|s| s.parse().ok());
+                let live = edge["edge_type"] == "blocks"
+                    && edge["deleted"] == false
+                    && edge["target"] == target.as_str()
+                    && edge["workspace_id"] == workspace.as_str();
+                match source {
+                    Some(source) if live && blockers.insert(source) => {}
+                    _ => return Err(SchedulingReadError::InvalidResponse),
+                }
+            }
+            if blockers.len() as u64 > total {
+                return Err(SchedulingReadError::InvalidResponse);
+            }
+            match page["next_cursor"].as_str() {
+                // Each further page must make progress, so paging ends.
+                Some(next) if !next.is_empty() && blockers.len() > before => {
+                    cursor = Some(next.to_owned())
+                }
+                Some(_) => return Err(SchedulingReadError::InvalidResponse),
+                _ => break total,
+            }
+        };
+        let summary = self.scheduling_readiness_current(task, clock).await?;
+        let listed = blockers.len() as u64;
+        if listed != total || !summary.ready || summary.total != listed {
+            return Err(SchedulingReadError::InvalidResponse);
+        }
+        Ok(blockers.into_iter().collect())
+    }
+}
