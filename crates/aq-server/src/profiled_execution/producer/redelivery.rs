@@ -35,21 +35,24 @@ pub async fn existing(
     .map_err(AppError::from)?;
     let hot = hot_state(&mut tx, attempt).await?;
     if !redeliverable(&view, &hot) {
-        return Err(refused());
+        return Err(refused("attempt no longer redeliverable"));
     }
     let mut offer =
         super::super::native_offer::load_original_delivery_locked(&mut tx, attempt).await?;
     let offered = &mut offer.native.offered;
     let boot = request.identity.boot_id;
     if !same_remote_session(&offered.lifecycle_binding.session, &view.session, boot) {
-        return Err(refused());
+        return Err(refused("offer/session/boot mismatch"));
     }
     let time = now(state)?;
     if time >= offered.clock.expires_at_ms {
         return Ok(None);
     }
-    offered.clock = DeliveryClock::new(time, offered.clock.expires_at_ms).map_err(|_| refused())?;
-    offer.validate().map_err(|_| refused())?;
+    offered.clock = DeliveryClock::new(time, offered.clock.expires_at_ms)
+        .map_err(|error| super::refused_validation("redelivery clock", error))?;
+    offer
+        .validate()
+        .map_err(|error| super::refused_validation("redelivered offer validation", error))?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
     Ok(Some(offer))
 }

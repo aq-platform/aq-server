@@ -41,9 +41,10 @@ pub(super) struct ReportingInstruction {
 }
 fn public_reference(id: &str, digest: &str) -> Result<ArtifactRef, AppError> {
     Ok(ArtifactRef {
-        id: Text::new(id).map_err(|_| refused())?,
-        version: Text::new("1").map_err(|_| refused())?,
-        digest: serde_json::from_value(serde_json::json!(digest)).map_err(|_| refused())?,
+        id: Text::new(id).map_err(|_| refused("public artifact id"))?,
+        version: Text::new("1").map_err(|_| refused("public artifact version"))?,
+        digest: serde_json::from_value(serde_json::json!(digest))
+            .map_err(|_| refused("public artifact digest"))?,
     })
 }
 pub(super) fn from_definitions(
@@ -59,10 +60,10 @@ pub(super) fn from_definitions(
         .iter()
         .find(|p| p.adapter == adapter.id.as_str());
     if sandbox.is_some_and(|p| p.profile != opt.profile) {
-        return Err(refused());
+        return Err(refused("sandbox adapter/profile mismatch"));
     }
     if !supported_opt_in(&opt, adapter)? {
-        return Err(refused());
+        return Err(refused("unsupported result opt-in"));
     }
     let (artifact, text) = startup_instruction(definitions)?;
     let interactive = opt.profile == INTERACTIVE_PROFILE;
@@ -80,11 +81,11 @@ fn selected_opt_in(adapter: &ArtifactRef, definitions: &[Definition]) -> Result<
     let selected = definitions
         .iter()
         .find(|d| d.artifact() == adapter)
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("adapter definition missing"))?;
     if Digest::of(selected.body().as_bytes()) != adapter.digest {
-        return Err(refused());
+        return Err(refused("adapter definition digest mismatch"));
     }
-    serde_json::from_str(selected.body()).map_err(|_| refused())
+    serde_json::from_str(selected.body()).map_err(|_| refused("adapter definition JSON shape"))
 }
 /// Schema one, the recipe pinned for the profile and the public contract.
 fn supported_opt_in(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> {
@@ -127,11 +128,11 @@ fn startup_instruction(definitions: &[Definition]) -> Result<(ArtifactRef, Strin
     let instruction = definitions
         .iter()
         .find(|d| d.artifact() == &artifact)
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("reporting instruction definition missing"))?;
     if instruction.body().len() != STARTUP_LEN
         || Digest::of(instruction.body().as_bytes()) != artifact.digest
     {
-        return Err(refused());
+        return Err(refused("reporting instruction length/digest mismatch"));
     }
     Ok((artifact, instruction.body().to_owned()))
 }
@@ -152,7 +153,8 @@ pub(super) fn interactive_runtime(
         .iter()
         .filter(|d| result_adapter(d.artifact().id.as_str()));
     for definition in result_definitions {
-        let pin: RuntimePin = serde_json::from_str(definition.body()).map_err(|_| refused())?;
+        let pin: RuntimePin = serde_json::from_str(definition.body())
+            .map_err(|_| refused("runtime pin JSON shape"))?;
         if pin.runtime == *runtime && long_phase_profile(&pin.profile) {
             return Ok(from_definitions(definition.artifact(), definitions)?
                 .is_some_and(|value| value.long_phase));
@@ -171,7 +173,7 @@ pub(super) fn for_adapter(
         .config
         .profiled_execution
         .as_ref()
-        .ok_or_else(|| refused())?;
+        .ok_or_else(|| refused("profiled configuration missing"))?;
     // A derived adapter (spec 0017) reports as the boot adapter it derives from.
     #[cfg(feature = "project_environments")]
     let adapter = &(aq_environments::boot_adapter(
@@ -184,7 +186,7 @@ pub(super) fn for_adapter(
 impl ReportingInstruction {
     pub fn validate_rendered(&self, count: usize, bytes: &[u8]) -> Result<(), AppError> {
         if count != 1 || occurrences(bytes, self.text.as_bytes()) != 1 {
-            return Err(refused());
+            return Err(refused("reporting instruction occurrence count"));
         }
         Ok(())
     }
