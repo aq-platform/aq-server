@@ -24,6 +24,13 @@ pub(crate) fn schemas(r: &mut Registry) {
     r.register_schema::<TaskRetry>().expect("task retry schema");
 }
 
+fn explicit_reason(request: &ActionRequest) -> bool {
+    request.reason.as_deref().is_some_and(|reason| {
+        let reason = reason.trim();
+        !reason.is_empty() && reason.chars().count() <= holds::REASON_MAX
+    })
+}
+
 async fn authorize(
     state: &AppState,
     runtime: &ReadRuntime,
@@ -56,6 +63,14 @@ async fn authorize(
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
         let held = replacement::retry_hold(state, task, now(state)?, revision.revision).await?;
+        if held == Some("stall_quarantined") && !explicit_reason(request) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "stall_quarantined",
+                "",
+            )
+            .with_message(&holds::retry_refusal("stall_quarantined")));
+        }
         let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
         if let Some((code, message)) = aq_machine_control::fresh::refusal(fresh, held) {
             let status = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
@@ -550,6 +565,15 @@ async fn execute(
         let at = (p.project_id, task);
         let limit = sql::limit_hold(&state.store.pool, at, &assessment).await;
         let limit = limit.map_err(|_| AppError::Internal)?;
+        let quarantine = held == Some("stall_quarantined");
+        if quarantine && !explicit_reason(request) {
+            return Ok(Outcome::refused("stall_quarantined"));
+        }
+        let limit = if quarantine {
+            Some("stall_quarantined")
+        } else {
+            limit
+        };
         if let Some(code) = limit {
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);

@@ -35,12 +35,13 @@ impl FreshStart {
 
 /// Why a retry is refused for the owner's choice of `fresh` and the task's hold `held` (the
 /// code the offer path records, if any): the code and the message of the refusal. A plain
-/// retry is refused for a hold that is not a budget ([`holds::retry_refusal`]); a fresh retry
+/// retry is refused for a hold that is neither a budget nor quarantine ([`holds::retry_refusal`]);
+/// quarantine additionally requires an explicit reason at admission. A fresh retry
 /// only for a task that is not held by [`HOLD`], and says so. The caller passes a fresh retry
 /// whose last base is out of date (aq-server `replacement::fresh_base`) as a plain one.
 pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str, String)> {
     match (fresh, held) {
-        (false, Some(code)) if !holds::is_budget_hold(code) => {
+        (false, Some(code)) if !holds::is_budget_hold(code) && code != "stall_quarantined" => {
             Some((code, holds::retry_refusal(code)))
         }
         (true, held) if held != Some(HOLD) => {
@@ -182,6 +183,7 @@ mod tests {
     fn a_fresh_retry_is_only_for_the_binding_change_hold() {
         // A plain retry: unchanged (a budget is overridden, another hold refused).
         assert_eq!(refusal(false, None), None);
+        assert_eq!(refusal(false, Some("stall_quarantined")), None);
         assert_eq!(refusal(false, Some("lineage_retry_budget_exhausted")), None);
         let (code, text) = refusal(false, Some(HOLD)).unwrap();
         assert_eq!(code, HOLD);

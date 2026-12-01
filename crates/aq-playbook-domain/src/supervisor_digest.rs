@@ -47,6 +47,8 @@ pub struct ActiveAttempt {
     pub active_at_ms: i64,
     /// The stall ladder's rung for the attempt, when it has an episode.
     pub stall_rung: Option<String>,
+    /// Whether telemetry was enrolled, rather than merely configured.
+    pub observation_enrolled: bool,
 }
 
 /// Failures of one playbook step for one subject since it last succeeded.
@@ -186,6 +188,7 @@ pub enum Signal {
     Hold,
     NeverStarted,
     NoProgress,
+    ObservationGap,
     MergeQueue,
     IdleSlots,
     ThroughputDrop,
@@ -203,6 +206,7 @@ impl Signal {
             Self::Hold => "Holds",
             Self::NeverStarted => "Attempts that never started",
             Self::NoProgress => "Tasks without progress",
+            Self::ObservationGap => "Observation gaps",
             Self::MergeQueue => "Merge queue and CI",
             Self::IdleSlots => "Idle slots while work is ready",
             Self::ThroughputDrop => "Throughput dropping",
@@ -225,6 +229,8 @@ impl Signal {
             Self::Hold => "holds",
             Self::NeverStarted if one => "attempt never started",
             Self::NeverStarted => "attempts never started",
+            Self::ObservationGap if one => "observation gap",
+            Self::ObservationGap => "observation gaps",
             Self::NoProgress if one => "task without progress",
             Self::NoProgress => "tasks without progress",
             Self::MergeQueue if one => "result waiting to merge",
@@ -454,6 +460,17 @@ fn project_findings(
     }
     for a in sources.active.iter().filter(|a| mine(a.project)) {
         if reached(now, a.active_at_ms, limits.digest_no_progress_ms) {
+            if !a.observation_enrolled {
+                out.push(finding(
+                    Signal::ObservationGap,
+                    "no_observation_source",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!("task {}, attempt {}: observation gap (no_observation_source); progress is unknown", a.task, a.attempt),
+                ));
+                continue;
+            }
             let cause = match &a.stall_rung {
                 Some(rung) => format!("no session event, commit or command; stall ladder {rung}"),
                 None => "no session event, commit or command".to_owned(),

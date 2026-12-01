@@ -84,9 +84,13 @@ pub fn phrase(code: &str) -> String {
 
 /// Why an owner Retry of a held task is refused (M2, owner decision 2026-11-13): the hold's
 /// phrase and what the owner can do. Only a hold that is not a budget is refused: an owner
-/// retry of a budget hold overrides it ([`is_budget_hold`]). Fixed text; at most 256 characters.
+/// retry of a budget hold overrides it ([`is_budget_hold`]); quarantine needs an explicit reason.
+/// Fixed text; at most 256 characters.
 pub fn retry_refusal(code: &str) -> String {
-    // The binding change is the one hold an owner retry can clear: its phrase names how.
+    if code == "stall_quarantined" {
+        return "Retry refused: the stall ladder quarantined it. Retry with an explicit reason to release the quarantine; stop proof and retained source are still required.".into();
+    }
+    // The binding-change phrase names the fresh retry option.
     if code == crate::fresh::HOLD {
         return format!("Retry refused: {}.", phrase(code));
     }
@@ -100,7 +104,7 @@ pub fn retry_refusal(code: &str) -> String {
 /// `replacement_policy_*` codes are holds recorded before the budgets became one). An owner retry overrides it and
 /// every budget starts again (owner decision 2026-11-18). So does the delivery playbook's hold of
 /// a result an owner retry reconciles: its return limit, or its policy hold.
-/// Every other hold is about what happened to the task and is never overridden.
+/// Quarantine is separately retryable with an explicit reason; other safety holds remain.
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
 }
@@ -148,7 +152,8 @@ pub fn override_comment(code: &str, actor: &str, reason: &str) -> String {
     )
 }
 /// Records the override once per `operation_id` (a replay records nothing) and clears the
-/// task's current hold. Attempts offered up to `now_ms` are no longer charged, and the delivery
+/// task's current hold, including a quarantine explicitly acknowledged by the owner.
+/// Attempts offered up to `now_ms` are no longer charged, and the delivery
 /// return count starts again.
 pub async fn record_override(
     conn: &mut PgConnection,
@@ -156,7 +161,9 @@ pub async fn record_override(
     o: &Override,
     now: DateTime<Utc>,
 ) -> Result<(), Error> {
-    if !is_budget_hold(&o.hold_code) || !valid_owner_reason(&o.reason) {
+    if !(is_budget_hold(&o.hold_code) || o.hold_code == "stall_quarantined")
+        || !valid_owner_reason(&o.reason)
+    {
         return Err(Error::Invalid("limit override"));
     }
     let mut tx = conn.begin().await?;
@@ -286,7 +293,7 @@ pub async fn has_overrides(conn: &mut PgConnection) -> Result<bool, Error> {
 }
 
 /// Whether an offer-path refusal is a hold: it stays until an owner acts or the task changes
-/// (a quarantine has no release path; H3 holds it until an owner acts). A wait that clears by
+/// (H3 quarantine requires an explicit owner retry reason). A wait that clears by
 /// itself (a prior attempt still settling, a history read that failed) is not.
 pub fn is_hold(code: &str) -> bool {
     code.ends_with("_budget_exhausted")
@@ -307,6 +314,9 @@ fn stuck(code: &str) -> bool {
 /// The system comment of an offer-path hold.
 pub fn comment_body(code: &str) -> String {
     let next = match (stuck(code), is_budget_hold(code)) {
+        _ if code == "stall_quarantined" => {
+            "An owner retry with an explicit reason releases the quarantine once safe replacement is possible."
+        }
         (true, _) => "AQ keeps offering it; an owner can retire the task.",
         (_, true) => {
             "It is not offered again until an owner acts; an owner retry starts its budget again, or an owner can retire the task."
@@ -903,8 +913,7 @@ mod tests {
         // A refused retry says why and fits the 256-character error message.
         assert_eq!(
             retry_refusal("stall_quarantined"),
-            "Retry refused: the stall ladder quarantined it. A retry cannot clear this hold: \
-             cancel this task and create a new one (re-add its dependencies) to run it again."
+            "Retry refused: the stall ladder quarantined it. Retry with an explicit reason to release the quarantine; stop proof and retained source are still required."
         );
         for code in known {
             let text = retry_refusal(code);
@@ -926,7 +935,7 @@ mod tests {
         for code in ["returns_exhausted", "delivery_policy_held"] {
             assert!(is_budget_hold(code) && !is_hold(code), "{code}");
         }
-        // What happened to the task is never overridden.
+        // These are not budget holds; quarantine has its own explicit retry path.
         for code in [
             "stall_quarantined",
             "task_already_settled_accepted",
@@ -988,7 +997,7 @@ mod tests {
         assert!(body.contains("the catalog retry policy's maximum attempts are used up"));
         assert!(body.contains("not offered again"));
         assert!(body.contains("an owner retry starts its budget again"));
-        assert!(!comment_body("stall_quarantined").contains("owner retry"));
+        assert!(comment_body("stall_quarantined").contains("owner retry with an explicit reason"));
         assert!(comment_body("handoff_successor_stuck").contains("AQ keeps offering it"));
         assert!(valid_code("handoff_successor_stuck"));
         for bad in ["", "Bad", "has space", "drop;table", "_x"] {
