@@ -6,7 +6,8 @@
     "image_id": "sha256:807beba98dcd20b0ae335f09cae8c06ecb182a352ee78de278cb47fccb2ee3be",
     "postgres_image_id": "sha256:99445113a4a19e82dd3713c65bd9f6fb5bf972065ab043df8d1e1c93e957da9a",
     "captured_at": "2026-10-31T01:19:39.098143+00:00",
-    "method": "Public HTTP responses from isolated qualified image; synthetic records and credentials only."
+    "method": "Public HTTP responses from isolated qualified image; synthetic records and credentials only.",
+    "post_capture_edit": "context.omitted_relationships={} added by hand for the aq-graph 8f53acb3 contract (Context now requires it); the captured response was not truncated, so no relationships were omitted. Responses were otherwise captured from the origin image."
   },
   "nodes": {
     "00000000-0000-0000-0000-000000000001": {
@@ -461,7 +462,8 @@
         "workspace_id": "00000000-0000-0000-0000-000000000069"
       }
     ],
-    "truncated": false
+    "truncated": false,
+    "omitted_relationships": {}
   },
   "revision": {
     "links": [],

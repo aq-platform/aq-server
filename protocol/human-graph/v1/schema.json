@@ -148,6 +148,19 @@
                 "type": "string",
                 "pattern": "^(0|[1-9][0-9]{0,18})$"
               },
+              "relationships": {
+                "type": "object",
+                "description": "Exact count of live relationships Graph's Context left out, by edge type; zero counts are absent.",
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,18}$"
+                }
+              },
+              "edges_total": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$",
+                "description": "Every live relationship in the neighborhood: those the Context returned plus those it omitted."
+              },
               "exact": {
                 "type": "boolean"
               }
@@ -1103,8 +1116,12 @@
                   "type": "object",
                   "properties": {
                     "edge_id": {
-                      "type": "string",
-                      "format": "uuid"
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "description": "Null for an unsatisfied blocker that Graph's blocker aggregate named but the bounded Context did not hold."
                     },
                     "id": {
                       "type": "string",
@@ -1145,6 +1162,17 @@
               },
               "complete": {
                 "type": "boolean"
+              },
+              "blocker_counts": {
+                "type": "object",
+                "description": "Exact blocker counts from Graph's aggregate. Present only when the bounded Context was truncated and the aggregate was read.",
+                "properties": {
+                  "total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" },
+                  "satisfied": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" },
+                  "unsatisfied": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" }
+                },
+                "required": ["total", "satisfied", "unsatisfied"],
+                "additionalProperties": false
               },
               "hierarchy": {
                 "type": "array",

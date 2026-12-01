@@ -70,8 +70,8 @@
       "bytes": 3323
     },
     "v1/fixtures/qualified-graph.json": {
-      "sha256": "5339a187b153636afdc28e66971ccd02f8846b68080fa8b17c80cdf42d8622f0",
-      "bytes": 25900
+      "sha256": "2a7b97b0399435238dc67dfb03dc79556dd3f525fa8b6b27c47f6e4fe90db565",
+      "bytes": 26202
     },
     "v1/fixtures/scope-cases.json": {
       "sha256": "8d58c701ab1ebd6dfe4c67357bbe80e93e38ea60ebcb528bea2b4149eacf33bc",
@@ -94,20 +94,20 @@
       "bytes": 100504
     },
     "v1/test_conformance.py": {
-      "sha256": "e33ef1d2e21a0c7738b3eeb1c5d6f3f55c2e58b934336646f7f8af084d62c1b0",
-      "bytes": 29492
+      "sha256": "faf1b87837d521c485736e98b19db18f6de362228d7e25eee02b654d45e798c0",
+      "bytes": 30200
     },
     "v1/upstream/aq-graph-api.md": {
-      "sha256": "64f916198677872f732599e3dcd51beffb889165240687b3a2f25e3ee687c59e",
-      "bytes": 27781
+      "sha256": "e3ad521b804797ef19868dc35a3c01afd9b304549c8584b8fbf3f356f9b10404",
+      "bytes": 32053
     },
     "v1/upstream/aq-graph-openapi.json": {
-      "sha256": "a06393e0557fe06bfcaf9820c073f6e3e585441282561b1e53638e80600b46bc",
-      "bytes": 175201
+      "sha256": "f1de1695d2b1abbf618dc44641f5a6f41775348f068ec60e10d927e1e5cc3535",
+      "bytes": 204582
     },
     "v1/upstream/manifest.json": {
-      "sha256": "cd3a73a4fbc4003afb4dc0c58de9947dfd63b1059ecbebc9594b9943468cc1e5",
-      "bytes": 375
+      "sha256": "4512ea91fd3d4d115a1f667eebb735280c33aee39d2189d36b9702c353576d48",
+      "bytes": 448
     },
     "v1/validate.py": {
       "sha256": "c4f875705052abc9cbfbdb47711c42242957ebc4dbec137b4bb7b37cff1e46f9",

@@ -169,7 +169,7 @@ async fn setup_with(
                 let value = match path {
                     "ready" | "nodes" => json!({"items":[node],"next_cursor":null}),
                     path if path.starts_with("ready/") => json!({"items":[node],"next_cursor":null}),
-                    path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false}),
+                    path if path.ends_with("/context") => json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}}),
                     _ => node,
                 };
                 return ([("X-AQ-Graph-API-Version", "1")], axum::Json(value));
@@ -226,7 +226,7 @@ async fn setup_with(
             } else if uri.path().ends_with("/context")
                 && uri.path().contains(&second_task.to_string())
             {
-                json!({"node":second,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false})
+                json!({"node":second,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
             } else if uri.path().ends_with(&format!("/nodes/{task}")) {
                 node
             } else if uri.path().ends_with(&format!("/nodes/{second_task}")) {
@@ -238,7 +238,7 @@ async fn setup_with(
                 if mode == 2 {
                     node["body"] = json!("different content without ready CAS");
                 }
-                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false})
+                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
             } else {
                 json!({"items":[],"next_cursor":null})
             };

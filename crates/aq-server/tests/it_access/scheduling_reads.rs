@@ -62,6 +62,25 @@ fn route_document(uri: &Uri, mode: u8) -> Value {
         assert_eq!(uri.path(), format!("/v1/workspaces/{}/ready", id(1)));
         assert_eq!(query["limit"], "1");
         json!({"items":if mode==5{vec![root.clone(),root]}else{vec![root]},"next_cursor":if mode==10{Some("same-page")}else{None}})
+    } else if uri.path().ends_with("/readiness") {
+        assert_eq!(
+            uri.path(),
+            format!("/v1/workspaces/{}/nodes/{}/readiness", id(1), id(2))
+        );
+        assert_eq!(query["limit"], "200");
+        match mode {
+            // One of 121 blockers is open; the Context could not show it.
+            18 => json!({"ready":false,"total_blockers":121,"satisfied_blockers":120,
+                "unsatisfied_blocker_ids":[id(77)],"unsatisfied_blockers_truncated":false}),
+            // Contradicts itself: ready with an open blocker.
+            19 => json!({"ready":true,"total_blockers":121,"satisfied_blockers":120,
+                "unsatisfied_blocker_ids":[id(77)],"unsatisfied_blockers_truncated":false}),
+            // More open blockers than ids returned.
+            20 => json!({"ready":false,"total_blockers":300,"satisfied_blockers":0,
+                "unsatisfied_blocker_ids":[id(77)],"unsatisfied_blockers_truncated":true}),
+            _ => json!({"ready":true,"total_blockers":120,"satisfied_blockers":120,
+                "unsatisfied_blocker_ids":[],"unsatisfied_blockers_truncated":false}),
+        }
     } else {
         assert_eq!(
             uri.path(),
@@ -71,7 +90,8 @@ fn route_document(uri: &Uri, mode: u8) -> Value {
         assert_eq!(query["direction"], "both");
         assert!(["8", "2", "200"].contains(&query["limit"].as_str()));
         assert!(["4096", "16384"].contains(&query["max_bytes"].as_str()));
-        json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3})
+        json!({"node":root,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":mode==3,
+            "omitted_relationships":if mode==3{json!({"blocks":120})}else{json!({})}})
     }
 }
 fn apply_edge_fixture(value: &mut Value, mode: u8) {
@@ -214,6 +234,51 @@ async fn actual_fixed_public_routes_preserve_exact_revision_raw_artifact_and_par
             .unwrap()
             .truncated
     );
+}
+#[tokio::test]
+async fn readiness_aggregate_covers_every_blocker_a_truncated_context_omits() {
+    let f = fixture().await;
+    f.peer.mode.store(3, Ordering::SeqCst);
+    let context = f
+        .runtime
+        .scheduling_context(&expected(), 1, 8, 4096)
+        .await
+        .unwrap();
+    assert!(context.truncated);
+    assert_eq!(context.context["omitted_relationships"]["blocks"], 120);
+
+    f.peer.mode.store(0, Ordering::SeqCst);
+    let all_done = f.runtime.scheduling_readiness(&expected()).await.unwrap();
+    assert!(all_done.ready);
+    assert_eq!((all_done.total, all_done.satisfied), (120, 120));
+    assert!(all_done.unsatisfied.is_empty());
+
+    f.peer.mode.store(18, Ordering::SeqCst);
+    let blocked = f.runtime.scheduling_readiness(&expected()).await.unwrap();
+    assert!(!blocked.ready);
+    assert_eq!(blocked.unsatisfied, vec![id(77)]);
+    assert_eq!(blocked.unsatisfied_count(), 1);
+
+    f.peer.mode.store(20, Ordering::SeqCst);
+    let named = f.runtime.scheduling_readiness(&expected()).await.unwrap();
+    assert!(named.unsatisfied_truncated);
+    assert_eq!(named.unsatisfied_count(), 300);
+
+    f.peer.mode.store(19, Ordering::SeqCst);
+    assert_eq!(
+        f.runtime
+            .scheduling_readiness(&expected())
+            .await
+            .unwrap_err(),
+        Error::InvalidResponse
+    );
+    for mode in [4, 7, 8] {
+        f.peer.mode.store(mode, Ordering::SeqCst);
+        assert!(
+            f.runtime.scheduling_readiness(&expected()).await.is_err(),
+            "mode {mode}"
+        );
+    }
 }
 #[tokio::test]
 async fn foreign_stale_malformed_duplicate_wrong_version_and_oversize_refuse() {
