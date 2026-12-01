@@ -13,6 +13,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
+    /// A bounded Graph Context omitted relationships; no offer can be composed.
+    ContextTruncated,
     /// The assembled startup text is `bytes` long; `limit` is the smaller of
     /// the execution profile's `startup_context_bytes` (`profile_limit`) and
     /// the startup ceiling Setting (`project_ceiling`, so named since before
@@ -170,6 +172,7 @@ impl DeliveryAncestryWait {
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::ContextTruncated => "context_truncated",
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
@@ -193,6 +196,7 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,
                 limit,

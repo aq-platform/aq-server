@@ -90,7 +90,7 @@ async fn stale_base(
         version: raw["version"].as_u64().ok_or_else(unavailable)?,
         content_revision: raw["content_revision"].as_u64().ok_or_else(unavailable)?,
     };
-    let context = rt.scheduling_context_latest(&revision, state.clock.as_ref());
+    let context = rt.scheduling_context_latest(&revision, state);
     let context = context.await.map_err(|_| unavailable())?;
     let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
     let latest = holds::latest_attempt(&mut conn, task).await;

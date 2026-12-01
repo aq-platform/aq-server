@@ -319,6 +319,13 @@ impl<'a> PollDiagnostics<'a> {
         }
     }
 
+    fn context_truncated(&self, task: Uuid, truncated: bool) -> bool {
+        if truncated {
+            self.record(Some(task), "context_truncated");
+        }
+        truncated
+    }
+
     fn empty(&self) {
         if !self.known.load(std::sync::atomic::Ordering::Relaxed) {
             self.record(None, "unknown");
@@ -933,11 +940,23 @@ async fn offers(
             workspace.apply_service_needs(&mut metadata);
             metadata
         };
-        let context = on_heap(|| {
-            graph.scheduling_context_current(&task, 1, 64, 1_048_576, state.clock.as_ref())
-        })
-        .await
-        .map_err(|_| refused())?;
+        let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
+            .await
+            .map_err(|_| refused())?;
+        if diagnostics.context_truncated(task.task_id, context.truncated) {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                aq_role_settings::refusals::RefusedTask {
+                    task: task.task_id,
+                    project: policy.project_id,
+                },
+                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+            skipped.insert(task.task_id);
+            continue;
+        }
         let compile = || {
             compose::compile(
                 state,
@@ -1152,11 +1171,23 @@ async fn offers(
         {
             return Err(refused());
         }
-        let context = on_heap(|| {
-            graph.scheduling_context_current(&task, 1, 64, 1_048_576, state.clock.as_ref())
-        })
-        .await
-        .map_err(|_| refused())?;
+        let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
+            .await
+            .map_err(|_| refused())?;
+        if diagnostics.context_truncated(task.task_id, context.truncated) {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                aq_role_settings::refusals::RefusedTask {
+                    task: task.task_id,
+                    project: policy.project_id,
+                },
+                &aq_role_settings::refusals::OfferRefusal::ContextTruncated,
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+            skipped.insert(task.task_id);
+            continue;
+        }
         let compile = || {
             compose::compile(
                 state,
@@ -1548,6 +1579,33 @@ mod tests {
             Observation::Decision { operation_id, task_id: Some(task), reason: "route_missing", .. }
                 if operation_id == operation && task == blocked
         ));
+    }
+
+    #[test]
+    fn truncated_context_records_a_task_decision_and_complete_context_does_not() {
+        use crate::scheduling_diagnostics::{Capture, Observation};
+        let clock = crate::system_clock();
+        let operation = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let (capture, mut receiver) = Capture::channel(2);
+        let diagnostics = PollDiagnostics {
+            capture: Some(&capture),
+            clock: &clock,
+            operation,
+            known: Default::default(),
+            unchanged: Default::default(),
+        };
+        assert!(!diagnostics.context_truncated(task, false));
+        assert!(receiver.try_recv().is_err());
+        assert!(diagnostics.context_truncated(task, true));
+        diagnostics.empty();
+        assert!(matches!(receiver.try_recv().unwrap(),
+            Observation::Decision { operation_id, task_id: Some(id), reason: "context_truncated", .. }
+                if operation_id == operation && id == task));
+        assert!(
+            receiver.try_recv().is_err(),
+            "no anonymous unknown decision"
+        );
     }
 
     #[test]

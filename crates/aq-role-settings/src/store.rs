@@ -399,6 +399,21 @@ pub async fn global_supervisor_document(pool: &PgPool) -> Result<(String, i64)> 
         settings.global_supervisor_revision,
     ))
 }
+/// Current Graph limits, defaulting until the first limits save.
+pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
+    let value: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
+            .fetch_optional(pool)
+            .await?;
+    let limits: StoreLimits = value
+        .flatten()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::Internal)?
+        .unwrap_or_default();
+    limits.graph.validate().map_err(|_| Error::Internal)?;
+    Ok(limits.graph)
+}
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
 pub async fn driver_limits(pool: &PgPool) -> Result<driver::DriverLimits> {

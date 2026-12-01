@@ -132,6 +132,7 @@ fn hierarchy_makes_an_active_task_wait_and_only_then() {
         },
     );
     assert_eq!(r["state"], "unknown");
+    assert_eq!(r["reasons"][0]["code"], "context_truncated");
     assert!(r.get("hierarchy").is_none());
     let r = readiness(
         Some("active"),
@@ -754,4 +755,67 @@ fn a_stuck_publication_names_the_result_and_the_redispatch_command() {
         message.ends_with("Publication of commit x failed."),
         "{message}"
     );
+}
+
+#[test]
+fn unknown_readiness_always_explains_incomplete_context() {
+    for state in [None, Some("active"), Some("unexpected")] {
+        let r = readiness(state, None, vec![], TaskDependencies::new(vec![], false));
+        assert_eq!(r["state"], "unknown");
+        assert_eq!(r["reasons"][0]["code"], "context_truncated");
+    }
+    // A saved scheduler observation must not turn unknown into held, and
+    // a fresh complete Context supersedes that observation in the work view.
+    for (complete, expected) in [(false, "unknown"), (true, "ready")] {
+        let r = readiness(
+            Some("active"),
+            None,
+            vec![json!({"code":"context_truncated"})],
+            TaskDependencies::new(vec![], complete),
+        );
+        assert_eq!(r["state"], expected);
+        assert_eq!(r["reasons"].as_array().unwrap().is_empty(), complete);
+    }
+}
+
+#[test]
+fn neighborhood_expansion_uses_the_configured_context_bound() {
+    let root = Uuid::new_v4();
+    let nodes: Vec<_> = (0..80)
+        .map(
+            |_| json!({"id":Uuid::new_v4(), "kind":"task", "task_state":"active", "deleted":false}),
+        )
+        .collect();
+    let raw =
+        json!({"node":{"id":root,"kind":"task"}, "nodes":nodes, "edges":[], "truncated":false});
+    for (max_limit, expected) in [(200, "80"), (70, "70")] {
+        let view = crate::projection::Neighborhood {
+            id: root,
+            parent: Value::Null,
+            limit: 2,
+            max_limit,
+        };
+        let projected = crate::projection::neighborhood(&raw, view, |n| Some(n.clone())).unwrap();
+        assert_eq!(projected["expansion"]["limit"], expected);
+    }
+}
+
+#[test]
+fn blockers_beyond_the_previous_context_limit_still_prevent_readiness() {
+    let task = Uuid::new_v4();
+    let nodes: Vec<_> = (0..70)
+        .map(|n| json!({"id":Uuid::new_v4(), "deleted":false, "title":"Blocker", "task_state":if n == 69 {"active"} else {"completed"}}))
+        .collect();
+    let edges: Vec<_> = nodes.iter().map(|n| json!({"id":Uuid::new_v4(), "source":n["id"], "target":task, "edge_type":"blocks", "deleted":false})).collect();
+    let raw = json!({"nodes":nodes, "edges":edges});
+    let blockers = crate::blockers(&raw, task).unwrap();
+    assert_eq!(blockers.len(), 70);
+    let r = readiness(
+        Some("active"),
+        None,
+        vec![],
+        TaskDependencies::new(blockers, true),
+    );
+    assert_eq!(r["state"], "waiting");
+    assert_eq!(r["blockers"][69]["satisfied"], false);
 }

@@ -281,23 +281,29 @@ impl Runtime {
         &self,
         expected: &TaskRevision,
         depth: u8,
-        limit: u16,
         max_bytes: u32,
-        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+        state: &crate::AppState,
     ) -> Result<TaskContext> {
-        let observed_now = || observed_now(clock);
+        let limit = crate::role_settings::graph_limits(state)
+            .await
+            .map_err(|_| SchedulingReadError::Unavailable)?
+            .context_relationship_limit;
+        let observed_now = || observed_now(state.clock.as_ref());
         self.scheduling_context_clock(expected, depth, limit, max_bytes, &observed_now, false)
             .await
     }
-    /// The same read of the task's current revision: `expected`'s task at
-    /// its version or a later one, still active.
+    /// Read the task's current active revision, using the shared Context Setting.
     pub(crate) async fn scheduling_context_latest(
         &self,
         expected: &TaskRevision,
-        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+        state: &crate::AppState,
     ) -> Result<TaskContext> {
-        let observed_now = || observed_now(clock);
-        self.scheduling_context_clock(expected, 1, 64, 1_048_576, &observed_now, true)
+        let limit = crate::role_settings::graph_limits(state)
+            .await
+            .map_err(|_| SchedulingReadError::Unavailable)?
+            .context_relationship_limit;
+        let observed_now = || observed_now(state.clock.as_ref());
+        self.scheduling_context_clock(expected, 1, limit, 1_048_576, &observed_now, true)
             .await
     }
     async fn scheduling_context_clock(
@@ -312,7 +318,10 @@ impl Runtime {
         expected
             .validate()
             .map_err(|_| SchedulingReadError::InvalidRequest)?;
-        if depth > 5 || !(1..=128).contains(&limit) || !(1024..=1_048_576).contains(&max_bytes) {
+        if depth > 5
+            || !(1..=aq_role_settings::graph::CONTEXT_MAX).contains(&limit)
+            || !(1024..=1_048_576).contains(&max_bytes)
+        {
             return Err(SchedulingReadError::InvalidRequest);
         }
         let query = vec![
