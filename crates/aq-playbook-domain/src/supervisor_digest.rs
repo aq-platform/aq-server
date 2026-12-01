@@ -168,6 +168,8 @@ pub struct Sources {
     /// Counts are observations, including repeated polls, not ready tasks.
     /// The final field lists distinct observed task IDs (poll-level reasons have none).
     pub waiting: Vec<(String, i64, Vec<Uuid>)>,
+    /// Last truncated Context refusals: project, task, observed time.
+    pub context_truncated: Vec<(Uuid, Uuid, i64)>,
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
@@ -327,6 +329,13 @@ fn project_findings(
     mine: &impl Fn(Uuid) -> bool,
 ) {
     default_branch_findings(out, &sources.default_branch_checks, mine);
+    for &(project, task, since) in sources.context_truncated.iter().filter(|r| mine(r.0)) {
+        out.push(finding(
+            Signal::NoProgress, "context_truncated", Some(project), task.to_string(),
+            (1, since),
+            format!("task {task}: context_truncated; readiness unknown because the last Graph Context omitted relationships (observed {since})"),
+        ));
+    }
     let limits = &settings.limits;
     for f in sources.failures.iter().filter(|f| mine(f.project)) {
         if f.count >= limits.digest_repeat_failures {

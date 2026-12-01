@@ -161,8 +161,8 @@ def definitions():
         allOf=[{'if': {'properties': {'status': const('complete')}}, 'then': {'properties': {'reasons': {'maxItems': 0}}},
                 'else': {'properties': {'reasons': {'minItems': 1}}}}])
     obj('ContextSnapshot', {'observed_at': TIME, 'projection': const('authorized_scope'), 'root_ids': array(UUID, 16, 1, True),
-                            'nodes': array(ref('ScopedNode'), 64), 'edges': array(ref('ScopedEdge'), 256),
-                            'pinned_revisions': array(ref('ScopedNode'), 64), 'coverage': ref('Coverage')})
+                            'nodes': array(ref('ScopedNode'), 200), 'edges': array(ref('ScopedEdge'), 800),
+                            'pinned_revisions': array(ref('ScopedNode'), 1600), 'coverage': ref('Coverage')})
     obj('ContextResponse', {'api_version': API, 'binding': ref('Binding'), 'credential': ref('CredentialMetadata'),
                             'profile': ref('ResolvedProfile'), 'context': ref('ContextSnapshot')})
     obj('GetQuery', {'kind': const('get'), 'node_id': UUID})

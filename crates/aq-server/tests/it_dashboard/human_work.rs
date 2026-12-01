@@ -371,6 +371,10 @@ async fn work_explains_readiness_blockers_and_attached_execution() {
     let unsure = x.work(unknown).await;
     assert_eq!(unsure["readiness"]["state"], "unknown");
     assert_eq!(unsure["readiness"]["complete"], false);
+    assert_eq!(
+        unsure["readiness"]["reasons"][0]["code"],
+        "context_truncated"
+    );
 }
 
 /// Graph's ready query leaves out a task under a draft or retired ancestor
@@ -862,6 +866,13 @@ fn work_and_history_examples_match_the_schema() {
     .unwrap();
     work["data"]["readiness"]["reasons"][0]["code"] = json!("held_for_fun");
     assert!(!aq_agent_api::check(&schema, &schema, &work));
+    work["data"]["readiness"] = aq_human_work::readiness(
+        Some("active"),
+        None,
+        vec![],
+        aq_human_work::TaskDependencies::new(vec![], false),
+    );
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
 }
 
 async fn set_routing(pool: &sqlx::PgPool, enabled: bool) {

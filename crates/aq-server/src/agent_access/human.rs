@@ -231,7 +231,14 @@ pub(crate) async fn task_brief(
             &format!("/v1/workspaces/{w}/nodes/{task}/context"),
             &[
                 ("depth".into(), "1".into()),
-                ("limit".into(), "63".into()),
+                (
+                    "limit".into(),
+                    crate::role_settings::graph_limits(state)
+                        .await
+                        .map_err(|_| unavailable())?
+                        .context_relationship_limit
+                        .to_string(),
+                ),
                 ("max_bytes".into(), "262144".into()),
                 ("direction".into(), "outgoing".into()),
             ],
@@ -596,7 +603,11 @@ struct GraphPage {
 /// Bounded Context read shared by the graph and Work projections: depth 1 in
 /// both directions, or (the work view's ancestry check) `depth` levels incoming.
 async fn context_at(s: &AppState, w: Uuid, id: Uuid, depth: u32, dir: &str) -> Result<Value> {
-    let query = [("depth", depth.to_string()), ("limit", "63".into())]
+    let limit = crate::role_settings::graph_limits(s)
+        .await
+        .map_err(|_| unavailable())?
+        .context_relationship_limit;
+    let query = [("depth", depth.to_string()), ("limit", limit.to_string())]
         .into_iter()
         .chain([("max_bytes", "262144".into()), ("direction", dir.into())])
         .map(|(k, v)| (k.to_owned(), v))
@@ -657,8 +668,12 @@ async fn graph(
     q: std::result::Result<Query<GraphPage>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
-    let limit = q.limit.unwrap_or(63);
-    if id.is_nil() || !(1..=63).contains(&limit) {
+    let configured = crate::role_settings::graph_limits(&s)
+        .await
+        .map_err(|_| unavailable())?
+        .context_relationship_limit;
+    let limit = q.limit.unwrap_or(configured);
+    if id.is_nil() || !(1..=configured).contains(&limit) {
         return Err(invalid());
     }
     let a = access(&s, &r, u, p).await?;
@@ -669,7 +684,12 @@ async fn graph(
     let parent = parent(&raw, w, id)?;
     let data = aq_human_work::projection::neighborhood(
         &raw,
-        aq_human_work::projection::Neighborhood { id, parent, limit },
+        aq_human_work::projection::Neighborhood {
+            id,
+            parent,
+            limit,
+            max_limit: configured,
+        },
         |raw| {
             let mut value = node(raw, w, "task").ok()?;
             role(&mut value, raw);

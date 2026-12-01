@@ -4,12 +4,12 @@
   "source_revision": "2b58715",
   "files": {
     "schema.json": {
-      "sha256": "4b96d88fb9910fa78de29045da8a529b757758b0f6796416c19c481d4965d16a",
-      "bytes": 87751
+      "sha256": "ffe4c03704170e0ac23d39123337dcc4417de25bc601dba3749afabb2b5e42ed",
+      "bytes": 87754
     },
     "openapi.json": {
-      "sha256": "9f47bf10869cdcbea1916590574dcaaa1e6d39c77b83db34b3a42cbbc0001a3d",
-      "bytes": 185259
+      "sha256": "be3fa582a8e117615e1cdceca44223db77be6d7e24cf2feb36d08d39f6d42695",
+      "bytes": 185262
     },
     "cli-contract.json": {
       "sha256": "75087bf8ee96918ba12266b96cc3b3dfc064c8d4187673eb2428af3e7d840e52",

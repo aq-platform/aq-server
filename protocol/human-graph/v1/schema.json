@@ -82,7 +82,7 @@
           },
           "nodes": {
             "type": "array",
-            "maxItems": 64,
+            "maxItems": 200,
             "items": {
               "$ref": "#/components/schemas/HumanNode"
             }
@@ -1098,7 +1098,7 @@
               },
               "blockers": {
                 "type": "array",
-                "maxItems": 64,
+                "maxItems": 800,
                 "items": {
                   "type": "object",
                   "properties": {
@@ -1221,6 +1221,9 @@
                 "maxItems": 8,
                 "items": {
                   "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HumanContextTruncatedReason"
+                    },
                     {
                       "$ref": "#/components/schemas/HumanHoldReason"
                     },
@@ -1634,6 +1637,16 @@
           "items",
           "next_cursor"
         ],
+        "additionalProperties": false
+      },
+      "HumanContextTruncatedReason": {
+        "type": "object",
+        "description": "The current Context or ancestry observation is incomplete; unknown readiness always includes this reason.",
+        "properties": {
+          "code": { "const": "context_truncated" },
+          "message": { "type": "string", "minLength": 1 }
+        },
+        "required": ["code", "message"],
         "additionalProperties": false
       },
       "HumanHoldReason": {
