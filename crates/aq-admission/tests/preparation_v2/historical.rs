@@ -36,17 +36,39 @@ fn historical_long_contract_matches_the_published_one_hour_schema() {
 
 #[test]
 fn historical_long_proposal_and_acceptance_keep_their_original_digests() {
+    assert_historical_chain(historical_case(true));
+}
+
+#[test]
+fn historical_docker_local_claude_preparation_keeps_its_original_receipt_chain() {
+    assert_historical_chain(historical_case(false));
+    let mut current = historical_case(false).proposal;
+    current.negotiation.contract = long_contract_artifact().unwrap();
+    assert_eq!(
+        current.validate().unwrap_err().0,
+        "long execution requires explicit interactive Codex or docker-local Claude or Codex manifest",
+        "new proposals still require explicit container confinement"
+    );
+}
+
+fn historical_case(interactive: bool) -> Case {
     let mut c = case();
     c.proposal.policy.schema_version = 3;
     c.proposal.negotiation.contract = legacy_long_contract_artifact().unwrap();
     let offer = &mut c.proposal.original.offered;
     let manifest = &mut offer.offer.manifest;
     let previous_adapter = manifest.harness.adapter.clone();
-    manifest.terminal.input_enabled = true;
-    manifest.harness.harness = aq_session_protocol::Text::new("codex").unwrap();
-    manifest.harness.cli_version = aq_session_protocol::Text::new("0.166.0").unwrap();
-    manifest.harness.adapter.id =
-        aq_session_protocol::Text::new("aq.codex-result-local-adapter").unwrap();
+    manifest.terminal.input_enabled = interactive;
+    let (harness, version, adapter_id) = if interactive {
+        ("codex", "0.166.0", "aq.codex-result-local-adapter")
+    } else {
+        // The published one-hour dialect admitted this manifest before the
+        // current container-confinement requirement was introduced.
+        ("claude", "2.1.318", "aq.claude-result-local-adapter")
+    };
+    manifest.harness.harness = aq_session_protocol::Text::new(harness).unwrap();
+    manifest.harness.cli_version = aq_session_protocol::Text::new(version).unwrap();
+    manifest.harness.adapter.id = aq_session_protocol::Text::new(adapter_id).unwrap();
     c.proposal.choice.harness = manifest.harness.clone();
     let mut adapter = offer
         .artifacts
@@ -58,6 +80,10 @@ fn historical_long_proposal_and_acceptance_keep_their_original_digests() {
     offer.artifacts.push(adapter);
     offer.offer.binding.launch_manifest_digest =
         aq_session_protocol::canonical_digest(manifest).unwrap();
+    c
+}
+
+fn assert_historical_chain(mut c: Case) {
     c.proposal.validate().unwrap();
     let original = canonical(&c.proposal);
     let digest = c.proposal.digest().unwrap();

@@ -255,14 +255,23 @@ impl Proposal {
         )?;
         self.choice.digest()?;
         let m = &self.original.offered.offer.manifest;
-        self.policy.validate_for_manifest(m)?;
         if historical_long {
-            require(self.policy.maximum_execution_lease_ms <= 3_600_000
-                && m.terminal.input_enabled
+            // This exact published dialect also admitted docker-local Claude
+            // before explicit container-confinement capabilities were required.
+            // History must keep those rules; new proposals select current pins.
+            let codex = m.terminal.input_enabled
                 && m.harness.harness.as_str() == "codex"
                 && m.harness.cli_version.as_str() == "0.166.0"
-                && m.harness.adapter.id.as_str() == "aq.codex-result-local-adapter",
+                && m.harness.adapter.id.as_str() == "aq.codex-result-local-adapter";
+            let claude = !m.terminal.input_enabled
+                && m.harness.harness.as_str() == "claude"
+                && m.harness.cli_version.as_str() == "2.1.318"
+                && m.harness.adapter.id.as_str() == "aq.claude-result-local-adapter";
+            require(self.policy.maximum_execution_lease_ms <= 3_600_000
+                && (codex || claude),
                 "historical interactive one-hour policy/manifest")?;
+        } else {
+            self.policy.validate_for_manifest(m)?;
         }
         require(
             self.choice.permission_digest == Digest::of(&bytes(&m.permissions)?),
