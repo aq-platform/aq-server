@@ -2,6 +2,7 @@
 //! claim a task, reserve capacity, mutate graph state or grant execution.
 mod first_ready;
 pub(super) mod parse;
+mod readiness;
 use super::{Runtime, contract};
 use aq_admission::TaskRevision;
 pub use aq_profiled_state::native_offer::{GraphReadStamp, ReadyPage, ReadyTask, TaskContext};
@@ -50,6 +51,13 @@ fn ready_page(
     }
     graph_ready_page(workspace, limit, cursor, &value, stamp)
         .map_err(|_| SchedulingReadError::InvalidResponse)
+}
+
+pub(crate) fn exclude_delivery_waits(page: &mut ReadyPage, waiting: &[Uuid]) {
+    page.items
+        .retain(|item| !waiting.contains(&item.revision.task_id));
+    // Keep Graph's cursor: even an empty filtered page can have ready work
+    // behind it, and the scheduler must continue scanning those pages.
 }
 
 impl Runtime {
@@ -241,9 +249,20 @@ impl Runtime {
         let evidence = project
             .map(|_| first_ready::take(&mut value, stamp.received_at_ms))
             .unwrap_or_default();
-        let page = ready_page(workspace, limit, cursor, value, stamp)?;
+        let mut page = ready_page(workspace, limit, cursor, value, stamp)?;
         if let Some((pool, project_id)) = project {
             first_ready::enqueue(pool, project_id, workspace, evidence);
+            if !page.items.is_empty() {
+                let tasks: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|item| item.revision.task_id)
+                    .collect();
+                let waiting = aq_profiled_state::replacement_sql::delivery_waits(pool, &tasks)
+                    .await
+                    .map_err(|_| SchedulingReadError::Unavailable)?;
+                exclude_delivery_waits(&mut page, &waiting);
+            }
         }
         Ok(page)
     }
@@ -254,7 +273,7 @@ impl Runtime {
         limit: u16,
         max_bytes: u32,
     ) -> Result<TaskContext> {
-        self.scheduling_context_clock(expected, depth, limit, max_bytes, &now)
+        self.scheduling_context_clock(expected, depth, limit, max_bytes, &now, false)
             .await
     }
     /// Trusted daemon clock around a genuinely new request/body receive. This
@@ -263,12 +282,29 @@ impl Runtime {
         &self,
         expected: &TaskRevision,
         depth: u8,
-        limit: u16,
         max_bytes: u32,
-        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
+        state: &crate::AppState,
     ) -> Result<TaskContext> {
-        let observed_now = || observed_now(clock);
-        self.scheduling_context_clock(expected, depth, limit, max_bytes, &observed_now)
+        let limit = crate::role_settings::graph_limits(state)
+            .await
+            .map_err(|_| SchedulingReadError::Unavailable)?
+            .context_relationship_limit;
+        let observed_now = || observed_now(state.clock.as_ref());
+        self.scheduling_context_clock(expected, depth, limit, max_bytes, &observed_now, false)
+            .await
+    }
+    /// Read the task's current active revision, using the shared Context Setting.
+    pub(crate) async fn scheduling_context_latest(
+        &self,
+        expected: &TaskRevision,
+        state: &crate::AppState,
+    ) -> Result<TaskContext> {
+        let limit = crate::role_settings::graph_limits(state)
+            .await
+            .map_err(|_| SchedulingReadError::Unavailable)?
+            .context_relationship_limit;
+        let observed_now = || observed_now(state.clock.as_ref());
+        self.scheduling_context_clock(expected, 1, limit, 1_048_576, &observed_now, true)
             .await
     }
     async fn scheduling_context_clock(
@@ -278,11 +314,15 @@ impl Runtime {
         limit: u16,
         max_bytes: u32,
         clock: &(dyn Fn() -> Result<u64> + Sync),
+        newer: bool,
     ) -> Result<TaskContext> {
         expected
             .validate()
             .map_err(|_| SchedulingReadError::InvalidRequest)?;
-        if depth > 5 || !(1..=128).contains(&limit) || !(1024..=1_048_576).contains(&max_bytes) {
+        if depth > 5
+            || !(1..=aq_role_settings::graph::CONTEXT_MAX).contains(&limit)
+            || !(1024..=1_048_576).contains(&max_bytes)
+        {
             return Err(SchedulingReadError::InvalidRequest);
         }
         let query = vec![
@@ -308,7 +348,13 @@ impl Runtime {
         }
         let revision = graph_task_revision(&value["node"], expected.workspace_id)
             .map_err(|_| SchedulingReadError::InvalidResponse)?;
-        if revision != *expected
+        let same = if newer {
+            (revision.workspace_id, revision.task_id) == (expected.workspace_id, expected.task_id)
+                && revision.version >= expected.version
+        } else {
+            revision == *expected
+        };
+        if !same
             || value["node"]["task_state"] != "active"
             || value["node"]["retired"] != false
             || value["node"]["deleted"] != false

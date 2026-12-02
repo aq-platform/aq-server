@@ -120,7 +120,7 @@ impl Bridge {
                 match self.call(name, args).await {
                     Ok((value, succeeded)) => tool_result(&value.to_string(), !succeeded),
                     Err(CallError::Arguments) => tool_result("Invalid tool arguments.", true),
-                    Err(CallError::Failed(message)) => tool_result(message, true),
+                    Err(CallError::Failed(message)) => tool_result(&message, true),
                 }
             }
             "tools/call" | "tools/list" => return Some(error(id, -32002, "Initialize first")),
@@ -141,7 +141,11 @@ impl Bridge {
             }
             "aq_describe" => {
                 let Describe { name } = parse(args)?;
-                tool::execute("commands", Some(&name), &[]).await
+                // Say why a command cannot be described (only the outermost
+                // reason, never the transport detail) instead of the generic text.
+                return tool::execute("commands", Some(&name), &[])
+                    .await
+                    .map_err(|e| CallError::Failed(format!("aq_describe {name}: {e}")));
             }
             "aq_command" => {
                 let Command { name, request } = parse(args)?;
@@ -166,24 +170,24 @@ impl Bridge {
                     .sync(args.project_id)
                     .await
                     .map(|value| (value, true))
-                    .map_err(|_| CallError::Failed("AQ could not sync the project repository."));
+                    .map_err(|e| CallError::Failed(crate::repo::sync_failure(&e)));
             }
             #[cfg(feature = "supervisor_full_access")]
             "repo_read" => {
                 let args = parse::<crate::repo::ReadArguments>(args)?;
                 return self.repositories.read(args).await
                     .map(|value| (value, true))
-                    .map_err(|_| CallError::Failed("AQ could not read that repository path and ref. Sync the project first."));
+                    .map_err(|_| CallError::Failed("AQ could not read that repository path and ref. Sync the project first.".into()));
             }
             _ => return Err(CallError::Arguments),
         };
-        response.map_err(|_| CallError::Failed("AQ tool did not return a result. If the mutation outcome is uncertain, replay the exact request with the same operation_id."))
+        response.map_err(|_| CallError::Failed("AQ tool did not return a result. If the mutation outcome is uncertain, replay the exact request with the same operation_id.".into()))
     }
 }
 
 enum CallError {
     Arguments,
-    Failed(&'static str),
+    Failed(String),
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> std::result::Result<T, CallError> {

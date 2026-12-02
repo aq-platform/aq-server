@@ -52,6 +52,20 @@ pub trait Host<E: IntoResponse>: AsRef<PgPool> + Clone + Send + Sync + 'static {
 /// The routes, for the builders the operator's `projects` config lists in
 /// its `template-build` worker group (read once, as the config is).
 pub fn routes<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfig) -> Router<S> {
+    reports::<S, E>(projects).merge(crate::agent::routes::<S, E>())
+}
+
+/// Give worker reports a protected pool while agent commands keep the caller's state.
+pub fn routes_with_worker_state<S: Host<E>, E: IntoResponse + Send + 'static>(
+    projects: &ProjectConfig,
+    worker: S,
+) -> Router<S> {
+    reports::<S, E>(projects)
+        .with_state(worker)
+        .merge(crate::agent::routes::<S, E>())
+}
+
+fn reports<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfig) -> Router<S> {
     let builders: Builders = Arc::from(
         projects
             .worker_groups
@@ -69,7 +83,6 @@ pub fn routes<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectCo
             post(complete::<S, E>).layer(DefaultBodyLimit::disable()),
         )
         .layer(Extension(builders))
-        .merge(crate::agent::routes::<S, E>())
 }
 type Builders = Arc<[Uuid]>;
 

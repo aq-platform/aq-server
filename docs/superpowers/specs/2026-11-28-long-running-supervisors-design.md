@@ -425,8 +425,10 @@ A renewal is a fresh CLI process with an empty model context. These survive:
   - open escalations the supervisor sent;
   - tickets it filed, which carry its actor in `command_audit`;
   - the latest digest.
-- **The renewal input:** "Renewed (reason). Read notes.md, run
-  `aq message inbox`, read the latest digest."
+- **The renewal input:** "Renewed (reason). Read notes.md and the latest
+  digest; list your inbox. Run: `echo '{"params":{…}}' |
+  /usr/local/bin/aq-supervisor-host tool message.inbox`". The container has
+  no `aq` binary; every typed line names that entry point (`session/goal.rs`).
 
 A crash restart uses `--resume`, so the model context also survives.
 
@@ -487,10 +489,12 @@ existing row-retention tick that runs the hold sweep today
 
 - **Interval.** The Setting `supervisor_digest_interval_ms` sets it.
   Default: 10 minutes. 0 means off.
-- **Skipping.** A digest is not delivered when it has no findings and its
-  finding set matches the last one delivered. A quiet project costs nothing.
-- **Grouping.** A finding that persists is repeated in each digest with its
-  age. Findings are grouped by cause, as the project review groups holds
+- **Skipping.** A digest is not delivered when its finding set matches the
+  last one delivered (a wake that only changes ages is not news), or when it
+  has no findings and the last one delivered had none. A quiet project costs
+  nothing.
+- **Grouping.** A finding that persists is shown with its age whenever the
+  digest is delivered. Findings are grouped by cause, as the project review groups holds
   today (`scheduling_notices.rs::review_body`).
 - **What replaces the hold sweep.** The digest takes over from the hold
   first notice, the reminders and the project review. The view
@@ -507,7 +511,7 @@ Settings. The supervisor decides what each finding means and what to do.
 | Holds | Every current hold, grouped by cause, with its age (`supervisor_hold_waits`). | Retry, fix the cause and convert the holds into a dependency, or escalate. |
 | Red default branch or CI | The default-branch head's check runs: all of them, not only the required ones. New forge read (§11 P4). Includes how long it has been red and the merge that turned it red. | Find the breaking change, file a top-priority fix or revert ticket, and pause delivery if needed. |
 | Merge queue or CI capacity | Results waiting to merge, the oldest wait compared with `longest_merge_queue_wait_ms`, and pending check runs. | Is CI saturated or broken? Reprioritize, or escalate to global. |
-| Idle slots while work is ready | Free slots of an admissible class while ready tasks wait, with their `swarm_waiting` reasons (`dashboard.capacity`, `dashboard.swarm`). | A routing mismatch, a missing environment, or a scheduler bug. |
+| Idle slots while work is ready | Free slots of an admissible class while ready tasks wait, with their `swarm_waiting` reasons (`dashboard.capacity`, `dashboard.swarm`). A project digest counts only its own project's ready tasks and says the slots are the fleet's; the waiting reasons, not attributed to a project, are in the global digest only. | A routing mismatch, a missing environment, or a scheduler bug. |
 | Attempts that never started | Launch closures pending, offers not accepted, and `stopped_without_result` (`supervisor_hold_waits` arms in migration 0173). | A worker or sandbox problem: retry or escalate. |
 | Throughput dropping | Completions per hour against the trailing `digest_throughput_window_ms`, below `digest_throughput_drop_pct` (performance outcomes, `dashboard_api/performance`). | Is a cause above already explaining it? If not, investigate. |
 | Supervisors failed or silent | Global digest only. Phase `crashlooping` or `stopped` while enabled. Delivered mail unread across `supervisor_redeliver_after_idle_count` idle points. A digest finding unchanged for `digest_stale_finding_ms` with no command from that supervisor. | Nudge, restart, or tell the owner. |
@@ -882,7 +886,7 @@ Still open:
 - **Q6. Flag or single-branch replacement.** Your 2026-11-16 direction
   allows a wholesale replacement to be built on one branch and merged once,
   but asked to be consulted before treating another epic that way. The implementation spec uses the compile-time flag
-  `long_running_supervisors` and a final cutover phase that deletes the old
+  a temporary compile-time feature and a final cutover phase that deletes the old
   path. Is that what you want, or one branch?
 - **Q7. Owner typing in a supervisor terminal.** Should taking control of a
   supervisor's terminal be allowed, as with manual sessions, or should it be

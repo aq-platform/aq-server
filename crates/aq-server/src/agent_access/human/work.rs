@@ -5,6 +5,8 @@ use super::*;
 
 type OwnerRoute = (State<AppState>, Extension<Arc<ReadRuntime>>, RequireOwner);
 const HISTORY_LIMIT: u16 = 25;
+/// The public schema's longest blocker list.
+const MAX_BLOCKERS: usize = 800;
 
 pub(super) async fn executions(pool: &PgPool, project: Uuid, tasks: &[Uuid]) -> Result<Vec<Value>> {
     aq_human_work::holding_executions(pool, project, tasks)
@@ -41,6 +43,22 @@ async fn hierarchy_of(s: &AppState, w: Uuid, id: Uuid, raw: &Value) -> Result<(V
     let found = aq_human_work::hierarchy_via(raw, id, depth, read).await;
     let found = found.ok_or_else(unavailable)?;
     Ok((found.blocking, found.complete))
+}
+
+/// Graph's aggregate of the task's blockers, which a truncated Context cannot
+/// give. None when the read fails or answers inconsistently, so the caller
+/// falls back to reporting the truncation.
+async fn blocker_summary(s: &AppState, w: Uuid, id: Uuid) -> Option<aq_human_work::BlockerSummary> {
+    let query = [("limit".to_owned(), "200".to_owned())];
+    let path = format!("/v1/workspaces/{w}/nodes/{id}/readiness");
+    let raw = runtime(s).ok()?.human_get(&path, &query, 65536).await;
+    let raw = raw.inspect_err(
+        |e| tracing::warn!(task = %id, class = error_class(e), "blocker aggregate unavailable"),
+    );
+    let raw = raw
+        .ok()
+        .filter(|v| contract::upstream_valid("ReadinessSummary", v))?;
+    aq_human_work::BlockerSummary::parse(&raw)
 }
 
 struct TaskWork<'a> {
@@ -158,8 +176,17 @@ pub(super) async fn work(
     let w = a.record.binding.graph_workspace_id;
     let raw = context(&s, w, id).await?;
     let root = node(&raw["node"], w, "task")?;
-    let complete = !raw["truncated"].as_bool().ok_or_else(unavailable)?;
-    let blockers = aq_human_work::blockers(&raw, id).ok_or_else(unavailable)?;
+    let mut complete = !raw["truncated"].as_bool().ok_or_else(unavailable)?;
+    let mut blockers = aq_human_work::blockers(&raw, id).ok_or_else(unavailable)?;
+    // A bounded Context cannot show every blocker; Graph's aggregate can.
+    let summary = match complete {
+        true => None,
+        false => blocker_summary(&s, w, id).await,
+    };
+    if let Some(summary) = &summary {
+        blockers = summary.settle(blockers, MAX_BLOCKERS);
+        complete = true;
+    }
     let execution = executions(&r.pool, p, &[id])
         .await?
         .pop()
@@ -217,9 +244,15 @@ pub(super) async fn work(
         .chain(graph_wait)
         .chain(aq_human_work::launch_retry_wait(&r.pool, id, (s.clock)().timestamp_millis()).await)
         .chain(aq_human_work::owner_retry_wait(&r.pool, p, id).await);
-    let (hierarchy, complete) = match open {
-        true => hierarchy_of(&s, w, id, &raw).await?,
-        false => (Vec::new(), complete),
+    let (hierarchy, complete) = match (open, &summary) {
+        // Graph's verdict covers the hierarchy rules too.
+        (true, Some(summary)) if summary.ready => (Vec::new(), true),
+        (true, summary) => {
+            let (found, whole) = hierarchy_of(&s, w, id, &raw).await?;
+            let settled = summary.as_ref().is_some_and(|s| s.unsatisfied_count() > 0);
+            (found, (whole && complete) || settled)
+        }
+        (false, _) => (Vec::new(), complete),
     };
     let mut readiness = aq_human_work::readiness(
         root["task_state"].as_str(),
@@ -231,6 +264,9 @@ pub(super) async fn work(
             complete,
         },
     );
+    if let Some(summary) = &summary {
+        readiness["blocker_counts"] = summary.counts();
+    }
     aq_swarm_settings::admission::show_task_wait(
         &mut readiness,
         &r.pool,
@@ -239,7 +275,6 @@ pub(super) async fn work(
     )
     .await
     .map_err(|_| unavailable())?;
-    aq_human_work::delivery::show_followup(&r.pool, p, id, &mut readiness).await;
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});

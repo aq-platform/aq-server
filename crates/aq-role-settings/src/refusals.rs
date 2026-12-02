@@ -13,15 +13,21 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
+    /// A bounded Graph Context omitted relationships; no offer can be composed.
+    ContextTruncated,
     /// The assembled startup text is `bytes` long; `limit` is the smaller of
     /// the execution profile's `startup_context_bytes` (`profile_limit`) and
-    /// the project's `context_bytes` ceiling (`project_ceiling`).
+    /// the startup ceiling Setting (`project_ceiling`, so named since before
+    /// the ceiling was a Setting; see [`crate::startup`]). `sources` says
+    /// where the bytes come from.
     StartupOverLimit {
         bytes: u64,
         limit: u64,
         execution_profile: String,
         profile_limit: u64,
         project_ceiling: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<SourceBytes>,
     },
     /// The server ships no platform text for `environment`.
     PlatformTextMissing { environment: String },
@@ -43,6 +49,14 @@ pub enum OfferRefusal {
         required: SlotResources,
         available: SlotResources,
     },
+}
+
+/// The bytes one source contributes to a startup text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceBytes {
+    pub source: String,
+    pub bytes: u64,
 }
 
 /// What an offer needs from one slot, or what one slot of a node provides.
@@ -158,6 +172,7 @@ impl DeliveryAncestryWait {
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::ContextTruncated => "context_truncated",
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
@@ -181,20 +196,25 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,
                 limit,
                 execution_profile,
+                sources,
                 ..
             } => {
                 let which = match self.limiting() {
-                    "project_context_bytes" => "the project's context_bytes ceiling".to_string(),
+                    "project_context_bytes" => "the startup ceiling Setting".to_string(),
                     _ => {
                         format!("startup_context_bytes of execution profile `{execution_profile}`")
                     }
                 };
+                let largest = (sources.iter().max_by_key(|s| s.bytes))
+                    .map(|s| format!(" The largest source is {} ({} bytes).", s.source, s.bytes))
+                    .unwrap_or_default();
                 format!(
-                    "AQ does not offer this task: its startup text is {bytes} bytes, over the limit of {limit} bytes ({which}). Shorten the task, the role or the project's notes, or raise that limit."
+                    "AQ does not offer this task: its startup text is {bytes} bytes, over the limit of {limit} bytes ({which}).{largest} Shorten the task, the role or the project's notes, or raise that limit; an owner retry offers it anyway."
                 )
             }
             Self::PlatformTextMissing { environment } => format!(
@@ -249,12 +269,22 @@ pub fn of_startup(
 ) -> Option<OfferRefusal> {
     use aq_profiles::roles::{StartupError, StartupPart};
     match error {
-        StartupError::OverLimit { bytes, limit } => Some(OfferRefusal::StartupOverLimit {
+        StartupError::OverLimit {
+            bytes,
+            limit,
+            parts,
+        } => Some(OfferRefusal::StartupOverLimit {
             bytes: *bytes,
             limit: *limit,
             execution_profile: execution.id.clone(),
             profile_limit: execution.limits.startup_context_bytes,
             project_ceiling,
+            sources: (parts.iter())
+                .map(|(part, bytes)| SourceBytes {
+                    source: part.label().into(),
+                    bytes: *bytes,
+                })
+                .collect(),
         }),
         StartupError::Empty(StartupPart::Platform) => Some(OfferRefusal::PlatformTextMissing {
             environment: environment.into(),
@@ -343,6 +373,64 @@ async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
         tracing::warn!(%task, %error, "the offer refusal was not cleared");
     }
 }
+/// An owner's retry of `task` while its last offer is refused
+/// `startup_over_limit`: record the override (the offer path then bounds the
+/// startup text only by what a renderer delivers) and remove the refusal, in
+/// one transaction. `false`, nothing recorded, when the task has no such
+/// refusal (and this operation did not record the override). A later retry
+/// replaces the reason.
+pub async fn override_startup(
+    pool: &PgPool,
+    task: Uuid,
+    owner: StartupOverride<'_>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let held = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND refusal->>'code'='startup_over_limit'")
+        .bind(task)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if held == 0 {
+        // A repeat of the operation that recorded the override is still it.
+        return Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_startup_overrides WHERE task_id=$1 AND operation_id=$2)",
+        )
+        .bind(task)
+        .bind(owner.operation_id)
+        .fetch_one(pool)
+        .await?);
+    }
+    sqlx::query(
+        "INSERT INTO task_startup_overrides(task_id,operation_id,reason,actor,recorded_at_ms) VALUES($1,$2,$3,$4,$5)
+         ON CONFLICT(task_id) DO UPDATE SET operation_id=EXCLUDED.operation_id,reason=EXCLUDED.reason,actor=EXCLUDED.actor,recorded_at_ms=EXCLUDED.recorded_at_ms",
+    )
+    .bind(task)
+    .bind(owner.operation_id)
+    .bind(owner.reason)
+    .bind(owner.actor)
+    .bind(owner.recorded_at_ms)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+/// Who overrode a startup limit, when, and why.
+#[derive(Debug, Clone, Copy)]
+pub struct StartupOverride<'a> {
+    pub operation_id: Uuid,
+    pub reason: &'a str,
+    pub actor: &'a str,
+    pub recorded_at_ms: i64,
+}
+/// Whether an owner's retry overrode the startup limit of `task`. A failed
+/// read (a store older than the override table) is no override.
+pub async fn startup_overridden(pool: &PgPool, task: Uuid) -> bool {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_startup_overrides WHERE task_id=$1)")
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false)
+}
 /// The recorded refusal of `task`, as the work view lists it. A failed read
 /// and a row this version cannot read both show nothing.
 pub async fn shown(pool: &PgPool, task: Uuid) -> Option<Value> {
@@ -359,7 +447,7 @@ pub async fn shown(pool: &PgPool, task: Uuid) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::OfferRefusal;
+    use super::{OfferRefusal, SourceBytes};
 
     #[test]
     fn the_reason_names_both_numbers_and_the_limit_that_was_exceeded() {
@@ -369,6 +457,16 @@ mod tests {
             execution_profile: "sandbox".into(),
             profile_limit,
             project_ceiling,
+            sources: vec![
+                SourceBytes {
+                    source: "role".into(),
+                    bytes: 100,
+                },
+                SourceBytes {
+                    source: "project notes".into(),
+                    bytes: 8000,
+                },
+            ],
         };
         let shown = over(4096, 1 << 20).shown(7);
         assert_eq!(shown["code"], "startup_over_limit");
@@ -377,6 +475,8 @@ mod tests {
             (Some(9000), Some(4096))
         );
         assert_eq!(shown["limiting"], "startup_context_bytes");
+        assert_eq!(shown["sources"][1]["source"], "project notes");
+        assert_eq!(shown["sources"][1]["bytes"], 8000);
         assert_eq!(shown["execution_profile"], "sandbox");
         assert_eq!(shown["recorded_at_ms"], 7);
         let message = shown["message"].as_str().unwrap();
@@ -385,13 +485,15 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("startup_context_bytes of execution profile `sandbox`"));
+        assert!(message.contains("largest source is project notes (8000 bytes)"));
+        assert!(message.len() <= 512, "{}", message.len());
         let shown = over(8192, 2048).shown(7);
         assert_eq!(shown["limiting"], "project_context_bytes");
         assert!(
             shown["message"]
                 .as_str()
                 .unwrap()
-                .contains("context_bytes ceiling")
+                .contains("startup ceiling Setting")
         );
         let missing = OfferRefusal::PlatformTextMissing {
             environment: "lab".into(),

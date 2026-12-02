@@ -22,6 +22,8 @@ impl GraphPeer {
             has_receipt: AtomicBool::new(false),
             lookups: Mutex::default(),
             active: Mutex::new(graph["node"].clone()),
+            context: Mutex::new(graph.clone()),
+            cas: AtomicBool::new(false),
         });
         let mut node = graph["node"].clone();
         node["task_state"] = json!("completed");
@@ -37,6 +39,7 @@ impl GraphPeer {
         );
         let reader = recovery.clone();
         let active = recovery.clone();
+        let served = recovery.clone();
         let app = Router::new()
             .route(
                 "/v1/workspaces/{workspace}/nodes/{id}",
@@ -48,7 +51,8 @@ impl GraphPeer {
             .route(
                 "/v1/workspaces/{workspace}/nodes/{id}/context",
                 axum::routing::get(move || {
-                    std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(graph.clone())))
+                    let context = served.context.lock().unwrap().clone();
+                    std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(context)))
                 }),
             )
             .route(
@@ -56,6 +60,10 @@ impl GraphPeer {
                 post(move |Json(body): Json<Value>| {
                     wc.fetch_add(1, Ordering::SeqCst);
                     bc.lock().unwrap().push(body.clone());
+                    if writer.cas.load(Ordering::SeqCst) {
+                        let (code, reply) = writer.compare_and_set(&body, &committed);
+                        return std::future::ready((code, [("X-AQ-Graph-API-Version", "1")], Json(reply)));
+                    }
                     let code = axum::http::StatusCode::from_u16(
                         writer.write_status.load(Ordering::SeqCst),
                     )
@@ -116,5 +124,34 @@ impl GraphPeer {
             recovery,
             directory,
         }
+    }
+}
+
+impl GraphRecovery {
+    /// Completes the served task when the write expects its current version.
+    fn compare_and_set(&self, body: &Value, committed: &Value) -> (axum::http::StatusCode, Value) {
+        let mut context = self.context.lock().unwrap();
+        let node = &mut context["node"];
+        if body["operations"][0]["expected_version"] != node["version"] {
+            return (
+                axum::http::StatusCode::CONFLICT,
+                json!({"error":"version_conflict"}),
+            );
+        }
+        node["task_state"] = json!("completed");
+        node["version"] = json!(node["version"].as_u64().unwrap() + 1);
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+        self.has_receipt.store(true, Ordering::SeqCst);
+        let reply = json!({"change_set_id":committed["change_set_id"],"results":[node.clone()]});
+        (axum::http::StatusCode::OK, reply)
+    }
+
+    /// An owner's edit of the task in Graph: `edit` changes the served node,
+    /// whose version moves.
+    pub(super) fn edit_task(&self, edit: impl FnOnce(&mut Value)) {
+        let mut context = self.context.lock().unwrap();
+        let node = &mut context["node"];
+        edit(node);
+        node["version"] = json!(node["version"].as_u64().unwrap() + 1);
     }
 }

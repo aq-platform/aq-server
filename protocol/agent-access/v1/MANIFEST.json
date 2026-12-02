@@ -3,7 +3,7 @@
   "major": 1,
   "status": "Finite daemon gateway implemented and locally qualified; full product/harness integration and production client qualification remain pending. No release/deployment claim.",
   "inventory_algorithm": "SHA256 of canonical sorted JSON map of relative paths to SHA256 and byte size; excludes MANIFEST.json and Python caches",
-  "inventory_sha256": "f775bfab3706e018479b498fce72b5fca0e8149874245deb3c8ead4fc8c328c1",
+  "inventory_sha256": "06b985e24c15185c6d7c485c39db9f4f36e15664f769d403a597285826a2912a",
   "files": {
     ".gitignore": {
       "sha256": "e99f6ee4eb88882ea6589ecb717e10a41401763241b246b6821bc091cfe2227e",
@@ -70,44 +70,44 @@
       "bytes": 3323
     },
     "v1/fixtures/qualified-graph.json": {
-      "sha256": "5339a187b153636afdc28e66971ccd02f8846b68080fa8b17c80cdf42d8622f0",
-      "bytes": 25900
+      "sha256": "2a7b97b0399435238dc67dfb03dc79556dd3f525fa8b6b27c47f6e4fe90db565",
+      "bytes": 26202
     },
     "v1/fixtures/scope-cases.json": {
       "sha256": "8d58c701ab1ebd6dfe4c67357bbe80e93e38ea60ebcb528bea2b4149eacf33bc",
       "bytes": 58424
     },
     "v1/generate.py": {
-      "sha256": "8ba6faa07823f0f4e515a2ef20eb37c2a34c01cfdd0c0e0ef0af2d8367907177",
-      "bytes": 31106
+      "sha256": "de31c819e1bf2d26204b42f28a71fb1a503029118135ea3952e7a9ab4ec8607f",
+      "bytes": 31109
     },
     "v1/openapi.json": {
-      "sha256": "15283e41729c074e1791f2f5d13a4aa5f84cb11c82af9ab9a4e34aec8e84e1f7",
-      "bytes": 207381
+      "sha256": "1f91b9033f111ef114163a1ab2d56a522878a13c667515cbaae973cddaf32d26",
+      "bytes": 207384
     },
     "v1/requirements-dev.txt": {
       "sha256": "e5d8aad6444e49bf2726aa35af230a27c9e754aa5e539bbd85f96aae54b4a878",
       "bytes": 235
     },
     "v1/schema.json": {
-      "sha256": "a60c144cfd9ab909192d7de15b957d4388cc6ebea02608508e1868ee3b8671c9",
-      "bytes": 100501
+      "sha256": "1db96d8f4fd7412b07467b91a93132bd40a8d33e557fd26be5c3a081a5457c89",
+      "bytes": 100504
     },
     "v1/test_conformance.py": {
-      "sha256": "e33ef1d2e21a0c7738b3eeb1c5d6f3f55c2e58b934336646f7f8af084d62c1b0",
-      "bytes": 29492
+      "sha256": "faf1b87837d521c485736e98b19db18f6de362228d7e25eee02b654d45e798c0",
+      "bytes": 30200
     },
     "v1/upstream/aq-graph-api.md": {
-      "sha256": "64f916198677872f732599e3dcd51beffb889165240687b3a2f25e3ee687c59e",
-      "bytes": 27781
+      "sha256": "e3ad521b804797ef19868dc35a3c01afd9b304549c8584b8fbf3f356f9b10404",
+      "bytes": 32053
     },
     "v1/upstream/aq-graph-openapi.json": {
-      "sha256": "a06393e0557fe06bfcaf9820c073f6e3e585441282561b1e53638e80600b46bc",
-      "bytes": 175201
+      "sha256": "f1de1695d2b1abbf618dc44641f5a6f41775348f068ec60e10d927e1e5cc3535",
+      "bytes": 204582
     },
     "v1/upstream/manifest.json": {
-      "sha256": "cd3a73a4fbc4003afb4dc0c58de9947dfd63b1059ecbebc9594b9943468cc1e5",
-      "bytes": 375
+      "sha256": "4512ea91fd3d4d115a1f667eebb735280c33aee39d2189d36b9702c353576d48",
+      "bytes": 448
     },
     "v1/validate.py": {
       "sha256": "c4f875705052abc9cbfbdb47711c42242957ebc4dbec137b4bb7b37cff1e46f9",

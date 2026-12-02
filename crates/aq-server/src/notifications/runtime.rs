@@ -86,6 +86,10 @@ async fn reconcile(policy: &Policy, state: &AppState) -> bool {
         .await
         .is_ok();
     ok &= policy.reconcile_tasks().await.is_ok();
+
+    {
+        ok &= policy.reconcile_global_supervisor().await.is_ok();
+    }
     let groups = serde_json::to_value(&state.config.projects.worker_groups).unwrap_or_default();
     ok &= policy.reconcile_storage(groups).await.is_ok();
     ok &= policy.flush().await.is_ok();

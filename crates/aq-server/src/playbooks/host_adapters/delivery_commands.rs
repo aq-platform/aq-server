@@ -49,13 +49,16 @@ impl DeliveryOps for ServerDelivery {
     }
 
     async fn commands(&self) -> Option<Delivery> {
-        let socket = &self.state.source_retention.as_ref()?.config.git_socket;
+        let config = &self.state.source_retention.as_ref()?.config;
+        let socket = &config.git_socket;
         let init = || async {
             let app = self.state.config.delivery.as_ref();
-            Some(Delivery::configured(
-                socket,
-                app.and_then(|d| d.github.as_ref()),
-            ))
+            // `branch.renumber_migrations` clones under the server's own
+            // staging directory: the server's root file system is read-only.
+            Some(
+                Delivery::configured(socket, app.and_then(|d| d.github.as_ref()))
+                    .with_scratch(config.staging_root.join("renumber")),
+            )
         };
         let commands = self.commands.get_or_init(init).await.clone()?;
         // Read for each step, so an owner's change applies to the next aq-git call.
@@ -162,7 +165,7 @@ impl Service {
         Ok(())
     }
 
-    /// Dispatches one of the six delivery commands.
+    /// Dispatches one of the asynchronous delivery commands.
     pub(super) async fn delivery_command(
         &self,
         owner: &RuntimeOwner,
@@ -291,11 +294,15 @@ impl Service {
         let Some(completion) = completion else {
             return Ok(false);
         };
+        let note = match (completion.diagnostic, &completion.detail) {
+            (Some(diagnostic), Some(detail)) => Some(format!("{diagnostic}: {detail}")),
+            (diagnostic, _) => diagnostic.map(str::to_owned),
+        };
         let result = host_result(completion.outcome, completion.output);
         self.complete_operation(
             OperationKey::new(operation, &op.command, &op.intent_id),
             result,
-            completion.diagnostic,
+            note.as_deref(),
         )
         .await?;
         Ok(true)

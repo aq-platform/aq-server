@@ -279,7 +279,7 @@ impl RetryHistory {
             body.len()
         );
         assert!(
-            body.contains("retry with task.retry") && body.contains("supervisor.escalate"),
+            body.contains(aq_playbook_domain::hold_notice::COMMANDS),
             "the instructions stay"
         );
         // A tail read for another head is not this result's.
@@ -369,26 +369,6 @@ impl RetryHistory {
                 .as_str()
                 .is_some_and(|m| m.contains("tests (shard 3/6)"))
         }));
-        let calls = AtomicUsize::new(0);
-        aq_playbook_domain::scheduling_notices::notify(
-            &self.pool,
-            NOW as i64 + 600_001,
-            async |_, scope, body: &str, _| {
-                assert_eq!(scope, Some(lineage.project_id));
-                assert!(
-                    body.contains("lineage_cost_budget_exhausted")
-                        && body.contains(&"4".repeat(40))
-                        && body.contains("conflict")
-                        && body.contains(&evidence)
-                        && body.contains("tests (shard 3/6)")
-                );
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ()>(Uuid::new_v4())
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -616,6 +596,74 @@ async fn the_sweep_reconciles_a_successful_result_held_by_policy() {
     };
     assert_eq!((r.predecessor, r.needs_release), (attempt, true));
     assert!(history.env.holds_task().await);
+    assert_eq!(history.env.writes.load(Ordering::SeqCst), 0);
+}
+
+/// Live 2026-11-29: an owner retry of a successful result held `not_mergeable` waited forever on
+/// `replacement_effects_unreconciled`, since `held_report` never took that hold (its PR may have
+/// merged outside delivery, as #347 had). Once delivery's probe has seen the PR open and unmerged
+/// since the hold, the retry reconciles the attempt and the owner's override replaces it.
+#[tokio::test]
+async fn a_retry_of_a_not_mergeable_hold_proceeds_once_its_pr_is_seen_unmerged() {
+    use aq_server::profiled_execution::replacement::{self, Assessment};
+    let history = RetryHistory::new().await;
+    let (pool, task, attempt, result) =
+        (&history.pool, history.task, history.attempt, history.result);
+    super::super::replacement::seed_native_offer_clock(pool, attempt).await;
+    let facts = || async {
+        sqlx::query_as::<_,(String,String)>("SELECT state#>>'{retention,kind}',state#>>'{effects,kind}' FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(attempt).fetch_one(pool).await.unwrap()
+    };
+    let assess = || replacement::assess_task(&history.env.f.state, task, NOW + 1);
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
+        .bind(result).bind(task).bind(NOW as i64).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,228,'https://example.test/pr/228','open','unknown','passed','[]',$2)")
+        .bind(task).bind(NOW as i64 - 1).execute(pool).await.unwrap();
+    history
+        .record("pull_request.merge", "refused", result)
+        .await;
+    settlement::recover_held_for_retry(&history.env.f.state, task)
+        .await
+        .unwrap();
+    assert_eq!(facts().await, ("pending".into(), "unknown".into()));
+    assert_eq!(
+        assess().await.unwrap(),
+        Assessment::Blocked("replacement_effects_unreconciled"),
+        "a PR last seen before the hold may have merged since"
+    );
+    // Delivery's probe of the hold saw the PR open and unmerged.
+    sqlx::query("UPDATE delivery_pull_requests SET updated_at_ms=$2 WHERE task_id=$1")
+        .bind(task)
+        .bind(NOW as i64 + 1)
+        .execute(pool)
+        .await
+        .unwrap();
+    settlement::recover_held_for_retry(&history.env.f.state, task)
+        .await
+        .unwrap();
+    assert_eq!(facts().await, ("retained".into(), "quiescent".into()));
+    assert_eq!(
+        assess().await.unwrap(),
+        Assessment::Blocked("delivery_policy_held")
+    );
+    let o = aq_machine_control::holds::Override {
+        operation_id: Uuid::new_v4(),
+        attempt_id: attempt,
+        hold_code: "delivery_policy_held".into(),
+        reason: "Retry the unmerged result".into(),
+        actor: "owner@localhost".into(),
+        recorded_at_ms: NOW as i64 + 2,
+        spent_microunits: None,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    aq_machine_control::holds::record_override(&mut conn, task, &o, chrono::Utc::now())
+        .await
+        .unwrap();
+    drop(conn);
+    let Assessment::Replace(r) = assess().await.unwrap() else {
+        panic!("an overridden, reconciled not_mergeable hold is replaceable");
+    };
+    assert_eq!((r.predecessor, r.needs_release), (attempt, true));
     assert_eq!(history.env.writes.load(Ordering::SeqCst), 0);
 }
 

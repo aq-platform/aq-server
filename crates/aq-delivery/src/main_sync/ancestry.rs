@@ -29,6 +29,16 @@ impl<F: Fn() -> u64> MainFollower<'_, F> {
         context: &Value,
     ) -> std::result::Result<MainSync, Wait> {
         let required = OfferAncestry::load(self.pool, scope.into(), task, context).await?;
+        self.dependent_on(scope, &required).await
+    }
+
+    /// As [`Self::dependent_current`], for an ancestry already loaded (for
+    /// example from blockers listed by Graph when a bounded Context omitted some).
+    pub async fn dependent_on(
+        &self,
+        scope: &Scope,
+        required: &OfferAncestry,
+    ) -> std::result::Result<MainSync, Wait> {
         let limits = limits(self.pool).await.map_err(sync_failed)?;
         if let Some(head) = self.cached(scope, &limits).await.map_err(sync_failed)?
             && required.check(self.socket, &head.head).await.is_ok()
@@ -62,6 +72,19 @@ impl OfferAncestry {
         context: &Value,
     ) -> std::result::Result<Self, Wait> {
         let blockers = completed_blockers(task, context)?;
+        Self::of_completed(pool, repository, task, blockers).await
+    }
+
+    /// The merges required by `blockers`, every one of them a completed direct
+    /// blocker of `task`. A bounded Context that omitted relationships cannot
+    /// list them; the caller then lists them from Graph's relationship pages,
+    /// checked complete against Graph's blocker aggregate.
+    pub async fn of_completed(
+        pool: &PgPool,
+        repository: GitTarget,
+        task: Uuid,
+        blockers: Vec<Uuid>,
+    ) -> std::result::Result<Self, Wait> {
         let merges = if blockers.is_empty() {
             Vec::new()
         } else {

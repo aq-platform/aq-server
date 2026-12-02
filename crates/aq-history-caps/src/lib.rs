@@ -331,7 +331,7 @@ pub struct Hold {
     pub limit: i64,
 }
 
-/// (max_staging_bytes, max_bundle_bytes) from the source retention config.
+/// (max_staging_bytes, max_bundle_bytes), the Settings value `source-retention-limits`.
 pub type Staging = (u64, u64);
 
 /// Inputs captured when a poll or dashboard read measures live capacity.

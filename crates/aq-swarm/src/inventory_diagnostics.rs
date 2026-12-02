@@ -71,6 +71,24 @@ impl Diagnostics {
         });
     }
 
+    /// Why `node` has no usable inventory at `now_ms`, when its latest report was
+    /// refused: a refusal at least as new as the last acceptance, with that
+    /// acceptance (if any) no longer live. `None` when the node's inventory is live
+    /// or nothing was refused, so a zero-slot poll keeps its own reason.
+    pub fn unresolved_reason(&self, node: Uuid, now_ms: u64) -> Option<&'static str> {
+        let seen = self.get(node);
+        let refusal = seen.rejection?;
+        if let Some(accepted) = seen.accepted
+            && (accepted.expires_at_ms > now_ms || accepted.recorded_at_ms > refusal.observed_at_ms)
+        {
+            return None;
+        }
+        Some(match refusal.stage.as_str() {
+            "commit_inventory" => "inventory_commit_rejected",
+            _ => "inventory_rejected",
+        })
+    }
+
     /// Sets each node's latest rejection on an assembled swarm read.
     pub fn annotate(&self, swarm: &mut Swarm) {
         for node in swarm.machines.iter_mut().flat_map(|m| m.nodes.iter_mut()) {
@@ -116,5 +134,40 @@ mod tests {
             d.reject(Uuid::from_u128(n), refusal(1, "validate"));
         }
         assert_eq!(d.0.lock().unwrap().len(), MAX_NODES);
+    }
+
+    #[test]
+    fn a_refusal_without_a_live_newer_acceptance_names_the_inventory() {
+        let d = Diagnostics::default();
+        let node = Uuid::from_u128(7);
+        assert_eq!(d.unresolved_reason(node, 100), None, "nothing was refused");
+        d.reject(node, refusal(50, "commit_inventory"));
+        assert_eq!(
+            d.unresolved_reason(node, 100),
+            Some("inventory_commit_rejected")
+        );
+        d.accept(
+            node,
+            Acceptance {
+                recorded_at_ms: 40,
+                expires_at_ms: 90,
+            },
+        );
+        assert_eq!(
+            d.unresolved_reason(node, 100),
+            Some("inventory_commit_rejected"),
+            "an older, expired acceptance does not clear the refusal"
+        );
+        assert_eq!(d.unresolved_reason(node, 80), None, "a live inventory");
+        d.reject(node, refusal(60, "validate"));
+        assert_eq!(d.unresolved_reason(node, 100), Some("inventory_rejected"));
+        d.accept(
+            node,
+            Acceptance {
+                recorded_at_ms: 70,
+                expires_at_ms: 80,
+            },
+        );
+        assert_eq!(d.unresolved_reason(node, 100), None, "a newer acceptance");
     }
 }

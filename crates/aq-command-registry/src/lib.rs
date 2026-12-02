@@ -190,8 +190,20 @@ impl Route {
     pub fn query(&self) -> Option<&'static [QueryParam]> {
         queries::declared(self.path)
     }
-    /// Whether the route's inline params schema has this property.
+    /// Whether the route accepts an outer request field in its body.
     fn takes(&self, field: &str) -> bool {
+        // Mail mutations share referenced wire schemas, including supervisor
+        // acknowledgements. Their operation ID may live on CommandRequest,
+        // just as for inline mutation schemas.
+        if matches!(
+            self.params,
+            Params::Ref(
+                "protocol/agent-access/v1/schema.json#/$defs/MessageSend"
+                    | "protocol/agent-access/v1/schema.json#/$defs/MessageAck"
+            )
+        ) {
+            return field == "operation_id";
+        }
         let Params::Inline(schema) = self.params else {
             return false;
         };

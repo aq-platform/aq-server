@@ -1,14 +1,11 @@
 //! SQL source ownership with explicitly synthetic observation/export facts.
 use crate::common;
 use aq_admission::Digest;
-use aq_server::source_retention::profiled_base::{RetentionObservation, VerifiedExport};
-use aq_server::{
-    profiled_execution::{
-        policies,
-        source_exports::{self, Reservation},
-    },
-    source_retention::Runtime,
+use aq_server::profiled_execution::{
+    policies,
+    source_exports::{self, Reservation},
 };
+use aq_server::source_retention::profiled_base::{RetentionObservation, VerifiedExport};
 use common::{
     profiled::NOW,
     source_exports::{setup, synthetic_fact},
@@ -380,10 +377,8 @@ async fn source_link_rechecks_freshness_after_observed_owned_export_lock_wait() 
 }
 #[tokio::test]
 async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_available() {
-    let (mut f, request, _dir) = setup().await;
-    let mut config = f.state.source_retention.as_ref().unwrap().config.clone();
-    config.max_staging_bytes = 268_435_456;
-    f.state.source_retention = Some(Arc::new(Runtime::new(config).unwrap()));
+    let (f, request, _dir) = setup().await;
+    common::set_source_limits(&f.db.pool().await, 268_435_456, 65536).await;
     let mut accepted = 0;
     for _ in 0..64 {
         let mut next = request.clone();
@@ -404,6 +399,148 @@ async fn worst_case_pending_metadata_is_bounded_and_original_replay_remains_avai
     assert!(matches!(
         source_exports::reserve(&f.state, request).await.unwrap(),
         Reservation::Pending(_)
+    ));
+}
+
+/// `max_staging_bytes` is the Settings value `source-retention-limits`: the
+/// setup leaves room for one export, an owner or global supervisor raises
+/// the cap through HTTP or its registry command, and the next reservation honours both byte limits.
+#[tokio::test]
+async fn a_staging_cap_saved_in_settings_applies_to_the_next_reservation() {
+    for supervisor in [false, true] {
+        save_staging_cap_and_reserve(supervisor).await;
+    }
+}
+
+async fn save_staging_cap_and_reserve(supervisor: bool) {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    const PATH: &str = "/api/settings/source-retention-limits";
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    let first = source_exports::reserve(&f.state, request.clone()).await;
+    assert!(matches!(first, Ok(Reservation::Pending(_))));
+    let mut second = request.clone();
+    second.operation_id = Uuid::new_v4();
+    let refused = source_exports::reserve(&f.state, second.clone()).await;
+    assert!(matches!(
+        refused,
+        Err(aq_server::error::AppError::PayloadTooLarge(_))
+    ));
+    let (app, request) = if supervisor {
+        let token = common::supervisor::supervisor_token(&f.state, &pool, None).await;
+        #[cfg(feature = "supervisor_full_access")]
+        let (app, path) = (
+            aq_server::build_worker_router_with_owner_app(
+                f.state.clone(),
+                aq_server::build_admin_router(f.state.clone()),
+            ),
+            "/api/v1/commands/settings.source_retention_limits.set".to_owned(),
+        );
+        #[cfg(not(feature = "supervisor_full_access"))]
+        let (app, path) = (
+            aq_server::build_worker_router(f.state.clone()),
+            format!("/v1/supervisor/admin{PATH}"),
+        );
+        (app, {
+            let request = if cfg!(feature = "supervisor_full_access") {
+                Request::post(path)
+            } else {
+                Request::put(path)
+            };
+            request.header("authorization", format!("Bearer {token}"))
+        })
+    } else {
+        (
+            aq_server::build_admin_router(f.state.clone()),
+            Request::put(PATH)
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1"),
+        )
+    };
+    let request = request
+        .header("content-type", "application/json")
+        .body(())
+        .unwrap();
+    let write_body = |params: serde_json::Value| {
+        let value = if supervisor && cfg!(feature = "supervisor_full_access") {
+            serde_json::json!({"params": params})
+        } else {
+            params
+        };
+        Body::from(value.to_string())
+    };
+    let saved = app
+        .clone()
+        .oneshot(request.clone().map(|()| {
+            write_body(serde_json::json!({
+                "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 65536_u64},
+                "expected_revision": "0",
+                "operation_id": Uuid::new_v4(),
+            }))
+        }))
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
+    assert_eq!(read["limits"]["max_staging_bytes"], 68_719_476_736_u64);
+    assert_eq!(read["limits"]["max_bundle_bytes"], 65536_u64);
+    let admitted = source_exports::reserve(&f.state, second.clone()).await;
+    let Ok(Reservation::Pending(token)) = admitted else {
+        panic!("the next reservation must use the saved staging cap")
+    };
+    assert_eq!(token.reserved_bytes(), 65536 + 1_048_576);
+
+    // Change only the bundle cap on the same running server. The next fresh
+    // reservation must charge that value rather than the earlier one.
+    let saved = app
+        .clone()
+        .oneshot(request.clone().map(|()| {
+            write_body(serde_json::json!({
+                "limits": {"max_staging_bytes": 68_719_476_736_u64, "max_bundle_bytes": 32768_u64},
+                "expected_revision": receipt["revision"],
+                "operation_id": Uuid::new_v4(),
+            }))
+        }))
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    second.operation_id = Uuid::new_v4();
+    let admitted = source_exports::reserve(&f.state, second.clone()).await;
+    let Ok(Reservation::Pending(token)) = admitted else {
+        panic!("the next reservation must use the saved bundle cap")
+    };
+    assert_eq!(token.reserved_bytes(), 32768 + 1_048_576);
+
+    // Lowering the staging cap also applies immediately, including when the
+    // existing reservations already exceed the new cap.
+    let saved = app
+        .oneshot(request.map(|()| {
+            write_body(serde_json::json!({
+                "limits": {"max_staging_bytes": 1_u64, "max_bundle_bytes": 32768_u64},
+                "expected_revision": receipt["revision"],
+                "operation_id": Uuid::new_v4(),
+            }))
+        }))
+        .await
+        .unwrap();
+    let status = saved.status();
+    let body = saved.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "supervisor={supervisor}: {body:?}");
+    let read = aq_role_settings::http::read(&pool, PATH).await.unwrap();
+    assert_eq!(read["limits"]["max_staging_bytes"], 1_u64);
+    second.operation_id = Uuid::new_v4();
+    assert!(matches!(
+        source_exports::reserve(&f.state, second).await,
+        Err(aq_server::error::AppError::PayloadTooLarge(_))
     ));
 }
 
@@ -506,4 +643,240 @@ async fn assert_unscoped_routes_forbidden(f: &common::profiled::Fixture) {
             .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
     }
+}
+
+#[tokio::test]
+async fn orphan_reservation_reaper_uses_setting_clock_and_durable_release() {
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    // Exercise a nondefault Setting, without sleeping or waiting on wall time.
+    aq_role_settings::startup(&pool, NOW as i64).await.unwrap();
+    let settings = aq_role_settings::settings(&pool).await.unwrap();
+    let mut defaults = settings.selection_defaults;
+    defaults.source_export_orphan_age_ms = 1234;
+    aq_role_settings::save_selection_defaults(
+        aq_role_settings::Writer::new(&pool, f.actor, NOW as i64)
+            .edit(settings.selection_defaults_revision, Uuid::new_v4()),
+        &defaults,
+    )
+    .await
+    .unwrap();
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let fact = synthetic_fact(&token);
+    let usage = |now| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            aq_history_caps::staging_used(&mut conn, now).await.unwrap()
+        }
+    };
+    let before = usage(NOW as i64).await;
+    assert!(before >= token.reserved_bytes() as i64);
+    f.time.store((NOW + 1233) as i64, Ordering::SeqCst);
+    assert_eq!(
+        source_exports::orphans::reconcile(&f.state, false, "reaper")
+            .await
+            .unwrap()["items"],
+        serde_json::json!([])
+    );
+    f.time.store((NOW + 1234) as i64, Ordering::SeqCst);
+    let dry = source_exports::orphans::reconcile(&f.state, true, "owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        dry["items"][0]["operation_id"],
+        serde_json::json!(request.operation_id)
+    );
+    assert_eq!(dry["items"][0]["released"], false);
+    assert_eq!(usage((NOW + 1234) as i64).await, before);
+    let released = source_exports::orphans::reconcile(&f.state, false, "reaper")
+        .await
+        .unwrap();
+    assert_eq!(released["items"][0]["released"], true);
+    assert_eq!(
+        usage((NOW + 1234) as i64).await,
+        before - token.reserved_bytes() as i64
+    );
+    let receipt: (String, i64, String, i64) = sqlx::query_as("SELECT state,released_at_ms,release_actor,charged_bytes FROM profiled_source_exports WHERE operation_id=$1")
+        .bind(request.operation_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        receipt,
+        ("released".into(), (NOW + 1234) as i64, "reaper".into(), 0)
+    );
+    assert!(
+        source_exports::reserve(&f.state, request.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        source_exports::finalize(&f.state, &token, &fact)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE profiled_source_exports SET release_actor='changed' WHERE operation_id=$1"
+        )
+        .bind(request.operation_id)
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+    assert!(
+        source_exports::orphans::reconcile(&f.state, false, "reaper")
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // An ordinary offer retry gets a new ID; old tokens remain fenced.
+    let (owner, next) = source_exports::orphans::own_offer(&f.state, request.operation_id)
+        .await
+        .unwrap();
+    assert_ne!(next, request.operation_id);
+    let mut retry = request.clone();
+    retry.operation_id = next;
+    assert!(matches!(
+        source_exports::reserve(&f.state, retry).await.unwrap(),
+        Reservation::Pending(_)
+    ));
+    owner.rollback().await.unwrap();
+    let (owner, same_next) = source_exports::orphans::own_offer(&f.state, request.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(same_next, next);
+    owner.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
+    let (f, request, _dir) = setup().await;
+    let owner = source_exports::orphans::own_operation(&f.state, request.operation_id)
+        .await
+        .unwrap();
+    source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap();
+    f.time
+        .store((NOW + 8 * 24 * 3_600_000) as i64, Ordering::SeqCst);
+    for dry_run in [true, false] {
+        assert!(
+            source_exports::orphans::reconcile(&f.state, dry_run, "reaper")
+                .await
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM profiled_source_exports WHERE operation_id=$1"
+        )
+        .bind(request.operation_id)
+        .fetch_one(&f.db.pool().await)
+        .await
+        .unwrap(),
+        "pending"
+    );
+    owner.rollback().await.unwrap();
+    assert_eq!(
+        source_exports::orphans::reconcile(&f.state, false, "reaper")
+            .await
+            .unwrap()["items"][0]["operation_id"],
+        serde_json::json!(request.operation_id)
+    );
+}
+
+#[tokio::test]
+async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_execution_services() {
+    let (mut f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    let (limits, _) = aq_role_settings::source_retention_limits(&mut pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    common::set_source_limits(&pool, limits.max_staging_bytes * 2, limits.max_bundle_bytes).await;
+    source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap();
+    let mut live = request.clone();
+    live.operation_id = Uuid::new_v4();
+    let owner = source_exports::orphans::own_operation(&f.state, live.operation_id)
+        .await
+        .unwrap();
+    source_exports::reserve(&f.state, live.clone())
+        .await
+        .unwrap();
+
+    // Synchronize with committed releases rather than sleeping or polling.
+    let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+        .await
+        .unwrap();
+    listener.listen("source_export_released").await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_source_export_release_notify() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_notify('source_export_released',NEW.operation_id::TEXT); RETURN NEW; END $$;
+         CREATE TRIGGER test_source_export_release_notify AFTER UPDATE ON profiled_source_exports
+         FOR EACH ROW WHEN (NEW.state='released') EXECUTE FUNCTION test_source_export_release_notify();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    f.time.store((NOW + 3_600_000) as i64, Ordering::SeqCst);
+    let mut config = (*f.state.config).clone();
+    config.profiled_execution = None;
+    f.state.config = Arc::new(config);
+    f.state.source_retention = None;
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(aq_server::profiled_execution::expiry::run(
+        f.state, receiver,
+    ));
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.payload(), request.operation_id.to_string());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM profiled_source_exports WHERE operation_id=$1"
+        )
+        .bind(live.operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "pending"
+    );
+    owner.rollback().await.unwrap();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(second.payload(), live.operation_id.to_string());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM profiled_source_exports WHERE state='released' AND charged_bytes=0 AND release_actor='reaper'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        2
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT holds_task FROM execution_attempts WHERE attempt_id=$1"
+        )
+        .bind(f.profiled.offer.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
 }

@@ -450,10 +450,15 @@ pub fn check(grants: &GrantSet, holder: Holder, request: GrantRequest<'_>) -> De
 /// the registry command it maps to (spec 0006 §9). The graph and message
 /// routes keep checking their agent-access-1 profile capability.
 pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
-    15 + 2 * cfg!(feature = "project_environments") as usize] = [
+    16 + 2 * cfg!(feature = "project_environments") as usize] = [
     (
         "/v1/agent/workspace/request",
         "task.workspace.request",
+        op::WORKSPACE_REQUEST,
+    ),
+    (
+        "/v1/agent/workspace/targets",
+        "task.workspace.targets",
         op::WORKSPACE_REQUEST,
     ),
     ("/v1/agent/questions", "question.ask", op::QUESTION_ASK),
@@ -513,7 +518,8 @@ pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
 ];
 /// `(command, grant, target)` for an agent route path. Comments act on a
 /// task thread related to the attempt's task as `relation` (its own task
-/// unless a comment list names another); questions and waits on the attempt.
+/// unless a comment list names another); workspace commands on its own task;
+/// questions and waits on the attempt.
 pub fn route_grant(
     path: &str,
     holder: Holder,
@@ -524,6 +530,11 @@ pub fn route_grant(
         Target::Task {
             project: holder.project,
             relation,
+        }
+    } else if *grant == op::WORKSPACE_REQUEST {
+        Target::Task {
+            project: holder.project,
+            relation: Relation::Own,
         }
     } else if *grant == op::RESULT_READ || grant.starts_with("environment.") {
         // Results are read, and environments tried, by project:

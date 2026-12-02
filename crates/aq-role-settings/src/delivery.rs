@@ -37,11 +37,13 @@ pub struct DeliveryLimits {
     #[serde(default = "require_landed_results")]
     pub require_landed_results: bool,
     /// The most bytes of failed-job log the host keeps for a failed required
-    /// check, read through the GitHub App and redacted.
+    /// check, read through the GitHub App and redacted; also the most bytes of
+    /// a failed `branch.renumber_migrations` step's output kept with it.
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-    /// How long AQ waits between project supervisor reminders for a still-current hold.
+    /// How long AQ waits before it offers a result again after a definitive
+    /// publication rejection, unless the result's facts change.
     #[serde(default = "hold_followup_interval_ms")]
     pub hold_followup_interval_ms: u64,
     /// The longest a merge waits in the base branch's merge queue before AQ
@@ -54,6 +56,12 @@ pub struct DeliveryLimits {
     /// budget. Settings stored before this field existed read as the default.
     #[serde(default = "github_poll_interval_ms")]
     pub github_poll_interval_ms: u64,
+    /// How many identical `reconciliation_required` refusals of one exact
+    /// result's publication AQ accepts before it stops retrying and holds the
+    /// result for its project supervisor (`result.publication.redispatch`
+    /// lifts the hold). Settings stored before this field existed read as the default.
+    #[serde(default = "publication_refusal_limit")]
+    pub publication_refusal_limit: u64,
 }
 fn require_landed_results() -> bool {
     true
@@ -70,6 +78,11 @@ fn longest_merge_queue_wait_ms() -> u64 {
 fn github_poll_interval_ms() -> u64 {
     30 * SECOND_MS
 }
+fn publication_refusal_limit() -> u64 {
+    5
+}
+/// The largest `publication_refusal_limit` Settings accepts.
+const PUBLICATION_REFUSAL_LIMIT_CEILING: u64 = 1000;
 impl Default for DeliveryLimits {
     fn default() -> Self {
         Self {
@@ -84,13 +97,14 @@ impl Default for DeliveryLimits {
             hold_followup_interval_ms: hold_followup_interval_ms(),
             longest_merge_queue_wait_ms: longest_merge_queue_wait_ms(),
             github_poll_interval_ms: github_poll_interval_ms(),
+            publication_refusal_limit: publication_refusal_limit(),
         }
     }
 }
 impl DeliveryLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
-        let fields: [(&str, u64, u64, u64); 10] = [
+        let fields: [(&str, u64, u64, u64); 11] = [
             (
                 "main_sync_interval_ms",
                 self.main_sync_interval_ms,
@@ -151,6 +165,12 @@ impl DeliveryLimits {
                 SECOND_MS,
                 DAY_MS,
             ),
+            (
+                "publication_refusal_limit",
+                self.publication_refusal_limit,
+                1,
+                PUBLICATION_REFUSAL_LIMIT_CEILING,
+            ),
         ];
         for (name, value, least, most) in fields {
             if !(least..=most).contains(&value) {
@@ -165,24 +185,25 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 3] = [
+const KEPT_WHEN_ABSENT: [&str; 4] = [
     "hold_followup_interval_ms",
     "longest_merge_queue_wait_ms",
     "github_poll_interval_ms",
+    "publication_refusal_limit",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryLimitsChange {
     limits: DeliveryLimits,
     /// [`KEPT_WHEN_ABSENT`] by index: whether the request left it out.
-    kept: [bool; 3],
+    kept: [bool; 4],
 }
 
 impl DeliveryLimitsChange {
     pub(crate) fn replace(limits: DeliveryLimits) -> Self {
         Self {
             limits,
-            kept: [false; 3],
+            kept: [false; 4],
         }
     }
 
@@ -204,6 +225,9 @@ impl DeliveryLimitsChange {
         }
         if self.kept[2] {
             limits.github_poll_interval_ms = stored.github_poll_interval_ms;
+        }
+        if self.kept[3] {
+            limits.publication_refusal_limit = stored.publication_refusal_limit;
         }
         limits
     }
@@ -248,12 +272,13 @@ mod tests {
         assert_eq!(d.check_log_bytes, 16_384);
         assert_eq!(d.longest_merge_queue_wait_ms, 14_400_000);
         assert_eq!(d.github_poll_interval_ms, 30_000);
+        assert_eq!(d.publication_refusal_limit, 5);
         assert_eq!(d.validate(), Ok(()));
     }
     #[test]
     fn each_field_is_refused_at_zero_and_over_its_maximum() {
         type Set = fn(&mut DeliveryLimits, u64);
-        let setters: [(&str, Set, u64); 10] = [
+        let setters: [(&str, Set, u64); 11] = [
             (
                 "main_sync_interval_ms",
                 |l, v| l.main_sync_interval_ms = v,
@@ -299,6 +324,11 @@ mod tests {
                 "github_poll_interval_ms",
                 |l, v| l.github_poll_interval_ms = v,
                 DAY_MS,
+            ),
+            (
+                "publication_refusal_limit",
+                |l, v| l.publication_refusal_limit = v,
+                PUBLICATION_REFUSAL_LIMIT_CEILING,
             ),
         ];
         for (name, set, most) in setters {
@@ -377,6 +407,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(change.resolve(owner).github_poll_interval_ms, 5_000);
+        assert_eq!(serde_json::to_value(&change).unwrap(), stored);
+    }
+    #[test]
+    fn the_publication_refusal_limit_defaults_and_is_kept_when_not_sent() {
+        let mut stored = serde_json::to_value(DeliveryLimits::default()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("publication_refusal_limit");
+        let read: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(read.publication_refusal_limit, 5);
+        let change = DeliveryLimitsChange::from_request(stored.clone()).unwrap();
+        let owner = DeliveryLimits {
+            publication_refusal_limit: 2,
+            ..Default::default()
+        };
+        assert_eq!(change.resolve(owner).publication_refusal_limit, 2);
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
     }
     #[test]

@@ -176,11 +176,13 @@ fn a_namespace_of_another_profile_is_refused_with_what_to_do() {
     }
     // A generation change alone is refused the same way.
     assert!(host9.namespace_refusal(2, Some((9, 1))).is_some());
-    // The first number after the last profile is none.
-    #[cfg(not(feature = "project_environments"))]
-    assert_eq!(CatalogProfile::from_number(12), None);
-    #[cfg(feature = "project_environments")]
-    assert_eq!(CatalogProfile::from_number(13), None);
+    // The first number after the last profile (Host13) is none; Host12 is
+    // compiled in only with the environments feature.
+    assert_eq!(CatalogProfile::from_number(14), None);
+    assert_eq!(
+        CatalogProfile::from_number(12).is_some(),
+        cfg!(feature = "project_environments")
+    );
 }
 
 // ------------------------------------------------------------------------
@@ -1729,8 +1731,18 @@ mod delivery {
             let contract = &registry.commands[name];
             assert_eq!(contract.capabilities, BTreeSet::from([name.to_string()]));
         }
+        // Catalog 2.10.0 adds branch.renumber_migrations, the one command
+        // served that 2.3.0 does not have.
+        let v2_10: aq_playbook_host::model::Registry = serde_json::from_str(include_str!(
+            "../../../../vendor/aq-host-catalog-2.10.0/registry.json"
+        ))
+        .unwrap();
         for name in DELIVERY_COMMANDS {
-            let contract = &registry.commands[name];
+            let contract = match registry.commands.get(name) {
+                Some(contract) => contract,
+                None if name == "branch.renumber_migrations" => &v2_10.commands[name],
+                None => panic!("{name}"),
+            };
             assert!(contract.asynchronous.is_some(), "{name}");
             assert!(contract.capabilities.contains(name), "{name}");
         }
@@ -1763,7 +1775,7 @@ mod delivery {
         }
     }
 
-    /// Catalogs 2.6.0 to 2.9.0, vendored and pinned byte for byte.
+    /// Catalogs 2.6.0 to 2.10.0, vendored and pinned byte for byte.
     fn vendored_delivery_catalog(version: &str) -> (Value, aq_playbook_host::model::Registry) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../vendor/aq-host-catalog-{version}"));
@@ -1797,13 +1809,13 @@ mod delivery {
         (manifest, registry)
     }
 
-    /// The delivery record is authored against catalog 2.9.0 (2.8.0 with the
-    /// head whose checks failed as a plain fact): a Host10 namespace accepts
-    /// its contracts, its work.read and 2.8.0's, 2.7.0's and 2.6.0's
-    /// (artifacts sealed before 2.9.0 keep theirs) included, beside routing's
-    /// 2.2.0 one.
+    /// The delivery record is authored against catalog 2.10.0 (2.9.0, which
+    /// is 2.8.0 with the head whose checks failed as a plain fact, with
+    /// `branch.renumber_migrations` added): a Host10 namespace accepts its
+    /// contracts, its work.read and 2.8.0's, 2.7.0's and 2.6.0's (artifacts
+    /// sealed before 2.9.0 keep theirs) included, beside routing's 2.2.0 one.
     #[test]
-    fn host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_9_0() {
+    fn host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_10_0() {
         let registry = CatalogProfile::Host10.registry();
         let (v2_6_manifest, v2_6) = vendored_delivery_catalog("2.6.0");
         assert_eq!(
@@ -1836,17 +1848,32 @@ mod delivery {
             }
             assert_eq!(older.events, newer.events);
         }
+        // 2.10.0 adds branch.renumber_migrations and changes nothing else.
+        let (v2_10_manifest, v2_10) = vendored_delivery_catalog("2.10.0");
+        assert_eq!(
+            v2_10_manifest["supersedes"]["fingerprint"],
+            v2_9_manifest["fingerprint"]
+        );
+        for (name, contract) in &v2_10.commands {
+            assert_eq!(
+                name == "branch.renumber_migrations",
+                v2_9.commands.get(name) != Some(contract),
+                "{name}"
+            );
+        }
+        assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
+        assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record's catalog is 2.9.0 whole.
+        // record's catalog is 2.10.0 whole.
         {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned, v2_9);
+            assert_eq!(pinned, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
         }
         let host9 = CatalogProfile::Host9.registry();
-        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9] {
+        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9, &v2_10] {
             for contract in catalog.commands.values() {
                 assert!(
                     aq_playbook_host::accepts_command(&registry, contract),
@@ -2813,6 +2840,8 @@ mod delivery {
             pr_head: Mutex<String>,
             pr_base: Mutex<String>,
             parents: Mutex<Vec<String>>,
+            /// The git remote `branch.renumber_migrations` fetches and pushes.
+            remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
         }
@@ -2990,6 +3019,13 @@ mod delivery {
             ) -> GitHubResult<Vec<String>> {
                 Ok(self.parents.lock().unwrap().clone())
             }
+            async fn git_remote(
+                &self,
+                _: &GitHubRepository,
+            ) -> GitHubResult<aq_delivery::migration_renumber::ForgeRemote> {
+                (self.remote.lock().unwrap().clone())
+                    .ok_or(aq_delivery::github::GitHubApiError::Unconfigured)
+            }
         }
         struct Ops(Arc<Fake>, DeliveryTarget);
         #[async_trait::async_trait]
@@ -3035,6 +3071,7 @@ mod delivery {
                 pr_base: Mutex::new(oid('b')),
                 // Every head is the merge of result head a and main b.
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
+                remote: Mutex::new(None),
                 check_reads: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
@@ -3086,6 +3123,50 @@ mod delivery {
                 .bind(result).bind(task).bind(reason).bind(h.clock()).execute(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
             (attempt, task, result, branch)
+        }
+
+        /// The successful result's recorded PR 7, its published head a and a passed check wait.
+        async fn seed_held_pull_request(h: &D, (attempt, task, result): (Uuid, Uuid, Uuid)) {
+            let pool = h.pool().await;
+            let head = oid('a');
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role=replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id)
+                         SELECT $1,$2,node_id,$3,$4,encode(sha256($4),'hex'),$4,$3 FROM execution_attempts WHERE attempt_id=$2")
+                .bind(result).bind(attempt).bind(Uuid::new_v4()).bind(br#"{"outcome":"success"}"#.as_slice())
+                .execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,7,'https://example.test/pr/7','open','unknown','failed','[]',$2)")
+                .bind(task).bind(h.clock()).execute(&mut *tx).await.unwrap();
+            let request = json!({
+                "result_ready":{"task_id":task,"project_id":h.scope.project_id,"attempt_id":attempt,"result_id":result},
+                "result_head":head,
+                "check_target":{
+                    "git":{"repository_id":Uuid::from_u128(1),"binding_generation":1},
+                    "github":{"owner":"Acme","name":"widgets"},
+                    "default_branch":"main"
+                },
+                "pull_request":7,"required":["lint"]
+            });
+            for (command, status, request, output) in [
+                (
+                    "branch.publish",
+                    "published",
+                    json!({}),
+                    json!({"head":head}),
+                ),
+                ("pull_request.await_checks", "passed", request, json!({})),
+            ] {
+                let op = Uuid::new_v4();
+                sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                             VALUES($1,$2,1,$3,$4,$5,3,$6,$7,$8,$9,$9)")
+                    .bind(op).bind(h.service.namespace.namespace_id).bind(op.to_string())
+                    .bind(command).bind(task.to_string()).bind(request).bind(status).bind(output)
+                    .bind(h.clock()).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
         }
 
         #[tokio::test]
@@ -3162,45 +3243,7 @@ mod delivery {
             let (h, forge) = harness().await;
             let (attempt, task, result, _) = seed_recoverable_hold(&h, "returns_exhausted").await;
             let pool = h.pool().await;
-            let head = oid('a');
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SET LOCAL session_replication_role=replica")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            sqlx::query("INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id)
-                         SELECT $1,$2,node_id,$3,$4,encode(sha256($4),'hex'),$4,$3 FROM execution_attempts WHERE attempt_id=$2")
-                .bind(result).bind(attempt).bind(Uuid::new_v4()).bind(br#"{"outcome":"success"}"#.as_slice())
-                .execute(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,7,'https://example.test/pr/7','open','unknown','failed','[]',$2)")
-                .bind(task).bind(h.clock()).execute(&mut *tx).await.unwrap();
-            let request = json!({
-                "result_ready":{"task_id":task,"project_id":h.scope.project_id,"attempt_id":attempt,"result_id":result},
-                "result_head":head,
-                "check_target":{
-                    "git":{"repository_id":Uuid::from_u128(1),"binding_generation":1},
-                    "github":{"owner":"Acme","name":"widgets"},
-                    "default_branch":"main"
-                },
-                "pull_request":7,"required":["lint"]
-            });
-            for (command, status, request, output) in [
-                (
-                    "branch.publish",
-                    "published",
-                    json!({}),
-                    json!({"head":head}),
-                ),
-                ("pull_request.await_checks", "passed", request, json!({})),
-            ] {
-                let op = Uuid::new_v4();
-                sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
-                             VALUES($1,$2,1,$3,$4,$5,3,$6,$7,$8,$9,$9)")
-                    .bind(op).bind(h.service.namespace.namespace_id).bind(op.to_string())
-                    .bind(command).bind(task.to_string()).bind(request).bind(status).bind(output)
-                    .bind(h.clock()).execute(&mut *tx).await.unwrap();
-            }
-            tx.commit().await.unwrap();
+            seed_held_pull_request(&h, (attempt, task, result)).await;
 
             *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
             *forge.mergeability.lock().unwrap() = Mergeability::Clean;
@@ -3236,6 +3279,190 @@ mod delivery {
                 "the existing event owns the delivery check"
             );
         }
+        /// Live 2026-11-29 (#347, #341): a merge refused during a GitHub rate limit held the
+        /// result `not_mergeable`, then the merge queue merged the PR, and the task stayed held
+        /// until the owner settled it by hand. Now the hold rejoins delivery once the forge shows
+        /// the merge at the result head. The playbook's replayed steps then record that merge's
+        /// evidence, which dependents' ancestry needs, and complete the task without the owner.
+        #[tokio::test]
+        async fn a_not_mergeable_hold_completes_once_its_pull_request_merged_elsewhere() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "not_mergeable").await;
+            let pool = h.pool().await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let decided: i64 = sqlx::query_scalar(
+                "SELECT decided_at_ms FROM delivery_decisions WHERE result_id=$1",
+            )
+            .bind(result)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            *forge.mergeability.lock().unwrap() = Mergeability::Blocked;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "an open, blocked PR stays held");
+            let seen: i64 = sqlx::query_scalar(
+                "SELECT updated_at_ms FROM delivery_pull_requests WHERE task_id=$1",
+            )
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(
+                seen > decided,
+                "the probe records the PR as seen open since the hold"
+            );
+            assert_eq!(
+                aq_delivery::git_grant::held_report(&pool, task)
+                    .await
+                    .unwrap(),
+                Some(result),
+                "an owner retry of an unmerged hold can reconcile it"
+            );
+
+            // The merge queue merges it at the result head.
+            *forge.pr_state.lock().unwrap() = PullRequestState::Merged;
+            *forge.merge_sha.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                    "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+
+            // The playbook's replay of the rejoined result, step by step. Its publication of a
+            // merged PR's head is `a_tracked_closed_or_merged_pr_is_never_recreated`'s.
+            h.port.latest.lock().unwrap().insert(
+                task,
+                Latest {
+                    workspace_id: h.scope.workspace_id,
+                    project_id: h.scope.project_id,
+                    attempt_id: attempt,
+                    result_id: result,
+                    outcome: "success".into(),
+                    changed: true,
+                    head: oid('a'),
+                    base: oid('c'),
+                    conclusion: String::new(),
+                },
+            );
+            h.port.known.lock().unwrap().insert((task, result));
+            let checks = json!({"task": task, "deadline_ms": 1000});
+            let merge = json!({"task": task, "method": "merge", "expected_head_sha": oid('a')});
+            for (i, (command, input, outcome)) in [
+                ("pull_request.await_checks", checks, "passed"),
+                ("pull_request.merge", merge, "merged"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                h.accepted(command, input).await;
+                assert_eq!(h.pass().await, 1, "{command}");
+                assert_eq!(h.completions().await[i].1["outcome"], outcome, "{command}");
+            }
+            let evidence: (Uuid, Uuid, String, String, String) = sqlx::query_as(
+                "SELECT attempt_id,result_id,expected_head_sha,merge_sha,target#>>'{git,repository_id}' FROM delivery_merge_evidence WHERE task_id=$1",
+            )
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                evidence,
+                (
+                    attempt,
+                    result,
+                    oid('a'),
+                    oid('e'),
+                    Uuid::from_u128(1).to_string()
+                )
+            );
+            let input = json!({"task": task.to_string(), "result_id": result.to_string()});
+            assert_eq!(
+                h.run("complete", "work.complete", input).await.outcome,
+                "completed"
+            );
+            let decision: String =
+                sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+                    .bind(result)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(decision, "completed");
+        }
+        /// Live 2026-11-29 (#356): the merged result's completion was refused
+        /// (`graph_version_conflict`), and each recheck of its hold saw the PR merged and brought
+        /// it back, so the replay republished, rechecked and remerged it, and was refused again,
+        /// until the owner stepped in. A held result comes back at most once per refusal reason.
+        #[tokio::test]
+        async fn a_held_result_whose_completion_keeps_being_refused_rejoins_once_per_reason() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "not_mergeable").await;
+            let pool = h.pool().await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let refused = |reason: &'static str| {
+                let pool = pool.clone();
+                async move {
+                    let mut tx = pool.begin().await.unwrap();
+                    sqlx::query("SET LOCAL session_replication_role=replica")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','held',$3,'{}',1,1) ON CONFLICT(report_id) DO UPDATE SET reason=$3")
+                        .bind(result).bind(attempt).bind(reason).execute(&mut *tx).await.unwrap();
+                    tx.commit().await.unwrap();
+                }
+            };
+            let reannounced = || async {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT reannounced_refusal FROM delivery_decisions WHERE result_id=$1",
+                )
+                .bind(result)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            refused("graph_version_conflict").await;
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            *forge.pr_state.lock().unwrap() = PullRequestState::Merged;
+            *forge.merge_sha.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(
+                h.asked().await,
+                1,
+                "the merged PR brings the result back once"
+            );
+            assert_eq!(
+                reannounced().await.as_deref(),
+                Some("graph_version_conflict")
+            );
+            // Its replay ended (the run is done) in the same refusal: the hold stays.
+            h.acknowledge_ready(None, true).await;
+            for _ in 0..3 {
+                h.later(120_000);
+                assert_eq!(h.asked().await, 0, "the same refusal is not replayed again");
+            }
+            // A different refusal of the same result is worth one more replay.
+            refused("graph_completion_receipt_conflict").await;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                reannounced().await.as_deref(),
+                Some("graph_completion_receipt_conflict")
+            );
+            h.acknowledge_ready(None, true).await;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            let decision: String =
+                sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+                    .bind(result)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(decision, "held", "the owner still decides the held result");
+        }
+
         /// A disposable Host10 producer with its real operation/evidence store.
         /// Only central Git and the forge response are scripted.
         pub(crate) struct GraphMergeHost {
@@ -3533,15 +3760,27 @@ mod delivery {
             }
             /// One step of `command` for `task`'s result head a; a wait ends at `deadline`.
             async fn run(&self, task: Uuid, command: &str, deadline: i64) -> Option<String> {
+                let done = self.run_at(task, &oid('a'), command, deadline).await;
+                done.map(|c| c.outcome.to_owned())
+            }
+            /// One step of `command` for `task`'s result head `head`.
+            async fn run_at(
+                &self,
+                task: Uuid,
+                head: &str,
+                command: &str,
+                deadline: i64,
+            ) -> Option<aq_delivery::commands::Completion> {
                 use aq_delivery::commands::{accepted_head, published_head};
                 let pool = &self.pool;
                 let mut request = json!({
                     "command": command, "project": self.h.scope.project_id, "task": task,
-                    "pull_request": 7, "result_head": oid('a'), "check_target": self.target,
-                    "merge_target": self.target, "method": "merge", "expected_head_sha": oid('a'),
+                    "pull_request": 7, "result_head": head, "check_target": self.target,
+                    "merge_target": self.target, "renumber_target": self.target,
+                    "method": "merge", "expected_head_sha": head,
                     "deadline_at_ms": deadline, "longest_check_wait_ms": 3_600_000,
                     "expected_old": published_head(pool, task).await.unwrap(),
-                    "pull_request_head": accepted_head(pool, Some(task), &oid('a')).await.unwrap(),
+                    "pull_request_head": accepted_head(pool, Some(task), head).await.unwrap(),
                 });
                 if command == "branch.publish" {
                     let latest = self.h.port.latest.lock().unwrap()[&task].clone();
@@ -3562,7 +3801,7 @@ mod delivery {
                         .await
                         .unwrap();
                 tx.commit().await.unwrap();
-                done.map(|c| c.outcome.to_owned())
+                done
             }
             async fn wait(&self, task: Uuid) -> Option<String> {
                 self.run(
@@ -3678,6 +3917,246 @@ mod delivery {
             assert_eq!(rows, 0);
         }
 
+        /// A bare forge repository with this repository's migration scripts on
+        /// `main` (migrations 1 and 2), and a clone to commit in.
+        struct MigrationForge {
+            dir: tempfile::TempDir,
+        }
+        impl MigrationForge {
+            fn git(&self, args: &[&str]) -> String {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(self.dir.path().join("work"))
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_AUTHOR_NAME", "fixture")
+                    .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "fixture")
+                    .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            }
+            fn new() -> Self {
+                let forge = Self {
+                    dir: tempfile::tempdir().unwrap(),
+                };
+                let work = forge.dir.path().join("work");
+                std::fs::create_dir_all(&work).unwrap();
+                forge.git(&["init", "--quiet", "--bare", "-b", "main", "../forge.git"]);
+                forge.git(&["init", "--quiet", "-b", "main"]);
+                let scripts =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+                for name in ["renumber-migrations.py", "migration_catalog.py"] {
+                    let text = std::fs::read_to_string(scripts.join(name)).unwrap();
+                    forge.write(&format!("scripts/{name}"), &text);
+                }
+                forge.write(
+                    "crates/aq-server/migrations/0001_one.sql",
+                    &Self::migration(1),
+                );
+                forge.write(
+                    "crates/aq-server/migrations/0002_two.sql",
+                    &Self::migration(2),
+                );
+                forge.write("src/lib.rs", "// shared\n");
+                forge.commit_to("base", "main");
+                forge
+            }
+            fn migration(n: u32) -> String {
+                format!("UPDATE meta SET value='{n}' WHERE key='state_format_version';\n")
+            }
+            fn write(&self, path: &str, text: &str) {
+                let path = self.dir.path().join("work").join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            fn commit_to(&self, message: &str, branch: &str) -> String {
+                self.git(&["add", "--all"]);
+                self.git(&["commit", "--quiet", "-m", message]);
+                self.git(&[
+                    "push",
+                    "--quiet",
+                    "--force",
+                    "../forge.git",
+                    &format!("HEAD:{branch}"),
+                ]);
+                self.git(&["rev-parse", "HEAD"])
+            }
+            /// The result of `task`: a branch off main that adds `file`.
+            fn result(&self, task: Uuid, file: &str, text: &str) -> String {
+                self.git(&["checkout", "--quiet", "--detach", "main"]);
+                self.write(file, text);
+                self.commit_to(file, &aq_delivery::commands::task_branch(task))
+            }
+            /// Main gains `task`'s branch as a merge commit: its pull request merged.
+            fn merged(&self, task: Uuid) -> String {
+                let branch = aq_delivery::commands::task_branch(task);
+                self.git(&[
+                    "fetch",
+                    "--quiet",
+                    "../forge.git",
+                    &format!("+{branch}:refs/tmp/m"),
+                ]);
+                self.git(&["checkout", "--quiet", "main"]);
+                self.git(&["merge", "--quiet", "--no-ff", "--no-edit", "refs/tmp/m"]);
+                self.git(&["push", "--quiet", "../forge.git", "HEAD:main"]);
+                self.git(&["rev-parse", "HEAD"])
+            }
+            fn head(&self, task: Uuid) -> String {
+                self.git(&[
+                    "ls-remote",
+                    "../forge.git",
+                    &aq_delivery::commands::task_branch(task),
+                ])
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+            }
+            fn remote(&self) -> aq_delivery::migration_renumber::ForgeRemote {
+                aq_delivery::migration_renumber::ForgeRemote {
+                    url: format!("file://{}", self.dir.path().join("forge.git").display()),
+                    header: None,
+                }
+            }
+        }
+
+        /// Task e8fd200b: two results add migration 3. After the first merges,
+        /// the second is renumbered on its forge branch by
+        /// `branch.renumber_migrations`, its checks pass on the renumbered head
+        /// (recorded as the result's refresh) and it merges at that head, with
+        /// no return and no new publication; the renumbered branch passes
+        /// `migration_catalog.py`. A real content conflict answers `conflict`
+        /// and pushes nothing.
+        #[tokio::test]
+        async fn a_migration_clash_is_renumbered_and_merged_without_a_return() {
+            let (h, fake) = harness().await;
+            let steps = Steps::new(&h, &fake).await;
+            let forge = MigrationForge::new();
+            *fake.remote.lock().unwrap() = Some(forge.remote());
+            let (first, second, third) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            let sql = MigrationForge::migration(3);
+            let a = forge.result(first, "crates/aq-server/migrations/0003_first.sql", &sql);
+            let b = forge.result(second, "crates/aq-server/migrations/0003_second.sql", &sql);
+            const RENUMBER: &str = "branch.renumber_migrations";
+            // Before either merges there is nothing to renumber.
+            let current = steps.run_at(first, &a, RENUMBER, 0).await.unwrap();
+            assert_eq!((current.outcome, &current.output), ("passed", &json!({})));
+            assert_eq!(forge.head(first), a);
+            // The first merges; the second now clashes with main.
+            let main = forge.merged(first);
+            let renumbered = steps.run_at(second, &b, RENUMBER, 0).await.unwrap();
+            assert_eq!(renumbered.outcome, "published");
+            let head = renumbered.output["head"].as_str().unwrap().to_owned();
+            assert_eq!(forge.head(second), head);
+            assert_ne!(head, b);
+            // It is the result's refresh: from b, onto main, at the new head.
+            let (from, base, merged): (String, String, String) = sqlx::query_as(
+                "SELECT from_head,base_head,merged_head FROM delivery_branch_refreshes WHERE task_id=$1 AND result_head=$2",
+            )
+            .bind(second)
+            .bind(&b)
+            .fetch_one(&steps.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (from, base, merged),
+                (b.clone(), main.clone(), head.clone())
+            );
+            // The renumbered branch passes the catalog: migration 4 follows main's 3.
+            let tree = forge.dir.path().join("renumbered");
+            forge.git(&["fetch", "--quiet", "../forge.git", &head]);
+            forge.git(&[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                tree.to_str().unwrap(),
+                &head,
+            ]);
+            assert!(
+                tree.join("crates/aq-server/migrations/0004_second.sql")
+                    .exists()
+            );
+            let catalog = std::process::Command::new("python3")
+                .arg(tree.join("scripts/migration_catalog.py"))
+                .arg("--root")
+                .arg(&tree)
+                .output()
+                .unwrap();
+            assert!(
+                catalog.status.success(),
+                "{}",
+                String::from_utf8_lossy(&catalog.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&catalog.stdout).trim(), "4");
+
+            // The forge runs the checks on the renumbered head; they pass and
+            // the merge is pinned to it under the result head b.
+            *fake.pr_head.lock().unwrap() = head.clone();
+            *fake.mergeability.lock().unwrap() = Mergeability::Clean;
+            *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            let wait = steps
+                .run_at(
+                    second,
+                    &b,
+                    "pull_request.await_checks",
+                    h.clock() + 1_800_000,
+                )
+                .await
+                .unwrap();
+            assert_eq!(wait.outcome, "passed");
+            let merge = steps
+                .run_at(second, &b, "pull_request.merge", 0)
+                .await
+                .unwrap();
+            assert_eq!(merge.outcome, "merged");
+            let log = fake.log.lock().unwrap().clone();
+            assert!(log.contains(&format!("merge merge {head}")), "{log:?}");
+            assert!(!log.iter().any(|l| l.starts_with("publish")), "{log:?}");
+            let returns: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM delivery_tasks WHERE returns>0")
+                    .fetch_one(&steps.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(returns, 0, "a renumbering is not a return");
+
+            // A real content conflict with main is not renumbered.
+            forge.git(&["checkout", "--quiet", "--detach", "main"]);
+            forge.write(
+                "crates/aq-server/migrations/0004_third.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.write("src/lib.rs", "// the result's line\n");
+            let c = forge.commit_to("third", &aq_delivery::commands::task_branch(third));
+            forge.git(&["checkout", "--quiet", "main"]);
+            forge.write(
+                "crates/aq-server/migrations/0004_main.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.write("src/lib.rs", "// main's line\n");
+            forge.commit_to("main moves", "main");
+            let conflict = steps.run_at(third, &c, RENUMBER, 0).await.unwrap();
+            assert_eq!(
+                (conflict.outcome, &conflict.output),
+                ("conflict", &json!({}))
+            );
+            assert_eq!(forge.head(third), c);
+            // A forge branch that is not at a head of the result is not touched.
+            let moved = steps.run_at(third, &oid('e'), RENUMBER, 0).await.unwrap();
+            assert_eq!(
+                (moved.outcome, &moved.output["reason"]),
+                ("refused", &json!("head_changed"))
+            );
+        }
+
         #[tokio::test]
         async fn every_move_of_main_under_a_green_pr_is_refreshed_once() {
             let (h, fake) = harness().await;
@@ -3714,6 +4193,46 @@ mod delivery {
             .await
             .unwrap();
             assert_eq!((updates(&fake), refreshes), (4, 4));
+        }
+
+        /// `project.pause` stops the merge where it is decided: the step waits, no
+        /// merge reaches the forge, and `project.resume` lets the same step through.
+        #[tokio::test]
+        async fn a_paused_project_runs_no_merge_until_it_is_resumed() {
+            let (h, fake) = harness().await;
+            h.activated().await;
+            let steps = Steps::new(&h, &fake).await;
+            let (task, _) = h.stopped(h.scope.project_id, "success");
+            h.pull_request(task, "passed", json!([])).await;
+            assert_eq!(steps.wait(task).await, None);
+            *fake.pr_head.lock().unwrap() = oid('e');
+            *fake.mergeability.lock().unwrap() = Mergeability::Clean;
+            assert_eq!(steps.wait(task).await.as_deref(), Some("passed"));
+            let merges = |fake: &Fake| {
+                let log = fake.log.lock().unwrap();
+                log.iter().filter(|l| l.starts_with("merge")).count()
+            };
+            // The harness has bound the project; pause that binding.
+            let paused =
+                sqlx::query("UPDATE project_execution_bindings SET paused=$2 WHERE project_id=$1")
+                    .bind(h.scope.project_id)
+                    .bind(json!({"by":"owner","reason":"main is red","at_ms":1}))
+                    .execute(&steps.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(paused.rows_affected(), 1);
+            assert_eq!(steps.run(task, "pull_request.merge", 0).await, None);
+            assert_eq!(merges(&fake), 0);
+            sqlx::query("UPDATE project_execution_bindings SET paused=NULL WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&steps.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                steps.run(task, "pull_request.merge", 0).await.as_deref(),
+                Some("merged")
+            );
+            assert_eq!(merges(&fake), 1);
         }
 
         #[tokio::test]
@@ -3828,6 +4347,33 @@ mod delivery {
                 *fake.log.lock().unwrap(),
                 [format!("merge merge {}", oid('a')), delete.clone(), delete]
             );
+        }
+
+        /// Live 2026-11-29 (#356): each replay of a held, already merged result merged its pull
+        /// request again under a new operation, and its merge evidence grew a row per replay.
+        #[tokio::test]
+        async fn a_replayed_merge_of_a_merged_result_records_its_evidence_once() {
+            let (h, _fake) = harness().await;
+            let (task, result) = h.stopped(h.scope.project_id, "success");
+            h.pull_request(task, "passed", json!([])).await;
+            let merge = json!({"task": task, "method": "merge", "expected_head_sha": oid('a')});
+            let first = h.accepted("pull_request.merge", merge.clone()).await;
+            assert_eq!(h.pass().await, 1);
+            let second = h.accepted("pull_request.merge", merge).await;
+            assert_ne!(first, second);
+            assert_eq!(h.pass().await, 1);
+            let outcomes: Vec<Value> = (h.completions().await.into_iter())
+                .map(|(_, answer)| answer["outcome"].clone())
+                .collect();
+            assert_eq!(outcomes, [json!("merged"), json!("merged")]);
+            let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                "SELECT operation_id,result_id FROM delivery_merge_evidence WHERE task_id=$1",
+            )
+            .bind(task)
+            .fetch_all(&h.pool().await)
+            .await
+            .unwrap();
+            assert_eq!(rows, [(Uuid::parse_str(&first).unwrap(), result.result_id)]);
         }
 
         #[tokio::test]

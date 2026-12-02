@@ -111,6 +111,60 @@ async fn overview_ready_owner_preserves_samples_failures_and_binding_fence() {
     server.abort();
 }
 
+#[tokio::test]
+async fn overview_reports_a_disabled_projects_ready_tasks_as_paused_not_ready() {
+    use serde_json::json;
+    let mut f = common::profiled::fixture().await;
+    common::profiled::insert(&f).await;
+    let [node, _] = ready_nodes(&f);
+    let graph = Router::new().route(
+        "/v1/workspaces/{workspace}/ready",
+        axum::routing::get(move || {
+            let node = node.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    [("X-AQ-Graph-API-Version", "1")],
+                    axum::Json(json!({"items":[node],"next_cursor":null})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, graph).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    attach_graph(&mut f, origin, dir.path()).await;
+    let app = aq_server::build_admin_router(f.state.clone());
+    let source = |body: &Value, name: &str| {
+        body["data"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["source"] == name)
+            .cloned()
+    };
+    let (_, body) = read(&app, "/api/v1/overview").await;
+    assert_eq!(body["data"]["counts"]["ready"]["value"], 1, "{body}");
+    assert!(source(&body, "graph_ready_paused").is_none());
+    let flip = |enabled: bool| {
+        sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{enabled}',$2) WHERE project_id=$1")
+            .bind(f.selection.lineage.project_id)
+            .bind(json!(enabled))
+    };
+    let pool = f.db.pool().await;
+    flip(false).execute(&pool).await.unwrap();
+    let (_, body) = read(&app, "/api/v1/overview").await;
+    assert_eq!(body["data"]["counts"]["ready"]["value"], 0, "{body}");
+    let paused = source(&body, "graph_ready_paused").expect("paused source");
+    assert_eq!(paused["total"]["value"], 1, "{body}");
+    assert_eq!(paused["coverage"]["reason"], "project_disabled");
+    flip(true).execute(&pool).await.unwrap();
+    let (_, body) = read(&app, "/api/v1/overview").await;
+    assert_eq!(body["data"]["counts"]["ready"]["value"], 1, "{body}");
+    server.abort();
+}
+
 fn ready_nodes(f: &common::profiled::Fixture) -> [Value; 2] {
     use serde_json::json;
     let workspace = f.profiled.graph.workspace_id;

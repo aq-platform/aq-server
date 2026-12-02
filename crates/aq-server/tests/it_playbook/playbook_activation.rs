@@ -1387,6 +1387,7 @@ async fn host7_production_startup_prepares_and_publishes_through_delivery_servic
             .is_err()
     );
     let socket = s._dir.path().join("git.sock");
+    crate::common::set_source_limits(&s.f.db.pool().await, 2097152, 4096).await;
     state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
             aq_server::source_retention::SourceRetentionConfig {
@@ -1395,8 +1396,6 @@ async fn host7_production_startup_prepares_and_publishes_through_delivery_servic
                 staging_root: s._dir.path().join("staging"),
                 git_root: s._dir.path().join("git"),
                 git_socket: socket.clone(),
-                max_staging_bytes: 2097152,
-                max_bundle_bytes: 4096,
                 bulk_concurrency: 2,
                 incomplete_ttl_secs: 60,
                 git_deadline_ms: 30_000,

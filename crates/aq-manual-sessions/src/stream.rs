@@ -101,8 +101,14 @@ pub(super) async fn browser(
 ) -> Result<Response> {
     origin(&s, &headers)?;
     let actor = (s.owner)(headers.clone()).await?;
+    if s.subject.read_only() && !a.read_only {
+        return Err(Error(
+            StatusCode::FORBIDDEN,
+            "Supervisor terminals are read-only",
+        ));
+    }
     valid_id(a.client_id)?;
-    let fixed = s.subject == Subject::Attempt;
+    let fixed = s.subject.fixed();
     let mut attach = a.message(fixed)?;
     if !terminal_subject(&s, id).await?.1 {
         return Err(conflict("The terminal is not ready"));

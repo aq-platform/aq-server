@@ -103,8 +103,6 @@ async fn unchanged_source_completes_without_publication() {
         staging_root: git.path().join("staging"),
         git_root: git.path().join("git"),
         git_socket: socket,
-        max_staging_bytes: 2097152,
-        max_bundle_bytes: 4096,
         bulk_concurrency: 2,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,

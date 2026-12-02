@@ -359,7 +359,7 @@ async fn locked(
     #[cfg(feature = "project_environments")]
     if old.is_none()
         && aq_machine_control::task_needs::blocks_observation(
-            &mut **tx,
+            tx,
             (
                 view.project_id,
                 graph_spec.task.task_id,

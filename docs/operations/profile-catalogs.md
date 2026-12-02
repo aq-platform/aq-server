@@ -77,9 +77,12 @@ The task's work read lists why under `readiness.reasons`:
 - `role_disabled`, `role_missing`, `level_missing`: a document the task needs
   is disabled or does not exist.
 - `startup_over_limit`: the startup text (platform text, role, project notes,
-  task, reporting contract) is larger than the limit. The reason gives both
-  numbers and says whether the limit is the execution profile's
-  `startup_context_bytes` or the project's `context_bytes` ceiling.
+  task, task thread, reporting contract) is larger than the limit. The reason
+  gives both numbers, says whether the limit is the execution profile's
+  `startup_context_bytes` or the startup ceiling Setting, and lists the bytes
+  of every source (`sources`), so it shows what to cut. An owner's retry of
+  the task overrides the refusal (the text is then bounded only by the 1 MiB a
+  renderer delivers) and records who and why (`task_startup_overrides`).
 - `platform_text_missing`: the server has no platform text for the execution
   profile's environment. Platform text ships with the server
   (`crates/aq-profiles/defaults/platform`); an environment without its own
@@ -93,6 +96,24 @@ The last two are recorded by the offer path, one row per task, and removed
 when a later offer of the task composes, so they clear at the next worker
 poll after the cause is fixed. The newest `refusals_kept` tasks are kept
 (`/profiles/limits`, default 1000).
+
+### The startup text limits
+
+`/profiles/limits` holds a `startup` group (defaults in brackets):
+
+- `ceiling_bytes` [262144]: the most startup text of an attempt, 4096 to
+  1,048,576. It replaces the project binding's `context_bytes` and the
+  qualified harness's `limits.context_bytes` as the bound of the startup
+  text, so raising it needs no new qualification. The execution profile's
+  `startup_context_bytes` still applies when it is lower, and the shipped
+  `sandbox` profile asks for 262144 (a profile already installed keeps its
+  own value).
+- `thread_bytes` [8192] and `thread_comments` [20]: the task thread (the
+  newest comments, the questions and the unread mail) enters the startup text
+  newest first within this many bytes and rows. Older entries are counted
+  ("left out to fit the startup budget: 16 comments") and left to
+  `aq comment list`. Each merge-queue return adds a failed-check comment, so
+  this bounds what a bouncing task adds to its text.
 
 There is no rollback route: to go back, save the earlier text again.
 

@@ -1,11 +1,12 @@
 {
   "repository": "aq-graph",
-  "source_revision": "225329cd6acf5a775fd2a0b016dd1c45fb16c79b",
+  "source_revision": "8f53acb3272d9d64cd23b935a1252eb82568575a",
   "api_version": 1,
   "schema_version": 8,
   "qualification": "GRAPH-01",
   "files": {
-    "aq-graph-api.md": "64f916198677872f732599e3dcd51beffb889165240687b3a2f25e3ee687c59e",
-    "aq-graph-openapi.json": "a06393e0557fe06bfcaf9820c073f6e3e585441282561b1e53638e80600b46bc"
-  }
+    "aq-graph-api.md": "e3ad521b804797ef19868dc35a3c01afd9b304549c8584b8fbf3f356f9b10404",
+    "aq-graph-openapi.json": "f1de1695d2b1abbf618dc44641f5a6f41775348f068ec60e10d927e1e5cc3535"
+  },
+  "fixture_source_revision": "225329cd6acf5a775fd2a0b016dd1c45fb16c79b"
 }

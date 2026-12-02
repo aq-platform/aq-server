@@ -28,7 +28,7 @@ def verify(root=ROOT):
     require(pin["component"] == "aq-dashboard", "wrong dashboard component")
     archive = f"aq-dashboard-{pin['tag']}.tar.gz"
     require(pin["archive"] == archive and pin["tag"] == f"v{pin['version']}", "release tag/archive mismatch")
-    require(pin["asset_url"] == f"https://github.com/ElectricJack/aq-dashboard/releases/download/{pin['tag']}/{archive}", "release URL mismatch")
+    require(pin["asset_url"] == f"https://github.com/aq-platform/aq-dashboard/releases/download/{pin['tag']}/{archive}", "release URL mismatch")
     require(re.fullmatch(r"[a-f0-9]{64}", pin["archive_sha256"]), "invalid archive digest")
     require(re.fullmatch(r"[a-f0-9]{40}", pin["source_revision"]), "invalid source revision")
     record = json.loads((vendor / f"{archive}.release.json").read_bytes())

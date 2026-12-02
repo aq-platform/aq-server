@@ -145,7 +145,7 @@ impl OverviewRead<'_> {
         let labels = &self.labels;
         let truncated = self.truncated;
         let mut transaction = tx(runtime).await?;
-        let rows: Vec<Uuid> = sqlx::query_scalar("SELECT operation_id FROM dashboard_operations WHERE principal_id=$1 AND retired_at IS NULL AND disposition IN ('pending','unknown') AND ($2::uuid IS NULL OR scope->>'project_id'=$2::text) ORDER BY created_at,operation_id LIMIT 101").bind(user.id).bind(scope.project()).fetch_all(&mut *transaction).await?;
+        let rows: Vec<Uuid> = sqlx::query_scalar("SELECT operation_id FROM dashboard_operations WHERE principal_id=$1 AND retired_at IS NULL AND disposition IN ('pending','unknown') AND acknowledged_at IS NULL AND ($2::uuid IS NULL OR scope->>'project_id'=$2::text) ORDER BY created_at,operation_id LIMIT 101").bind(user.id).bind(scope.project()).fetch_all(&mut *transaction).await?;
         transaction.commit().await?;
         let mut c = Contribution::default();
         for id in rows.iter().take(MEMBERS) {
@@ -332,24 +332,33 @@ fn pending_operation(
     if op.scope.project().is_some() && project.is_none() {
         return Ok(None);
     }
-    Ok(Some(attention(
+    let subject = reference(
+        "operation",
+        op.operation_id,
+        digest(
+            op.request_digest
+                .strip_prefix("sha256:")
+                .ok_or(Error::Unavailable)?,
+        )?,
+    );
+    let mut item = attention(
         AttentionKind::UncertainOperation,
-        reference(
-            "operation",
-            op.operation_id,
-            digest(
-                op.request_digest
-                    .strip_prefix("sha256:")
-                    .ok_or(Error::Unavailable)?,
-            )?,
-        ),
+        subject.clone(),
         project,
         AttentionDescription {
             title: "Operation awaiting confirmation",
-            reason: "Look up the original operation before attempting another action",
+            reason: "Look up the original operation before attempting another action; acknowledge it if its outcome cannot be confirmed",
             since: Some(Timestamp(op.created_at)),
         },
-    )))
+    );
+    // Next to the lookup (the subject): `operation.acknowledge`, which removes
+    // the entry and records the acknowledgement, the disposition unchanged.
+    item.action = Some(ActionDescriptor {
+        kind: "operation.acknowledge".into(),
+        label: "Acknowledge".into(),
+        subject,
+    });
+    Ok(Some(item))
 }
 
 fn require_project(project: &ProjectRef, observed: Uuid) -> Result<()> {

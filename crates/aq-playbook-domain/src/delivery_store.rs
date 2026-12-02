@@ -432,7 +432,8 @@ fn explicit_blocker_field(conclusion: &str) -> bool {
 
 /// The results to announce now: none unless an artifact is active on the
 /// delivery binding of the namespace. A held result can rejoin delivery after
-/// the forge verifies that the original publication or check barrier cleared.
+/// the forge verifies that the original publication, check or merge barrier cleared, or that
+/// its pull request merged outside delivery.
 pub async fn plan(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
@@ -469,6 +470,9 @@ pub async fn plan(
 }
 
 /// Recheck one held result per pass. Failed probes move behind other holds.
+/// A result whose completion was refused (its settlement is held with a
+/// reason) comes back at most once per refusal reason: a replay that ends in
+/// the same refusal would repeat itself, republishing and remerging its PR.
 async fn recover_held_delivery(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,
@@ -478,6 +482,7 @@ async fn recover_held_delivery(
 ) -> Result<Option<Pending>> {
     let row = sqlx::query(
         "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,
+         s.reason AS refusal,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,
          (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
          l.execution_spec#>>'{source,repository_binding_generation}' AS repository_generation
@@ -488,6 +493,7 @@ async fn recover_held_delivery(
          JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id
          JOIN delivery_pushed_results p ON p.report_id=h.report_id AND p.attempt_id=a.attempt_id
          LEFT JOIN delivery_tasks t ON t.task_id=a.task_id
+         LEFT JOIN profiled_auto_settlements s ON s.report_id=h.report_id AND s.disposition='held'
          LEFT JOIN LATERAL (
              SELECT o.request,o.status FROM playbook_host_operations o
              JOIN profiled_result_reports r ON r.report_id=h.report_id AND r.attempt_id=a.attempt_id
@@ -504,9 +510,11 @@ async fn recover_held_delivery(
              AND jsonb_typeof(o.request->'check_target')='object' AND o.request?'required'
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
-         ) check_run ON d.reason='returns_exhausted'
+         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable')
          WHERE d.decision='held' AND a.holds_task
-         AND (d.reason='publish_conflict' OR (d.reason='returns_exhausted' AND check_run.status='failed'
+         AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
+         AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
+              OR (d.reason='returns_exhausted' AND check_run.status='failed'
               AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.attempt_id=a.attempt_id)
               AND NOT EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.status NOT IN ('conflict','refused','not_mergeable')
@@ -528,6 +536,7 @@ async fn recover_held_delivery(
     let generation: Option<&str> = row.get("repository_generation");
     let reason: &str = row.get("reason");
     let check_request: Option<Value> = row.get("request");
+    let refusal: Option<String> = row.get("refusal");
     sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
         .bind(task).bind(now_ms).execute(&mut *db).await?;
     let old = aq_delivery::commands::published_head(&mut *db, task).await?;
@@ -566,6 +575,23 @@ async fn recover_held_delivery(
         else {
             return Ok(false);
         };
+        if reason == "not_mergeable" {
+            // A merge outside delivery (the merge queue, the owner) lands the result: it rejoins,
+            // and the playbook's merge records that merge's evidence and completes the task.
+            match commands.pull_request_at(&target, pr, accepted).await {
+                Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Merged => {
+                    return Ok(true);
+                }
+                // Seen open and unmerged since the hold: an owner retry may replace it
+                // (`aq_delivery::git_grant::held_report`).
+                Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
+                    sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
+                        .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
+                }
+                _ => return Ok(false),
+            }
+        }
+        // Clean and green again: a transient refusal is retried by the playbook's merge.
         Ok::<_, crate::Error>(
             commands
                 .held_checks_passed(&target, pr, accepted, required.as_deref())
@@ -574,6 +600,13 @@ async fn recover_held_delivery(
     })
     .await
     .is_ok_and(|result| matches!(result, Ok(true)));
+    if verified && refusal.is_some() {
+        sqlx::query("UPDATE delivery_decisions SET reannounced_refusal=$2 WHERE result_id=$1")
+            .bind(row.get::<Uuid, _>("report_id"))
+            .bind(&refusal)
+            .execute(&mut *db)
+            .await?;
+    }
     Ok(verified.then(|| Pending {
         task_id: task,
         workspace_id: row.get("workspace_id"),
@@ -1085,7 +1118,7 @@ async fn due(
     }
     let results: Vec<Uuid> = pending.iter().map(|p| p.result_id).collect();
     let decided: Vec<Uuid> =
-        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted'))")
+        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable'))")
             .bind(&results)
             .bind(recovering_hold)
             .fetch_all(&mut *db)

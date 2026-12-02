@@ -17,8 +17,9 @@ pub fn canonical(value: &impl Serialize) -> Result<Vec<u8>, AppError> {
 pub fn reference(prefix: &str, bytes: &[u8]) -> Result<ArtifactRef, AppError> {
     let digest = Digest::of(bytes);
     Ok(ArtifactRef {
-        id: Text::new(format!("{prefix}/{}", digest.as_str())).map_err(|_| refused())?,
-        version: Text::new("1").map_err(|_| refused())?,
+        id: Text::new(format!("{prefix}/{}", digest.as_str()))
+            .map_err(|_| refused("retained artifact id text"))?,
+        version: Text::new("1").map_err(|_| refused("retained artifact version text"))?,
         digest,
     })
 }
@@ -46,7 +47,7 @@ impl RetainedSet {
         match body.admission(&self.entries) {
             Admission::New => {}
             Admission::Replay(old) => return Ok(old.clone()),
-            Admission::Refused => return Err(refused()),
+            Admission::Refused => return Err(refused("retained artifact admission")),
         }
         let ArtifactBody {
             kind,

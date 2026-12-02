@@ -23,7 +23,7 @@ mod tests;
 use crate::commands::{
     GitFailure, GitTarget, SocketGit, TASK_BRANCH_PREFIX, object_id, task_branch,
 };
-use aq_admission::SourceAdmission;
+use aq_admission::{SourceAdmission, SourceSelection};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, header};
 use http_body::{Body, Frame};
@@ -122,7 +122,8 @@ pub enum Refusal {
 /// The grant of a new attempt's offer: the task ref of `task` on the
 /// source's repository from the source's commit. The lease is the task ref's
 /// head in central aq-git now, or absent when it has none. `update_from_main`
-/// follows the return decision. An authorized retry after the return limit
+/// follows the return decision, and is set for a branch an offer on the moving ref
+/// does not start from. An authorized retry after the return limit
 /// also refreshes a retained head with a recorded PR conflict or a confirmed
 /// branch publication rejection on that result.
 pub async fn offer(
@@ -167,13 +168,20 @@ pub async fn offer(
     } else {
         refresh
     };
+    // A task branch from an earlier lineage or base: an offer on the moving ref (a new
+    // lineage, or a replacement on a fresh base) merges main into it, or it would not start
+    // from the offered base at all.
+    let moved = matches!(source.selection, SourceSelection::NamedRef { .. })
+        && lease
+            .as_deref()
+            .is_some_and(|head| head != source.resolved_object.hex);
     Ok(GitGrant {
         endpoint: endpoint(repository),
         repository_id: repository,
         base: source.resolved_object.hex.clone(),
         task_ref,
         lease,
-        update_from_main,
+        update_from_main: update_from_main || moved,
     })
 }
 
@@ -227,7 +235,9 @@ pub async fn record_locked(
 /// Current report of a stopped attempt whose delivery decision retained it for supervisor handling:
 /// any `policy` hold (a failed result, or a successful one the policy refused, such as one with no
 /// changes), or a `returns_exhausted` hold with a final failure or with nothing published for the
-/// result (a judged no-change result). A merge that may have landed excludes a successful result.
+/// result (a judged no-change result), or a `not_mergeable` hold whose pull request the forge
+/// showed open since the hold (a merge outside delivery is not seen by the operations). A merge
+/// that may have landed excludes a successful result.
 pub async fn held_report<'e>(
     db: impl sqlx::PgExecutor<'e>,
     task: Uuid,
@@ -239,7 +249,10 @@ pub async fn held_report<'e>(
          WHERE a.task_id=$1 AND a.holds_task AND d.task_id=$1 AND d.decision='held'
          AND CASE convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'
            WHEN 'failed' THEN d.reason IN ('policy','returns_exhausted')
-           WHEN 'success' THEN (d.reason='policy' OR (d.reason='returns_exhausted' AND (EXISTS(
+           WHEN 'success' THEN (d.reason='policy' OR (d.reason='not_mergeable' AND EXISTS(
+             SELECT 1 FROM delivery_pull_requests pr WHERE pr.task_id=a.task_id
+               AND pr.state='open' AND pr.updated_at_ms>d.decided_at_ms))
+             OR (d.reason='returns_exhausted' AND (EXISTS(
              SELECT 1 FROM playbook_host_operations o WHERE o.subject_id=a.task_id::text
                AND o.request#>>'{result_ready,result_id}'=r.report_id::text
                AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text

@@ -36,7 +36,7 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         .map(|n| n.node.id)
         .collect();
     let projects = projects_of(state);
-    let snapshot = history_snapshot(state, now);
+    let snapshot = history_snapshot(state, &mut tx, now).await?;
     let history = aq_history_caps::swarm_holds(&mut tx, &online, &projects, snapshot).await?;
     // R6: tasks a server-side hold keeps from being offered, per project and reason.
     let task_holds = aq_machine_control::holds::counts(&mut tx, &projects)
@@ -100,10 +100,16 @@ async fn task_titles(state: &AppState, user: &User, held: &mut aq_swarm::agents:
     })
     .await;
 }
-fn history_snapshot(state: &AppState, now: u64) -> aq_history_caps::Snapshot {
-    let staging = state
-        .source_retention
-        .as_ref()
-        .map(|r| (r.config.max_staging_bytes, r.config.max_bundle_bytes));
-    aq_history_caps::Snapshot::new(now, staging)
+async fn history_snapshot(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    now: u64,
+) -> Result<aq_history_caps::Snapshot> {
+    let mut staging = None;
+    if state.source_retention.is_some() {
+        let limits = crate::source_retention::limits(conn).await;
+        let limits = limits.map_err(|_| Error::Unavailable)?;
+        staging = Some((limits.max_staging_bytes, limits.max_bundle_bytes));
+    }
+    Ok(aq_history_caps::Snapshot::new(now, staging))
 }

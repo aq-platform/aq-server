@@ -256,7 +256,7 @@ async fn graph(state: &AppState, input: &Input) -> Result<ReadProvenance, AppErr
         .await
         .map_err(read_error)?;
     let context = graph
-        .scheduling_context_current(&input.spec.task, 1, 64, 1_048_576, state.clock.as_ref())
+        .scheduling_context_current(&input.spec.task, 1, 1_048_576, state)
         .await
         .map_err(read_error)?;
     if !exact_body(

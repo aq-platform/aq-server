@@ -652,46 +652,109 @@ async fn an_owner_retry_without_a_reason_overrides_and_says_none_was_given() {
     assert_eq!(recorded[0].reason, "owner retry (no reason given)");
 }
 
-/// M2 (owner decision 2026-11-13) still stands for a hold that is not a limit: Retry on a
-/// quarantined task is refused with the reason, nothing is overridden and nothing changes,
-/// even when a budget would hold the task too.
+/// An explicit owner retry clears the quarantine, preserving the retained source
+/// and the ordinary B4 replacement checks. Missing or blank reasons admit nothing.
 #[tokio::test]
-async fn retry_on_a_quarantined_task_is_refused_and_overrides_nothing() {
+async fn retry_on_a_quarantined_task_requires_a_reason_and_releases_once() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
     let task = c.env.lineage.task_id;
     owner_actions(&mut c).await;
+    let pool = &c.env.env.pool;
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
-        .bind(predecessor)
-        .bind(task)
-        .bind(Uuid::new_v4())
-        .execute(&c.env.env.pool)
-        .await
-        .unwrap();
-    let (status, body) = retry(&c, Uuid::new_v4(), Some("try anyway")).await;
-    assert_eq!(status, 422, "{body}");
-    assert_eq!(body["code"], "stall_quarantined");
-    assert_eq!(body["retryable"], false);
-    let message = body["message"].as_str().unwrap();
-    for part in [
-        "the stall ladder quarantined it",
-        "A retry cannot clear this hold",
-        "cancel this task and create a new one",
-    ] {
-        assert!(message.contains(part), "{message}");
+        .bind(predecessor).bind(task).bind(Uuid::new_v4()).execute(pool).await.unwrap();
+    for reason in [None, Some("  ")] {
+        let (status, body) = retry(&c, Uuid::new_v4(), reason).await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["code"], "stall_quarantined");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("explicit reason")
+        );
     }
-    // Nothing changed: no operation was admitted, no override recorded, the claim is kept.
-    let admitted: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM dashboard_operations WHERE kind='task.retry'")
-            .fetch_one(&c.env.env.pool)
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM dashboard_operations WHERE kind='task.retry'"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        0
+    );
+    let operation = Uuid::new_v4();
+    for _ in 0..2 {
+        let (status, body) = retry(&c, operation, Some("observation gap repaired")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    }
+    assert!(!holds_claim(&c, predecessor).await);
+    let mut conn = pool.acquire().await.unwrap();
+    let recorded = holds::overrides(&mut conn, task).await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].hold_code, "stall_quarantined");
+    assert_eq!(recorded[0].reason, "observation gap repaired");
+    assert!(
+        !aq_profiled_state::replacement_sql::lineage_quarantined(&mut conn, task)
             .await
-            .unwrap();
-    assert_eq!(admitted, 0);
-    let mut conn = c.env.env.pool.acquire().await.unwrap();
-    assert!(holds::overrides(&mut conn, task).await.unwrap().is_empty());
+            .unwrap()
+    );
     drop(conn);
     assert_eq!(
-        held_reason(&work(&c, task).await).as_deref(),
-        Some("lineage_retry_budget_exhausted")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM stall_quarantines")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        1,
+        "quarantine evidence is retained"
+    );
+    // A later quarantine is not cleared by the old approval.
+    sqlx::query("UPDATE stall_quarantines SET created_at_ms=$2 WHERE attempt_id=$1")
+        .bind(predecessor)
+        .bind(recorded[0].recorded_at_ms + 1)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        aq_profiled_state::replacement_sql::lineage_quarantined(&mut conn, task)
+            .await
+            .unwrap()
+    );
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn global_supervisor_can_retry_quarantine_with_a_reason() {
+    let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
+    owner_actions(&mut c).await;
+    let (task, project, pool) = (
+        c.env.lineage.task_id,
+        c.env.lineage.project_id,
+        &c.env.env.pool,
+    );
+    sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
+        .bind(predecessor).bind(task).bind(Uuid::new_v4()).execute(pool).await.unwrap();
+    let token = crate::common::supervisor::supervisor_token(&c.env.env.state, pool, None).await;
+    let operation = Uuid::new_v4();
+    let request = serde_json::json!({"operation_id":operation,"reason":"observation gap repaired",
+        "params":{"project_id":project,"task_id":task,"expected_version":"1"}});
+    for _ in 0..2 {
+        let body = supervisor_command(&c, &token, "task.retry", &request).await;
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    }
+    assert!(!holds_claim(&c, predecessor).await);
+    let mut conn = pool.acquire().await.unwrap();
+    let recorded = holds::overrides(&mut conn, task).await.unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].operation_id, operation);
+    assert_eq!(recorded[0].attempt_id, predecessor);
+    assert_eq!(recorded[0].hold_code, "stall_quarantined");
+    assert_eq!(recorded[0].reason, "observation gap repaired");
+    assert!(
+        !aq_profiled_state::replacement_sql::lineage_quarantined(&mut conn, task)
+            .await
+            .unwrap()
     );
 }
 
@@ -1370,7 +1433,15 @@ async fn resume_held_waits_on_the_blocker_and_the_poll_replaces_the_task_once_it
 
 /// A command as a supervisor sends it, on the machine listener's command surface.
 async fn supervisor_command(c: &Case, token: &str, name: &str, request: &Value) -> Value {
-    let res = aq_server::build_worker_router(c.env.env.state.clone())
+    let state = c.env.env.state.clone();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = aq_server::build_worker_router(state);
+    #[cfg(feature = "supervisor_full_access")]
+    let machine = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state),
+    );
+    let res = machine
         .oneshot(
             axum::http::Request::post(format!("/api/v1/commands/{name}"))
                 .header("authorization", format!("Bearer {token}"))

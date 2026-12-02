@@ -13,7 +13,8 @@ pub async fn holding_executions(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT e.task_id,e.attempt_id,e.session_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status \
+        "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
          WHERE e.task_id=ANY($1) AND e.kind='profiled_v1' AND e.holds_task \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
@@ -33,6 +34,10 @@ pub async fn holding_executions(
                 "attempt_id": attempt,
                 "session_id": row.try_get::<Uuid, _>("session_id")?,
                 "status": row.try_get::<String, _>("status")?,
+                // Where the attempt runs and when the server last recorded any event of it (null:
+                // none yet), so a hung launch can be told from a quiet run.
+                "node_id": row.try_get::<Uuid, _>("node_id")?,
+                "last_event_at_ms": row.try_get::<Option<i64>, _>("last_event_at_ms")?,
             });
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);
@@ -175,6 +180,7 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
     let why = match reason {
         "returns_exhausted" => "the delivery playbook reached its repair-return limit",
         "publish_conflict" => "the forge branch could not be published under the recorded lease",
+        "publication_stuck" => "the host stopped retrying a publication it could not prove or send",
         _ => "the delivery playbook held the recorded result",
     };
     let mut shown = task_hold(
@@ -189,6 +195,12 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["wake_condition"] = json!("owner_retry_authorized");
         shown["message"] = json!(format!(
             "Delivery reached its repair-return limit for result {result}. The project owner can authorize a retry."
+        ));
+    } else if reason == "publication_stuck" {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("owner_publication_redispatch");
+        shown["message"] = json!(format!(
+            "Delivery stopped retrying the publication of result {result}: its dispatch was refused as reconciliation_required the Settings-bounded number of times (delivery-limits.publication_refusal_limit) and AQ could not prove the push never landed. Inspect it with result.publication.show; the owner or the global supervisor can run result.publication.redispatch for this result to push the same commit once more under the recorded lease."
         ));
     } else if reason == "publish_conflict" {
         shown["blocker_owner"] = json!("repository_maintainer");

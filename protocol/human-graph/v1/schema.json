@@ -82,7 +82,7 @@
           },
           "nodes": {
             "type": "array",
-            "maxItems": 64,
+            "maxItems": 200,
             "items": {
               "$ref": "#/components/schemas/HumanNode"
             }
@@ -147,6 +147,19 @@
               "edges": {
                 "type": "string",
                 "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "relationships": {
+                "type": "object",
+                "description": "Exact count of live relationships Graph's Context left out, by edge type; zero counts are absent.",
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,18}$"
+                }
+              },
+              "edges_total": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$",
+                "description": "Every live relationship in the neighborhood: those the Context returned plus those it omitted."
               },
               "exact": {
                 "type": "boolean"
@@ -965,6 +978,18 @@
             "type": "string",
             "maxLength": 64
           },
+          "node_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The node the attempt runs on."
+          },
+          "last_event_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "When the server last recorded an observation event of the attempt, in epoch milliseconds; null when none has arrived. A granted attempt with a null or old value is silent: a hung launch or a quiet run."
+          },
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           }
@@ -973,7 +998,9 @@
           "task_id",
           "attempt_id",
           "session_id",
-          "status"
+          "status",
+          "node_id",
+          "last_event_at_ms"
         ],
         "additionalProperties": false
       },
@@ -1084,13 +1111,17 @@
               },
               "blockers": {
                 "type": "array",
-                "maxItems": 64,
+                "maxItems": 800,
                 "items": {
                   "type": "object",
                   "properties": {
                     "edge_id": {
-                      "type": "string",
-                      "format": "uuid"
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid",
+                      "description": "Null for an unsatisfied blocker that Graph's blocker aggregate named but the bounded Context did not hold."
                     },
                     "id": {
                       "type": "string",
@@ -1131,6 +1162,17 @@
               },
               "complete": {
                 "type": "boolean"
+              },
+              "blocker_counts": {
+                "type": "object",
+                "description": "Exact blocker counts from Graph's aggregate. Present only when the bounded Context was truncated and the aggregate was read.",
+                "properties": {
+                  "total": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" },
+                  "satisfied": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" },
+                  "unsatisfied": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" }
+                },
+                "required": ["total", "satisfied", "unsatisfied"],
+                "additionalProperties": false
               },
               "hierarchy": {
                 "type": "array",
@@ -1207,6 +1249,9 @@
                 "maxItems": 8,
                 "items": {
                   "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HumanContextTruncatedReason"
+                    },
                     {
                       "$ref": "#/components/schemas/HumanHoldReason"
                     },
@@ -1620,6 +1665,16 @@
           "items",
           "next_cursor"
         ],
+        "additionalProperties": false
+      },
+      "HumanContextTruncatedReason": {
+        "type": "object",
+        "description": "The current Context or ancestry observation is incomplete; unknown readiness always includes this reason.",
+        "properties": {
+          "code": { "const": "context_truncated" },
+          "message": { "type": "string", "minLength": 1 }
+        },
+        "required": ["code", "message"],
         "additionalProperties": false
       },
       "HumanHoldReason": {
@@ -2177,7 +2232,7 @@
         "additionalProperties": false
       },
       "HumanOfferRefusalReason": {
-        "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the project's `context_bytes` ceiling (`project_ceiling`); `limiting` says which of the two it is. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
+        "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
         "oneOf": [
           {
             "type": "object",
@@ -2188,6 +2243,19 @@
               "execution_profile": { "type": "string", "minLength": 1, "maxLength": 128 },
               "profile_limit": { "type": "integer", "minimum": 0 },
               "project_ceiling": { "type": "integer", "minimum": 0 },
+              "sources": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "bytes": { "type": "integer", "minimum": 0 }
+                  },
+                  "required": ["source", "bytes"],
+                  "additionalProperties": false
+                }
+              },
               "limiting": { "enum": ["startup_context_bytes", "project_context_bytes"] },
               "message": { "type": "string", "maxLength": 512 },
               "recorded_at_ms": { "type": "integer" }

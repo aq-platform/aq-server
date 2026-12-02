@@ -105,7 +105,7 @@ pub(super) async fn mutation_routes(e: &Env) {
         }
         let takes_operation = !matches!(
             name,
-            "wait.suspend" | "sandbox.release" | "operation.recover"
+            "wait.suspend" | "sandbox.release" | "operation.recover" | "operation.acknowledge"
         );
         if takes_operation {
             body["operation_id"] = json!(Uuid::new_v4());

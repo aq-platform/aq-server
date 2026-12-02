@@ -409,11 +409,24 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
+        // aq-server platform_diagnostics.rs::read
+        "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect
         "/api/settings/intelligence-profiles"
+        | "/api/settings/selection-defaults"
+        | "/api/settings/profiles/limits"
         | "/api/settings/routing-document"
+        | "/api/settings/observation-limits"
+        | "/api/settings/node-limits"
+        | "/api/settings/authoring-limits"
+        | "/api/settings/source-retention-limits"
+        | "/api/settings/supervisor-document"
+        | "/api/settings/delivery-document"
+        | "/api/settings/delivery-limits"
+        | "/api/settings/supervisor-limits"
+        | "/api/settings/global-supervisor-document"
         | "/api/intelligence/registry" => NONE,
         // repository_onboarding.rs::show; profiled_execution/disposition.rs::read;
         // aq-supervisor-control api.rs::operation

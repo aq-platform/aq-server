@@ -16,6 +16,10 @@ pub enum Explanation {
     /// Observations are missing or gapped: raise a monitoring incident, never
     /// recover destructively.
     ObservationsUnavailable,
+    /// The observation source is expected and the session records nothing at
+    /// all. Held like an unavailable source until the policy's silence bound,
+    /// then the ladder stops the session.
+    SessionSilent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

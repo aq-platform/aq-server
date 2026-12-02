@@ -98,7 +98,7 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = stop.wait_for(|value| *value) => return,
             _ = ticks.tick() => {}
         }
-        // An ended attempt's observation source is released within one tick.
+        // Release ended sources without waiting for settlement locks; retry skipped ones next tick.
         if let Err(error) = crate::observations::release_ended(&state).await {
             tracing::warn!(?error, "observation source release incomplete");
         }

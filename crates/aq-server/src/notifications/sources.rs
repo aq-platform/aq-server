@@ -18,6 +18,33 @@ use sqlx::Row;
 use uuid::Uuid;
 
 impl Policy {
+    /// Notification routes are project-scoped. Like central storage pressure,
+    /// global supervisor failure is reported to each enabled project's owner
+    /// route. One episode remains open until recovery or an intentional stop.
+    pub async fn reconcile_global_supervisor(&self) -> Result<usize> {
+        let (limits, _) = aq_role_settings::supervisor_limits(&self.service().pool)
+            .await
+            .map_err(|_| Error::Invalid)?;
+        let threshold = self
+            .service()
+            .now()?
+            .saturating_sub(limits.heartbeat_stale_ms) as i64;
+        let rows = sqlx::query("WITH global AS (SELECT c.conversation_id,c.enabled AND (s.phase IN ('stopped','crashlooping') OR s.heartbeat_at_ms IS NULL OR s.heartbeat_at_ms<$1) AS unavailable FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN supervisor_sessions s USING(conversation_id) WHERE i.project_id IS NULL) SELECT b.project_id,(b.binding->>'graph_workspace_id')::uuid AS workspace_id,g.conversation_id,g.unavailable FROM global g CROSS JOIN project_execution_bindings b LEFT JOIN notification_episodes e ON e.kind='supervisor.global_unavailable' AND e.project_id=b.project_id AND e.workspace_id=(b.binding->>'graph_workspace_id')::uuid AND e.subject=g.conversation_id::text WHERE b.binding->>'enabled'='true' AND COALESCE(e.open,FALSE) IS DISTINCT FROM g.unavailable ORDER BY b.project_id LIMIT 32")
+            .bind(threshold).fetch_all(&self.service().pool).await?;
+        for row in &rows {
+            self.changed(
+                Kind::GlobalSupervisorUnavailable,
+                (
+                    scope(row),
+                    row.get::<Uuid, _>("conversation_id").to_string(),
+                ),
+                row.get("unavailable"),
+            )
+            .await?;
+        }
+        Ok(rows.len())
+    }
+
     /// C6b integration port. The profile, rather than the failed attempt, keys
     /// the episode. Producers must supply the retained failure event identity.
     pub async fn observe_failure_reason(

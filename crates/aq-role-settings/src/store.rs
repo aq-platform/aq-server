@@ -45,7 +45,12 @@ async fn read_settings(conn: &mut PgConnection, lock: Lock) -> Result<Settings> 
         Lock::Share => " FOR SHARE",
         Lock::Update => " FOR UPDATE",
     };
-    let sql = format!("SELECT {COLUMNS}{DELIVERY} FROM role_settings WHERE singleton{suffix}");
+
+    const SUPERVISOR: &str = ",supervisor,supervisor_limits_revision,global_supervisor_markdown,global_supervisor_revision";
+
+    let sql = format!(
+        "SELECT {COLUMNS}{DELIVERY}{SUPERVISOR} FROM role_settings WHERE singleton{suffix}"
+    );
     let row = sqlx::query(&sql).fetch_one(conn).await?;
     // NULL: never saved, so the defaults of this build apply.
     fn stored<T: serde::de::DeserializeOwned + Default>(
@@ -73,6 +78,16 @@ async fn read_settings(conn: &mut PgConnection, lock: Lock) -> Result<Settings> 
         delivery_revision: row.get("delivery_revision"),
         delivery_limits: stored(row.get("delivery_limits"))?,
         delivery_limits_revision: row.get("delivery_limits_revision"),
+
+        supervisor_limits: stored(row.get("supervisor"))?,
+
+        supervisor_limits_revision: row.get("supervisor_limits_revision"),
+
+        global_supervisor_markdown: row
+            .get::<Option<String>, _>("global_supervisor_markdown")
+            .unwrap_or_default(),
+
+        global_supervisor_revision: row.get("global_supervisor_revision"),
     })
 }
 async fn documents(conn: &mut PgConnection, kind: Option<Kind>) -> Result<Vec<Document>> {
@@ -348,6 +363,57 @@ pub async fn delivery_limits(pool: &PgPool) -> Result<(delivery::DeliveryLimits,
     let settings = settings(pool).await?;
     Ok((settings.delivery_limits, settings.delivery_limits_revision))
 }
+/// Replace the `supervisor` limits group. A field the change leaves out keeps
+/// its stored value; the result is validated
+/// ([`supervisor::SupervisorLimits::validate`]) before anything is stored.
+pub async fn save_supervisor_limits(
+    edit: Edit<'_>,
+    limits: &supervisor::SupervisorLimits,
+) -> Result<Receipt> {
+    edit.apply(Change::SupervisorLimits(
+        supervisor::SupervisorLimitsChange::replace(*limits),
+    ))
+    .await
+}
+/// The `supervisor` limits and their revision; the defaults at revision 0
+/// until saved. Read at the point of use, so an owner edit applies at once.
+pub async fn supervisor_limits(pool: &PgPool) -> Result<(supervisor::SupervisorLimits, i64)> {
+    let settings = settings(pool).await?;
+    Ok((
+        settings.supervisor_limits,
+        settings.supervisor_limits_revision,
+    ))
+}
+/// Replace the global supervisor document (its role text). `expected_revision`
+/// is its revision as last read, 0 before the first save.
+pub async fn save_global_supervisor_document(edit: Edit<'_>, markdown: &str) -> Result<Receipt> {
+    edit.apply(Change::GlobalSupervisorDocument(markdown.into()))
+        .await
+}
+/// The global supervisor document and its revision; empty at revision 0 until
+/// saved, which means the compiled global role text.
+pub async fn global_supervisor_document(pool: &PgPool) -> Result<(String, i64)> {
+    let settings = settings(pool).await?;
+    Ok((
+        settings.global_supervisor_markdown,
+        settings.global_supervisor_revision,
+    ))
+}
+/// Current Graph limits, defaulting until the first limits save.
+pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
+    let value: Option<Option<serde_json::Value>> =
+        sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
+            .fetch_optional(pool)
+            .await?;
+    let limits: StoreLimits = value
+        .flatten()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::Internal)?
+        .unwrap_or_default();
+    limits.graph.validate().map_err(|_| Error::Internal)?;
+    Ok(limits.graph)
+}
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
 pub async fn driver_limits(pool: &PgPool) -> Result<driver::DriverLimits> {
@@ -366,6 +432,40 @@ pub async fn driver_limits(pool: &PgPool) -> Result<driver::DriverLimits> {
 pub async fn node_limits(conn: &mut PgConnection) -> sqlx::Result<(crate::node::NodeLimits, i64)> {
     let (stored, revision): (Option<serde_json::Value>, i64) = sqlx::query_as(
         "SELECT node_limits,node_limits_revision FROM role_settings WHERE singleton",
+    )
+    .fetch_one(conn)
+    .await?;
+    let limits = match stored {
+        Some(value) => serde_json::from_value(value).map_err(|e| sqlx::Error::Decode(e.into()))?,
+        None => Default::default(),
+    };
+    Ok((limits, revision))
+}
+/// The playbook authoring limits and their revision (the defaults at revision
+/// 0 until first saved), read on the caller's connection, apart from the other
+/// Settings values.
+pub async fn authoring_limits(
+    conn: &mut PgConnection,
+) -> sqlx::Result<(crate::authoring::AuthoringLimits, i64)> {
+    let (stored, revision): (Option<serde_json::Value>, i64) = sqlx::query_as(
+        "SELECT authoring_limits,authoring_limits_revision FROM role_settings WHERE singleton",
+    )
+    .fetch_one(conn)
+    .await?;
+    let limits = match stored {
+        Some(value) => serde_json::from_value(value).map_err(|e| sqlx::Error::Decode(e.into()))?,
+        None => Default::default(),
+    };
+    Ok((limits, revision))
+}
+/// The source-retention byte limits and their revision (the defaults at
+/// revision 0 until first saved), read on the caller's connection, apart from
+/// the other Settings values.
+pub async fn source_retention_limits(
+    conn: &mut PgConnection,
+) -> sqlx::Result<(crate::source_retention::SourceRetentionLimits, i64)> {
+    let (stored, revision): (Option<serde_json::Value>, i64) = sqlx::query_as(
+        "SELECT source_retention_limits,source_retention_limits_revision FROM role_settings WHERE singleton",
     )
     .fetch_one(conn)
     .await?;

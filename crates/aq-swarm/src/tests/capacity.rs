@@ -48,6 +48,8 @@ fn a_deferring_node_is_ineligible_and_none_of_its_slots_is_idle() {
         required_bytes: Some(34_359_738_368),
     };
     let snapshot = Snapshot {
+        target: None,
+        material_delivery: None,
         observed_at_ms: Some(900),
         expires_at_ms: 2_000,
         credential_bindings: Vec::new(),
@@ -137,4 +139,105 @@ fn class_table_maps_model_families() {
 fn reason_notes_a_cut_candidate_list() {
     assert_eq!(reason(None, false), None);
     assert!(reason(None, true).unwrap().contains("128 most recent"));
+}
+
+#[test]
+fn provider_counts_per_attempt_delivery_and_rejects_stale_or_mismatched_readiness() {
+    use aq_selection::{DeliveryCapability, ExecutionTarget, ProvisioningReadiness};
+    let artifact = |id: &str| aq_selection::ArtifactRef {
+        id: aq_selection::Text::new(id).unwrap(),
+        version: aq_selection::Text::new("1").unwrap(),
+        digest: aq_selection::Digest::of(id.as_bytes()),
+    };
+    let profile = artifact("credential");
+    let adapter = artifact("delivery");
+    let target = ExecutionTarget::Worker {
+        node_id: uuid::Uuid::nil(),
+        boot_id: uuid::Uuid::from_u128(1),
+    };
+    let mut snapshot = Snapshot {
+        target: Some(target.clone()),
+        material_delivery: Some(DeliveryCapability {
+            adapter: adapter.clone(),
+            version: 1,
+        }),
+        observed_at_ms: Some(900),
+        expires_at_ms: 2_000,
+        credential_bindings: vec![Binding {
+            credential_profile: profile.clone(),
+            credential_revision: 1,
+            available: false,
+            observed_at_ms: 900,
+            expires_at_ms: 2_000,
+            preparation: Some(ProvisioningReadiness {
+                owner: artifact("owner"),
+                credential_profile: profile.clone(),
+                credential_revision: 1,
+                target,
+                delivery: DeliveryCapability {
+                    adapter,
+                    version: 1,
+                },
+                observed_at_ms: 900,
+                expires_at_ms: 1_500,
+            }),
+        }],
+    };
+    let availability = |s: &Snapshot, now| {
+        provider_availability(
+            vec![AccountInput {
+                provider: "openai".into(),
+                account_reference: "subscription".into(),
+                enabled: true,
+                profiles: vec![profile.clone()],
+            }],
+            &live(std::iter::once(s), Some, now),
+            now,
+        )
+        .unwrap()
+        .remove(0)
+    };
+    assert_eq!(availability(&snapshot, 1_000).available_nodes, 1);
+    assert_eq!(
+        availability(&snapshot, 1_000).state,
+        AvailabilityState::Available
+    );
+    assert_eq!(
+        availability(&snapshot, 1_000).fresh_until.unwrap().0,
+        crate::timestamp(1_500).unwrap().0
+    );
+    snapshot.credential_bindings.push(Binding {
+        credential_profile: profile.clone(),
+        credential_revision: 1,
+        preparation: None,
+        available: true,
+        observed_at_ms: 900,
+        expires_at_ms: 2_000,
+    });
+    assert_eq!(
+        availability(&snapshot, 1_000).available_nodes,
+        1,
+        "multiple bindings still count as one node"
+    );
+    snapshot.credential_bindings.pop();
+    assert_eq!(availability(&snapshot, 1_500).available_nodes, 0);
+    snapshot.credential_bindings[0]
+        .preparation
+        .as_mut()
+        .unwrap()
+        .credential_revision = 2;
+    assert_eq!(availability(&snapshot, 1_000).available_nodes, 0);
+    snapshot.credential_bindings[0]
+        .preparation
+        .as_mut()
+        .unwrap()
+        .credential_revision = 1;
+    snapshot.material_delivery.as_mut().unwrap().adapter = artifact("other-adapter");
+    assert_eq!(availability(&snapshot, 1_000).available_nodes, 0);
+    snapshot.credential_bindings[0].available = true;
+    assert_eq!(availability(&snapshot, 1_000).available_nodes, 1);
+    assert_eq!(
+        availability(&snapshot, 2_000).state,
+        AvailabilityState::Unknown
+    );
 }

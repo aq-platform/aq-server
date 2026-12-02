@@ -1,12 +1,12 @@
 {
   "component": "aq-dashboard",
-  "archive": "aq-dashboard-v0.1.7.tar.gz",
+  "archive": "aq-dashboard-v0.1.8.tar.gz",
   "schema_version": 1,
-  "tag": "v0.1.7",
-  "version": "0.1.7",
-  "source_revision": "ce34824e58777a192ebfa458f5917d3b5ed4dee6",
-  "asset_url": "https://github.com/ElectricJack/aq-dashboard/releases/download/v0.1.7/aq-dashboard-v0.1.7.tar.gz",
-  "archive_sha256": "16b05ac79dfce3ab7adfa163e4971e1de9b1512fdb544ce668a4205c90ec9d90",
-  "dashboard_digest": "sha256:dcd21fa2c250dedb679eb24de820aaa6db6bc7582023b987ba8a2a74cd53b2cc",
+  "tag": "v0.1.8",
+  "version": "0.1.8",
+  "source_revision": "e6af47d8bb13d1bf5fece8925450def9705d309e",
+  "asset_url": "https://github.com/aq-platform/aq-dashboard/releases/download/v0.1.8/aq-dashboard-v0.1.8.tar.gz",
+  "archive_sha256": "78580996cfd1e8d0af9cb5a302260d37ec69db5232ef86c8c05a3771b132afaa",
+  "dashboard_digest": "sha256:0bbb328ebd81f5084e146c7b3135bfcd108e563d45bca048f5891dde593bacbc",
   "manifest_schema_version": 2
 }

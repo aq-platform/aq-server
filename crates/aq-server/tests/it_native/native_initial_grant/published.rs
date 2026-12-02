@@ -299,16 +299,37 @@ async fn final_fence_refuses_expiry_after_observed_shared_quota_lock_wait() {
     .execute(&mut *blocker)
     .await
     .unwrap();
-    let state = c.case.env.env.state.clone();
-    let authenticated = auth(&c).await;
-    let request = c.request.clone();
-    let task = tokio::spawn(async move {
-        initial_grant::prepare(&state, &authenticated, &request, Uuid::new_v4()).await
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(1),async{loop{
-        let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%aq-native-preparation-quota-v1%')").fetch_one(&c.case.env.env.pool).await.unwrap();
-        if waiting{break}tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }}).await.expect("must observe actual quota lock wait");
+    // Wait for the condition, not for a deadline: the preparation is waiting on
+    // the held quota lock. Its own lock timeout can end an attempt first when
+    // this process is starved; that attempt changed nothing (a retryable 503),
+    // so a new one is started and observed.
+    let task = 'attempt: loop {
+        let state = c.case.env.env.state.clone();
+        let authenticated = auth(&c).await;
+        let request = c.request.clone();
+        let task = tokio::spawn(async move {
+            initial_grant::prepare(&state, &authenticated, &request, Uuid::new_v4()).await
+        });
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%aq-native-preparation-quota-v1%')").fetch_one(&c.case.env.env.pool).await.unwrap();
+            if waiting {
+                break 'attempt task;
+            }
+            if task.is_finished() {
+                let ended = task.await.unwrap();
+                let error = ended
+                    .map(|_| ())
+                    .expect_err("a held quota lock cannot be passed");
+                assert_eq!(
+                    error.status(),
+                    503,
+                    "only a lock timeout may end it: {error:?}"
+                );
+                continue 'attempt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
     c.clock
         .store(c.plan.clock.expires_at_ms as i64, Ordering::SeqCst);
     blocker.commit().await.unwrap();

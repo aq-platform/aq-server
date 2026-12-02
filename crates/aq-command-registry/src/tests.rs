@@ -1,6 +1,57 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[test]
+fn supervisor_mail_forwards_outer_operation_id_in_both_directions() {
+    let registry = Registry::new(&actions()).unwrap();
+    let send = registry.get("message.send").unwrap();
+    let route = send.supervisor.as_ref().unwrap();
+    assert_eq!(route.path, "/v1/supervisor/messages/send");
+    // Global -> project and project -> global use the same recipient kind.
+    for target in [Uuid::from_u128(1), Uuid::from_u128(2)] {
+        let operation = Uuid::new_v4();
+        let mut request = request(json!({
+            "message_id": Uuid::new_v4(), "thread_id": target,
+            "recipient": {"kind": "global_supervisor", "conversation_id": target},
+            "body": "Check stuck work and reply by mail."
+        }));
+        request.operation_id = Some(operation);
+        let mut expected = Value::Object(request.params.clone());
+        expected["operation_id"] = json!(operation);
+        let forwarded = send.forward(route, &request, None).unwrap();
+        assert_eq!(forwarded.body, Some(expected));
+        // A caller that already supplies the body ID retains that identity.
+        let body_operation = Uuid::new_v4();
+        request
+            .params
+            .insert("operation_id".into(), json!(body_operation));
+        let body = send.forward(route, &request, None).unwrap().body.unwrap();
+        assert_eq!(body["operation_id"], json!(body_operation));
+        assert_eq!(body["thread_id"], json!(target));
+    }
+}
+
+#[test]
+fn supervisor_ack_forwards_outer_operation_id() {
+    let registry = Registry::new(&actions()).unwrap();
+    let ack = registry.get("message.ack").unwrap();
+    let route = ack.supervisor.as_ref().unwrap();
+    let operation = Uuid::new_v4();
+    let mut request = request(json!({
+        "recipient": {"kind":"global_supervisor", "conversation_id":Uuid::new_v4()},
+        "message_id":Uuid::new_v4(), "disposition":"read"
+    }));
+    request.operation_id = Some(operation);
+    let body = ack.forward(route, &request, None).unwrap().body.unwrap();
+    assert_eq!(body["operation_id"], json!(operation));
+    let explicit = Uuid::new_v4();
+    request
+        .params
+        .insert("operation_id".into(), json!(explicit));
+    let body = ack.forward(route, &request, None).unwrap().body.unwrap();
+    assert_eq!(body["operation_id"], json!(explicit));
+}
+
 fn actions() -> Vec<ActionSpec> {
     vec![
         ActionSpec {
@@ -772,6 +823,10 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "result.show",
         "result.detail",
         "attempt.show",
+        "message.send",
+        "message.inbox",
+        "message.body",
+        "message.ack",
     ];
     let r = Registry::new(&actions()).unwrap();
     for c in r.commands() {
@@ -810,7 +865,11 @@ fn owner_commands_follow_the_supervisor_route_policy() {
 #[test]
 fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_identity() {
     let r = Registry::new(&actions()).unwrap();
-    for name in ["result.publication.show", "result.publication.reconcile"] {
+    for name in [
+        "result.publication.show",
+        "result.publication.reconcile",
+        "result.publication.redispatch",
+    ] {
         let c = r.get(name).unwrap();
         assert!(c.agent.is_none(), "no agent mutation capability is added");
         assert!(
@@ -835,11 +894,92 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
     for key in ["force", "retry", "resolve", "release", "accept"] {
         assert!(schema["properties"].get(key).is_none());
     }
+    // A redispatch names only the exact result, its repository and its own ID:
+    // the dispatch it replaces and the lease are the server's, never the caller's.
+    let c = r.get("result.publication.redispatch").unwrap();
+    let owner = c.owner.unwrap();
+    assert_eq!(owner.method, "POST");
+    assert!(owner.path.ends_with("/publication/redispatch"));
+    let schema = params_schema(&owner, &BTreeMap::new(), c.name);
+    let mut keys: Vec<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "operation_id",
+            "project_id",
+            "report_id",
+            "repository_id",
+            "revision"
+        ]
+    );
+}
+
+#[test]
+fn workspace_commands_check_the_callers_task_scope() {
+    use aq_agent_grants::{
+        Decision, Grant, GrantSet, Holder, RefusalCode, Relation, Scope, Target,
+    };
+    let registry = Registry::new(&actions()).unwrap();
+    let project = Uuid::from_u128(1);
+    let own_task = Uuid::from_u128(2);
+    for name in ["task.workspace.targets", "task.workspace.request"] {
+        let spec = registry.get(name).unwrap();
+        for (scope, allowed) in [
+            (Scope::TaskSelf, true),
+            (Scope::TaskSubtree, true),
+            (Scope::ProjectSelf, true),
+            (Scope::Project(project), true),
+            (Scope::Project(Uuid::from_u128(3)), false),
+            (Scope::AttemptSelf, false),
+        ] {
+            let grants = GrantSet::new(vec![Grant::new(
+                aq_agent_grants::op::WORKSPACE_REQUEST,
+                scope,
+            )])
+            .unwrap();
+            let (decision, target) = authorize(
+                spec,
+                &mut Map::new(),
+                &grants,
+                AgentScope {
+                    holder: Holder { project },
+                    own_task,
+                    relation: Relation::Other,
+                },
+            );
+            assert_eq!(
+                target,
+                Target::Task {
+                    project,
+                    relation: Relation::Own
+                }
+            );
+            match decision {
+                Decision::Allow(_) => assert!(allowed, "{name} {scope}"),
+                Decision::Deny(refusal) => {
+                    assert!(!allowed, "{name} {scope}: {refusal:?}");
+                    assert_eq!(refusal.code, RefusalCode::ScopeDenied);
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
     let registry = Registry::new(&actions()).unwrap();
+    let targets = registry.get("task.workspace.targets").unwrap();
+    assert_eq!(targets.kind, Kind::Read);
+    assert_eq!(targets.grant, Some(aq_agent_grants::op::WORKSPACE_REQUEST));
+    assert_eq!(targets.target, TargetRule::OwnTask);
+    assert!(targets.owner.is_none() && targets.supervisor.is_none());
+    assert_eq!(targets.agent.unwrap().path, "/v1/agent/workspace/targets");
     let request = registry.get("task.workspace.request").unwrap();
     assert!(request.supervisor.is_none());
     assert_eq!(request.agent.unwrap().path, "/v1/agent/workspace/request");
@@ -929,4 +1069,169 @@ fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
         assert_eq!(forwarded.uri, path);
         assert!(command.agent.is_none() && command.supervisor.is_none());
     }
+}
+
+#[test]
+fn global_supervisor_tools_are_owner_and_supervisor_only() {
+    let r = Registry::new(&actions()).unwrap();
+    for (name, method, suffix) in [
+        ("supervisor.inspect", "GET", "inspect"),
+        ("supervisor.nudge", "POST", "nudge"),
+        ("supervisor.restart", "POST", "restart"),
+    ] {
+        let command = r.get(name).unwrap();
+        assert!(command.agent.is_none());
+        let owner = command.owner.unwrap();
+        assert_eq!(owner.method, method);
+        assert_eq!(owner.path, format!("/api/supervisors/{{id}}/{suffix}"));
+        assert_eq!(
+            command.supervisor.unwrap().path,
+            format!("{OWNER_PREFIX}{}", owner.path)
+        );
+        let params = params_schema(&owner, &BTreeMap::new(), name);
+        assert!(params.to_string().contains("conversation_id"));
+        let conversation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let mut stated = json!({"conversation_id":conversation});
+        if method == "POST" {
+            stated["operation_id"] = json!(operation);
+            if suffix == "restart" {
+                stated["fresh"] = json!(true);
+            } else {
+                stated["body"] = json!("Check stuck work");
+            }
+        }
+        let forwarded = command
+            .forward(command.supervisor.as_ref().unwrap(), &request(stated), None)
+            .unwrap();
+        assert_eq!(
+            forwarded.uri,
+            format!("{OWNER_PREFIX}/api/supervisors/{conversation}/{suffix}")
+        );
+        if method == "POST" {
+            let body = forwarded.body.unwrap();
+            assert_eq!(body["operation_id"], json!(operation));
+            assert!(
+                body.get("conversation_id").is_none(),
+                "path parameters do not reach the body"
+            );
+        } else {
+            assert!(forwarded.body.is_none());
+        }
+    }
+}
+
+#[test]
+fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("source.exports.orphans").unwrap();
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert_eq!(
+        available(command, Some(Principal::Supervisor), None).is_ok(),
+        cfg!(feature = "supervisor_full_access")
+    );
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    assert_eq!(command.owner.unwrap().path, "/api/source-exports/orphans");
+    if let Some(route) = command.supervisor {
+        assert_eq!(
+            route.path,
+            "/v1/supervisor/owner/api/source-exports/orphans"
+        );
+    }
+    assert_eq!(command.owner.unwrap().method, "POST");
+    for params in [json!({}), json!({"dry_run": false})] {
+        let forwarded = command
+            .forward(&command.owner.unwrap(), &request(params.clone()), None)
+            .unwrap();
+        assert_eq!(forwarded.body, Some(params));
+    }
+}
+
+#[test]
+fn every_role_settings_value_route_has_show_and_set_commands() {
+    let registry = Registry::new(&actions()).unwrap();
+    // Read the actual route assembly, not a second manually maintained list.
+    let http = include_str!("../../aq-role-settings/src/http.rs");
+    let paths: Vec<_> = http
+        .split(".route(")
+        .skip(1)
+        .filter_map(|route| {
+            let (path, args) = route.trim_start().strip_prefix('"')?.split_once('"')?;
+            let handler = args.trim_start().strip_prefix(',')?.trim_start();
+            handler.starts_with("value").then_some(path)
+        })
+        .collect();
+    assert!(!paths.is_empty(), "no Settings value routes found");
+    for path in paths {
+        for (suffix, method) in [("show", "GET"), ("set", "PUT")] {
+            let command = registry
+                .commands()
+                .iter()
+                .find(|command| {
+                    command.name.starts_with("settings.")
+                        && command.name.ends_with(suffix)
+                        && command
+                            .owner
+                            .is_some_and(|r| r.path == path && r.method == method)
+                })
+                .unwrap_or_else(|| panic!("{method} {path} needs a Settings {suffix} command"));
+            let owner = command.owner.unwrap();
+            assert!(command.agent.is_none());
+            #[cfg(feature = "supervisor_full_access")]
+            {
+                let supervisor = command.supervisor.unwrap();
+                assert_eq!(supervisor.path, format!("{OWNER_PREFIX}{path}"));
+                assert_eq!(supervisor.method, method);
+            }
+            let mut params = json!({});
+            if suffix == "set" {
+                let schema = params_schema(&owner, &BTreeMap::new(), command.name);
+                let required = schema["required"].as_array().unwrap();
+                for key in ["expected_revision", "operation_id"] {
+                    assert!(required.contains(&json!(key)), "{}: {key}", command.name);
+                }
+                params = json!({"expected_revision":"7"});
+                let field = schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "expected_revision" | "operation_id"))
+                    .unwrap();
+                params[field] = if field == "markdown" {
+                    json!("text")
+                } else {
+                    json!({})
+                };
+            }
+            let mut request = request(params.clone());
+            request.operation_id = Some(Uuid::new_v4());
+            let forwarded = command.forward(&owner, &request, None).unwrap();
+            assert_eq!(forwarded.uri, path);
+            if suffix == "set" {
+                params["operation_id"] = json!(request.operation_id.unwrap());
+                assert_eq!(forwarded.body, Some(params));
+            } else {
+                assert_eq!(forwarded.body, None);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "supervisor_full_access")]
+fn published_settings_commands_match_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let settings = |document: &Value| -> Vec<Value> {
+        document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| command["name"].as_str().unwrap().starts_with("settings."))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(settings(&generated), settings(&published));
 }

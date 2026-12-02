@@ -268,4 +268,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "The intelligence registry: credentials and recent observations",
         "/api/intelligence/registry",
     ),
+    // Long-running supervisors (design 7.4): bounded, read-only excerpts for the
+    // global supervisor and the owner. The supervisor route is set in `catalog()`.
+    owner(
+        "platform.diagnostics",
+        "dashboard.read",
+        "Platform diagnostics: recent server warnings and errors, Postgres lock waits and long statements, owner-loop lag and the event rate (global supervisor and owner; read-only; bounded by the supervisor Settings)",
+        "/api/platform/diagnostics",
+    ),
 ];

@@ -16,19 +16,9 @@ deleted at cutover.
 
 ## Global constraints
 
-- **Compile-time flag `long_running_supervisors`.**
-  - It goes in the `[features]` of `aq-server`, `aq-supervisor-host`,
-    `aq-supervisor-control`, `aq-command-registry`, `aq-role-settings`,
-    `aq-playbook-domain` and `aq-delivery`, and the `aq-server` feature
-    forwards it.
-  - Added code sits behind `#[cfg(feature = "long_running_supervisors")]`.
-  - Where existing behaviour changes, the old path stays under
-    `#[cfg(not(...))]` until P12 deletes it.
-  - The flag is never a Setting.
-  - Builds without the flag behave as main does today, and every existing
-    test passes unchanged.
-  - If the owner chooses a single-branch replacement (design Q6), drop the
-    flag and the `not` branches. The phases stay the same.
+- **Cutover status.** Persistent supervisor sessions are now the default.
+  The transition feature and bounded-turn branches have been removed in P12.
+  The phases below describe the original implementation sequence.
 - **Migrations.**
   - Main's latest migration is `0192_route_error_retries_and_held_attempts_index.sql`,
     so new ones start at `0193`.
@@ -652,7 +642,7 @@ chat. Every qualification step is recorded as passed.
 ## P12. Cutover and deletion
 
 **Scope.**
-1. Enable `long_running_supervisors` in the release images.
+1. Make persistent supervisor sessions the default in the release images.
 2. Roll the server and supervisor images together, because the supervisor
    binary embeds the registry.
 3. Delete the per-turn path and the flag conditions, as listed in design §10:
@@ -709,7 +699,7 @@ chat. Every qualification step is recorded as passed.
 **Acceptance.**
 - `grep -rn 'central_supervisor_\|CentralPlan\|dispatch::prepare_turn\|hold_followup' crates`
   returns nothing outside dropped-migration history.
-- `grep -rn 'long_running_supervisors' .` returns nothing.
+- No transition feature remains in code or manifests.
 
 ## Rollout and cutover
 

@@ -28,6 +28,8 @@ struct Graph {
     /// A first history page served instead of the synthetic one.
     history: Arc<Mutex<Option<Value>>>,
     revisions: Arc<Mutex<HashMap<u64, Value>>>,
+    /// Graph's blocker aggregate per task; a task without one answers 404.
+    readiness: Arc<Mutex<HashMap<Uuid, Value>>>,
 }
 fn reply(status: u16, body: &Value) -> Response {
     Response::builder()
@@ -51,6 +53,9 @@ async fn read_node(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) ->
 }
 async fn read_context(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.contexts.lock().unwrap().get(&id))
+}
+async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
+    found(g.readiness.lock().unwrap().get(&id))
 }
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
@@ -116,7 +121,7 @@ fn edge(w: Uuid, source: Uuid, target: Uuid, edge_type: &str) -> Value {
         "created_at":"2026-01-01T00:00:00Z","description":null})
 }
 fn context(root: &Value, nodes: Vec<Value>, edges: Vec<Value>, truncated: bool) -> Value {
-    json!({"node":root,"nodes":nodes,"edges":edges,"pinned_revisions":[],"truncated":truncated})
+    json!({"node":root,"nodes":nodes,"edges":edges,"pinned_revisions":[],"truncated":truncated,"omitted_relationships":{}})
 }
 /// A complete Context with no neighbours.
 fn alone(root: &Value) -> Value {
@@ -128,6 +133,35 @@ fn blocked_by(root: &Value, blocker: &Value) -> Value {
     let w = uuid(&root["workspace_id"]);
     let blocks = edge(w, uuid(&blocker["id"]), uuid(&root["id"]), "blocks");
     context(root, vec![blocker.clone()], vec![blocks], false)
+}
+
+/// A Context bounded to `shown` of `root`'s `completed` blockers (plus the
+/// `open` one when it is not omitted), with Graph's exact omitted count, and
+/// Graph's aggregate over all of them.
+fn many_blockers(
+    root: &Value,
+    completed: usize,
+    shown: usize,
+    open: Option<&Value>,
+) -> (Value, Value) {
+    let uuid = |v: &Value| v.as_str().unwrap().parse::<Uuid>().unwrap();
+    let w = uuid(&root["workspace_id"]);
+    let blockers: Vec<Value> = (0..completed)
+        .map(|n| task(Uuid::new_v4(), w, &format!("Done {n}"), "completed"))
+        .collect();
+    let edges: Vec<Value> = blockers
+        .iter()
+        .take(shown)
+        .map(|b| edge(w, uuid(&b["id"]), uuid(&root["id"]), "blocks"))
+        .collect();
+    let total = completed + usize::from(open.is_some());
+    let shown_nodes: Vec<Value> = blockers.into_iter().take(shown).collect();
+    let mut context = context(root, shown_nodes, edges, true);
+    context["omitted_relationships"] = json!({"blocks": total - shown});
+    let unsatisfied: Vec<Value> = open.iter().map(|o| o["id"].clone()).collect();
+    let aggregate = json!({"ready":open.is_none(),"total_blockers":total,"satisfied_blockers":completed,
+        "unsatisfied_blocker_ids":unsatisfied,"unsatisfied_blockers_truncated":false});
+    (context, aggregate)
 }
 
 /// A child task under a parent and a grandparent.
@@ -177,6 +211,10 @@ fn fake_graph(graph: &Graph) -> Router {
         .route("/v1/workspaces/{w}/nodes", get(list_nodes))
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
         .route("/v1/workspaces/{w}/nodes/{id}/context", get(read_context))
+        .route(
+            "/v1/workspaces/{w}/nodes/{id}/readiness",
+            get(read_readiness),
+        )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
@@ -227,6 +265,9 @@ impl Fixture {
     /// The fixture's attempt holds this task.
     fn held(&self) -> Uuid {
         self.f.selection.lineage.task_id
+    }
+    fn put_readiness(&self, id: Uuid, aggregate: Value) {
+        self.graph.readiness.lock().unwrap().insert(id, aggregate);
     }
     fn put_context(&self, id: Uuid, context: Value) {
         self.graph.contexts.lock().unwrap().insert(id, context);
@@ -371,6 +412,74 @@ async fn work_explains_readiness_blockers_and_attached_execution() {
     let unsure = x.work(unknown).await;
     assert_eq!(unsure["readiness"]["state"], "unknown");
     assert_eq!(unsure["readiness"]["complete"], false);
+    assert_eq!(
+        unsure["readiness"]["reasons"][0]["code"],
+        "context_truncated"
+    );
+}
+
+/// A task with more completed blockers than the Context holds is ready, and one
+/// with an open blocker among the omitted ones waits naming it; neither is
+/// `unknown`. Without Graph's aggregate the truncation still makes it unknown.
+#[tokio::test]
+async fn a_truncated_context_settles_blockers_from_graphs_aggregate() {
+    let x = setup().await;
+    let w = x.w();
+    let (many, waiting, failed) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (many_node, waiting_node) = (
+        task(many, w, "Many", "active"),
+        task(waiting, w, "Waiting", "active"),
+    );
+    let (context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    x.put_context(many, context);
+    x.put_readiness(many, aggregate);
+    let open = task(Uuid::new_v4(), w, "Last one", "active");
+    let (context, aggregate) = many_blockers(&waiting_node, 120, 62, Some(&open));
+    x.put_context(waiting, context);
+    x.put_readiness(waiting, aggregate);
+    let (context, _) = many_blockers(&task(failed, w, "Failed", "active"), 120, 62, None);
+    x.put_context(failed, context);
+
+    let ready = x.work(many).await["readiness"].clone();
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["complete"], true);
+    assert_eq!(ready["reasons"], json!([]));
+    assert_eq!(
+        ready["blocker_counts"],
+        json!({"total":"120","satisfied":"120","unsatisfied":"0"})
+    );
+    assert_eq!(ready["blockers"].as_array().unwrap().len(), 62);
+
+    let blocked = x.work(waiting).await["readiness"].clone();
+    assert_eq!(blocked["state"], "waiting");
+    assert_eq!(
+        blocked["blocker_counts"],
+        json!({"total":"121","satisfied":"120","unsatisfied":"1"})
+    );
+    let named = (blocked["blockers"].as_array().unwrap().iter())
+        .find(|b| b["satisfied"] == false)
+        .unwrap();
+    assert_eq!(named["id"], open["id"]);
+    assert_eq!(named["edge_id"], Value::Null);
+
+    let unknown = x.work(failed).await["readiness"].clone();
+    assert_eq!(unknown["state"], "unknown");
+    assert_eq!(unknown["reasons"][0]["code"], "context_truncated");
+    assert!(unknown.get("blocker_counts").is_none());
+}
+
+/// A truncated Context's graph read reports the relationships it left out.
+#[tokio::test]
+async fn graph_reports_the_true_edge_count_of_a_truncated_context() {
+    let x = setup().await;
+    let root = Uuid::new_v4();
+    let (context, _) = many_blockers(&task(root, x.w(), "Root", "active"), 120, 62, None);
+    x.put_context(root, context);
+    let g = x.get(&format!("/tasks/{root}/graph")).await;
+    assert_eq!(g["truncated"], true);
+    assert_eq!(g["omitted"]["relationships"], json!({"blocks":"58"}));
+    assert_eq!(g["omitted"]["edges_total"], "120");
+    assert_eq!(g["omitted"]["exact"], false);
 }
 
 /// Graph's ready query leaves out a task under a draft or retired ancestor
@@ -604,6 +713,44 @@ async fn disabled_and_missing_roles_hold_their_tasks(x: &Fixture, review: Uuid, 
     );
 }
 
+/// A supervisor can tell a hung launch from a quiet run: the attached execution names its
+/// node and the last time the server recorded an event of it.
+#[tokio::test]
+async fn work_execution_shows_node_and_last_event_time() {
+    let x = setup().await;
+    let (held, pool) = (x.held(), x.pool().await);
+    x.put_context(held, alone(&task(held, x.w(), "Held", "active")));
+    let attempt = x.f.profiled.offer.binding.attempt_id;
+    let node: Uuid =
+        sqlx::query_scalar("SELECT node_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let silent = x.get(&format!("/tasks/{held}/work")).await;
+    assert_eq!(silent["execution"]["node_id"], json!(node));
+    assert_eq!(silent["execution"]["last_event_at_ms"], Value::Null);
+    sqlx::query("INSERT INTO observation_nodes(node_id,event_count,retained_bytes) VALUES($1,2,0)")
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (sequence, at) in [(1_i64, 1_000_i64), (2, 5_000)] {
+        sqlx::query("INSERT INTO observation_events(event_id,node_id,sequence,lineage_id,attempt_id,recorded_at_ms,record,decision) VALUES($1,$2,$3,$4,$5,$6,'{}','{}')")
+            .bind(Uuid::new_v4())
+            .bind(node)
+            .bind(sequence)
+            .bind(held)
+            .bind(attempt)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let seen = x.get(&format!("/tasks/{held}/work")).await;
+    assert_eq!(seen["execution"]["last_event_at_ms"], json!(5_000));
+}
+
 #[tokio::test]
 async fn task_pages_carry_attached_executions() {
     let x = setup().await;
@@ -824,6 +971,13 @@ fn work_and_history_examples_match_the_schema() {
     .unwrap();
     work["data"]["readiness"]["reasons"][0]["code"] = json!("held_for_fun");
     assert!(!aq_agent_api::check(&schema, &schema, &work));
+    work["data"]["readiness"] = aq_human_work::readiness(
+        Some("active"),
+        None,
+        vec![],
+        aq_human_work::TaskDependencies::new(vec![], false),
+    );
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
 }
 
 async fn set_routing(pool: &sqlx::PgPool, enabled: bool) {

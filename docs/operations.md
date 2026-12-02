@@ -947,3 +947,34 @@ These belong to the hosted-access plan; see it for the procedures:
 
 Off-host encrypted backups and restore drills belong to the recovery proof
 plan.
+
+## Supervisor digest scheduling observations
+
+Project digests report that project's holds and completion throughput. Fleet
+idle-slot/ready findings and fleet throughput go only to the global supervisor.
+The ready count and free slots are platform-wide capacity samples, not a claim
+that every free slot can run every ready task.
+
+Scheduling reasons in an idle-slot finding count **poll decisions in the latest
+recorded scheduling minute**, including repeated polls and poll-level decisions
+without a task. They are not counts of distinct ready tasks, may exceed the ready
+count, and are sampled independently of capacity. Observed task IDs are distinct
+within each reason; they describe the observed ready page, not an exhaustive
+inventory of all affected tasks. Reasons are bounded to five per finding, with
+`project_node_ineligible` retained first when present.
+
+`zero_available_slots` means the polling node advertised zero available slots.
+It blocks offers for that poll; free slots on another node or at another sample
+time do not clear that constraint. Check the node's advertised capacity and
+current attempts. This reason alone does not establish a harness shortage or a
+fleet-wide capacity shortage.
+
+`project_node_ineligible` means a polling node is excluded by the project's
+execution binding. The node must satisfy at least one of `allow_enrolled_nodes`,
+`allowed_node_ids`, or membership in an `allowed_worker_groups` group configured
+under the server's project worker groups. The finding lists the task IDs observed
+on the rejected project's ready page. To clear it, use an eligible worker or have
+the owner update the project's node/group eligibility policy (and group membership
+where applicable) to admit the intended worker. Extra slots on an excluded node
+do not help. A diagnostic Graph read failure yields no task observation; a later
+successful poll can supply it.

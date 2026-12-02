@@ -45,8 +45,14 @@ fn graph_response(status: u16, body: &Value) -> Response {
         .body(Body::from(body.to_string()))
         .unwrap()
 }
-async fn read_node(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
-    match g.nodes.lock().unwrap().get(&id) {
+async fn read_node(State(g): State<Graph>, Path((workspace, id)): Path<(Uuid, Uuid)>) -> Response {
+    match g
+        .nodes
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|n| n["workspace_id"] == json!(workspace))
+    {
         Some(n) => graph_response(200, n),
         None => graph_response(
             404,

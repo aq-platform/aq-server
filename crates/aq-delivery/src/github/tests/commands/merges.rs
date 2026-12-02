@@ -99,6 +99,26 @@ async fn merge_outcomes_other_than_merged_delete_nothing() {
         (c.outcome, c.output),
         ("refused", json!({"reason": "unreachable"}))
     );
+    // A rate limit is transient (live #347, 2026-11-29): the merge is asked again, not refused.
+    let limited = vec![
+        ("x-ratelimit-remaining", "0".into()),
+        ("x-ratelimit-reset", "1795910400".into()),
+    ];
+    mock.reply(403, limited, json!({"message": "API rate limit exceeded"}));
+    let step = delivery
+        .pull_request_merge(
+            TaskOperation::new(Uuid::from_u128(6), &target(), TASK),
+            7,
+            MergeGuard {
+                method: MergeMethod::Squash,
+                expected_head: &sha('a'),
+                result_head: None,
+                queue: Default::default(),
+                check_log_bytes: 0,
+            },
+        )
+        .await;
+    assert!(matches!(step, Step::Retry(_)), "{step:?}");
     assert!(git.operations().is_empty());
 }
 

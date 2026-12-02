@@ -25,8 +25,7 @@ pub(super) async fn begin(
     if let Some(old) = operation.replay(&mut tx).await? {
         return Ok(Json(old));
     }
-    r.check_new_transfer(&mut tx, &rt, a.retention_released)
-        .await?;
+    r.check_new_transfer(&mut tx, a.retention_released).await?;
     r.check_staging(&mut tx, &rt, &s).await?;
     let out = r.reserve(&mut tx, n.id()).await?;
     operation.record(&mut tx, &out).await?;
@@ -124,7 +123,6 @@ impl BeginRequest {
     async fn check_new_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        rt: &Runtime,
         released: bool,
     ) -> Result<()> {
         if crate::profiled_execution::has_delivery_grant(
@@ -142,7 +140,7 @@ impl BeginRequest {
         if released {
             return Err(conflict("attempt retention has already been released"));
         }
-        if self.manifest.bundle_bytes > rt.config.max_bundle_bytes {
+        if self.manifest.bundle_bytes > limits(tx).await?.max_bundle_bytes {
             return Err(AppError::PayloadTooLarge("bundle limit exceeded".into()));
         }
         Ok(())
@@ -175,7 +173,7 @@ impl BeginRequest {
         if (used as u64)
             .saturating_add(self.manifest.manifest_bytes)
             .saturating_add(self.manifest.bundle_bytes)
-            > rt.config.max_staging_bytes
+            > limits(tx).await?.max_staging_bytes
         {
             return Err(AppError::PayloadTooLarge(
                 "source staging quota exhausted".into(),

@@ -124,12 +124,12 @@ fn clock_ms() -> i64 {
 }
 
 impl authoring::Server for Host {
-    fn config(&self) -> authoring::Config {
-        authoring::Config {
+    async fn config(&self) -> authoring::Result<authoring::Config> {
+        Ok(authoring::Config {
             keep_finished_runs: 3,
             facts_restarts: 1,
             ..authoring::Config::default()
-        }
+        })
     }
     fn now_ms(&self) -> i64 {
         clock_ms()

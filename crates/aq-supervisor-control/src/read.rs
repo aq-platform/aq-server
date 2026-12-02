@@ -10,6 +10,10 @@ use axum::{
 use sqlx::{Postgres, Row, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
+
+/// Shared bounded inbox page used by the API and wake notices.
+pub mod inbox;
+
 #[derive(Clone)]
 pub struct ReadOwner {
     pub id: Uuid,
@@ -42,21 +46,14 @@ pub fn delegated(extensions: &axum::http::Extensions) -> Option<ReadOwner> {
     }
 }
 pub async fn owner(tx: &mut Transaction<'_, Postgres>, actor: Uuid) -> Result<ReadOwner, Error> {
-    let row=sqlx::query("SELECT u.id,u.email,u.issuer,u.subject,a.approved_identity FROM central_supervisor_actors a JOIN users u ON u.id=a.approved_by WHERE a.actor_id=$1 AND u.role='owner' FOR SHARE OF u").bind(actor).fetch_optional(&mut **tx).await?.ok_or(Error(StatusCode::FORBIDDEN,"Supervisor owner authorization is unavailable"))?;
-    let owner = ReadOwner {
+    let row = sqlx::query("SELECT u.id,u.email,u.issuer,u.subject FROM supervisor_controls c JOIN users u ON u.id=c.approved_by WHERE c.actor_id=$1 AND c.enabled AND u.role='owner' FOR SHARE OF c,u")
+        .bind(actor).fetch_optional(&mut **tx).await?.ok_or(Error(StatusCode::FORBIDDEN,"Supervisor owner authorization is unavailable"))?;
+    Ok(ReadOwner {
         id: row.get("id"),
         email: row.get("email"),
         issuer: row.get("issuer"),
         subject: row.get("subject"),
-    };
-    let expected = serde_json::json!({"id":owner.id,"email":owner.email,"issuer":owner.issuer,"subject":owner.subject,"role":"owner"});
-    if row.get::<serde_json::Value, _>("approved_identity") != expected {
-        return Err(Error(
-            StatusCode::FORBIDDEN,
-            "Supervisor owner identity changed",
-        ));
-    }
-    Ok(owner)
+    })
 }
 /// A refusal of the supervisor read API. Its own error code, so a supervisor
 /// can tell it from a manual-session refusal.
@@ -324,6 +321,38 @@ pub fn nest<S: Clone + Send + Sync + 'static>(
         .fallback(unserved)
         .layer(axum::middleware::from_fn_with_state(auth, gate));
     axum::Router::new().nest("/v1/supervisor/read", routes)
+}
+
+/// Mail metadata for the live controller. Bodies stay in the authenticated
+/// message API; owner mail precedes the separate internal inbox stream.
+pub struct SessionMail {
+    pub id: Uuid,
+    pub cursor: i64,
+    pub owner: bool,
+    pub sender: serde_json::Value,
+    pub acknowledged: bool,
+}
+
+pub async fn session_mail(
+    pool: &sqlx::PgPool,
+    conversation: Uuid,
+    delivered_cursor: i64,
+    inbox_cursor: i64,
+    outstanding: &[Uuid],
+) -> sqlx::Result<Vec<SessionMail>> {
+    let rows = sqlx::query("SELECT m.message_id,m.cursor,m.sender,m.thread_id=$1 AS owner,r.message_id IS NOT NULL AS acknowledged FROM supervisor_conversation_ids i JOIN mailbox_messages m ON (m.thread_id=i.conversation_id AND m.recipient->>'kind'='global_supervisor' AND m.sender->>'kind'='owner') OR (m.thread_id=i.inbox_id AND m.recipient->>'kind'='supervisor_inbox') LEFT JOIN supervisor_inbox_receipts r USING(message_id) WHERE i.conversation_id=$1 AND (m.cursor>CASE WHEN m.thread_id=$1 THEN $2 ELSE $3 END OR m.message_id=ANY($4)) ORDER BY owner DESC,m.cursor")
+        .bind(conversation).bind(delivered_cursor).bind(inbox_cursor).bind(outstanding)
+        .fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| SessionMail {
+            id: row.get("message_id"),
+            cursor: row.get("cursor"),
+            owner: row.get("owner"),
+            sender: row.get("sender"),
+            acknowledged: row.get("acknowledged"),
+        })
+        .collect())
 }
 
 #[cfg(test)]

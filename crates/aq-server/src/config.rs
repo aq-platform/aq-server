@@ -75,9 +75,6 @@ pub struct Config {
     /// Internal work (spec 0012): API endpoints for the model runners.
     #[serde(default)]
     pub internal_work: Option<aq_internal_work::InternalWorkConfig>,
-    /// Playbook authoring (spec 0013): `[playbook_authoring]`, all defaulted.
-    #[serde(default)]
-    pub playbook_authoring: aq_playbook_authoring::Config,
     /// `[supervisor_attachments]`: owner upload limits of the supervisor
     /// conversation; defaults 1 MiB and 4 files, never above them.
     #[serde(default)]
@@ -278,10 +275,6 @@ fn validate_basics(c: &Config) -> Result<(), (String, String)> {
     if !c.supervisor_attachments.valid() {
         let reason = "max_file_bytes must be 1 to 1048576 and max_files_per_message 1 to 4";
         return invalid("supervisor_attachments", reason.into());
-    }
-    if !c.playbook_authoring.valid() {
-        let reason = "a bound is zero or more than internal work accepts for agent work";
-        return invalid("playbook_authoring", reason.into());
     }
     let production = c.environment == Environment::Production;
     if production && matches!(c.auth, AuthConfig::Dev { .. }) {
@@ -504,7 +497,6 @@ mod tests {
             intelligence: None,
             provider_quota: vec![],
             internal_work: None,
-            playbook_authoring: Default::default(),
             supervisor_attachments: Default::default(),
             delivery: None,
         }

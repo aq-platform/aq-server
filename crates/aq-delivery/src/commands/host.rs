@@ -35,10 +35,10 @@ impl Delivery {
     /// The same commands, giving each aq-git call `deadline` (Settings
     /// `delivery-limits.git_transfer_timeout_ms`).
     pub fn git_waiting(&self, git_socket: &Path, deadline: Duration) -> Self {
-        Self::new(
-            Arc::new(SocketGit::new(git_socket).waiting(deadline)),
-            self.github.clone(),
-        )
+        Self {
+            git: Arc::new(SocketGit::new(git_socket).waiting(deadline)),
+            ..self.clone()
+        }
     }
 }
 
@@ -201,6 +201,20 @@ pub async fn frozen_request(
         "pull_request.await_checks" => {
             request["pull_request"] = json!(known.as_ref().map(number));
             accepting.freeze_wait(&mut request, input, now_ms)?;
+        }
+        "branch.renumber_migrations" => {
+            let Some(task) = task.filter(|_| !accepting.head.is_empty()) else {
+                return Ok(Err("no_branch"));
+            };
+            // The heads the forge branch may be at: the last publication's
+            // lease and a refresh recorded for this result head.
+            request["result_head"] = json!(accepting.head);
+            request["expected_old"] = json!(published_head(pool, task).await?);
+            request["pull_request_head"] =
+                json!(accepted_head(pool, Some(task), accepting.head).await?);
+            request["pull_request"] = json!(known.as_ref().map(number));
+            request["renumber_target"] = serde_json::to_value(&accepting.target)?;
+            request["check_log_bytes"] = json!(accepting.check_log_bytes.unwrap_or(0));
         }
         _ => {}
     }
@@ -379,6 +393,12 @@ async fn record_refresh(
             .bind(task).bind(project).bind(repository).bind(result).bind(from).bind(base).bind(now_ms),
         Refreshed::Merged(head) => sqlx::query("UPDATE delivery_branch_refreshes SET merged_head=$3 WHERE task_id=$1 AND result_head=$2 AND merged_head IS NULL")
             .bind(task).bind(result).bind(head),
+        // A renumbering is a refresh that is already merged: the forge branch is at `head`.
+        Refreshed::Renumbered { from, base, head } => sqlx::query("INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,base_head,merged_head,refreshes,queued_at_ms,seen_at_ms,requested_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$8,$8) \
+             ON CONFLICT(task_id) DO UPDATE SET project_id=$2,repository_id=$3,result_head=$4,from_head=$5,base_head=$6,merged_head=$7,seen_at_ms=$8,requested_at_ms=$8, \
+             queued_at_ms=CASE WHEN delivery_branch_refreshes.result_head=$4 THEN delivery_branch_refreshes.queued_at_ms ELSE $8 END, \
+             refreshes=CASE WHEN delivery_branch_refreshes.result_head=$4 THEN LEAST(delivery_branch_refreshes.refreshes+1,1000) ELSE 1 END")
+            .bind(task).bind(project).bind(repository).bind(result).bind(from).bind(base).bind(head).bind(now_ms),
     }
     .execute(db)
     .await?;
@@ -470,7 +490,7 @@ pub async fn run_step(
                 if crate::retained_publication::dispatched(pool, operation, report).await? {
                     return Ok(Some(
                         crate::retained_publication::recover_step(
-                            pool, db, delivery, target, frozen,
+                            pool, db, delivery, target, frozen, now_ms,
                         )
                         .await?,
                     ));
@@ -504,7 +524,7 @@ pub async fn run_step(
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
-                            pool, db, delivery, target, frozen,
+                            pool, db, delivery, target, frozen, now_ms,
                         )
                         .await?,
                     )
@@ -588,6 +608,17 @@ fn request_uuid(request: &Value, field: &str) -> Option<Uuid> {
         .and_then(|id| Uuid::parse_str(id).ok())
 }
 
+/// Whether `project` is paused (`project.pause`): a mechanism of the project's
+/// binding row, read where the merge is decided.
+async fn project_paused(pool: &PgPool, project: Uuid) -> Result<bool, DeliveryError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_execution_bindings WHERE project_id=$1 AND paused IS NOT NULL)",
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?)
+}
+
 struct MergeStep<'a> {
     frozen: FrozenCommand<'a>,
     project: Uuid,
@@ -635,12 +666,26 @@ impl MergeStep<'_> {
             std::ops::ControlFlow::Continue(pair) => pair,
             std::ops::ControlFlow::Break(step) => return Ok(step),
         };
+        // A paused project runs no merge: the step waits, and the merge is
+        // sent only after the project is resumed. A merge already recorded
+        // finishes its cleanup.
+
+        if retained.is_none() && project_paused(pool, self.project).await? {
+            return Ok(Some(Step::Retry("project paused".into())));
+        }
         if retained.is_none()
             && let std::ops::ControlFlow::Break(step) = self
                 .confirm(pool, (delivery, target), (pr, &current))
                 .await?
         {
             return Ok(step);
+        }
+
+        if let Err(error) = delivery
+            .observe_default_branch(pool, self.project, target, self.now_ms)
+            .await
+        {
+            tracing::warn!(project = %self.project, %error, "post-merge default branch checks deferred");
         }
         Ok(Some(
             delivery
@@ -748,6 +793,26 @@ impl MergeStep<'_> {
             head,
             sha,
         } = evidence;
+        let result = request_uuid(request, "result_id");
+        // A replayed merge of a result's already merged pull request (a held
+        // result brought back into delivery) records nothing again: the
+        // result's merge is recorded once, by the operation that saw it first.
+        if result.is_some() {
+            let recorded: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence \
+                 WHERE result_id=$1 AND task_id=$2 AND pull_request=$3 AND merge_sha=$4 AND operation_id<>$5)",
+            )
+            .bind(result)
+            .bind(self.task)
+            .bind(number)
+            .bind(&sha)
+            .bind(operation)
+            .fetch_one(pool)
+            .await?;
+            if recorded {
+                return Ok(true);
+            }
+        }
         // Commit the merge before the separately retryable branch deletion.
         let inserted = sqlx::query(
             "INSERT INTO delivery_merge_evidence(\
@@ -759,7 +824,7 @@ impl MergeStep<'_> {
         .bind(self.project)
         .bind(self.task)
         .bind(request_uuid(request, "attempt_id"))
-        .bind(request_uuid(request, "result_id"))
+        .bind(result)
         .bind(number)
         .bind(current)
         .bind(target.main_ref())

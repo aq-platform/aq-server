@@ -1,8 +1,8 @@
 //! Owner attachment contents for an authenticated supervisor runtime.
 //!
 //! [`dispatched`] reads a bound file only when its owner message was
-//! dispatched to the calling supervisor actor, the same rule as the raw
-//! download, so a supervisor never reads another actor's or an undispatched
+//! addressed to the calling supervisor actor, the same rule as the raw
+//! download, so a supervisor never reads another actor's or an unbound
 //! message's files. [`deliver`] extracts its text and ties the result to the
 //! conversation and message it belongs to, marked as user-provided reference
 //! material. Every outcome is an explicit [`crate::extract::State`]; text
@@ -43,14 +43,14 @@ pub struct Delivery {
     pub extraction: Extraction,
 }
 
-/// The bound file `attachment` if its message was dispatched to `actor`.
+/// The bound file `attachment` if its message was addressed to `actor`.
 /// A stored row the writer could not have produced is a decode error.
 pub async fn dispatched(
     tx: &mut Transaction<'_, Postgres>,
     actor: Uuid,
     attachment: Uuid,
 ) -> sqlx::Result<Option<Bound>> {
-    let row = sqlx::query("SELECT a.name,a.media_type,a.size_bytes,a.digest,a.conversation_id,a.message_id,a.content FROM global_supervisor_attachments a WHERE a.attachment_id=$1 AND EXISTS(SELECT 1 FROM central_supervisor_mail_members b JOIN central_supervisor_dispatches d ON d.actor_id=b.actor_id AND d.reservation_id=b.reservation_id WHERE b.message_id=a.message_id AND b.actor_id=$2)")
+    let row = sqlx::query("SELECT a.name,a.media_type,a.size_bytes,a.digest,a.conversation_id,a.message_id,a.content FROM global_supervisor_attachments a WHERE a.attachment_id=$1 AND a.message_id IS NOT NULL AND EXISTS(SELECT 1 FROM supervisor_controls c WHERE c.conversation_id=a.conversation_id AND c.actor_id=$2 AND c.enabled)")
         .bind(attachment)
         .bind(actor)
         .fetch_optional(&mut **tx)

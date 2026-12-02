@@ -272,9 +272,6 @@ async fn validate_storage(tx: &mut Transaction<'_, Postgres>, supported: u32) ->
     if supported >= 36 {
         media36_storage_guard(tx, supported).await?;
     }
-    if supported >= 37 {
-        central37::central37_storage_guard(tx, supported).await?;
-    }
     if supported == 38 {
         result38::validate(tx).await?;
     }
@@ -815,11 +812,6 @@ impl Store {
 #[path = "store/media36.rs"]
 mod media36;
 use media36::media36_storage_guard;
-#[path = "store/central37.rs"]
-mod central37;
-#[cfg(test)]
-#[path = "store/central37_tests.rs"]
-mod central37_tests;
 
 #[path = "store/result38.rs"]
 mod result38;

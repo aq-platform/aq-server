@@ -163,6 +163,53 @@ class RenumberTests(unittest.TestCase):
         merged = (self.root / SOURCE).read_text()
         self.assertIn("if supported >= 3 { up3(); }\nif supported >= 4 { up4(); }\n", merged)
 
+    def test_shared_number_when_main_took_lower_number(self):
+        self.check_shared_number((3,))
+
+    def test_shared_number_when_main_took_both_numbers(self):
+        self.check_shared_number((3, 4))
+
+    def check_shared_number(self, upstream):
+        self.move_main(*upstream)
+        self.git("checkout", "-b", "feature", "main")
+        for suffix in ["alpha", "beta"]:
+            self.write(f"{MIGRATIONS}/0004_{suffix}.sql",
+                       migration(4, f"-- migration 4 adds {suffix}; see PRIORS_4.\n"))
+        docs = "docs/operations/supervisors.md"
+        self.write(docs, "0004_alpha.sql and 0004_beta.sql\nAmbiguous: migration 4.\n")
+        self.commit("two branch migrations share a number")
+        self.git("merge", "--no-edit", "upstream")
+        before = {path.relative_to(self.root).as_posix(): path.read_bytes()
+                  for path in self.root.rglob("*")
+                  if path.is_file() and ".git" not in path.relative_to(self.root).parts}
+        check = self.run_script("--check")
+        self.assertEqual(check.returncode, 1, check.stdout)
+        self.assertEqual(before, {path: (self.root / path).read_bytes() for path in before})
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        top = max(upstream)
+        renamed = set()
+        for offset, suffix in enumerate(["alpha", "beta"], 1):
+            number = top + offset
+            old = f"{MIGRATIONS}/0004_{suffix}.sql"
+            new = f"{MIGRATIONS}/{number:04}_{suffix}.sql"
+            self.assertEqual((self.root / new).read_text(),
+                             migration(number, f"-- migration {number} adds {suffix}; see PRIORS_{number}.\n"))
+            if old != new:
+                renamed.add(old)
+                self.assertFalse((self.root / old).exists())
+        for path, content in before.items():
+            if path not in renamed and path != docs:
+                self.assertEqual((self.root / path).read_bytes(), content, path)
+        self.assertEqual((self.root / docs).read_text(),
+                         f"{top + 1:04}_alpha.sql and {top + 2:04}_beta.sql\nAmbiguous: migration 4.\n")
+        catalog = subprocess.run(
+            [sys.executable, str(SCRIPTS / "migration_catalog.py"), "--root", str(self.root)],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(catalog.returncode, 0, catalog.stdout)
+        self.assertEqual(catalog.stdout.strip(), str(top + 2))
+        self.assertEqual(self.run_script("--check").returncode, 0)
+
     def test_consecutive_numbers_shift_up_by_one_without_chaining(self):
         # Branch 0003/0004 over a main at 0003: 0003->0004 and 0004->0005, each rewritten once.
         self.move_main(3)

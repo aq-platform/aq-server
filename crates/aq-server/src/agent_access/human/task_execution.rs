@@ -24,6 +24,13 @@ pub(crate) fn schemas(r: &mut Registry) {
     r.register_schema::<TaskRetry>().expect("task retry schema");
 }
 
+fn explicit_reason(request: &ActionRequest) -> bool {
+    request.reason.as_deref().is_some_and(|reason| {
+        let reason = reason.trim();
+        !reason.is_empty() && reason.chars().count() <= holds::REASON_MAX
+    })
+}
+
 async fn authorize(
     state: &AppState,
     runtime: &ReadRuntime,
@@ -56,7 +63,16 @@ async fn authorize(
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
         let held = replacement::retry_hold(state, task, now(state)?, revision.revision).await?;
-        if let Some((code, message)) = aq_machine_control::fresh::refusal(p.fresh, held) {
+        if held == Some("stall_quarantined") && !explicit_reason(request) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "stall_quarantined",
+                "",
+            )
+            .with_message(&holds::retry_refusal("stall_quarantined")));
+        }
+        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        if let Some((code, message)) = aq_machine_control::fresh::refusal(fresh, held) {
             let status = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
             return Err(ApiError::new(status, code, "").with_message(&message));
         }
@@ -64,6 +80,39 @@ async fn authorize(
     Ok(Scope::Project {
         project_id: p.project_id,
     })
+}
+/// A fresh retry of a task not held by the binding change, whose latest attempt's replacement
+/// leaves its retained base for the moving ref ([`replacement::fresh_base`]): it is then a plain
+/// retry, and that replacement starts on the project's current source.
+async fn stale_base(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+    held: Option<&str>,
+) -> std::result::Result<bool, AppError> {
+    if held == Some(aq_machine_control::fresh::HOLD) {
+        return Ok(false);
+    }
+    let workspace = crate::project_bindings::current(state, project)
+        .await?
+        .binding
+        .graph_workspace_id;
+    let rt = super::runtime(state)?;
+    let raw = current(rt, workspace, task, "task").await?;
+    let revision = aq_admission::TaskRevision {
+        workspace_id: workspace,
+        task_id: task,
+        version: raw["version"].as_u64().ok_or_else(unavailable)?,
+        content_revision: raw["content_revision"].as_u64().ok_or_else(unavailable)?,
+    };
+    let context = rt.scheduling_context_latest(&revision, state);
+    let context = context.await.map_err(|_| unavailable())?;
+    let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let latest = holds::latest_attempt(&mut conn, task).await;
+    match latest.map_err(|_| AppError::Internal)? {
+        Some(attempt) => replacement::fresh_base(state, task, attempt, &context.context).await,
+        None => Ok(false),
+    }
 }
 fn now(state: &AppState) -> std::result::Result<u64, AppError> {
     u64::try_from((state.clock)().timestamp_millis())
@@ -171,6 +220,54 @@ fn stale_or_overridden(task: Uuid, overridden: bool) -> Outcome {
     }
 }
 
+/// Serialize the terminal deadline receipt with release authorization, which
+/// takes a shared lock on the operation. Re-read effects after acquiring it:
+/// a release committed by another checker must win over an expired wait.
+async fn expire_retry(state: &AppState, operation: Uuid, task: Uuid) -> Result<Outcome> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let original: sqlx::types::Json<actions::Operation> = sqlx::query_scalar(
+        "SELECT response FROM dashboard_operations WHERE operation_id=$1 FOR UPDATE",
+    )
+    .bind(operation)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    if !original.disposition.unresolved() {
+        return Ok(Outcome::unknown()); // finish replays the existing terminal receipt.
+    }
+    let (released, predecessor, overridden): (bool, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT i.released_at IS NOT NULL,i.predecessor,EXISTS(
+           SELECT 1 FROM task_limit_overrides o WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id)
+         FROM owner_task_retry_intents i WHERE i.operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let outcome = || {
+        if let Some(predecessor) = predecessor.filter(|_| released) {
+            self::released(predecessor)
+        } else if overridden {
+            override_confirmed(task)
+        } else {
+            Outcome::refused("owner_retry_evidence_wait_expired")
+        }
+    };
+    let now = (state.clock)();
+    let completed = original
+        .with_outcome(
+            outcome(),
+            now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            holds::valid_code,
+        )
+        .ok_or(AppError::Internal)?;
+    sqlx::query("UPDATE dashboard_operations SET response=$2,disposition=$3,updated_at=GREATEST(updated_at,$4) WHERE operation_id=$1")
+        .bind(operation).bind(json!(completed)).bind(serde_json::to_value(completed.disposition).map_err(|_| AppError::Internal)?.as_str())
+        .bind(now).execute(&mut *tx).await.map_err(crate::error::db)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(outcome())
+}
+
 pub async fn check_retry(state: &AppState, runtime: &ReadRuntime) -> Result<()> {
     let Some(due) = owner_retry::claim_due::<ActionRequest, actions::Operation>(
         &state.store.pool,
@@ -225,6 +322,18 @@ impl ActionKind for TaskRetry {
         .lookup(scope, operation, "task")
         .await
     }
+    /// A lookup or the uncertain-operation sweep ([`actions::settle`]) never
+    /// fails for want of this observation; it then stays unresolved.
+    async fn reconcile(
+        &self,
+        state: &AppState,
+        user: &User,
+        operation: &actions::Operation,
+    ) -> std::result::Result<Option<Outcome>, ApiError> {
+        let observed = settle(state, &self.0, user, operation);
+        let observed = tokio::time::timeout(std::time::Duration::from_millis(1500), observed);
+        Ok(observed.await.ok().and_then(Result::ok).flatten())
+    }
     async fn execute(
         &self,
         state: &AppState,
@@ -234,6 +343,57 @@ impl ActionKind for TaskRetry {
     ) -> Outcome {
         execute(state, &self.0, user, request, p).await
     }
+}
+
+/// An uncertain retry whose task moved past the version it expected can no
+/// longer apply: its execution compares that version before any effect. It is
+/// confirmed when its own receipt shows the release or the limit override it
+/// made, and a conflict otherwise. A retry admitted without an intent row
+/// keeps no receipt under its operation ID, so it stays uncertain.
+async fn settle(
+    state: &AppState,
+    runtime: &ReadRuntime,
+    user: &User,
+    op: &actions::Operation,
+) -> Result<Option<Outcome>> {
+    let (Some(subject), Scope::Project { project_id }) = (op.subject_refs.first(), &op.scope)
+    else {
+        return Ok(None);
+    };
+    let expected = subject.revision.as_deref().and_then(graph_actions::version);
+    let (Ok(task), Some(expected), "task") = (
+        subject.id.parse::<Uuid>(),
+        expected,
+        subject.entity_type.as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let a = access(state, runtime, user.clone(), *project_id).await?;
+    let graph = super::runtime(state)?;
+    let raw = current(graph, a.record.binding.graph_workspace_id, task, "task").await?;
+    let live = raw["version"].as_u64().ok_or_else(unavailable)?;
+    if live <= expected {
+        return Ok(None);
+    }
+    // Read after the version: an effect made before the version moved is visible here.
+    let receipt: Option<(bool, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT i.released_at IS NOT NULL,i.predecessor,EXISTS(SELECT 1 FROM task_limit_overrides o
+           WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id)
+         FROM owner_task_retry_intents i WHERE i.operation_id=$1 AND i.task_id=$2",
+    )
+    .bind(op.operation_id)
+    .bind(task)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    Ok(match receipt {
+        None => None,
+        Some((true, Some(predecessor), _)) => Some(released(predecessor)),
+        Some((_, _, true)) => Some(override_confirmed(task)),
+        Some(_) => Some(Outcome::conflict(
+            [("task".to_string(), live.to_string())].into(),
+        )),
+    })
 }
 
 /// `task.dependency.add` with `resume_held`: the subject's limit hold is checked before `edge`
@@ -293,6 +453,32 @@ pub(super) async fn override_limit(
     replacement::override_budget(state, (project, task), code, o, revision).await
 }
 
+/// Records the owner's override of a `startup_over_limit` refusal of `task`.
+/// `false` when the task has no such refusal.
+async fn override_startup(
+    state: &AppState,
+    user: &User,
+    (p, request): (&Retry, &ActionRequest),
+    task: Uuid,
+    now: u64,
+) -> Result<bool> {
+    if !crate::role_settings::tables(state) {
+        return Ok(false);
+    }
+    let reason = request.reason.as_deref().map(str::trim);
+    let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
+    let actor = (!user.email.is_empty()).then(|| user.email.clone());
+    let actor = actor.unwrap_or_else(|| format!("supervisor session {}", user.id));
+    let owner = aq_role_settings::refusals::StartupOverride {
+        operation_id: p.operation_id,
+        reason,
+        actor: &actor,
+        recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
+    };
+    let held = aq_role_settings::refusals::override_startup(&state.store.pool, task, owner).await;
+    held.map_err(crate::role_settings::error)
+}
+
 async fn execute(
     state: &AppState,
     runtime: &ReadRuntime,
@@ -313,6 +499,12 @@ async fn execute(
             return Ok(released(previous));
         }
         let prior_override = anchor.as_ref().is_some_and(|a| a.overridden);
+        if anchor.as_ref().is_some_and(|a| a.expired((state.clock)())) {
+            return expire_retry(state, p.operation_id, task).await;
+        }
+        if user.role != crate::store::Role::Owner {
+            return Ok(Outcome::pending());
+        }
         let (task, raw, revision, workspace) = match fresh(state, runtime, user, request, &p).await
         {
             Ok(Ok(fresh)) => fresh,
@@ -337,7 +529,9 @@ async fn execute(
         let now = now(state)?;
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
-        if !p.fresh
+        let held = assessment.blocked();
+        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        if !fresh
             && matches!(
                 assessment,
                 replacement::Assessment::Blocked(
@@ -356,7 +550,7 @@ async fn execute(
             .await?;
             assessment = replacement::assess_task_for_revision(state, task, now, revision).await?;
         }
-        if p.fresh {
+        if fresh {
             return fresh_start(
                 state,
                 user,
@@ -371,6 +565,15 @@ async fn execute(
         let at = (p.project_id, task);
         let limit = sql::limit_hold(&state.store.pool, at, &assessment).await;
         let limit = limit.map_err(|_| AppError::Internal)?;
+        let quarantine = held == Some("stall_quarantined");
+        if quarantine && !explicit_reason(request) {
+            return Ok(Outcome::refused("stall_quarantined"));
+        }
+        let limit = if quarantine {
+            Some("stall_quarantined")
+        } else {
+            limit
+        };
         if let Some(code) = limit {
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
@@ -379,6 +582,12 @@ async fn execute(
             let at = (p.project_id, workspace, task, revision);
             assessment = override_limit(state, user, o, at, code).await?;
         }
+        // Startup text can exceed its limit before the first attempt or after
+        // a delivery return adds comments. Override it whenever retry is allowed.
+        let startup = matches!(
+            assessment,
+            replacement::Assessment::Fresh | replacement::Assessment::Replace(_)
+        ) && override_startup(state, user, (&p, request), task, now).await?;
         // Review M-5: a refusal names its reason code on the receipt (spec 0004 item 10).
         let r = match &assessment {
             replacement::Assessment::Replace(r) => r,
@@ -394,10 +603,26 @@ async fn execute(
                     },
                 );
             }
-            replacement::Assessment::Fresh if limit.is_some() || prior_override => {
+            replacement::Assessment::Fresh if limit.is_some() || prior_override || startup => {
                 return Ok(override_confirmed(task));
             }
+
             replacement::Assessment::Fresh => {
+                // Abandonment ends the old lineage. Retry acknowledges the fresh
+                // start without releasing anything or manufacturing an attempt.
+                if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
+                    let abandoned: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2)",
+                    )
+                    .bind(predecessor)
+                    .bind(task)
+                    .fetch_one(&state.store.pool)
+                    .await
+                    .map_err(crate::error::db)?;
+                    if abandoned {
+                        return Ok(override_confirmed(task));
+                    }
+                }
                 return Ok(Outcome::refused("task_has_no_attempt"));
             }
         };

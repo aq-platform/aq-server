@@ -51,13 +51,25 @@ fn now(state: &AppState) -> Result<u64, AppError> {
     u64::try_from((state.clock)().timestamp_millis())
         .ok()
         .filter(|n| *n > 0)
-        .ok_or_else(|| refused())
+        .ok_or_else(|| refused("server clock must be positive"))
 }
 use super::on_heap;
 #[track_caller]
-pub(super) fn refused() -> AppError {
-    tracing::warn!(target: "aq_refusal", at = %std::panic::Location::caller(), "profiled refusal");
+pub(super) fn refused(check: &'static str) -> AppError {
+    tracing::warn!(target: "aq_refusal", at = %std::panic::Location::caller(), check, reason = check, "profiled refusal");
     AppError::Conflict("native offer admission requirements unavailable".into())
+}
+
+/// Admission errors contain static check names, never proposal or credential bodies.
+#[track_caller]
+pub(super) fn log_validation_refusal(check: &'static str, error: &aq_admission::Invalid) {
+    tracing::warn!(target: "aq_refusal", at = %std::panic::Location::caller(), check, reason = %error, "profiled validation refused");
+}
+
+#[track_caller]
+fn refused_validation(check: &'static str, error: aq_admission::Invalid) -> AppError {
+    log_validation_refusal(check, &error);
+    refused(check)
 }
 
 /// Actual configured whole adapter definitions, not runtime labels, select the

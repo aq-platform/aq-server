@@ -10,7 +10,7 @@ macro_rules! priors {
     ($exempt:literal, $forgiven:literal) => {
         priors!($exempt, $forgiven, "")
     };
-    ($exempt:literal, $forgiven:literal, $fresh:literal) => {
+    ($exempt:literal, $forgiven:literal, $fresh:expr) => {
         concat!("SELECT a.attempt_id,a.holds_task,h.state AS hot,", $exempt, " AS exempt,", $forgiven, " AS forgiven,\
  (SELECT (convert_from(rr.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT FROM profiled_result_heads rh JOIN profiled_result_reports rr ON (rr.attempt_id,rr.report_id)=(rh.attempt_id,rh.report_id) WHERE rh.attempt_id=a.attempt_id AND ",
  aq_machine_control::platform_interruption_sql!("rr.report_bytes"), ") AS platform_interrupted_at_ms,\
@@ -40,11 +40,12 @@ pub const PRIORS_151: &str = priors!(
     "COALESCE((l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT<=(SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=a.task_id),FALSE)"
 );
 /// From migration 157: an owner's fresh start (`aq_machine_control::fresh`) leaves the attempts
-/// it released out of the history, so the task's next attempt is a first attempt.
+/// it released out of the history, so the task's next attempt is a first attempt. So does an
+/// owner's disposition for its ended lineage (`aq_machine_control::current_lineage_sql`).
 pub const PRIORS_157: &str = priors!(
     "EXISTS(SELECT 1 FROM attempt_handoffs x WHERE x.attempt_id=a.attempt_id AND x.reason IN ('owner_stop','service_stop','workspace_expansion')) OR EXISTS(SELECT 1 FROM lost_attempt_releases l WHERE l.attempt_id=a.attempt_id AND NOT l.charged)",
     "COALESCE((l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT<=(SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=a.task_id),FALSE)",
-    " AND NOT EXISTS(SELECT 1 FROM task_fresh_starts f WHERE f.attempt_id=a.attempt_id)"
+    aq_machine_control::current_lineage_sql!()
 );
 
 fn decode(
@@ -125,15 +126,29 @@ pub async fn lineage_quarantined(
     conn: &mut sqlx::PgConnection,
     task: uuid::Uuid,
 ) -> Result<bool, aq_machine_control::Error> {
-    if format(conn).await? < STALL_QUARANTINE_FORMAT {
+    let version = format(conn).await?;
+    if version < STALL_QUARANTINE_FORMAT {
         return Ok(false);
     }
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stall_quarantines WHERE lineage_id=$1)")
-            .bind(task)
-            .fetch_one(&mut *conn)
-            .await?,
-    )
+    // An explicit retry acknowledges only quarantines that already existed,
+    // through its anchored predecessor. Later attempts remain quarantinable.
+    let sql = if version >= aq_machine_control::holds::OVERRIDES_FORMAT {
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM stall_quarantines q JOIN execution_attempts a USING(attempt_id) WHERE q.lineage_id=$1",
+            " AND NOT EXISTS(SELECT 1 FROM task_limit_overrides o JOIN execution_attempts x ON x.attempt_id=o.attempt_id",
+            " WHERE o.task_id=q.lineage_id AND o.hold_code='stall_quarantined' AND o.recorded_at_ms>=q.created_at_ms AND ",
+            aq_machine_control::current_lineage_sql!(generation "x"),
+            ">=",
+            aq_machine_control::current_lineage_sql!(generation "a"),
+            "))"
+        )
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM stall_quarantines WHERE lineage_id=$1)"
+    };
+    Ok(sqlx::query_scalar(sql)
+        .bind(task)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 /// Whether a result of this task was refused because its delivery was definitively not
 /// published. A store at an earlier migration prefix has no automatic settlement table and so
@@ -399,4 +414,38 @@ pub async fn lock_release(
         .fetch_one(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Graph readiness does not include the daemon's delivery state. Read the live
+/// owner facts in a bounded query, before selection or capacity accounting.
+/// No timer expires this hold: a committed stop/effects/settlement change makes
+/// the task eligible on the next ready read. Admission still rechecks authority.
+pub async fn delivery_waits(
+    pool: &sqlx::PgPool,
+    tasks: &[uuid::Uuid],
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Frozen stores before settlement format 39 have no delivery reconciliation.
+    let settlement: bool =
+        sqlx::query_scalar("SELECT value::integer>=39 FROM meta WHERE key='state_format_version'")
+            .fetch_one(pool)
+            .await?;
+    if !settlement {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.task_id FROM execution_attempts a
+         JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.task_id=ANY($1) AND a.kind='profiled_v1' AND a.holds_task
+         AND h.state#>>'{stop,kind}' IN ('stopped','not_started')
+         AND (h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent'
+           OR EXISTS(SELECT 1 FROM profiled_settlement_evaluations e
+             WHERE e.attempt_id=a.attempt_id AND e.disposition='needs_reconciliation')
+           OR EXISTS(SELECT 1 FROM profiled_task_completions c WHERE c.attempt_id=a.attempt_id))",
+    )
+    .bind(tasks)
+    .fetch_all(pool)
+    .await
 }

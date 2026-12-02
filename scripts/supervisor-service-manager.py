@@ -65,18 +65,11 @@ class Fleet:
         self.cfg = cfg
         self.image = immutable_image(cfg['image'])
         self.prefix = scoped_prefix(cfg['prefix'])
-        # A refresh rotates the refresh token, so per-container copies lock each
-        # other out. One login file for the fleet: the host's flock on its
-        # directory serializes copy-backs and each turn starts from the newest.
-        # shortcut: two turns refreshing in the same seconds can still collide;
-        # upgrade to refreshing under the lock if that is seen.
         codex = ('native', 'native_digest', 'secret_file')
         configured = [key for key in codex if cfg['service'].get(key) is not None]
-        self.login_volume = None
-        if configured:
-            if len(configured) != len(codex) or cfg['service']['secret_file'] != '/login/auth.json':
-                raise ValueError('complete Codex configuration and shared supervisor login required')
-            self.login_volume = self.prefix + 'login'
+        if configured and (configured != ['native', 'native_digest'] or 'subscription_file' in cfg):
+            raise ValueError('a leased Codex login takes native and native_digest only')
+        self.codex = bool(configured)
 
         self.claude_dir = None
         claude = cfg['service'].get('claude')
@@ -95,7 +88,7 @@ class Fleet:
             self.validate_claude_login()
         elif 'claude_subscription_dir' in cfg:
             raise ValueError('Claude subscription directory requires service.claude')
-        if self.login_volume is None and self.claude_dir is None:
+        if not self.codex and self.claude_dir is None:
             raise ValueError('at least one supervisor harness is required')
 
     def validate_claude_login(self):
@@ -121,9 +114,9 @@ class Fleet:
 
     def stopped_at(self, scope):
         rows = self.query(
-            "SELECT r.observed_at_ms FROM supervisor_controls c JOIN supervisor_service_reports r USING(conversation_id) "
+            "SELECT r.heartbeat_at_ms FROM supervisor_controls c JOIN supervisor_sessions r USING(conversation_id) "
             f"WHERE NOT c.enabled AND c.conversation_id = '{scope}' "
-            "AND r.phase = 'stopped' AND r.observed_at_ms >= c.updated_at_ms"
+            "AND r.phase = 'stopped' AND r.heartbeat_at_ms >= c.updated_at_ms"
         )
         return int(rows[0]) if len(rows) == 1 else None
 
@@ -177,11 +170,7 @@ class Fleet:
     def matches_deployment(self, record, mounts):
         if record['Image'] != self.image:
             return False
-        login = mounts.get('/login')
-        if self.login_volume is None:
-            if login is not None:
-                return False
-        elif login is None or login.get('Name') != self.login_volume or login.get('Type') != 'volume' or not login.get('RW'):
+        if '/login' in mounts:
             return False
         claude = mounts.get(CLAUDE_LOGIN)
         if self.claude_dir is None:
@@ -234,7 +223,7 @@ class Fleet:
             self.require_owned(record, name, scope)
             self.require_stopped(scope)
             if record['State']['Running']:
-                run(['docker', 'stop', '--timeout', '30', record['Id']])
+                run(['docker', 'stop', '--timeout', '60', record['Id']])
                 record = self.container(name)
             if record['State']['Status'] != 'exited' or record['State']['ExitCode'] != 0:
                 raise ValueError('retained controller needs a clean exit before upgrade')
@@ -267,13 +256,11 @@ class Fleet:
         run(['docker', 'volume', 'create', '--label', SCOPE_LABEL + '=' + scope, volume])
         cmd = ['docker', 'create', '--name', name, '--label', SCOPE_LABEL + '=' + scope,
                '--network', self.cfg['network'], '--read-only', '--tmpfs', '/tmp:rw,mode=1777',
-               '--tmpfs', '/native-homes:rw,mode=0711', '--cpus', '0.5', '--memory', '2g', '--memory-swap', '2g',
-               '--pids-limit', '512', '--stop-timeout', '30', '--restart', 'unless-stopped', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
+               '--mount', 'type=volume,src=' + name + '-homes,dst=/native-homes', '--cpus', '0.5', '--memory', '2g', '--memory-swap', '2g',
+               '--pids-limit', '512', '--stop-timeout', '60', '--restart', 'unless-stopped', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
                '--mount', 'type=volume,src=' + volume + ',dst=/state',
                '--mount', 'type=volume,src=' + name + '-workspace,dst=/workspace',
                '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
-        if self.login_volume:
-            cmd.extend(['--mount', 'type=volume,src=' + self.login_volume + ',dst=/login'])
         if self.claude_dir:
             self.validate_claude_login()
             cmd.extend(['--mount', f'type=bind,src={self.claude_dir},dst={CLAUDE_LOGIN},readonly'])
@@ -283,26 +270,11 @@ class Fleet:
 
     def initialize(self, target, scope, record):
         service = dict(self.cfg['service'], conversation_id=scope, image_digest=self.image)
-        if self.login_volume:
-            self.seed_login(target)
         run(['docker', 'cp', '-', target + ':/state'], archive({'service.json': json.dumps(service).encode()}))
         egress = self.cfg.get('egress_network')
         if egress and egress not in (record['NetworkSettings']['Networks'] or {}):
             run(['docker', 'network', 'connect', egress, target])
         run(['docker', 'start', target])
-
-    def seed_login(self, name):
-        # A successful directory read distinguishes an empty volume from
-        # Docker or mount failures, which must never trigger credential writes.
-        current = run(['docker', 'cp', name + ':/login/.', '-'])
-        with tarfile.open(fileobj=io.BytesIO(current)) as tar:
-            if any(Path(entry.name).name == 'auth.json' for entry in tar):
-                return
-        auth = private(Path(self.cfg['subscription_file']))
-        parsed = json.loads(auth)
-        if parsed.get('auth_mode') != 'chatgpt' or parsed.get('OPENAI_API_KEY'):
-            raise ValueError('subscription authentication required')
-        run(['docker', 'cp', '-', name + ':/login'], archive({'auth.json': auth}))
 
 
 def main():

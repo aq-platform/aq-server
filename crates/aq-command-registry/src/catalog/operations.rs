@@ -2,6 +2,16 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    owner_write(
+        "source.exports.orphans",
+        "source.admin",
+        "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+        post_route(
+            "/api/source-exports/orphans",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"properties":{"dry_run":{"type":"boolean","default":true}}}"#,
+        ),
+    ),
     read(
         "performance.delivery.show",
         "dashboard.read",
@@ -40,6 +50,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{id}/disable",
             &[("id", "project_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.pause",
+        "project.admin",
+        "Pause a project: it admits no new attempt and runs no delivery merge until it is resumed; running attempts continue",
+        post_route(
+            "/api/projects/{id}/pause",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is paused; the owner and the digest show it"}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.resume",
+        "project.admin",
+        "Resume a paused project: new attempts and delivery merges run again",
+        post_route(
+            "/api/projects/{id}/resume",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"}}}"#,
         ),
     ),
     owner_write(
@@ -160,6 +190,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/human/operations/{operation}/recover",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","format":"uuid","description":"The operation ID of the original create"}}}"#,
+        ),
+    ),
+    owner_write(
+        "operation.acknowledge",
+        "operation.acknowledge",
+        "Acknowledge an operation whose outcome stays unknown after looking it up: it leaves Needs your attention, and its disposition stays unknown with who acknowledged it and when",
+        post_route(
+            "/api/v1/operations/{id}/acknowledge",
+            &[("id", "operation")],
+            r#"{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","format":"uuid","description":"The operation ID, as operation.show shows it"}}}"#,
         ),
     ),
     owner_write(

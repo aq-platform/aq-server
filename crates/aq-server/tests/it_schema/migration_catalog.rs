@@ -154,3 +154,23 @@ fn state_format_is_the_latest_migration() {
         );
     }
 }
+
+#[tokio::test]
+async fn latest_observation_event_has_an_unfiltered_ordered_index() {
+    let db = aq_server::test_support::TestDb::create().await;
+    let store = db.store().await;
+    let pool = aq_server::test_support::store_pool(&store);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan=off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (FORMAT JSON) SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=$1",
+    ).bind(uuid::Uuid::nil()).fetch_one(&mut *tx).await.unwrap();
+    assert!(
+        plan.to_string().contains("observation_attempt_last_event"),
+        "{plan}"
+    );
+    tx.rollback().await.unwrap();
+}

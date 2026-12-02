@@ -54,7 +54,8 @@ impl Caller {
         let (kind, id, ids) = match self {
             Caller::Owner(u) => ("owner", u.id, None),
             Caller::Viewer(u) => ("viewer", u.id, None),
-            Caller::Supervisor(p) => ("supervisor", p.session_id, None),
+
+            Caller::Supervisor(p) => ("supervisor", p.actor_id, None),
             Caller::Agent(a) => ("agent", a.ids.attempt_id, Some(a.ids)),
         };
         aq_agent_grants::AuditCaller {
@@ -148,7 +149,20 @@ async fn whoami(state: &AppState, c: &Caller) -> Value {
             json!({"api_version":1,"principal":if u.role == Role::Owner {"owner"} else {"viewer"},"user_id":u.id,"email":u.email})
         }
         Caller::Supervisor(p) => {
-            json!({"api_version":1,"principal":"supervisor","session_id":p.session_id,"actor_id":p.actor_id,"generation":p.generation.to_string(),"scopes":p.scopes})
+            #[allow(unused_mut)]
+            let mut who = json!({"api_version":1,"principal":"supervisor","session_id":p.session_id,"actor_id":p.actor_id,"generation":p.generation.to_string(),"scopes":p.scopes});
+            // The conversation names the inbox: `message.inbox` takes it as the recipient.
+
+            if let Ok(conversation) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT conversation_id FROM supervisor_controls WHERE actor_id=$1",
+            )
+            .bind(p.actor_id)
+            .fetch_one(&state.store.pool)
+            .await
+            {
+                who["conversation_id"] = json!(conversation);
+            }
+            who
         }
         Caller::Agent(a) => a.whoami(
             sqlx::query_scalar(

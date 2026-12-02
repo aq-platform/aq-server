@@ -3,6 +3,7 @@ name = "aq-manual-sessions"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+[features]
 [dependencies]
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
 aq-swarm-settings = { path = "../aq-swarm-settings" }

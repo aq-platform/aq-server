@@ -10,7 +10,8 @@ pub enum Family {
 /// `exact` matches the whole ref, as a new document must. Otherwise only id and version
 /// match, so a proposal recorded under an earlier digest of its contract stays readable:
 /// the long contracts changed digest when their lease ceiling was removed (migration
-/// 0149 keys the SQL owners on the id the same way).
+/// 0149 keys the SQL owners on the id the same way). Dispatch alone is not
+/// validation: typed readers still require an exact supported historical digest.
 pub fn family(contract: &ArtifactRef, exact: bool) -> Option<Family> {
     let same = |known: ArtifactRef| match exact {
         true => known == *contract,

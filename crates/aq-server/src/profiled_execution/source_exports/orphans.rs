@@ -1,0 +1,119 @@
+//! Bounded independent cleanup of unowned pending staging reservations.
+use crate::{AppState, authz::RequireOwner, error::AppError};
+use axum::{Json, Router, extract::State, routing::post};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+/// The producer holds this transaction through I/O and finalization. An age
+/// alone never overrides a live operation. Transaction locks disappear on crash.
+pub async fn own_operation(
+    state: &AppState,
+    operation: Uuid,
+) -> Result<Transaction<'static, Postgres>, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    // The guard stays live during external I/O, beyond the pool idle deadline.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout=0")
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
+        .bind(operation.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    Ok(tx)
+}
+
+/// Keep deterministic offer retries usable after a terminal release, without
+/// reviving an old token. Each immutable receipt selects a fresh operation ID.
+/// Lock every selected ID before inspecting it so cleanup cannot race admission.
+pub async fn own_offer(
+    state: &AppState,
+    mut operation: Uuid,
+) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
+    let mut owner = own_operation(state, operation).await?;
+    loop {
+        // Historical stores cannot have released rows or the release columns.
+        // Inspect the state before reading the receipt added by the migration.
+        let released: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM profiled_source_exports WHERE operation_id=$1 AND state='released')",
+        ).bind(operation).fetch_one(&mut *owner).await.map_err(crate::error::db)?;
+        if !released {
+            return Ok((owner, operation));
+        }
+        let released: i64 = sqlx::query_scalar(
+            "SELECT released_at_ms FROM profiled_source_exports WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&mut *owner)
+        .await
+        .map_err(crate::error::db)?;
+        operation = Uuid::new_v5(&operation, &released.to_be_bytes());
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
+            .bind(operation.to_string())
+            .execute(&mut *owner)
+            .await
+            .map_err(crate::error::db)?;
+    }
+}
+
+/// Dry run and release use the same current eligibility predicate and locks.
+/// Each page is bounded; released rows leave the candidate set on the next tick.
+pub async fn reconcile(state: &AppState, dry_run: bool, actor: &str) -> Result<Value, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    aq_history_caps::source_exports::set_timeouts(&mut tx)
+        .await
+        .map_err(crate::error::db)?;
+    aq_history_caps::source_exports::lock_staging(&mut tx)
+        .await
+        .map_err(crate::error::db)?;
+    let age = aq_role_settings::selection_defaults(&mut tx)
+        .await
+        .map_err(|_| AppError::Internal)?
+        .source_export_orphan_age_ms;
+    let now = (state.clock)().timestamp_millis();
+    let items = aq_history_caps::source_exports::orphans::reconcile(
+        &mut tx, now, age as i64, dry_run, actor,
+    )
+    .await
+    .map_err(crate::error::db)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(json!({"dry_run":dry_run,"max_age_ms":age,"items":items}))
+}
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new().route("/api/source-exports/orphans", post(command))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    #[serde(default = "yes")]
+    dry_run: bool,
+}
+fn yes() -> bool {
+    true
+}
+async fn command(
+    State(state): State<AppState>,
+    RequireOwner(owner): RequireOwner,
+    Json(body): Json<Command>,
+) -> Result<Json<Value>, AppError> {
+    reconcile(&state, body.dry_run, &owner.id.to_string())
+        .await
+        .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Command;
+    #[test]
+    fn release_requires_explicitly_disabling_dry_run() {
+        let default: Command = serde_json::from_str("{}").unwrap();
+        assert!(default.dry_run);
+        let release: Command = serde_json::from_str(r#"{"dry_run":false}"#).unwrap();
+        assert!(!release.dry_run);
+        assert!(serde_json::from_str::<Command>(r#"{"dry_run":false,"force":true}"#).is_err());
+    }
+}

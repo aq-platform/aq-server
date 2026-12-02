@@ -451,3 +451,42 @@ async fn an_invalid_stored_set_at_start_keeps_the_previous_snapshot() {
         .unwrap();
     assert_eq!(repaired.digest, before.1);
 }
+
+#[tokio::test]
+async fn graph_context_limit_defaults_saves_and_rejects_above_graph_maximum() {
+    let f = started().await;
+    let defaults = settings::graph::GraphLimits::default();
+    assert_eq!(settings::graph_limits(&f.pool).await.unwrap(), defaults);
+    let mut limits = settings::settings(&f.pool).await.unwrap().limits;
+    limits.graph.context_relationship_limit = 150;
+    let writer = || settings::Writer::new(&f.pool, f.owner, NOW);
+    let receipt = settings::save_limits(writer().edit(0, Uuid::new_v4()), &limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        settings::graph_limits(&f.pool)
+            .await
+            .unwrap()
+            .context_relationship_limit,
+        150
+    );
+    let shown = serde_json::to_value(settings::settings(&f.pool).await.unwrap().limits).unwrap();
+    assert_eq!(shown["graph"]["context_relationship_limit"], 150);
+    limits.graph.context_relationship_limit = settings::graph::CONTEXT_MAX + 1;
+    assert!(matches!(
+        settings::save_limits(writer().edit(receipt.revision, Uuid::new_v4()), &limits).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        settings::graph_limits(&f.pool)
+            .await
+            .unwrap()
+            .context_relationship_limit,
+        150
+    );
+    sqlx::query("UPDATE role_settings SET limits=limits-'graph' WHERE singleton")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(settings::graph_limits(&f.pool).await.unwrap(), defaults);
+}

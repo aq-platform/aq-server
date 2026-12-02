@@ -25,11 +25,32 @@ async fn refused_by_policy(app: &GitHubApp, mock: &Mock) {
         json!({"message": "Required status check \"ci\" is expected."}),
     );
     mock.reply(200, vec![], pull(7, json!({"mergeable_state": "blocked"})));
+    // The required check has not reported on the head: wait for it.
+    mock.reply(
+        200,
+        vec![],
+        json!([{"type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "ci"}]}}]),
+    );
+    mock.reply(200, vec![], json!({"name": "main", "protected": false}));
+    mock.reply(200, vec![], runs(&[]));
+    mock.reply(200, vec![], statuses(&[]));
     assert_eq!(
         merge(app, MergeMethod::Rebase).await,
-        MergeOutcome::NotMergeable {
+        MergeOutcome::ChecksPending {
             message: "Required status check \"ci\" is expected.".into()
         }
+    );
+    let sha = head();
+    let reads = requests(mock);
+    assert_eq!(
+        reads[reads.len() - 4..],
+        [
+            req("GET", "/rules/branches/main"),
+            req("GET", "/branches/main"),
+            req("GET", &format!("/commits/{sha}/check-runs")),
+            req("GET", &format!("/commits/{sha}/status")),
+        ]
     );
     mock.reply(200, vec![], pull(7, json!({})));
     no_queue(mock);

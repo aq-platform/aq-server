@@ -1,5 +1,5 @@
 //! X1/X2 capacity read: slot load and placement eligibility per worker, and
-//! provider-account availability from unexpired node credential reports.
+//! provider-account availability from installed or provisionable node credentials.
 //! Ceilings come from the placement owner, so a refusal reason here is the
 //! reason placement would give now. Owner-only; nothing here grants placement.
 use super::{
@@ -174,7 +174,7 @@ async fn capacity_snapshots(
     .collect())
 }
 
-/// Per configured account: available while an unrevoked node holds a live binding.
+/// Per configured account: available while an online node holds a live binding.
 fn providers(
     state: &AppState,
     nodes: &[crate::store::Node],
@@ -182,8 +182,12 @@ fn providers(
     now: u64,
 ) -> Result<Vec<ProviderAvailability>> {
     let registry = state.config.intelligence.as_deref();
+    let now_at = (state.clock)();
+    let offline_after = Duration::from_secs(state.config.workers.offline_after_secs);
     let live = swarm::live(
-        nodes.iter().filter(|n| n.revoked_at.is_none()),
+        nodes
+            .iter()
+            .filter(|n| crate::admin_api::worker_status(n, now_at, offline_after) == "online"),
         |n| snapshots.get(&n.id),
         now,
     );

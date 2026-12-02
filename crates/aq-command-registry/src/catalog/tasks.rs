@@ -69,10 +69,23 @@ const OWNER_WORKSPACE_DECISION: &str = r#"{"type":"object","additionalProperties
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     agent(
+        read(
+            "task.workspace.targets",
+            op::WORKSPACE_REQUEST,
+            TargetRule::OwnTask,
+            "List projects and access modes this task may request with task.workspace.request",
+        ),
+        Route::post(
+            "/v1/agent/workspace/targets",
+            Body::Params,
+            Params::Inline(r#"{"type":"object","additionalProperties":false,"properties":{}}"#),
+        ),
+    ),
+    agent(
         mutation(
             "task.workspace.request",
             op::WORKSPACE_REQUEST,
-            TargetRule::Own,
+            TargetRule::OwnTask,
             "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
         )
         .with_owner(Some(post_route(OWNER_WORKSPACE_PATH, HOME_TASK, OWNER_WORKSPACE_REQUEST))),

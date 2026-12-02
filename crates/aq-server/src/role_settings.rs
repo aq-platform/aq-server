@@ -259,6 +259,10 @@ pub(crate) async fn offer_refused(
     }
     AppError::Conflict(refusal.refusal())
 }
+/// Whether an owner's retry overrode the startup limit of `task`.
+pub(crate) async fn startup_overridden(state: &AppState, task: Uuid) -> bool {
+    tables(state) && refusals::startup_overridden(&state.store.pool, task).await
+}
 /// What `attempt` ran with (spec 0014 §7.1), as the dashboard reads show it.
 pub(crate) async fn ran_with(
     state: &AppState,
@@ -269,4 +273,14 @@ pub(crate) async fn ran_with(
         true => aq_role_settings::attempts::ran_with_as(conn, attempt).await,
         false => Ok(None),
     }
+}
+
+/// Shared Context limits, including defaults for historical test stores.
+pub(crate) async fn graph_limits(
+    state: &AppState,
+) -> aq_role_settings::Result<aq_role_settings::graph::GraphLimits> {
+    if !tables(state) {
+        return Ok(Default::default());
+    }
+    aq_role_settings::graph_limits(&state.store.pool).await
 }

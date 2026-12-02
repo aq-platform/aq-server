@@ -144,8 +144,6 @@ async fn onboarding() -> Onboarding {
             staging_root: dir.path().join("staging"),
             git_root: dir.path().join("git"),
             git_socket: socket,
-            max_staging_bytes: 1024 * 1024,
-            max_bundle_bytes: 1024 * 1024,
             bulk_concurrency: 1,
             incomplete_ttl_secs: 60,
             git_deadline_ms: 30_000,

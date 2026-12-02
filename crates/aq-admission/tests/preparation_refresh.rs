@@ -1,3 +1,5 @@
+#[path = "preparation_v2/historical.rs"]
+mod historical;
 mod preparation_refresh_common;
 use aq_admission::{Digest, Text, preparation_refresh_v1::*};
 use preparation_refresh_common::*;

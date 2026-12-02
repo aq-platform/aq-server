@@ -245,6 +245,6 @@ impl MailHost {
         let name = &intent.command.name;
         command_plugin(name).is_some()
             || (self.service.profile.is_host()
-                && self.service.registry().commands.contains_key(name))
+                && aq_playbook_host::served_command(self.service.registry(), name).is_some())
     }
 }

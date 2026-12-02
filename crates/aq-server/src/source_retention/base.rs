@@ -23,14 +23,16 @@ pub(super) async fn provision_base(
     let reservation = BaseReservation {
         request: &r,
         state: &s,
-        runtime: &rt,
         node,
     };
     if let Some(manifest) = reservation.reserve(&mut tx).await? {
         return Ok(Json(manifest));
     }
     tx.commit().await.map_err(internal)?;
-    let manifest = r.export(&rt, a, b).await?;
+    let mut conn = s.store.pool.acquire().await.map_err(internal)?;
+    let max_bundle = limits(&mut conn).await?.max_bundle_bytes;
+    drop(conn);
+    let manifest = r.export(&rt, a, b, max_bundle).await?;
     let mut tx = s.store.pool.begin().await.map_err(internal)?;
     let current = authority(&mut tx, node, r.attempt_id).await?;
     if binding(&current)? != &manifest.source {
@@ -43,7 +45,6 @@ pub(super) async fn provision_base(
 struct BaseReservation<'a> {
     request: &'a ProvisionBase,
     state: &'a AppState,
-    runtime: &'a Runtime,
     node: Uuid,
 }
 impl BaseReservation<'_> {
@@ -76,8 +77,9 @@ impl BaseReservation<'_> {
         let used = aq_history_caps::staging_used(tx, (self.state.clock)().timestamp_millis())
             .await
             .map_err(internal)?;
-        let reserved = self.runtime.config.max_bundle_bytes + 1024 * 1024;
-        if (used as u64).saturating_add(reserved) > self.runtime.config.max_staging_bytes {
+        let limits = limits(tx).await?;
+        let reserved = limits.max_bundle_bytes + 1024 * 1024;
+        if (used as u64).saturating_add(reserved) > limits.max_staging_bytes {
             return Err(AppError::PayloadTooLarge(
                 "base staging quota exhausted".into(),
             ));
@@ -93,6 +95,7 @@ impl ProvisionBase {
         rt: &Runtime,
         a: crate::execution::authority::AuthorityView,
         b: SourceBinding,
+        max_bundle: u64,
     ) -> Result<TransferManifest> {
         let request = json!({"protocol_version":1,"request_id":format!("base-export-{}",self.operation_id),"operation":"artifact.export","repository_id":b.repository_id,"operation_id":self.operation_id,"expected_binding_generation":b.binding_generation,"params":{"source":b.base,"base":b.base,"retention_handle":self.retention_handle,"confirmed_prerequisites":[]},"deadline_ms":rt.config.git_deadline_ms});
         let _result = export_base(rt, &request).await?;
@@ -109,8 +112,8 @@ impl ProvisionBase {
         }
         let m: GitManifest = serde_json::from_slice(&bytes).map_err(internal)?;
         let bound = m.matches_repository(&b) && m.source == b.base;
-        let artifact = m.transfer_id == self.operation_id.to_string()
-            && m.bundle_size <= rt.config.max_bundle_bytes;
+        let artifact =
+            m.transfer_id == self.operation_id.to_string() && m.bundle_size <= max_bundle;
         if !bound || !artifact {
             return Err(conflict("exported base binding mismatch"));
         }

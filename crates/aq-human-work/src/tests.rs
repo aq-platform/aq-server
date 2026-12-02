@@ -132,6 +132,7 @@ fn hierarchy_makes_an_active_task_wait_and_only_then() {
         },
     );
     assert_eq!(r["state"], "unknown");
+    assert_eq!(r["reasons"][0]["code"], "context_truncated");
     assert!(r.get("hierarchy").is_none());
     let r = readiness(
         Some("active"),
@@ -371,6 +372,143 @@ fn blockers_read_live_incoming_blocks_edges() {
     let satisfied: Vec<_> = found.iter().map(|e| &e["satisfied"]).collect();
     assert_eq!(satisfied, [&json!(true), &Value::Null]);
     assert!(blockers(&json!({}), t).is_none());
+}
+
+/// A task with `done` completed blockers, a Context holding only `shown` of them.
+fn bounded_blockers(task: Uuid, done: usize, shown: usize) -> (Value, usize) {
+    let ids: Vec<Uuid> = (0..done).map(|_| Uuid::new_v4()).collect();
+    let nodes: Vec<Value> = ids
+        .iter()
+        .take(shown)
+        .map(|id| t(*id, "completed"))
+        .collect();
+    let edges: Vec<Value> = ids
+        .iter()
+        .take(shown)
+        .map(|id| json!({"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":id,"target":task}))
+        .collect();
+    (ctx(nodes, edges, true), ids.len())
+}
+fn aggregate(ready: bool, total: u64, satisfied: u64, open: &[Uuid], truncated: bool) -> Value {
+    json!({"ready":ready,"total_blockers":total,"satisfied_blockers":satisfied,
+        "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":truncated})
+}
+
+#[test]
+fn more_completed_blockers_than_the_context_holds_leave_the_task_ready() {
+    let task = Uuid::new_v4();
+    let (context, _) = bounded_blockers(task, 120, 62);
+    let summary = BlockerSummary::parse(&aggregate(true, 120, 120, &[], false)).unwrap();
+    assert_eq!(
+        summary.counts(),
+        json!({"total":"120","satisfied":"120","unsatisfied":"0"})
+    );
+    let settled = summary.settle(blockers(&context, task).unwrap(), 800);
+    assert_eq!(settled.len(), 62);
+    assert!(settled.iter().all(|b| b["satisfied"] == true));
+    let r = readiness(
+        Some("active"),
+        None,
+        None,
+        TaskDependencies::new(settled, true),
+    );
+    assert_eq!(
+        (r["state"].as_str(), r["complete"].as_bool()),
+        (Some("ready"), Some(true))
+    );
+    assert_eq!(r["reasons"], json!([]));
+    // Without the aggregate the same Context is unknown, with its reason.
+    let unsettled = blockers(&context, task).unwrap();
+    let r = readiness(
+        Some("active"),
+        None,
+        None,
+        TaskDependencies::new(unsettled, false),
+    );
+    assert_eq!(r["state"], "unknown");
+    assert_eq!(r["reasons"][0]["code"], "context_truncated");
+}
+
+#[test]
+fn an_open_blocker_among_the_omitted_ones_makes_the_task_wait_and_is_named() {
+    let task = Uuid::new_v4();
+    let (context, _) = bounded_blockers(task, 120, 62);
+    let open = Uuid::new_v4();
+    let summary = BlockerSummary::parse(&aggregate(false, 121, 120, &[open], false)).unwrap();
+    let settled = summary.settle(blockers(&context, task).unwrap(), 800);
+    let named: Vec<_> = settled.iter().filter(|b| b["satisfied"] == false).collect();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0]["id"], json!(open));
+    assert_eq!(named[0]["edge_id"], Value::Null);
+    let r = readiness(
+        Some("active"),
+        None,
+        None,
+        TaskDependencies::new(settled.clone(), true),
+    );
+    assert_eq!(r["state"], "waiting");
+    assert_eq!(r["reasons"], json!([]));
+    // The list stays within its public bound; the counts stay exact.
+    let shown = blockers(&context, task).unwrap();
+    assert_eq!(summary.settle(shown, 62).len(), 62);
+    assert_eq!(summary.unsatisfied_count(), 1);
+}
+
+#[test]
+fn a_blocker_missing_from_the_context_is_open_only_when_graph_names_it() {
+    let (source, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let unseen = vec![
+        json!({"edge_id":Uuid::new_v4(),"id":source,"title":null,"task_state":null,"satisfied":null}),
+    ];
+    let done = BlockerSummary::parse(&aggregate(true, 1, 1, &[], false)).unwrap();
+    assert_eq!(done.settle(unseen.clone(), 800)[0]["satisfied"], true);
+    let open = BlockerSummary::parse(&aggregate(false, 2, 0, &[source, other], false)).unwrap();
+    let settled = open.settle(unseen.clone(), 800);
+    assert_eq!(
+        (settled.len(), &settled[0]["satisfied"]),
+        (2, &json!(false))
+    );
+    // A truncated list of names cannot clear a blocker it does not mention.
+    let partial = BlockerSummary::parse(&aggregate(false, 300, 0, &[other], true)).unwrap();
+    assert_eq!(partial.settle(unseen, 800)[0]["satisfied"], Value::Null);
+}
+
+#[test]
+fn a_neighborhood_reports_the_relationships_graph_left_out() {
+    let (root, task) = (Uuid::new_v4(), Uuid::new_v4());
+    let edge = json!({"id":Uuid::new_v4(),"edge_type":"blocks","deleted":false,"source":root,"target":task,
+        "version":1,"source_revision":null,"target_revision":null,"description":null});
+    let mut raw = json!({"node":t(task, "active"),"nodes":[t(root, "completed")],"edges":[edge],
+        "pinned_revisions":[],"truncated":true,"omitted_relationships":{"blocks":58,"references":2}});
+    let view = || projection::Neighborhood {
+        id: task,
+        parent: Value::Null,
+        limit: 10,
+        max_limit: 10,
+    };
+    let project = |n: &Value| Some(n.clone());
+    let shown = projection::neighborhood(&raw, view(), project).unwrap();
+    let omitted = &shown["omitted"];
+    assert_eq!(
+        omitted["relationships"],
+        json!({"blocks":"58","references":"2"})
+    );
+    assert_eq!(omitted["edges_total"], "61");
+    assert_eq!(omitted["edges"], "60");
+    assert_eq!(omitted["exact"], false);
+    raw["omitted_relationships"] = json!({"blocks":-1});
+    assert!(projection::neighborhood(&raw, view(), project).is_none());
+}
+
+#[test]
+fn a_contradictory_aggregate_is_refused() {
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(BlockerSummary::parse(&aggregate(true, 2, 1, &[a], false)).is_none());
+    assert!(BlockerSummary::parse(&aggregate(false, 1, 2, &[], false)).is_none());
+    assert!(BlockerSummary::parse(&aggregate(false, 2, 0, &[a, a], false)).is_none());
+    assert!(BlockerSummary::parse(&aggregate(false, 1, 0, &[a, b], true)).is_none());
+    assert!(BlockerSummary::parse(&aggregate(false, 2, 0, &[a], false)).is_none());
+    assert!(BlockerSummary::parse(&json!({"ready":true})).is_none());
 }
 
 #[test]
@@ -726,4 +864,95 @@ fn exhausted_delivery_names_the_retry_owner_and_original_result() {
     assert_eq!(reason["result_id"], json!(result));
     assert_eq!(reason["blocker_owner"], "project_owner");
     assert_eq!(reason["wake_condition"], "owner_retry_authorized");
+}
+
+#[test]
+fn a_stuck_publication_names_the_result_and_the_redispatch_command() {
+    let attempt = Uuid::new_v4();
+    let result = Uuid::new_v4();
+    let stopped = Hold::from_authority(attempt, &authority("finished", "stopped", Value::Null));
+    let reason = delivery_hold(
+        &stopped,
+        result,
+        "publication_stuck",
+        Some("Publication of commit x failed."),
+    );
+    assert_eq!(reason["code"], "task_held");
+    assert_eq!(reason["hold_reason"], "publication_stuck");
+    assert_eq!(reason["result_id"], json!(result));
+    assert_eq!(reason["blocker_owner"], "project_owner");
+    assert_eq!(reason["wake_condition"], "owner_publication_redispatch");
+    let message = reason["message"].as_str().unwrap();
+    assert!(message.contains(&result.to_string()), "{message}");
+    assert!(
+        message.contains("result.publication.redispatch"),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("Publication of commit x failed."),
+        "{message}"
+    );
+}
+
+#[test]
+fn unknown_readiness_always_explains_incomplete_context() {
+    for state in [None, Some("active"), Some("unexpected")] {
+        let r = readiness(state, None, vec![], TaskDependencies::new(vec![], false));
+        assert_eq!(r["state"], "unknown");
+        assert_eq!(r["reasons"][0]["code"], "context_truncated");
+    }
+    // A saved scheduler observation must not turn unknown into held, and
+    // a fresh complete Context supersedes that observation in the work view.
+    for (complete, expected) in [(false, "unknown"), (true, "ready")] {
+        let r = readiness(
+            Some("active"),
+            None,
+            vec![json!({"code":"context_truncated"})],
+            TaskDependencies::new(vec![], complete),
+        );
+        assert_eq!(r["state"], expected);
+        assert_eq!(r["reasons"].as_array().unwrap().is_empty(), complete);
+    }
+}
+
+#[test]
+fn neighborhood_expansion_uses_the_configured_context_bound() {
+    let root = Uuid::new_v4();
+    let nodes: Vec<_> = (0..80)
+        .map(
+            |_| json!({"id":Uuid::new_v4(), "kind":"task", "task_state":"active", "deleted":false}),
+        )
+        .collect();
+    let raw =
+        json!({"node":{"id":root,"kind":"task"}, "nodes":nodes, "edges":[], "truncated":false});
+    for (max_limit, expected) in [(200, "80"), (70, "70")] {
+        let view = crate::projection::Neighborhood {
+            id: root,
+            parent: Value::Null,
+            limit: 2,
+            max_limit,
+        };
+        let projected = crate::projection::neighborhood(&raw, view, |n| Some(n.clone())).unwrap();
+        assert_eq!(projected["expansion"]["limit"], expected);
+    }
+}
+
+#[test]
+fn blockers_beyond_the_previous_context_limit_still_prevent_readiness() {
+    let task = Uuid::new_v4();
+    let nodes: Vec<_> = (0..70)
+        .map(|n| json!({"id":Uuid::new_v4(), "deleted":false, "title":"Blocker", "task_state":if n == 69 {"active"} else {"completed"}}))
+        .collect();
+    let edges: Vec<_> = nodes.iter().map(|n| json!({"id":Uuid::new_v4(), "source":n["id"], "target":task, "edge_type":"blocks", "deleted":false})).collect();
+    let raw = json!({"nodes":nodes, "edges":edges});
+    let blockers = crate::blockers(&raw, task).unwrap();
+    assert_eq!(blockers.len(), 70);
+    let r = readiness(
+        Some("active"),
+        None,
+        vec![],
+        TaskDependencies::new(blockers, true),
+    );
+    assert_eq!(r["state"], "waiting");
+    assert_eq!(r["blockers"][69]["satisfied"], false);
 }

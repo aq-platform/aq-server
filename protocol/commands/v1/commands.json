@@ -2365,6 +2365,44 @@
     {
       "cli": [
         "operation",
+        "acknowledge"
+      ],
+      "grant": "operation.acknowledge",
+      "kind": "mutation",
+      "name": "operation.acknowledge",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:54f66b0ace4e59813f1d3cdea9c1e22abdae0dfd222aa0021bd307077b4e1fe9",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "description": "The operation ID, as operation.show shows it",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/operations/{id}/acknowledge"
+          }
+        }
+      },
+      "summary": "Acknowledge an operation whose outcome stays unknown after looking it up: it leaves Needs your attention, and its disposition stays unknown with who acknowledged it and when",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "operation",
         "recover"
       ],
       "grant": "operation.recover",
@@ -5032,6 +5070,105 @@
       "cli": [
         "result",
         "publication",
+        "redispatch"
+      ],
+      "grant": "result.publication.redispatch",
+      "kind": "mutation",
+      "name": "result.publication.redispatch",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:131af1d887d3776faa0779a40a233b6451c2fc0dbde676b5d459ed1dcda7f996",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch"
+          }
+        }
+      },
+      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "publication",
         "show"
       ],
       "grant": "result.read",
@@ -6122,6 +6259,1520 @@
         }
       },
       "summary": "A session's observed usage",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "authoring-limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.authoring_limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/authoring-limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/authoring-limits"
+          }
+        }
+      },
+      "summary": "Set Settings authoring-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "authoring-limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.authoring_limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/authoring-limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/authoring-limits"
+          }
+        }
+      },
+      "summary": "Read Settings authoring-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "delivery-document",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.delivery_document.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/delivery-document"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/delivery-document"
+          }
+        }
+      },
+      "summary": "Set Settings delivery-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "delivery-document",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.delivery_document.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/delivery-document"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/delivery-document"
+          }
+        }
+      },
+      "summary": "Read Settings delivery-document and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "delivery-limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.delivery_limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/delivery-limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/delivery-limits"
+          }
+        }
+      },
+      "summary": "Set Settings delivery-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "delivery-limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.delivery_limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/delivery-limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/delivery-limits"
+          }
+        }
+      },
+      "summary": "Read Settings delivery-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "global-supervisor-document",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.global_supervisor_document.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/global-supervisor-document"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/global-supervisor-document"
+          }
+        }
+      },
+      "summary": "Set Settings global-supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "global-supervisor-document",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.global_supervisor_document.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/global-supervisor-document"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/global-supervisor-document"
+          }
+        }
+      },
+      "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "node-limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.node_limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/node-limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/node-limits"
+          }
+        }
+      },
+      "summary": "Set Settings node-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "node-limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.node_limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/node-limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/node-limits"
+          }
+        }
+      },
+      "summary": "Read Settings node-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "observation-limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.observation_limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/observation-limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/observation-limits"
+          }
+        }
+      },
+      "summary": "Set Settings observation-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "observation-limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.observation_limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/observation-limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/observation-limits"
+          }
+        }
+      },
+      "summary": "Read Settings observation-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "profiles",
+        "limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.profiles.limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/profiles/limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/profiles/limits"
+          }
+        }
+      },
+      "summary": "Set Settings profiles/limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "profiles",
+        "limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.profiles.limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/profiles/limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/profiles/limits"
+          }
+        }
+      },
+      "summary": "Read Settings profiles/limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "routing-document",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.routing_document.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/routing-document"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/routing-document"
+          }
+        }
+      },
+      "summary": "Set Settings routing-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "routing-document",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.routing_document.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/routing-document"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/routing-document"
+          }
+        }
+      },
+      "summary": "Read Settings routing-document and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "selection-defaults",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.selection_defaults.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:898b5d3cf5c05794f660d6a630080130493623b665ef2be447e52805c23dfcac",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "selection_defaults": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "selection_defaults",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/selection-defaults"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:898b5d3cf5c05794f660d6a630080130493623b665ef2be447e52805c23dfcac",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "selection_defaults": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "selection_defaults",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/selection-defaults"
+          }
+        }
+      },
+      "summary": "Set Settings selection-defaults at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "selection-defaults",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.selection_defaults.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/selection-defaults"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/selection-defaults"
+          }
+        }
+      },
+      "summary": "Read Settings selection-defaults and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "source-retention-limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.source_retention_limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/source-retention-limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/source-retention-limits"
+          }
+        }
+      },
+      "summary": "Set Settings source-retention-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "source-retention-limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.source_retention_limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/source-retention-limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/source-retention-limits"
+          }
+        }
+      },
+      "summary": "Read Settings source-retention-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "supervisor-document",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.supervisor_document.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/supervisor-document"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "markdown",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/supervisor-document"
+          }
+        }
+      },
+      "summary": "Set Settings supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "supervisor-document",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.supervisor_document.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/supervisor-document"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/supervisor-document"
+          }
+        }
+      },
+      "summary": "Read Settings supervisor-document and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "supervisor-limits",
+        "set"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "settings.supervisor_limits.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/settings/supervisor-limits"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by show",
+                "pattern": "^[0-9]+$",
+                "type": "string"
+              },
+              "limits": {
+                "type": "object"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "limits",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/owner/api/settings/supervisor-limits"
+          }
+        }
+      },
+      "summary": "Set Settings supervisor-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "supervisor-limits",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.supervisor_limits.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/settings/supervisor-limits"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/settings/supervisor-limits"
+          }
+        }
+      },
+      "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
       "target": {
         "rule": "own"
       }
@@ -8623,7 +10274,7 @@
       },
       "summary": "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
       "target": {
-        "rule": "own"
+        "rule": "own_task"
       }
     },
     {
@@ -8671,6 +10322,36 @@
       "target": {
         "param": "task_id",
         "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "workspace",
+        "targets"
+      ],
+      "grant": "task.workspace.request",
+      "kind": "read",
+      "name": "task.workspace.targets",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "params",
+          "params_digest": "sha256:99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/agent/workspace/targets"
+          }
+        }
+      },
+      "summary": "List projects and access modes this task may request with task.workspace.request",
+      "target": {
+        "rule": "own_task"
       }
     },
     {

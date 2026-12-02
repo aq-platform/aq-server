@@ -95,8 +95,8 @@ pub fn edge(edge: &Value) -> Option<Value> {
     Some(Value::Object(e))
 }
 
-/// Live `blocks` edges that target `task` in a depth-1 Graph Context, at most
-/// 64. `satisfied` is true only for a completed source and null when the
+/// Live `blocks` edges that target `task` in a bounded depth-1 Graph Context.
+/// `satisfied` is true only for a completed source and null when the
 /// source is not in the Context. None when the Context lacks node or edge lists.
 pub fn blockers(context: &Value, task: Uuid) -> Option<Vec<Value>> {
     let nodes = context["nodes"].as_array()?;
@@ -116,9 +116,6 @@ pub fn blockers(context: &Value, task: Uuid) -> Option<Vec<Value>> {
             .as_str()
             .map_or(Value::Null, |s| json!(s == "completed"));
         out.push(json!({"edge_id":e["id"],"id":e["source"],"title":title,"task_state":state,"satisfied":satisfied}));
-        if out.len() >= 64 {
-            break;
-        }
     }
     Some(out)
 }
@@ -135,7 +132,7 @@ pub use holds::{
 };
 pub use holds::{delivery_hold, result_waiting};
 mod readiness;
-pub use readiness::{TaskDependencies, readiness};
+pub use readiness::{BlockerSummary, TaskDependencies, readiness};
 mod changes;
 pub use changes::{changes, predecessor};
 mod task_edit;

@@ -241,19 +241,31 @@ async fn select(
     task: Uuid,
     req: Requirement,
 ) -> Result<Selected> {
-    let home_id = home.binding.project_id;
     match req {
         Requirement::Source {
             target_project_id,
             access,
         } => {
-            let target = super::current(s, target_project_id).await?;
-            let decision = aq_project_policy::workspace::disposition(home_id, &target, access)
-                .map_err(|e| AppError::Forbidden(e.into()))?;
-            if home.binding.repository_id == target.binding.repository_id {
-                return Err(bad("sibling project aliases the home repository"));
-            }
-            let pin = source::select(s, home_id, task, &target, access).await?;
+            let target = super::current(s, target_project_id).await.map_err(|e| match e {
+                AppError::NotFound(_) => AppError::NotFound(
+                    "Unknown workspace target; use task.workspace.targets to list requestable projects".into(),
+                ),
+                AppError::BadRequest(_) => bad(
+                    "Invalid workspace target; use task.workspace.targets to list requestable projects",
+                ),
+                other => other,
+            })?;
+            let (pin, decision) = requestable(s, home, task, &target, access, true)
+                .await
+                .map_err(|e| match e {
+                    AppError::Forbidden(reason) => AppError::Forbidden(format!(
+                        "{reason}; use task.workspace.targets to list requestable projects"
+                    )),
+                    AppError::Conflict(reason) => conflict(&format!(
+                        "{reason}; use task.workspace.targets to list requestable projects"
+                    )),
+                    other => other,
+                })?;
             Ok(Selected::Source(pin, decision))
         }
         Requirement::Service {
@@ -283,4 +295,86 @@ impl Selected {
         }
         Ok(())
     }
+}
+
+/// Project metadata only; never serialize bindings, adapter references or ceilings.
+pub(crate) async fn targets(s: &AppState, home: &ProjectRecord, task: Uuid) -> Result<Value> {
+    let rows = sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings ORDER BY project_id")
+        .fetch_all(&s.store.pool).await.map_err(db)?;
+    let mut items = Vec::new();
+    for row in rows {
+        let target = super::record(row)?;
+        let mut access = Vec::new();
+        for mode in aq_project_policy::workspace::requestable_access(home, &target) {
+            match requestable(s, home, task, &target, mode, false).await {
+                Ok(_) => access.push(mode),
+                Err(AppError::Forbidden(_) | AppError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if access.is_empty() {
+            continue;
+        }
+        let binding = &target.binding;
+        let metadata = aq_delivery::commands::onboarded_target(
+            &s.store.pool,
+            binding.project_id,
+            aq_delivery::commands::GitTarget {
+                repository_id: binding.repository_id,
+                binding_generation: binding.repository_binding_generation,
+            },
+        )
+        .await
+        .map_err(db)?;
+        items.push(json!({
+            "project_id": binding.project_id,
+            "label": binding.name,
+            "repository": metadata.as_ref().map(|m| format!("{}/{}", m.github.owner, m.github.name)),
+            "default_branch": metadata.as_ref().map(|m| &m.default_branch),
+            "access": access,
+        }));
+    }
+    Ok(json!({"items": items}))
+}
+
+/// Share one task-specific eligibility rule between discovery and requests.
+async fn requestable(
+    s: &AppState,
+    home: &ProjectRecord,
+    task: Uuid,
+    target: &ProjectRecord,
+    access: Access,
+    retain: bool,
+) -> Result<(SourcePin, Disposition)> {
+    let disposition = aq_project_policy::workspace::request_disposition(home, target, access)
+        .map_err(|e| AppError::Forbidden(e.into()))?;
+    let rows: Vec<(Uuid, i64, String, String, Uuid)> = sqlx::query_as(
+        "SELECT target_project_id,project_revision,access,state,repository_id FROM task_workspace_sources WHERE home_project_id=$1 AND task_id=$2",
+    ).bind(home.binding.project_id).bind(task).fetch_all(&s.store.pool).await.map_err(db)?;
+    if let Some((_, revision, previous, state, _)) =
+        rows.iter().find(|r| r.0 == target.binding.project_id)
+    {
+        let same_revision = *revision as u64 == target.revision;
+        let same_access = *previous
+            == if access == Access::Read {
+                "read"
+            } else {
+                "write"
+            };
+        if same_revision && !same_access && (access == Access::Read || state == "denied") {
+            return Err(AppError::Forbidden(
+                "workspace access differs from the existing request".into(),
+            ));
+        }
+    } else if rows.iter().any(|r| r.4 == target.binding.repository_id) {
+        return Err(AppError::Forbidden(
+            "sibling project aliases an existing workspace repository".into(),
+        ));
+    } else if rows.len() >= 16 {
+        return Err(AppError::Forbidden(
+            "a task may request up to 16 sibling projects".into(),
+        ));
+    }
+    let pin = source::select(s, home.binding.project_id, task, target, access, retain).await?;
+    Ok((pin, disposition))
 }

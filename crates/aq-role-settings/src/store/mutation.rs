@@ -38,16 +38,17 @@ pub async fn apply_referenced(
     };
     let current = change.stage(&mutation.change, &mut tx).await?;
     if current != mutation.expected_revision {
-        return Err(conflict(
-            "This changed since it was read; reload before saving",
-        ));
+        return Err(conflict(&format!(
+            "This changed since it was read; reload before saving. Its current revision is {current}, not the expected_revision {} you sent",
+            mutation.expected_revision
+        )));
     }
     change
         .check_references(&mutation.change, references, &mut tx)
         .await?;
     let snapshot = change.snapshot(&mutation.change)?;
     persist(&mut tx, &mutation.change, &change).await?;
-    let receipt = change.activate(&mut tx, snapshot).await?;
+    let receipt = change.activate(&mut tx, &mutation.change, snapshot).await?;
     operation
         .record(&mut tx, &receipt, change.state.limits.operations_kept)
         .await?;
@@ -145,12 +146,23 @@ impl Candidate {
             Change::RoutingDocument(_) => self.state.routing_revision,
             Change::ObservationLimits(_) => observation_limits(conn).await?.1,
             Change::NodeLimits(_) => node_limits(conn).await?.1,
+            Change::AuthoringLimits(_) => authoring_limits(conn).await?.1,
+            Change::SourceRetentionLimits(_) => source_retention_limits(conn).await?.1,
             Change::SupervisorDocument(_) => supervisor_document(conn).await?.1,
             Change::DeliveryDocument(_) => self.state.delivery_revision,
             Change::DeliveryLimits(limits) => {
                 self.state.delivery_limits = limits.resolve(self.state.delivery_limits);
                 self.state.delivery_limits_revision
             }
+
+            Change::SupervisorLimits(limits) => {
+                self.state.supervisor_limits = limits
+                    .resolve(self.state.supervisor_limits)
+                    .map_err(|_| Error::Internal)?;
+                self.state.supervisor_limits_revision
+            }
+
+            Change::GlobalSupervisorDocument(_) => self.state.global_supervisor_revision,
             #[cfg(feature = "project_environments")]
             Change::EnvironmentLimits(_) => environment_limits_on(conn).await?.1,
         })
@@ -211,7 +223,15 @@ impl Candidate {
     fn snapshot(&mut self, change: &Change) -> Result<Option<Snapshot>> {
         if let Change::Limits(limits) = change {
             limits
+                .graph
+                .validate()
+                .map_err(|message| invalid(&message))?;
+            limits
                 .driver
+                .validate()
+                .map_err(|message| invalid(&message))?;
+            limits
+                .startup
                 .validate()
                 .map_err(|message| invalid(&message))?;
         }
@@ -221,6 +241,12 @@ impl Candidate {
                 limits.validate().map_err(|message| invalid(&message))?
             }
             Change::NodeLimits(limits) => limits.validate().map_err(|message| invalid(&message))?,
+            Change::AuthoringLimits(limits) => {
+                limits.validate().map_err(|message| invalid(&message))?
+            }
+            Change::SourceRetentionLimits(limits) => {
+                limits.validate().map_err(|message| invalid(&message))?
+            }
             Change::SupervisorDocument(markdown) => {
                 self.validate_markdown("supervisor", markdown)?;
                 // It goes into every installed supervisor turn, which is bounded.
@@ -237,6 +263,16 @@ impl Candidate {
                 .delivery_limits
                 .validate()
                 .map_err(|message| invalid(&message))?,
+
+            Change::SupervisorLimits(_) => self
+                .state
+                .supervisor_limits
+                .validate()
+                .map_err(|message| invalid(&message))?,
+
+            Change::GlobalSupervisorDocument(markdown) => {
+                self.validate_markdown("global supervisor", markdown)?
+            }
             // The environment limits, too, compile and activate nothing.
             #[cfg(feature = "project_environments")]
             Change::EnvironmentLimits(limits) => {
@@ -268,9 +304,41 @@ impl Candidate {
         }
         Ok(())
     }
+    /// What `change` stores for its group, tagged with the group; `None` for a
+    /// document change, which is identified by the active snapshot.
+    fn stored_value(&self, change: &Change) -> Result<Option<serde_json::Value>> {
+        fn tagged<T: serde::Serialize>(
+            group: &str,
+            value: &T,
+        ) -> Result<Option<serde_json::Value>> {
+            serde_json::to_value(value)
+                .map(|value| Some(serde_json::json!({"group": group, "value": value})))
+                .map_err(|_| Error::Internal)
+        }
+        match change {
+            Change::Save { .. } | Change::Delete { .. } => Ok(None),
+            Change::SelectionDefaults(value) => tagged("selection_defaults", value),
+            Change::Limits(value) => tagged("limits", value),
+            Change::RoutingDocument(value) => tagged("routing_document", value),
+            Change::ObservationLimits(value) => tagged("observation_limits", value),
+            Change::NodeLimits(value) => tagged("node_limits", value),
+            Change::AuthoringLimits(value) => tagged("authoring_limits", value),
+            Change::SourceRetentionLimits(value) => tagged("source_retention_limits", value),
+            Change::SupervisorDocument(value) => tagged("supervisor_document", value),
+            Change::DeliveryDocument(value) => tagged("delivery_document", value),
+            Change::DeliveryLimits(_) => tagged("delivery_limits", &self.state.delivery_limits),
+            Change::SupervisorLimits(_) => {
+                tagged("supervisor_limits", &self.state.supervisor_limits)
+            }
+            Change::GlobalSupervisorDocument(value) => tagged("global_supervisor_document", value),
+            #[cfg(feature = "project_environments")]
+            Change::EnvironmentLimits(value) => tagged("environment_limits", value),
+        }
+    }
     async fn activate(
         &self,
         conn: &mut PgConnection,
+        change: &Change,
         snapshot: Option<Snapshot>,
     ) -> Result<Receipt> {
         let digest = match snapshot {
@@ -279,6 +347,12 @@ impl Candidate {
                 snapshot.digest().to_owned()
             }
             None => self.state.active_digest.clone().unwrap_or_default(),
+        };
+        // A setting that is not a document identifies its stored value, not the
+        // snapshot that happens to be active.
+        let digest = match self.stored_value(change)? {
+            Some(stored) => aq_profiles::digest(&stored).map_err(|_| Error::Internal)?,
+            None => digest,
         };
         Ok(Receipt {
             revision: self.version.revision,
@@ -314,9 +388,15 @@ async fn persist(conn: &mut PgConnection, change: &Change, candidate: &Candidate
         Change::RoutingDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,routing_markdown=$2,routing_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::ObservationLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,observation_limits=$2,observation_limits_revision=$1 WHERE singleton",revision,limits).await?,
         Change::NodeLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,node_limits=$2,node_limits_revision=$1 WHERE singleton",revision,limits).await?,
+        Change::AuthoringLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,authoring_limits=$2,authoring_limits_revision=$1 WHERE singleton",revision,limits).await?,
+        Change::SourceRetentionLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,source_retention_limits=$2,source_retention_limits_revision=$1 WHERE singleton",revision,limits).await?,
         Change::SupervisorDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,supervisor_markdown=$2,supervisor_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::DeliveryDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,delivery_markdown=$2,delivery_revision=$1 WHERE singleton", revision,markdown).await?,
         Change::DeliveryLimits(_) => update_json(conn, "UPDATE role_settings SET revision=$1,delivery_limits=$2,delivery_limits_revision=$1 WHERE singleton",revision,&candidate.state.delivery_limits).await?,
+
+        Change::SupervisorLimits(_) => update_json(conn, "UPDATE role_settings SET revision=$1,supervisor=$2,supervisor_limits_revision=$1 WHERE singleton",revision,&candidate.state.supervisor_limits).await?,
+
+        Change::GlobalSupervisorDocument(markdown) => update_markdown(conn, "UPDATE role_settings SET revision=$1,global_supervisor_markdown=$2,global_supervisor_revision=$1 WHERE singleton", revision,markdown).await?,
         #[cfg(feature = "project_environments")]
         Change::EnvironmentLimits(limits) => update_json(conn, "UPDATE role_settings SET revision=$1,environment_limits=$2,environment_limits_revision=$1 WHERE singleton",revision,limits).await?,
     }

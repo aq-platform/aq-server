@@ -17,6 +17,7 @@ mod checks;
 mod frozen;
 mod logs;
 mod merges;
+mod pending;
 mod queue;
 mod recovery;
 mod refresh;

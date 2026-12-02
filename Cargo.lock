@@ -161,6 +161,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-agent-channel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "aq-agent-grants"
 version = "0.1.0"
 dependencies = [
@@ -180,22 +197,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "aq-central-authority"
-version = "0.1.0"
-dependencies = [
- "aq-session-protocol",
- "async-trait",
- "schemars",
- "serde",
- "serde_json",
- "sqlx",
- "sqlx-postgres",
- "thiserror",
- "tokio",
  "uuid",
 ]
 
@@ -317,6 +318,20 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aq-handoff-note"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-agent-channel",
+ "aq-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -488,6 +503,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-manual-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-agent-channel",
+ "aq-handoff-note",
+ "aq-session-host",
+ "libc",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "aq-manual-sessions"
 version = "0.1.0"
 dependencies = [
@@ -598,6 +628,7 @@ dependencies = [
  "aq-playbooks-compiler",
  "aq-playbooks-model",
  "aq-playbooks-simulation",
+ "aq-role-settings",
  "axum",
  "serde",
  "serde_json",
@@ -622,6 +653,7 @@ dependencies = [
  "aq-role-settings",
  "aq-routing",
  "aq-session-protocol",
+ "aq-stall-ladder",
  "async-trait",
  "axum",
  "chrono",
@@ -859,6 +891,7 @@ name = "aq-role-settings"
 version = "0.1.0"
 dependencies = [
  "aq-profiles",
+ "aq-task-thread",
  "axum",
  "serde",
  "serde_json",
@@ -917,7 +950,6 @@ dependencies = [
  "aq-admission 0.3.3",
  "aq-agent-api",
  "aq-agent-grants",
- "aq-central-authority",
  "aq-command-registry",
  "aq-dashboard-contract",
  "aq-delegated-permits",
@@ -1079,9 +1111,9 @@ dependencies = [
 name = "aq-supervisor-control"
 version = "0.1.0"
 dependencies = [
- "aq-central-authority",
  "aq-delivery",
  "aq-manual-sessions",
+ "aq-role-settings",
  "async-trait",
  "axum",
  "chrono",
@@ -1104,12 +1136,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-agent-api",
- "aq-central-authority",
  "aq-codex-mapper",
  "aq-command-registry",
  "aq-intelligence-config",
  "aq-internal-work",
  "aq-machine-control",
+ "aq-manual-session",
+ "aq-profiles",
  "aq-responses-transport",
  "aq-role-settings",
  "aq-server",
@@ -1121,6 +1154,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures-util",
  "http-body-util",
  "libc",
  "reqwest",
@@ -1131,6 +1165,7 @@ dependencies = [
  "sqlx-postgres",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tower",
  "uuid",
@@ -4116,8 +4151,12 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4301,6 +4340,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror",
 ]

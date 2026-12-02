@@ -175,8 +175,45 @@ impl<'a> FrozenCommand<'a> {
         })
     }
 }
+impl FrozenCommand<'_> {
+    async fn renumber(
+        self,
+        delivery: &Delivery,
+        target: &DeliveryTarget,
+        now_ms: i64,
+    ) -> Option<Run> {
+        let task = self.task()?;
+        let result = self.text("result_head").filter(|head| !head.is_empty())?;
+        if self
+            .request
+            .get("renumber_target")
+            .is_some_and(|frozen| serde_json::to_value(target).ok().as_ref() != Some(frozen))
+        {
+            return Some(Run::done(Step::Done(Completion::refused("no_branch"))));
+        }
+        let mut accepted = vec![result];
+        for head in [self.text("expected_old"), self.text("pull_request_head")]
+            .into_iter()
+            .flatten()
+        {
+            if !accepted.contains(&head) {
+                accepted.push(head);
+            }
+        }
+        Some(
+            delivery
+                .branch_renumber_migrations(RenumberScope {
+                    branch: TaskOperation::new(self.operation, target, task),
+                    accepted,
+                    now_ms,
+                    output_bytes: self.request["check_log_bytes"].as_u64().unwrap_or(0),
+                })
+                .await,
+        )
+    }
+}
 impl Run {
-    fn done(step: Step) -> Self {
+    pub(super) fn done(step: Step) -> Self {
         Self {
             step: Some(step),
             observed: None,
@@ -207,6 +244,7 @@ impl Delivery {
             }
             "pull_request.close" => command.close(self, target).await,
             "pull_request.await_checks" => return command.checks(self, target, now_ms).await,
+            "branch.renumber_migrations" => return command.renumber(self, target, now_ms).await,
             _ => return None,
         };
         Some(Run::done(step))

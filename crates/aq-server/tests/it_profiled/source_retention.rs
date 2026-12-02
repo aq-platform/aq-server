@@ -345,8 +345,6 @@ fn runtime_rejects_symlink_before_changing_target_permissions() {
         staging_root: link,
         git_root: dir.path().join("git"),
         git_socket: dir.path().join("git.sock"),
-        max_staging_bytes: 4096,
-        max_bundle_bytes: 1024,
         bulk_concurrency: 1,
         incomplete_ttl_secs: 1,
         git_deadline_ms: 30_000,

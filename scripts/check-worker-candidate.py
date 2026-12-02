@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import tarfile
 import tomllib
+from worker_session_vendor import verify as verify_session_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -92,6 +93,8 @@ def verify_archive(archive, manifest, contracts):
         verify_match(tar.pax_headers.get("comment"), manifest["source_revision"], "source archive commit identity disagrees with candidate")
         verify_match(package_version(tar, "crates/aq-worker/", workspace), manifest["version"], "worker package version disagrees with candidate")
         check_members(tar)
+        if "crates/aq-manual-session/Cargo.toml" in tar.getnames():
+            verify_session_sources(tar, ROOT / "vendor")
         for package in contracts["packages"]:
             check_public_package(tar, package, workspace)
         lock = tar.extractfile("Cargo.lock").read()

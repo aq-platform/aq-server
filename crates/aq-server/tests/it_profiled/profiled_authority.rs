@@ -308,6 +308,7 @@ async fn actual_profiled_source_adapter_accepts_scoped_late_retention_and_refuse
     let mut f = fixture().await;
     let attempt = insert(&f).await;
     let dir = tempfile::tempdir().unwrap();
+    crate::common::set_source_limits(&f.db.pool().await, 2 * 1024 * 1024, 4096).await;
     f.state.source_retention = Some(Arc::new(
         Runtime::new(SourceRetentionConfig {
             keep_per_task: 2,
@@ -315,8 +316,6 @@ async fn actual_profiled_source_adapter_accepts_scoped_late_retention_and_refuse
             staging_root: dir.path().join("staging"),
             git_root: dir.path().join("git"),
             git_socket: dir.path().join("git.sock"),
-            max_staging_bytes: 2 * 1024 * 1024,
-            max_bundle_bytes: 4096,
             bulk_concurrency: 2,
             incomplete_ttl_secs: 1,
             git_deadline_ms: 30_000,

@@ -1,5 +1,8 @@
 //! Explicit owner abandonment of stopped, unsettled attempts. This is a terminal
-//! server disposition, not successful Graph completion or source/effect release.
+//! server disposition of the attempt, not successful Graph completion or source/effect release.
+//! It ends the attempt's lineage (`aq_machine_control::current_lineage_sql`): the attempt is
+//! never replaced and its retained work is never reused, and an active task's next attempt is a
+//! first attempt of a new lineage on the project's current source.
 use super::settlement::actor::ActorPin;
 use crate::{AppState, admin_api::ApiJson, authz::RequireOwner, error::AppError, store::User};
 use axum::{
@@ -32,36 +35,9 @@ pub struct Receipt {
     pub recorded_at_ms: i64,
 }
 
-/// First store format carrying `profiled_stopped_dispositions` (migration 66).
-pub const DISPOSITION_FORMAT: u32 = 66;
-
-/// Whether the owner terminally disposed this task. A store held at an earlier
-/// migration prefix has no disposition table and so records no disposition,
-/// instead of failing every poll and replacement assessment that reads it.
-pub(crate) async fn task_disposed(
-    conn: &mut sqlx::PgConnection,
-    task: Uuid,
-) -> Result<bool, AppError> {
-    let version: String =
-        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db)?;
-    if version.parse::<u32>().map_err(|_| AppError::Internal)? < DISPOSITION_FORMAT {
-        return Ok(false);
-    }
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE task_id=$1)",
-    )
-    .bind(task)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db)
-}
-
 fn db(error: sqlx::Error) -> AppError {
     tracing::error!(%error, "stopped disposition storage failure");
-    AppError::Internal
+    AppError::Conflict("stopped disposition storage unavailable; retry the same operation".into())
 }
 fn conflict() -> AppError {
     AppError::Conflict(
@@ -93,6 +69,28 @@ fn replay(
 /// Uses the same node -> attempt/hot locks as results, cancellation and
 /// settlement. Historical receipts replay exactly, including after restart.
 pub async fn abandon(
+    state: &AppState,
+    actor: &User,
+    attempt: Uuid,
+    request: &Request,
+) -> Result<Receipt, AppError> {
+    // Shared authorization and launch helpers also perform database I/O and can
+    // return Internal. Keep their failures within this operation's refusal contract.
+    abandon_inner(state, actor, attempt, request)
+        .await
+        .map_err(|error| {
+            if matches!(error, AppError::Internal) {
+                tracing::error!(?error, "stopped disposition dependency failure");
+                AppError::Conflict(
+                    "stopped disposition unavailable; retry the same operation".into(),
+                )
+            } else {
+                error
+            }
+        })
+}
+
+async fn abandon_inner(
     state: &AppState,
     actor: &User,
     attempt: Uuid,
@@ -219,8 +217,47 @@ pub async fn abandon(
     // Close launch-scoped access; retained source and unresolved effects keep
     // their existing owner records and are never declared quiescent here.
     super::journal::revoke(&mut tx, attempt).await?;
+    refuse_abandoned_retries(&mut tx, attempt, (state.clock)()).await?;
     tx.commit().await.map_err(db)?;
     Ok(receipt)
+}
+
+/// End approvals of this predecessor in the same transaction as abandonment.
+/// Otherwise their derived owner_retry_pending hold survives the ended lineage.
+async fn refuse_abandoned_retries(
+    tx: &mut sqlx::PgConnection,
+    attempt: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), AppError> {
+    use crate::dashboard_api::actions::{Operation, Outcome};
+    if !aq_machine_control::owner_retry::available(tx)
+        .await
+        .map_err(db)?
+    {
+        return Ok(());
+    }
+    let responses: Vec<sqlx::types::Json<Operation>> = sqlx::query_scalar(
+        "SELECT d.response FROM dashboard_operations d JOIN owner_task_retry_intents i USING(operation_id)
+         WHERE i.predecessor=$1 AND i.released_at IS NULL
+         AND d.disposition IN ('pending','unknown') FOR UPDATE OF d",
+    )
+    .bind(attempt)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    for sqlx::types::Json(original) in responses {
+        let completed = original
+            .with_outcome(
+                Outcome::refused("retry_predecessor_abandoned"),
+                now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                aq_machine_control::holds::valid_code,
+            )
+            .ok_or(AppError::Internal)?;
+        sqlx::query("UPDATE dashboard_operations SET disposition='rejected',response=$2,updated_at=GREATEST(updated_at,$3) WHERE operation_id=$1")
+            .bind(original.operation_id).bind(json!(completed)).bind(now)
+            .execute(&mut *tx).await.map_err(db)?;
+    }
+    Ok(())
 }
 
 pub fn routes(state: AppState) -> Router<AppState> {

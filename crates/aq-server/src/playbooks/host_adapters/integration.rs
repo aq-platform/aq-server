@@ -119,6 +119,11 @@ pub enum ReconcileReply {
 #[async_trait::async_trait]
 pub trait Integration: Send + Sync {
     async fn binding(&self, workspace: Uuid, project: Uuid) -> Result<Option<IntegrationBinding>>;
+    /// Whether the project is paused (`project.pause`): publication, which
+    /// merges onto the target, is refused until it is resumed.
+    async fn paused(&self, _project: Uuid) -> Result<bool> {
+        Ok(false)
+    }
     async fn prepare(&self, call: &PrepareCall) -> Result<PrepareReply>;
     async fn publish(&self, call: &PublishCall) -> Result<PublishReply>;
     async fn reconcile(&self, call: &ReconcileCall) -> Result<ReconcileReply>;
@@ -646,6 +651,10 @@ impl Service {
             Some(b) if !b.evidence.names_nothing() => b,
             _ => return refuse(tx, None, "policy_unavailable").await,
         };
+
+        if port.paused(project).await? {
+            return refuse(tx, Some(&binding), "project_paused").await;
+        }
         let candidate = PublicationCandidate {
             id: candidate_id,
             operation: candidate_op,

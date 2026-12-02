@@ -207,7 +207,62 @@ fn describe(command: &Value) -> Result<Value> {
         "Submit one CommandRequest JSON object on stdin. Use the params schema for this command."
             .into()
     };
-    Ok(serde_json::json!({"command":command,"request_schema":request,"instructions":instructions}))
+    let mut help =
+        serde_json::json!({"command":command,"request_schema":request,"instructions":instructions});
+    if name.starts_with("settings.") {
+        describe_settings(&mut help, name);
+    }
+    Ok(help)
+}
+
+/// A Settings value command: `operation_id` and `reason` belong at the top of
+/// the request, not in `params`, and `expected_revision` is the revision that
+/// `show` reports for the same setting.
+fn describe_settings(help: &mut Value, name: &str) {
+    use serde_json::json;
+
+    let show = name.replace(".set", ".show");
+    let request = &mut help["request_schema"];
+    if name.ends_with(".show") {
+        help["example_request"] = json!({"params": {}});
+        help["instructions"] = json!(format!(
+            "Submit one CommandRequest JSON object on stdin; params is empty. The answer's `revision` is the revision that {} must send as params.expected_revision; it is 0 until the setting is first set.",
+            name.replace(".show", ".set")
+        ));
+        return;
+    }
+    // The command surface copies the top-level operation_id into params.
+    if let Some(required) = request["properties"]["params"]["required"].as_array_mut() {
+        required.retain(|field| field != "operation_id");
+    }
+    request["required"] = json!(["operation_id", "params"]);
+    let field = request["properties"]["params"]["required"]
+        .as_array()
+        .and_then(|fields| fields.iter().find(|f| *f != "expected_revision"))
+        .and_then(Value::as_str)
+        .unwrap_or("limits")
+        .to_owned();
+    let placeholder = if field == "markdown" {
+        json!("<the new text>")
+    } else {
+        json!(format!(
+            "<the {field} object from {show}, with your changes>"
+        ))
+    };
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "expected_revision".into(),
+        json!(format!("<revision from {show}>")),
+    );
+    params.insert(field.clone(), placeholder);
+    help["example_request"] = json!({
+        "operation_id": "<a fresh UUID>",
+        "reason": "<why the setting changes>",
+        "params": params,
+    });
+    help["instructions"] = json!(format!(
+        "Submit one CommandRequest JSON object on stdin. operation_id and reason go at the top of the request, not in params; params holds only {field} and expected_revision. Read {show} first and send its `revision` as the string expected_revision; a stale revision is refused with a conflict that names the current one. The answer's revision is the store-wide revision of this change (every Settings change advances one shared counter, so it can be far above the revision show reported before the first set), and its digest identifies the stored value of this setting."
+    ));
 }
 
 fn describe_action(request: &mut Value, name: &str) -> Result<String> {
@@ -367,6 +422,48 @@ mod tests {
                 format!("{}/api/v1/actions", aq_command_registry::OWNER_PREFIX)
             );
             assert_eq!(forward.body.as_ref(), Some(&expected));
+        }
+    }
+
+    #[cfg(feature = "supervisor_full_access")]
+    #[test]
+    fn every_settings_command_describes_its_request_with_an_example() {
+        use serde_json::json;
+
+        let names: Vec<&str> = aq_server::commands::registry()
+            .commands()
+            .iter()
+            .map(|command| command.name)
+            .filter(|name| name.starts_with("settings."))
+            .collect();
+        assert!(names.len() >= 24, "{names:?}");
+        for name in names {
+            let help = describe(&json!({"name":name,"kind":"mutation"})).unwrap();
+            let params = &help["request_schema"]["properties"]["params"];
+            assert_eq!(params["type"], "object", "{name}");
+            assert!(help["example_request"]["params"].is_object(), "{name}");
+            if name.ends_with(".set") {
+                let required = params["required"].as_array().unwrap();
+                assert!(required.contains(&json!("expected_revision")), "{name}");
+                assert!(!required.contains(&json!("operation_id")), "{name}");
+                assert_eq!(
+                    help["request_schema"]["required"],
+                    json!(["operation_id", "params"]),
+                    "{name}"
+                );
+                let example = &help["example_request"];
+                assert!(example["operation_id"].is_string(), "{name}");
+                assert!(example["reason"].is_string(), "{name}");
+                for field in example["params"].as_object().unwrap().keys() {
+                    assert!(params["properties"].get(field).is_some(), "{name}: {field}");
+                }
+                for field in required {
+                    assert!(
+                        example["params"].get(field.as_str().unwrap()).is_some(),
+                        "{name}"
+                    );
+                }
+            }
         }
     }
 }

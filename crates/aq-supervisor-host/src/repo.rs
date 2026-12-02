@@ -42,11 +42,16 @@ async fn project_remote(
         .send()
         .await
         .context("project.show transport failed")?;
-    ensure!(
-        response.status().is_success(),
-        "AQ refused project.show ({})",
-        response.status()
-    );
+    if !response.status().is_success() {
+        let status = response.status();
+        // AQ's refusal body says why (for example, a refused project scope).
+        let why = crate::tool::bounded_json(response, 65_536)
+            .await
+            .ok()
+            .and_then(|v| v["message"].as_str().map(|m| m.chars().take(512).collect()))
+            .unwrap_or_else(|| "no reason given".to_owned());
+        anyhow::bail!("AQ refused project.show ({status}): {why}");
+    }
     let record = crate::tool::bounded_json(response, 2_097_152).await?;
     let name = record["binding"]["name"].as_str().context("project name")?;
     let repository: Uuid = record["binding"]["repository_id"]
@@ -55,6 +60,14 @@ async fn project_remote(
         .parse()?;
     let remote = origin.join(&format!("v1/supervisor/git/{repository}"))?;
     Ok((name.to_owned(), repository, remote))
+}
+
+/// What `repo_sync` tells the supervisor: the failing step and its cause, as the
+/// error chain names them. Errors here never carry the bearer: git's stderr is
+/// redacted where it is read and the other causes name paths, statuses or limits.
+pub(crate) fn sync_failure(error: &anyhow::Error) -> String {
+    let cause: String = format!("{error:#}").chars().take(1024).collect();
+    format!("AQ could not sync the project repository: {cause}")
 }
 
 /// The three entries that hand git the bearer as an `http.extraHeader`.
@@ -190,7 +203,7 @@ impl Drop for SessionRepositories {
 
 impl SessionRepositories {
     pub(crate) async fn sync(&mut self, project_id: Uuid) -> Result<Value> {
-        let (origin, token) = crate::tool::machine()?;
+        let (origin, token) = crate::tool::machine().context("supervisor credential or origin")?;
         let (_, _, remote) = project_remote(&origin, &token, project_id).await?;
         let token = std::str::from_utf8(&token)?;
         if self.root.is_none() {
@@ -231,6 +244,7 @@ impl SessionRepositories {
         self.synced.remove(&project_id);
         let result = fetch_project(&dir, token, remote.as_str())
             .await
+            .context("fetching the project repository from AQ")
             .and_then(|head| {
                 ensure!(
                     repo_bytes(parent)? <= MAX_TURN_REPO_BYTES,
@@ -373,7 +387,7 @@ async fn session_git(dir: &Path, token: Option<&str>, args: &[&str]) -> Result<S
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(token) = token {
             command.envs(git_env(token));
@@ -381,6 +395,14 @@ async fn session_git(dir: &Path, token: Option<&str>, args: &[&str]) -> Result<S
         }
         let mut child = command.spawn()?;
         let mut output = Vec::new();
+        let mut stderr = child.stderr.take().context("git stderr")?;
+        // Keep the start of stderr, then drain it so git never blocks on it.
+        let stderr = tokio::spawn(async move {
+            let mut detail = Vec::new();
+            let _ = (&mut stderr).take(2048).read_to_end(&mut detail).await;
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            detail
+        });
         child
             .stdout
             .take()
@@ -389,7 +411,16 @@ async fn session_git(dir: &Path, token: Option<&str>, args: &[&str]) -> Result<S
             .read_to_end(&mut output)
             .await?;
         ensure!(output.len() <= 131_072, "repository output byte bound");
-        ensure!(child.wait().await?.success(), "repository command failed");
+        let status = child.wait().await?;
+        if !status.success() {
+            let detail = stderr.await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&detail);
+            let detail = match token {
+                Some(token) => detail.replace(token, "***"),
+                None => detail.into_owned(),
+            };
+            anyhow::bail!("git {} failed ({status}): {}", args[0], detail.trim());
+        }
         Ok(String::from_utf8(output)?)
     })
     .await?
@@ -564,5 +595,35 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("SECRETTOKEN"));
+    }
+
+    #[tokio::test]
+    async fn session_git_failure_names_the_command_and_stderr_without_the_token() {
+        let root = tempfile::tempdir().unwrap();
+        let err = session_git(
+            root.path(),
+            Some("SECRETTOKEN"),
+            &["fetch", "--", "SECRETTOKEN"],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with("git fetch failed ("), "{err}");
+        assert!(
+            err.len() > "git fetch failed ()".len() && err.len() < 2200,
+            "{err}"
+        );
+        assert!(!err.contains("SECRETTOKEN"), "{err}");
+    }
+
+    #[test]
+    fn sync_failure_reports_the_cause_chain() {
+        let cause = anyhow::anyhow!("AQ refused project.show (403 Forbidden): not your project");
+        let error = cause.context("project lookup");
+        assert_eq!(
+            sync_failure(&error),
+            "AQ could not sync the project repository: project lookup: \
+             AQ refused project.show (403 Forbidden): not your project"
+        );
     }
 }

@@ -82,6 +82,7 @@ pub struct Neighborhood {
     pub id: Uuid,
     pub parent: Value,
     pub limit: u16,
+    pub max_limit: u16,
 }
 
 /// Project the bounded Work neighborhood with the caller’s public node policy.
@@ -97,10 +98,21 @@ pub fn neighborhood(
         nodes.consider(node, view.limit, &project)?;
     }
     let (edges, hidden_edges) = nodes.edges(raw["edges"].as_array()?)?;
+    // Graph counts the relationships its Context left out, by type, exactly.
+    let omitted = omitted_relationships(&raw["omitted_relationships"])?;
+    let omitted_edges = omitted
+        .values()
+        .filter_map(Value::as_u64)
+        .fold(0, u64::saturating_add);
+    let live_edges = raw["edges"]
+        .as_array()?
+        .iter()
+        .filter(|e| e["deleted"] == false)
+        .count() as u64;
     let hidden_tasks: u64 = nodes.hidden_tasks.values().filter_map(Value::as_u64).sum();
     let shown = (nodes.shown.len() - 1) as u64;
-    let expansion = if hidden_tasks > 0 && view.limit < 63 {
-        json!({"limit": (shown + hidden_tasks).min(63).to_string()})
+    let expansion = if hidden_tasks > 0 && view.limit < view.max_limit {
+        json!({"limit": (shown + hidden_tasks).min(u64::from(view.max_limit)).to_string()})
     } else {
         Value::Null
     };
@@ -108,9 +120,22 @@ pub fn neighborhood(
     Some(
         json!({"root_id":view.id,"parent":view.parent,"nodes":nodes.shown,"edges":edges,"truncated":truncated,
         "omitted":{"tasks":hidden_tasks.to_string(),"tasks_by_state":decimal(nodes.hidden_tasks),
-            "other_nodes":nodes.hidden_other.to_string(),"edges":hidden_edges.to_string(),"exact":!upstream_truncated},
+            "other_nodes":nodes.hidden_other.to_string(),"edges":hidden_edges.saturating_add(omitted_edges).to_string(),
+            "relationships":decimal(omitted),"edges_total":live_edges.saturating_add(omitted_edges).to_string(),"exact":!upstream_truncated},
         "expansion":expansion}),
     )
+}
+
+/// Per-type omitted relationship counts; empty when Graph sent none, None when
+/// they are malformed.
+fn omitted_relationships(raw: &Value) -> Option<serde_json::Map<String, Value>> {
+    let Some(counts) = raw.as_object() else {
+        return raw.is_null().then(Default::default);
+    };
+    counts
+        .values()
+        .all(|n| n.as_u64().is_some_and(|n| n <= i64::MAX as u64))
+        .then(|| counts.clone())
 }
 
 struct VisibleNodes {

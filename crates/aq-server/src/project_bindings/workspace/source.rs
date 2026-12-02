@@ -10,6 +10,7 @@ pub(super) async fn select(
     task: Uuid,
     target: &ProjectRecord,
     access: Access,
+    retain: bool,
 ) -> Result<SourcePin> {
     let target_id = target.binding.project_id;
     let revision = target.revision;
@@ -17,7 +18,7 @@ pub(super) async fn select(
         .bind(home).bind(task).bind(target_id).bind(revision as i64).fetch_optional(&s.store.pool).await.map_err(db)?;
     let commit = match previous {
         Some(oid) => oid,
-        None => configured_head(s, target, task).await?,
+        None => configured_head(s, target, task, retain).await?,
     };
     let pin = SourcePin {
         project_id: target_id,
@@ -34,7 +35,12 @@ fn unavailable() -> AppError {
     conflict("workspace target configured source is unavailable")
 }
 
-async fn configured_head(s: &AppState, target: &ProjectRecord, task: Uuid) -> Result<String> {
+async fn configured_head(
+    s: &AppState,
+    target: &ProjectRecord,
+    task: Uuid,
+    retain: bool,
+) -> Result<String> {
     let cfg = s
         .config
         .profiled_execution
@@ -75,7 +81,8 @@ async fn configured_head(s: &AppState, target: &ProjectRecord, task: Uuid) -> Re
         }
     };
     verify(socket, repo, &oid, handle).await?;
-    sqlx::query(
+    if retain {
+        sqlx::query(
         "INSERT INTO task_workspace_retained_bases(repository_id,binding_generation,commit_oid,source_handle)
          VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
     )
@@ -86,6 +93,7 @@ async fn configured_head(s: &AppState, target: &ProjectRecord, task: Uuid) -> Re
     .execute(&s.store.pool)
     .await
     .map_err(db)?;
+    }
     Ok(oid)
 }
 

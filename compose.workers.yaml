@@ -11,12 +11,12 @@ x-hardening: &hardening
 services:
   aq-supervisor-host:
     <<: *hardening
-    # F1a image (Dockerfile.supervisor-host); session lifecycle belongs to F1a.
+    # Session controller image; deploy from the same source as the server.
     image: ${AQ_SUPERVISOR_HOST_IMAGE:?set AQ_SUPERVISOR_HOST_IMAGE to a digest-pinned supervisor host reference}
     # The root host drops each native child to UID/GID 10001 (crates/aq-supervisor-host).
     user: '0:0'
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
-    command: [run, /config/supervisor.json]
+    command: [serve, /config/service.json]
     volumes:
       # Root-owned 0600 CONFIG plus secret_file; mounted into no other service.
       - type: bind

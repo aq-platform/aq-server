@@ -64,3 +64,7 @@ pub fn recipient(conversation: Uuid) -> Value {
 pub fn author(id: Uuid) -> Value {
     serde_json::json!({"kind":"owner","user_id":id})
 }
+/// The mailbox recipient of a supervisor's inbox thread.
+pub fn inbox_recipient(inbox: Uuid) -> Value {
+    serde_json::json!({"kind":"supervisor_inbox","inbox_id":inbox})
+}

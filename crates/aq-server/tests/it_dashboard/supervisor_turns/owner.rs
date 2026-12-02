@@ -4,10 +4,7 @@
 //! owner who approved the supervisor, and nothing else does.
 use super::Fixture;
 use crate::dashboard_task_knowledge::{Graph, Subject, action, change_set, graph_runtime, node};
-use aq_server::{
-    agent_access::supervisor_conversation::reply, config::AuthConfig,
-    identity::verifier_from_config, project_bindings::domain,
-};
+use aq_server::{config::AuthConfig, identity::verifier_from_config, project_bindings::domain};
 use aq_supervisor_control::{owner::DELEGATED_OWNER, read::ReadOwner};
 use axum::{
     Extension, Router,
@@ -21,14 +18,6 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const PREFIX: &str = "/v1/supervisor/owner";
-const SIX: [&str; 6] = [
-    "graph.read",
-    "graph.write",
-    "enqueue",
-    "messaging",
-    "decisions",
-    "settings",
-];
 
 struct Owner {
     f: Fixture,
@@ -69,12 +58,7 @@ async fn build(scoped: bool) -> Owner {
         f.scope_to(project).await;
     }
     f.send().await;
-    let r = f.reserve().await.reservation.unwrap();
-    let p = f.plan(r.id, 1).await;
-    f.start(&p).await;
-    let token = reply::issue_credential(&f.pool, f.actor, 60_000, 999_000)
-        .await
-        .unwrap();
+    let token = f.token().await;
     f.state.identity = verifier_from_config(
         &AuthConfig::Dev {
             dev_email: "nobody@localhost".into(),
@@ -287,41 +271,17 @@ async fn owner_mount_refuses_expired_and_revoked_credentials() {
     );
     o.f.skew.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(o.supervisor("GET", path, None).await.0, StatusCode::OK);
-    sqlx::query("UPDATE central_supervisor_credentials SET revoked_at_ms=999500 WHERE actor_id=$1")
-        .bind(o.f.actor)
-        .execute(&o.f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE supervisor_session_credentials SET revoked_at_ms=999500 WHERE conversation_id=$1",
+    )
+    .bind(o.f.conversation)
+    .execute(&o.f.pool)
+    .await
+    .unwrap();
     assert_eq!(
         o.supervisor("GET", path, None).await.0,
         StatusCode::UNAUTHORIZED
     );
-}
-
-#[tokio::test]
-async fn owner_mount_refuses_a_credential_without_owner_scope() {
-    use sha2::Digest as _;
-    let mut o = owner().await;
-    let digest = |t: &str| hex::encode(sha2::Sha256::digest(t.as_bytes()));
-    let old = format!("aqsv1_{}", digest("six scopes"));
-    sqlx::query("UPDATE central_supervisor_credentials SET revoked_at_ms=999500 WHERE actor_id=$1 AND revoked_at_ms IS NULL")
-        .bind(o.f.actor).execute(&o.f.pool).await.unwrap();
-    sqlx::query("INSERT INTO central_supervisor_credentials(token_digest,actor_id,generation,session_id,scopes,issued_at_ms,expires_at_ms) SELECT $1,actor_id,generation,session_id,$2,999000,1059000 FROM central_supervisor_credentials WHERE token_digest=$3")
-        .bind(digest(&old)).bind(SIX.map(String::from).to_vec()).bind(digest(&o.token))
-        .execute(&o.f.pool).await.unwrap();
-    o.token = old;
-    let (status, projects) = call(
-        &o.machine,
-        "GET",
-        "/v1/supervisor/projects",
-        As::Supervisor(&o.token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "otherwise live: {projects}");
-    let path = owner_path("supervisor.list");
-    let (status, out) = o.supervisor("GET", path, None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
 }
 
 #[tokio::test]
@@ -622,13 +582,18 @@ async fn project_supervisor_escalates_to_the_global_supervisor_for_its_own_proje
             .fetch_one(&o.f.pool)
             .await
             .unwrap();
-    let global: Uuid = sqlx::query_scalar(
-        "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NULL",
-    )
+    // Long-running supervisors: the escalation is mail in the global
+    // supervisor's inbox, not a line the owner reads in its conversation.
+
+    let column = "inbox_id";
+
+    let global: Uuid = sqlx::query_scalar(&format!(
+        "SELECT {column} FROM supervisor_conversation_ids WHERE project_id IS NULL"
+    ))
     .fetch_one(&o.f.pool)
     .await
     .unwrap();
-    assert_eq!(thread, global, "the global supervisor's conversation");
+    assert_eq!(thread, global, "the global supervisor's mailbox");
     for want in [o.project.to_string(), task.to_string(), decision.into()] {
         assert!(body.contains(&want), "{want} in {body}");
     }
@@ -646,6 +611,20 @@ async fn project_supervisor_escalates_to_the_global_supervisor_for_its_own_proje
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     assert_eq!(out["message"], REFUSAL, "{out}");
     assert_eq!(posted().await, before);
+    // The project supervisor cannot read the global inbox it escalated to.
+
+    {
+        let global_conversation: Uuid = sqlx::query_scalar(
+            "SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id IS NULL",
+        )
+        .fetch_one(&o.f.pool)
+        .await
+        .unwrap();
+        let list = json!({"recipient":{"kind":"global_supervisor","conversation_id":global_conversation},"after":"0","limit":10});
+        let who = As::Supervisor(&o.token);
+        let (status, _) = call(&o.machine, "POST", "/v1/supervisor/inbox", who, Some(list)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
 
 #[tokio::test]
@@ -676,6 +655,29 @@ async fn project_supervisor_is_refused_when_its_workspace_is_shared() {
     let (status, out) = o.supervisor("GET", &path, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     assert_eq!(out["message"], REFUSAL, "{out}");
+}
+
+/// `repo_sync` asks `project.show` for the repository id; a shared Graph workspace must not
+/// hide the project's own binding, and the project's repository is then fetchable.
+#[tokio::test]
+async fn project_supervisor_shows_its_own_binding_when_its_workspace_is_shared() {
+    let o = project_owner().await;
+    bind(&o.f, Uuid::new_v4(), o.workspace).await;
+    let tasks = format!("/api/human/projects/{}/tasks", o.project);
+    assert_eq!(
+        o.supervisor("GET", &tasks, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, shown) = o
+        .command("project.show", json!({"params":{"project_id":o.project}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let repository = shown["binding"]["repository_id"].as_str().unwrap();
+    assert!(Uuid::parse_str(repository).is_ok(), "{shown}");
+    // Another project's binding stays out of reach.
+    let params = json!({"project_id":o.other});
+    let (status, out) = o.command("project.show", json!({"params":params})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
 }
 
 #[tokio::test]
@@ -830,9 +832,9 @@ mod git {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{out}");
         assert_eq!(g.get(&path).await, StatusCode::OK);
         sqlx::query(
-            "UPDATE central_supervisor_credentials SET revoked_at_ms=999500 WHERE actor_id=$1",
+            "UPDATE supervisor_session_credentials SET revoked_at_ms=999500 WHERE conversation_id=$1",
         )
-        .bind(g.o.f.actor)
+        .bind(g.o.f.conversation)
         .execute(&g.o.f.pool)
         .await
         .unwrap();
@@ -1010,3 +1012,177 @@ async fn project_supervisor_cannot_attest_or_publish_a_sibling_workspace() {
         .unwrap();
     assert_eq!(actions, 0);
 }
+
+mod platform_diagnostics {
+    use super::*;
+    use aq_role_settings::supervisor::SupervisorLimits;
+    use aq_server::platform_diagnostics::{LogLine, LogRing, bounded, collect, scrub};
+    use chrono::{TimeZone, Utc};
+
+    // Credential-shaped values are assembled here so no literal in the source
+    // looks like one.
+    fn provider_key() -> String {
+        format!("{}{}", "sk-", "A1b2C3d4E5f6G7h8I9j0K1l2")
+    }
+
+    #[test]
+    fn credentials_and_connection_strings_are_scrubbed_and_text_is_cut() {
+        let (key, password) = (provider_key(), "hunter2-hunter2");
+        let text = format!(
+            "call with {key} failed; postgres://aq:{password}@db:5432/aq password={password} Bearer 9f8e7d6c5b4a3210"
+        );
+        let scrubbed = scrub(&text);
+        for secret in [key.as_str(), password, "9f8e7d6c5b4a3210"] {
+            assert!(!scrubbed.contains(secret), "{secret} in {scrubbed}");
+        }
+        assert!(scrubbed.contains("db:5432/aq"), "{scrubbed}");
+        assert_eq!(bounded("abcdef", 6), "abcdef");
+        assert_eq!(bounded("abcdefg", 6), "abcdef…");
+        assert_eq!(bounded("ééééééé", 3), "ééé…");
+    }
+
+    #[test]
+    fn the_ring_keeps_the_newest_lines_and_counts_levels() {
+        let ring = LogRing::default();
+        for n in 0..5 {
+            ring.push(LogLine {
+                at_ms: n,
+                level: if n == 4 { "ERROR" } else { "WARN" },
+                target: "fixture".into(),
+                text: format!("line {n}"),
+            });
+        }
+        let (lines, warnings, errors) = ring.recent(2);
+        let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!((texts, warnings, errors), (vec!["line 4", "line 3"], 4, 1));
+    }
+
+    #[tokio::test]
+    async fn global_supervisor_and_owner_read_diagnostics_and_a_project_supervisor_is_refused() {
+        let path = owner_path("platform.diagnostics");
+        assert_eq!(path, "/api/platform/diagnostics");
+        let command = aq_server::commands::registry()
+            .get("platform.diagnostics")
+            .unwrap();
+        let route = command.supervisor.as_ref().expect("a supervisor route");
+        assert_eq!(route.path, format!("{PREFIX}{path}"));
+        let (key, password) = (provider_key(), "hunter2-hunter2");
+        LogRing::global().push(LogLine {
+            at_ms: 1,
+            level: "ERROR",
+            target: "fixture".into(),
+            text: format!("failed with {key} on postgres://aq:{password}@db/aq"),
+        });
+        let o = owner().await;
+        let (status, out) = o.supervisor("GET", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        assert_eq!(out["bounds"], json!({"rows": 200, "query_chars": 200}));
+        for part in ["server_log", "postgres", "owner_loop", "event_rate"] {
+            assert!(out[part].is_object(), "{part} in {out}");
+        }
+        let text = out.to_string();
+        assert!(text.contains("fixture"), "the fixture line is returned");
+        assert!(!text.contains(&key) && !text.contains(password), "{text}");
+        let (status, human) = call(&o.owner, "GET", path, As::Owner { csrf: false }, None).await;
+        assert_eq!(status, StatusCode::OK, "{human}");
+        let scoped = project_owner().await;
+        let (status, out) = scoped.supervisor("GET", path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_stay_inside_the_settings_bounds_and_change_nothing() {
+        let o = owner().await;
+        let pool = &o.f.pool;
+        let ring = LogRing::default();
+        for n in 0..5 {
+            ring.push(LogLine {
+                at_ms: n,
+                level: "WARN",
+                target: "fixture".into(),
+                text: format!("line {n}"),
+            });
+        }
+        // One session holds an advisory lock and another waits for it, with a
+        // statement longer than the query bound. Both sessions come from a
+        // pool of their own: the fixture pool holds two connections, and the
+        // reads below need one while these two are held.
+        let lock = 7_410_001_i64;
+        let sessions = o.f.db.pool().await;
+        let mut holder = sessions.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(lock)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let mut waiter = sessions.acquire().await.unwrap();
+        let blocked = tokio::spawn(async move {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock($1), 'a statement longer than the bound'::text",
+            )
+            .bind(lock)
+            .execute(&mut *waiter)
+            .await
+            .unwrap();
+        });
+        let limits = SupervisorLimits {
+            diagnostics_log_lines: 2,
+            diagnostics_query_chars: 10,
+            ..SupervisorLimits::default()
+        };
+        let now = Utc.timestamp_millis_opt(1_000_000).unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        // Wait for the condition itself: the waiter is blocked on the holder.
+        let out = loop {
+            let out = collect(pool, &ring, &limits, now).await.unwrap();
+            let waits = out["postgres"]["lock_waits"].as_array().unwrap();
+            if waits.iter().any(|w| w["blocked_by"] == json!([holder_pid])) {
+                break out;
+            }
+            tokio::task::yield_now().await;
+        };
+        let lines = out["server_log"]["lines"].as_array().unwrap();
+        let texts: Vec<_> = lines.iter().map(|l| l["text"].as_str().unwrap()).collect();
+        assert_eq!(
+            texts,
+            ["line 4", "line 3"],
+            "newest first, within the bound"
+        );
+        let waits = out["postgres"]["lock_waits"].as_array().unwrap();
+        let statements = out["postgres"]["statements"].as_array().unwrap();
+        assert!(waits.len() <= 2 && statements.len() <= 2, "{out}");
+        let wait = waits
+            .iter()
+            .find(|w| w["blocked_by"] == json!([holder_pid]))
+            .unwrap();
+        assert_eq!(wait["lock_type"], "advisory");
+        for row in waits.iter().chain(statements) {
+            let query = row["query"].as_str().unwrap();
+            assert!(query.chars().count() <= 11, "{query}");
+        }
+        assert_eq!(wait["query"].as_str().unwrap().chars().last(), Some('…'));
+        assert_eq!(out["owner_loop"]["unprocessed_events"], 0);
+        assert_eq!(out["owner_loop"]["lag_ms"], Value::Null);
+        assert_eq!(out["event_rate"]["recent"]["events"], 0);
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_outbox")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "it reads and changes nothing");
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(lock)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        blocked.await.unwrap();
+    }
+}
+
+mod settings;

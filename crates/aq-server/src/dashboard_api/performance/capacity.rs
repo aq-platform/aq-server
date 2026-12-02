@@ -238,16 +238,9 @@ pub(super) async fn holds(
     let limit = i64::from(limit.clamp(1, 100));
     let mut response: Value = sqlx::query_scalar(
         "WITH holds AS MATERIALIZED (
-            SELECT w.project_id,w.task_id,w.reason,w.since_ms,f.next_check_at_ms,
-                   CASE WHEN f.next_check_at_ms IS NOT NULL
-                                  AND (NOT COALESCE(c.enabled,FALSE) OR w.workspace_id IS NULL)
-                        THEN 'project_owner'
-                        WHEN f.next_check_at_ms IS NOT NULL THEN 'project_supervisor'
-                   END AS responsible_party
+            SELECT w.project_id,w.task_id,w.reason,w.since_ms,NULL::bigint AS next_check_at_ms,
+                   CASE WHEN COALESCE(c.enabled,FALSE) THEN 'project_supervisor' ELSE 'project_owner' END AS responsible_party
             FROM supervisor_hold_waits w
-            LEFT JOIN supervisor_hold_followups f
-              ON f.project_id=w.project_id AND f.identity_digest=w.key AND f.since_ms=w.since_ms
-              AND f.closed_at_ms IS NULL
             LEFT JOIN supervisor_conversation_ids i ON i.project_id=w.project_id
             LEFT JOIN supervisor_controls c ON c.conversation_id=i.conversation_id
             WHERE ($1::uuid IS NULL OR w.project_id=$1) AND w.since_ms <= $2

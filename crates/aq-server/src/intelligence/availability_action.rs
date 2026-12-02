@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const SUBJECT: (&str, &str) = ("swarm", "owner-availability");
+pub(super) const SUBJECT: (&str, &str) = ("swarm", "owner-availability");
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AvailabilityChange {
@@ -45,7 +45,7 @@ pub(crate) fn schemas(r: &mut Registry) {
     r.register_schema::<SetAvailability>()
         .expect("availability schema");
 }
-fn confirmed(operation_id: Uuid, generation: u64) -> Outcome {
+pub(super) fn confirmed(operation_id: Uuid, generation: u64) -> Outcome {
     let g = || Some(generation.to_string());
     let receipt = existing::entity("owner_availability", operation_id, g());
     Outcome::confirmed(
@@ -85,19 +85,17 @@ impl ActionKind for SetAvailability {
     ) -> Result<(), ApiError> {
         lookup(state, user, scope, op, SUBJECT.0).await
     }
+    /// Confirmed by its receipt; a conflict once the switch moved past the
+    /// generation it expected without it ([`super::availability_settlement`]).
     async fn reconcile(
         &self,
         state: &AppState,
         _: &User,
         op: &Operation,
     ) -> Result<Option<Outcome>, ApiError> {
-        let generation: Option<i64> =
-            sqlx::query_scalar("SELECT generation FROM owner_availability WHERE operation_id=$1")
-                .bind(op.operation_id)
-                .fetch_optional(&state.store.pool)
-                .await
-                .map_err(unavailable)?;
-        Ok(generation.map(|g| confirmed(op.operation_id, g as u64)))
+        super::availability_settlement::settle(&state.store.pool, op)
+            .await
+            .map_err(unavailable)
     }
     async fn execute(
         &self,

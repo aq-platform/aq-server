@@ -262,7 +262,7 @@ pub async fn author(state: &AppState) {
 /// When the engine opens and then on a slow pass: authors the routing document unless its
 /// newest run was already for the document and offers as they are (a missed save is caught up).
 pub(crate) async fn reconcile(state: AppState) {
-    let every = Duration::from_millis(state.config.playbook_authoring.poll_ms.saturating_mul(30));
+    let every = Duration::from_millis(aq_playbook_authoring::config::POLL_MS * 30);
     loop {
         let pool = &state.store.pool;
         if !no_document(pool).await

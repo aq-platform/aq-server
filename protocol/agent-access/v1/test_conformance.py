@@ -54,7 +54,14 @@ class Conformance(unittest.TestCase):
         manifest = json.loads((ROOT / 'upstream/manifest.json').read_text())
         for file, expected in manifest['files'].items():
             self.assertEqual(hashlib.sha256((ROOT / 'upstream' / file).read_bytes()).hexdigest(), expected)
-        self.assertEqual(manifest['source_revision'], GRAPH['origin']['source_revision'])
+        self.assertEqual(manifest['source_revision'], '8f53acb3272d9d64cd23b935a1252eb82568575a')
+        self.assertEqual(manifest['fixture_source_revision'], GRAPH['origin']['source_revision'])
+        openapi = json.loads((ROOT / 'upstream/aq-graph-openapi.json').read_text())
+        for path in ['/v1/workspaces/{workspace}/nodes/{id}/relationships', '/v1/workspaces/{workspace}/nodes/{id}/readiness']:
+            self.assertIn(path, openapi['paths'])
+        self.assertIn('omitted_relationships', openapi['components']['schemas']['Context']['required'])
+        self.assertEqual(sorted(openapi['components']['schemas']['ReadinessSummary']['required']),
+                         ['ready', 'satisfied_blockers', 'total_blockers', 'unsatisfied_blocker_ids', 'unsatisfied_blockers_truncated'])
         for node in GRAPH['nodes'].values():
             upstream_validate('Node', node)
         for edge in GRAPH['edges'].values():

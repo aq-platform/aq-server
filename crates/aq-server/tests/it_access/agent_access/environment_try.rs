@@ -83,13 +83,12 @@ async fn setup_with(grants: Option<Value>) -> (Env, Git) {
         git_root: dir.join("git"),
         git_socket: socket,
         staging_root: dir.join("staging"),
-        max_staging_bytes: 4_194_304,
-        max_bundle_bytes: 1_048_576,
         bulk_concurrency: 1,
         incomplete_ttl_secs: 60,
         git_deadline_ms: 30_000,
     };
     let runtime = aq_server::source_retention::Runtime::new(config).unwrap();
+    crate::common::set_source_limits(&e.pool, 4_194_304, 1_048_576).await;
     e.state.source_retention = Some(Arc::new(runtime));
     e.app = aq_server::build_worker_router(e.state.clone());
     sqlx::query("INSERT INTO environment_try_refs(attempt_id,repository_id,binding_generation) VALUES($1,$2,1)")

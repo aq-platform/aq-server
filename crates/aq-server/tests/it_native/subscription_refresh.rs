@@ -26,6 +26,8 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod supervisor_login;
 const SECRET: &[u8] = b"synthetic-private-provider-material";
 const REFRESHED: &[u8] = b"synthetic-refreshed-login-material";
 struct Case {
@@ -60,6 +62,16 @@ async fn setup(kind: CredentialKind) -> Case {
 /// `provider`: the credential's provider instead of the fixture's; `secret`: the
 /// configured login file (version 0).
 async fn setup_as(kind: CredentialKind, provider: Option<&str>, secret: &[u8]) -> Case {
+    setup_open(kind, provider, secret, false).await
+}
+/// [`setup_as`]; `open`: the login is open to every enrolled node, as a
+/// supervisor's login must be.
+async fn setup_open(
+    kind: CredentialKind,
+    provider: Option<&str>,
+    secret: &[u8],
+    open: bool,
+) -> Case {
     let mut f = fixture().await;
     // The fixture's sealed selection (and so the lease) keeps its own provider;
     // only the configured credential, which the login store reads, is the given one.
@@ -68,7 +80,7 @@ async fn setup_as(kind: CredentialKind, provider: Option<&str>, secret: &[u8]) -
     let path = dir.path().join("provider");
     std::fs::write(&path, secret).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let registry = login_registry(&f, kind, &provider, dir.path());
+    let registry = login_registry(&f, kind, &provider, dir.path(), open);
     register_runtime(&mut f, registry).await;
     let attempt = insert(&f).await;
     let lease = material_lease(&f, secret);
@@ -95,6 +107,7 @@ fn login_registry(
     kind: CredentialKind,
     provider: &str,
     dir: &std::path::Path,
+    open: bool,
 ) -> aq_intelligence_config::LoadedRegistry {
     let choice = &f.selection.choice;
     IntelligenceConfig {
@@ -116,7 +129,7 @@ fn login_registry(
                 allowed_backends: aq_selection::default_allowed_backends(),
             },
             allowed_node_ids: vec![f.node.node_id],
-            allow_enrolled_nodes: false,
+            allow_enrolled_nodes: open,
             secret_file: Some(dir.join("provider")),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
         }],
