@@ -62,6 +62,18 @@ async fn project_create_makes_the_repository_and_binds_the_project() {
     .await;
     assert_eq!(status, StatusCode::OK, "{shown}");
     assert_eq!(shown["binding"]["name"], "Widgets");
+    assert_eq!(shown["validation"]["repository"], "verified", "{shown}");
+    assert_eq!(shown["validation"]["graph"], "verified", "{shown}");
+    let (status, listed) = call(&o.app, "/api/projects", None, "owner@localhost").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["binding"]["project_id"] == project.to_string()),
+        "{listed}"
+    );
     assert!(!v.to_string().contains(SECRET));
     // A replay is the same durable answer and creates nothing.
     assert_eq!(create(&o, create_request(&o, op)).await.1, v);

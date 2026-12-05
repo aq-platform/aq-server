@@ -70,7 +70,7 @@ async fn repo(
     (
         StatusCode::OK,
         Json(f.metadata_override.clone().unwrap_or_else(
-            || json!({"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":false}),
+            || json!({"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":f.creation.is_some()}),
         )),
     )
 }
@@ -93,7 +93,14 @@ async fn create_repo(
     );
     c.created = true;
     c.posts += 1;
-    (StatusCode::CREATED, Json(json!({})))
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "full_name":format!("{owner}/{}", body["name"].as_str().unwrap()),
+            "private":body["private"],
+            "default_branch":f.branch,
+        })),
+    )
 }
 async fn commits(State(f): State<Shared>) -> (StatusCode, Json<Value>) {
     let f = f.lock().unwrap();
@@ -106,7 +113,14 @@ async fn commits(State(f): State<Shared>) -> (StatusCode, Json<Value>) {
     }
 }
 async fn seed(State(f): State<Shared>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    use base64::Engine as _;
     let mut f = f.lock().unwrap();
+    assert_eq!(body["branch"], f.branch);
+    assert_eq!(
+        body["content"],
+        base64::engine::general_purpose::STANDARD.encode("# widgets\n")
+    );
+    assert!(body.get("sha").is_none(), "the seed must create a new file");
     let c = f.creation.as_mut().unwrap();
     if std::mem::take(&mut c.fail_seed) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
