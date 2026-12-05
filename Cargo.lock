@@ -470,6 +470,7 @@ dependencies = [
  "aq-swarm-settings",
  "chrono",
  "nix",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

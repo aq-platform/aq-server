@@ -66,42 +66,53 @@ are compared as: a Codex login is the same account and a later `last_refresh`.
   adopted by the next pass. Best effort: an unwritable directory changes
   nothing.
 - **Reload on request.** `provider.credential.reload` does the first step now,
-  for one credential, and returns `status` (`reloaded` or `unchanged`) and the
-  stored `version` only. It never returns, logs or journals a login or a path.
+  for one credential, probes the provider, and returns `status` (`reloaded` or
+  `unchanged`) and the stored `version` only. It never returns, logs or journals
+  a login or a path.
 
 The command (owner and global supervisor; a project supervisor is refused; not
 an agent command) is `POST /api/provider-credentials/reload` with
 `{"operation_id": "<uuid>", "credential": "<id@version>", "revision": <n>}`,
 and `POST /api/v1/commands/provider.credential.reload` takes the same
 `params`. A retry with the same `operation_id` replays the first response;
-the same ID with other content is `409`. Refusals are typed and carry no
-secret: `unknown_credential` (404; not an enabled subscription login with a
-login file that existed at startup), `no_material_store`, `source_unavailable`
+the same ID with other content is `409`. Concurrent retries serialize, and the
+credential swap and receipt commit together. Provider/source refusals replay
+their original HTTP status too; after fixing a refusal, use a new operation ID.
+Refusals are typed and carry no secret: `unknown_credential` (404; not an
+enabled subscription login with a login file that existed at startup), `no_material_store`, `source_unavailable`
 (missing, not an owner-only regular file), `source_invalid` (not a login of
 the provider), `source_not_newer` (the file holds the stored login or an older
 one; with `needs_reload`, any different login of the account is accepted).
 
-Validation is structural and by recency (a well-formed ChatGPT login of the
-stored account, newer than the stored one). The server does not refresh the
-login at the provider to prove it: a refresh would rotate the very token being
-adopted and strand the owner's CLI again. The first lease of the reloaded login
-is its probe; if the provider refuses it, report the refusal (next section).
+Validation checks structure and recency, then sends a read-only authenticated
+GET to the provider's usage endpoint (`https://chatgpt.com/backend-api/wham/usage`
+for Codex, `https://api.anthropic.com/api/oauth/usage` for Claude). Redirects
+are refused. Only a successful HTTP status permits adoption; failed transport
+or other provider refusals return `probe_failed` and retain the stored version.
+The probe does not rotate a refresh token. The source is checked again after
+the probe, so a CLI file replaced during validation is not adopted from an
+outdated read. The server does not refresh tokens itself: workers/CLI do so,
+and AQ publishes accepted worker rotations back to the source as described
+above. An expired access token must first be refreshed by its CLI.
 
-**`needs_reload`.** When a provider answers `refresh_token_reused` or
-`invalid_grant`, the server no longer retries blindly: the credential is marked
-`needs_reload`. It is not provisionable for selection (a task falls back as for
-a stale login), `provider.accounts` (`GET /api/human/provider-accounts`) shows
+**`needs_reload`.** When the probe answers `refresh_token_reused` or
+`invalid_grant`, the credential is marked `needs_reload`. It is not
+provisionable for selection (a task falls back as for a stale login), and existing login leases are refused. `provider.accounts`
+(`GET /api/human/provider-accounts`) shows
 `login_state: {"state": "needs_reload", "reason": ..., "since_ms": ...}` and
 `provisionable: false` on the account, and the global supervisor digest has a
 "Provider logins needing a reload" finding. Any newer stored version (a reload,
 `import-login`, or a refresh) clears it in the same transaction. The server
-never calls the provider's token endpoint itself, so the refusal reaches it
-from whoever saw it: `provider.credential.report_rejection`
+never calls the provider's token endpoint itself. A refusal observed by a
+worker/CLI can also be reported by the owner or global supervisor:
+`provider.credential.report_rejection`
 (`POST /api/provider-credentials/rejected`, owner and global supervisor) takes
 `credential`, `revision`, the provider's `provider_message` (only those two
 answers are accepted; the text is classified and not stored) and optionally the
 stored `version` it was seen on; a report about a superseded version changes
-nothing. Log in again with the CLI on the source host, then reload.
+nothing. A source rejected by the probe is remembered by digest and is not probed
+again until its contents change. Log in again with the CLI on the source host,
+then reload with a new operation ID.
 
 ## Claude: token delivery to connected workers
 

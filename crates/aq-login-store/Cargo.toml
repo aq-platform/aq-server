@@ -14,6 +14,7 @@ aq-session-host.workspace = true
 aq-swarm-settings = { path = "../aq-swarm-settings" }
 chrono.workspace = true
 nix.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -25,3 +26,6 @@ zeroize = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+test-support = []

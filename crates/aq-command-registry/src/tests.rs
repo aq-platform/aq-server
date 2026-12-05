@@ -1174,6 +1174,23 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
         .forward(&route, &request(params.clone()), None)
         .unwrap();
     assert_eq!(forwarded.body, Some(params));
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        let generated = document(&registry, &BTreeMap::new());
+        let published: Value =
+            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
+                .unwrap();
+        let reload = |document: &Value| {
+            document["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|command| command["name"] == "provider.credential.reload")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(reload(&generated), reload(&published));
+    }
 }
 
 #[test]

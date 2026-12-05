@@ -15,7 +15,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "provider.credential.reload",
         "intelligence.admin",
-        "Re-read one subscription login (Codex auth.json or Claude token) from its configured source file and store it as the newest version without a server restart; clears needs_reload. Retry with the same operation_id. Returns status and version only, never the login (owner or global supervisor)",
+        "Re-read one subscription login (Codex auth.json or Claude token) from its configured source file, validate it with a read-only provider probe, and store it as the newest version without a server restart; clears needs_reload. Retry with the same operation_id. Returns status and version only, never the login (owner or global supervisor)",
         post_route(
             "/api/provider-credentials/reload",
             &[],

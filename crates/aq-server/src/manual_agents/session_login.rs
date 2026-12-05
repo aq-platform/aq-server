@@ -154,6 +154,11 @@ async fn lease(
 
 /// The newest stored login of `held`'s lineage, with its version.
 async fn lease_held(state: &AppState, mut held: Held) -> Result<Response, AppError> {
+    if aq_login_store::rotation::unavailable(&mut held.tx, &held.lineage).await? {
+        return Err(AppError::Conflict(
+            "needs_reload: provider login was refused".into(),
+        ));
+    }
     let source = match (head(&held.lineage), &held.registry.config.material_store) {
         (Some(entry), Some(dir)) => Some(HeadSource::of(entry, dir)),
         (Some(_), None) => return Err(refused()),

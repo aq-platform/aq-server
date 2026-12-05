@@ -9,6 +9,7 @@ CREATE TABLE credential_login_states (
  base_digest text NOT NULL CHECK (base_digest ~ '^[0-9a-f]{64}$'),
  state text NOT NULL CHECK (state = 'needs_reload'),
  reason text NOT NULL CHECK (reason IN ('refresh_token_reused','invalid_grant')),
+ rejected_digest text CHECK (rejected_digest IS NULL OR rejected_digest ~ '^[0-9a-f]{64}$'),
  provider text NOT NULL CHECK (length(provider) BETWEEN 1 AND 512),
  account_reference text NOT NULL CHECK (length(account_reference) BETWEEN 1 AND 512),
  marked_at_ms bigint NOT NULL CHECK (marked_at_ms > 0),
@@ -22,6 +23,7 @@ CREATE TABLE credential_reload_operations (
  actor_id uuid NOT NULL,
  operation_id uuid NOT NULL,
  payload_digest text NOT NULL,
+ http_status integer NOT NULL DEFAULT 200 CHECK (http_status BETWEEN 200 AND 599),
  response jsonb NOT NULL,
  created_at_ms bigint NOT NULL CHECK (created_at_ms > 0),
  PRIMARY KEY (actor_id, operation_id)

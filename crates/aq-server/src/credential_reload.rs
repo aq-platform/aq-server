@@ -6,6 +6,7 @@
 //! surface; the operation ID makes a retry replay the first response.
 use crate::{AppState, authz::RequireOwner, error::AppError, error::db};
 use aq_login_store::rotation::{self, ReloadError};
+use axum::http::StatusCode;
 use axum::{Json, Router, extract::State, routing::post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -105,16 +106,16 @@ fn refused(error: ReloadError) -> AppError {
 }
 
 async fn receipt(
-    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     (actor, operation): (Uuid, Uuid),
     digest: &str,
-) -> Result<Option<Value>, AppError> {
+) -> Result<Option<(StatusCode, Json<Value>)>, AppError> {
     let row = sqlx::query(
-        "SELECT payload_digest,response FROM credential_reload_operations WHERE actor_id=$1 AND operation_id=$2",
+        "SELECT payload_digest,response,http_status FROM credential_reload_operations WHERE actor_id=$1 AND operation_id=$2",
     )
     .bind(actor)
     .bind(operation)
-    .fetch_optional(&state.store.pool)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
     let Some(row) = row else { return Ok(None) };
@@ -123,14 +124,16 @@ async fn receipt(
             "operation ID reused with changed content".into(),
         ));
     }
-    Ok(Some(row.get("response")))
+    let status = StatusCode::from_u16(row.get::<i32, _>("http_status") as u16)
+        .map_err(|_| AppError::Internal)?;
+    Ok(Some((status, Json(row.get("response")))))
 }
 
 async fn reload(
     State(state): State<AppState>,
     RequireOwner(actor): RequireOwner,
     Json(request): Json<Request>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<(StatusCode, Json<Value>), AppError> {
     if request.operation_id.is_nil()
         || request.revision == 0
         || request.credential.len() > 1100
@@ -141,8 +144,16 @@ async fn reload(
     let digest = aq_profiles::digest(&json!({"kind":"credential_reload","request":request}))
         .map_err(|_| AppError::BadRequest("invalid credential reload".into()))?;
     let key = (actor.id, request.operation_id);
-    if let Some(replay) = receipt(&state, key, &digest).await? {
-        return Ok(Json(replay));
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    // Serialize operation replays before taking the lineage lock; both the
+    // receipt and the swap are durable in this transaction or neither is.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("credential-reload:{}:{}", key.0, key.1))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    if let Some(replay) = receipt(&mut tx, key, &digest).await? {
+        return Ok(replay);
     }
     let registry = state
         .config
@@ -151,38 +162,41 @@ async fn reload(
         .ok_or_else(|| AppError::NotFound("[intelligence] is not configured".into()))?;
     let now = (state.clock)().timestamp_millis().max(1);
     let credential = (request.credential.as_str(), request.revision);
-    let report = rotation::reload(&state.store.pool, &registry, credential, now)
-        .await
-        .map_err(refused)?;
-    let response = json!({
-        "operation_id": request.operation_id,
-        "credential": request.credential,
-        "revision": request.revision,
-        "status": report.status,
-        "version": report.version,
-    });
-    // The first receipt wins when two requests with one operation ID race.
-    let kept: Option<Value> = sqlx::query_scalar(
-        "INSERT INTO credential_reload_operations(actor_id,operation_id,payload_digest,response,created_at_ms) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING response",
+    let (status, response) = match rotation::reload_in(&mut tx, &registry, credential, now).await {
+        Ok(report) => (
+            StatusCode::OK,
+            json!({
+            "operation_id": request.operation_id,
+            "credential": request.credential,
+            "revision": request.revision,
+            "status": report.status,
+            "version": report.version,
+            }),
+        ),
+        Err(ReloadError::Internal) => return Err(AppError::Internal),
+        Err(error) => {
+            let error = refused(error);
+            (error.status(), json!(error.to_api_error()))
+        }
+    };
+    sqlx::query(
+        "INSERT INTO credential_reload_operations(actor_id,operation_id,payload_digest,response,created_at_ms,http_status) VALUES($1,$2,$3,$4,$5,$6)",
     )
     .bind(key.0)
     .bind(key.1)
     .bind(&digest)
     .bind(&response)
     .bind(now)
-    .fetch_optional(&state.store.pool)
+    .bind(i32::from(status.as_u16()))
+    .execute(&mut *tx)
     .await
     .map_err(db)?;
-    match kept {
-        Some(_) => Ok(Json(response)),
-        None => Ok(Json(
-            receipt(&state, key, &digest).await?.unwrap_or(response),
-        )),
-    }
+    tx.commit().await.map_err(db)?;
+    Ok((status, Json(response)))
 }
 
 /// Stores the newest login of each configured source the owner's CLI
-/// refreshed, so a lease never serves a copy the provider has retired. Runs
+/// refreshed, so subsequent leases can use the current shared login. Runs
 /// until `stop`; a failed pass is retried at the next one.
 pub(crate) async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(60);

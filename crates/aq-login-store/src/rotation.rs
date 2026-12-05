@@ -17,11 +17,9 @@
 //!   login (`refresh_token_reused`, `invalid_grant`): the credential then
 //!   shows `needs_reload` and is not selected until a newer version is stored.
 //!
-//! Nothing here validates a login against the provider: refreshing it would
-//! rotate the very token being adopted. Validation is structural (a Codex
-//! login is a well-formed ChatGPT login of the stored account, a Claude login
-//! one printable line) plus "newer than the stored version". Nothing here
-//! logs, returns or serializes login bytes.
+//! Reload probes the provider's usage endpoint before adoption, without
+//! rotating the shared refresh token. Nothing here logs, returns or
+//! serializes login bytes.
 use crate::{
     Error, NewRevision, Origin, append_locked, codex, head, head_digest, head_version, identity,
     import::{is_claude_setup_token, normalize_claude_token},
@@ -32,6 +30,8 @@ use serde::Serialize;
 use sqlx::Row;
 use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
+
+pub mod probe;
 
 /// Why the provider refused a stored login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -118,18 +118,60 @@ pub async fn mark_needs_reload(
     if seen_version.is_some_and(|seen| seen != head_version(&lineage)) {
         return Ok(false);
     }
-    sqlx::query("INSERT INTO credential_login_states(credential_identity,credential_revision,base_digest,state,reason,provider,account_reference,marked_at_ms) VALUES($1,$2,$3,'needs_reload',$4,$5,$6,$7) ON CONFLICT(credential_identity,credential_revision,base_digest) DO UPDATE SET reason=excluded.reason,marked_at_ms=excluded.marked_at_ms")
-        .bind(&name)
-        .bind(revision as i64)
-        .bind(base)
-        .bind(rejection.code())
-        .bind(&c.provider)
-        .bind(&c.account_reference)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
+    mark_locked(
+        &mut tx,
+        &lineage,
+        c,
+        rejection,
+        head_digest(&lineage),
+        now_ms,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+async fn mark_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lineage: &crate::Lineage,
+    credential: &aq_selection::AuthorizedCredential,
+    reason: Rejection,
+    rejected_digest: &str,
+    now_ms: i64,
+) -> Result<(), Error> {
+    sqlx::query("INSERT INTO credential_login_states(credential_identity,credential_revision,base_digest,state,reason,provider,account_reference,marked_at_ms,rejected_digest) VALUES($1,$2,$3,'needs_reload',$4,$5,$6,$7,$8) ON CONFLICT(credential_identity,credential_revision,base_digest) DO UPDATE SET reason=excluded.reason,marked_at_ms=excluded.marked_at_ms,rejected_digest=excluded.rejected_digest")
+        .bind(&lineage.identity)
+        .bind(lineage.revision as i64)
+        .bind(&lineage.base)
+        .bind(reason.code())
+        .bind(&credential.provider)
+        .bind(&credential.account_reference)
+        .bind(now_ms)
+        .bind(rejected_digest)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A refused lineage must not keep issuing or renewing private login leases.
+pub async fn unavailable(
+    conn: &mut sqlx::PgConnection,
+    lineage: &crate::Lineage,
+) -> Result<bool, Error> {
+    if !has_state_table(conn).await? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM credential_login_states WHERE credential_identity=$1 AND credential_revision=$2 AND base_digest=$3)")
+        .bind(&lineage.identity).bind(lineage.revision as i64).bind(&lineage.base)
+        .fetch_one(&mut *conn).await?)
+}
+
+async fn has_state_table(conn: &mut sqlx::PgConnection) -> Result<bool, Error> {
+    Ok(
+        sqlx::query_scalar("SELECT to_regclass('credential_login_states') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 /// The configured credentials marked `needs_reload`, oldest mark first.
@@ -137,6 +179,10 @@ pub async fn needs_reload(
     conn: &mut sqlx::PgConnection,
     loaded: &LoadedRegistry,
 ) -> Result<Vec<NeedsReload>, Error> {
+    // Frozen migration fixtures predate the login-state owner.
+    if !has_state_table(conn).await? {
+        return Ok(Vec::new());
+    }
     let rows = sqlx::query("SELECT credential_identity,credential_revision,base_digest,reason,marked_at_ms FROM credential_login_states ORDER BY marked_at_ms,credential_identity LIMIT 64")
         .fetch_all(&mut *conn)
         .await?;
@@ -195,6 +241,10 @@ pub enum ReloadError {
     SourceInvalid,
     #[error("the login file holds no newer login than the stored one")]
     SourceNotNewer,
+    #[error("provider login probe failed")]
+    ProbeFailed,
+    #[error("provider rejected the login; reload required")]
+    NeedsReload(Rejection),
     #[error("login store failure")]
     Internal,
 }
@@ -206,6 +256,8 @@ impl ReloadError {
             Self::SourceUnavailable => "source_unavailable",
             Self::SourceInvalid => "source_invalid",
             Self::SourceNotNewer => "source_not_newer",
+            Self::ProbeFailed => "probe_failed",
+            Self::NeedsReload(_) => "needs_reload",
             Self::Internal => "internal",
         }
     }
@@ -308,6 +360,22 @@ pub async fn reload(
     (credential, revision): (&str, u64),
     now_ms: i64,
 ) -> Result<Report, ReloadError> {
+    let mut tx = pool.begin().await.map_err(Error::from)?;
+    let result = reload_in(&mut tx, loaded, (credential, revision), now_ms).await;
+    if result.is_ok() || matches!(result, Err(ReloadError::NeedsReload(_))) {
+        tx.commit().await.map_err(Error::from)?;
+    }
+    result
+}
+
+/// Reload within the caller's transaction, so an operation receipt and its
+/// credential swap commit together. Commit `NeedsReload` to retain the mark.
+pub async fn reload_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    loaded: &LoadedRegistry,
+    (credential, revision): (&str, u64),
+    now_ms: i64,
+) -> Result<Report, ReloadError> {
     let index = loaded
         .credentials
         .iter()
@@ -323,20 +391,23 @@ pub async fn reload(
         .secret_file
         .clone()
         .ok_or(ReloadError::UnknownCredential)?;
-    let file = read_source(path).await?;
+    // Serialize before reading: an older read must not overtake a newer reload.
+    let lineage = lineage_locked(tx, credential, revision, base).await?;
+    let file = read_source(path.clone()).await?;
     let file_digest = aq_admission::Digest::of(&file);
     let source = Arc::new(checked(loaded, index, file)?);
     let provider = loaded.credentials[index].provider.as_str();
-    let mut tx = pool.begin().await.map_err(Error::from)?;
-    let lineage = lineage_locked(&mut tx, credential, revision, base).await?;
-    let refused = sqlx::query_scalar::<_, i32>("SELECT 1 FROM credential_login_states WHERE credential_identity=$1 AND credential_revision=$2 AND base_digest=$3")
+    let rejection = sqlx::query_scalar::<_, Option<String>>("SELECT rejected_digest FROM credential_login_states WHERE credential_identity=$1 AND credential_revision=$2 AND base_digest=$3")
         .bind(credential)
         .bind(revision as i64)
         .bind(base)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
-        .map_err(Error::from)?
-        .is_some();
+        .map_err(Error::from)?;
+    let refused = rejection.is_some();
+    if rejection.flatten().as_deref() == Some(file_digest.as_str()) {
+        return Err(ReloadError::SourceNotNewer);
+    }
     let stored_bytes = match head(&lineage) {
         Some(entry) => {
             let entry = crate::HeadSource::of(entry, &dir);
@@ -360,7 +431,29 @@ pub async fn reload(
         login: &source,
         file_digest: file_digest.as_str(),
     };
-    match decide(provider, stored, &seen, refused) {
+    let decision = decide(provider, stored, &seen, refused);
+    if let Decision::Refuse(error) = decision {
+        return Err(error);
+    }
+    if let Err(error) = probe::validate(provider, &source).await {
+        if let ReloadError::NeedsReload(reason) = error {
+            mark_locked(
+                tx,
+                &lineage,
+                &loaded.credentials[index],
+                reason,
+                file_digest.as_str(),
+                now_ms,
+            )
+            .await?;
+        }
+        return Err(error);
+    }
+    // A CLI rotation during the probe must be reread on the next call.
+    if aq_admission::Digest::of(&read_source(path).await?) != file_digest {
+        return Err(ReloadError::SourceNotNewer);
+    }
+    match decision {
         Decision::Unchanged => Ok(Report {
             status: Status::Unchanged,
             version: head_version(&lineage),
@@ -368,7 +461,7 @@ pub async fn reload(
         Decision::Refuse(error) => Err(error),
         Decision::Adopt => {
             let (version, _) = append_locked(
-                &mut tx,
+                tx,
                 &dir,
                 &lineage,
                 NewRevision {
@@ -379,7 +472,6 @@ pub async fn reload(
                 },
             )
             .await?;
-            tx.commit().await.map_err(Error::from)?;
             Ok(Report {
                 status: Status::Reloaded,
                 version,
