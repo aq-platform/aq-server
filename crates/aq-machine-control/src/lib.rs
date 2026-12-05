@@ -258,9 +258,13 @@ async fn bound(tx: &mut PgConnection) -> Result<(), Error> {
     Ok(())
 }
 /// N1: the live nodes (all of them, or one machine's) in id order.
+/// Live nodes of `key` (all with None), with a keyless node whose report names
+/// it: `accepts_new_work` holds those too, so a change of `desired` fences them.
 async fn live_nodes(tx: &mut PgConnection, key: Option<&str>) -> Result<Vec<Uuid>, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT id FROM nodes WHERE revoked_at IS NULL AND ($1::text IS NULL OR machine_key=$1) ORDER BY id",
+        "SELECT id FROM nodes WHERE revoked_at IS NULL AND ($1::text IS NULL OR machine_key=$1 \
+         OR (machine_key IS NULL AND id IN (SELECT node_id FROM node_machine_reports \
+         WHERE report #>> '{machine,key}' = $1))) ORDER BY id",
     )
     .bind(key)
     .fetch_all(&mut *tx)
@@ -487,11 +491,19 @@ pub async fn set_desired(
     control(tx, key).await
 }
 
-/// desired == Running for the node's key; true for a legacy node (no key).
+/// desired == Running for the node's machine; true when no control names it.
+///
+/// The machine is the key the node holds or, for a node that holds none, the
+/// key its own machine report names. A keyless worker on a drained or stopped
+/// machine otherwise kept taking offers while the owner saw the machine
+/// draining (task 9d2a04a6). A report can only add this hold, never lift one.
 pub async fn accepts_new_work(conn: &mut PgConnection, node: Uuid) -> Result<bool, Error> {
     let row = sqlx::query(
         "SELECT n.machine_key, c.desired FROM nodes n \
-         LEFT JOIN machine_controls c ON c.machine_key = n.machine_key WHERE n.id=$1",
+         LEFT JOIN node_machine_reports r ON r.node_id = n.id AND n.machine_key IS NULL \
+         LEFT JOIN machine_controls c \
+           ON c.machine_key = COALESCE(n.machine_key, r.report #>> '{machine,key}') \
+         WHERE n.id=$1",
     )
     .bind(node)
     .fetch_optional(&mut *conn)
