@@ -252,6 +252,37 @@ async fn list_matches_the_dashboard_contract() {
     }
 }
 
+/// A controller whose steps fail keeps a fresh heartbeat (it is alive), so the
+/// list must say it is degraded rather than running; recovery clears it.
+#[tokio::test]
+async fn a_failing_controller_with_a_fresh_heartbeat_lists_as_degraded_until_it_recovers() {
+    let mut f = Fixture::new(aq_server::STATE_FORMAT_VERSION).await;
+    session_token(&f, f.conversation).await;
+    f.app = aq_server::build_admin_router(f.state.clone());
+    let failing = "Controller degraded: settings stage failed (3 steps in a row since 2026-12-05T20:34:39Z); retrying";
+    for (error, phase) in [(Some(failing), "degraded"), (None, "running")] {
+        sqlx::query(
+            "UPDATE supervisor_sessions SET heartbeat_at_ms=$2,last_error=$3 WHERE conversation_id=$1",
+        )
+        .bind(f.conversation)
+        .bind(i64::MAX)
+        .bind(error)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let (status, list) = f.human("GET", "/api/supervisors", None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let row = list["supervisors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == f.conversation.to_string())
+            .unwrap();
+        assert_eq!(row["phase"], phase, "{row}");
+        assert_eq!(row["last_error"], json!(error), "{row}");
+    }
+}
+
 #[tokio::test]
 async fn global_failure_notifies_once_until_recovery_and_disable_resolves() {
     use aq_server::notifications::{persistence::Service, policy::Policy};

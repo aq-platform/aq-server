@@ -2,7 +2,7 @@
 use super::*;
 
 impl Fixture {
-    async fn mail(&self, owner: bool) -> Uuid {
+    pub(super) async fn mail(&self, owner: bool) -> Uuid {
         let conversation = self.config.conversation_id;
         let thread = if owner {
             conversation
@@ -69,7 +69,7 @@ impl Fixture {
     }
 }
 impl Fixture {
-    fn owner_pointer(&self, id: Uuid) -> String {
+    pub(super) fn owner_pointer(&self, id: Uuid) -> String {
         let recipient =
             json!({"kind":"global_supervisor","conversation_id":self.config.conversation_id});
         let read = tool(
