@@ -30,6 +30,9 @@ pub struct ServiceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<NativeInstallation>,
     pub server_origin: String,
+    /// Owner-managed profile names mapped to root-only files outside the workspace.
+    #[serde(default)]
+    pub github_profiles: std::collections::BTreeMap<String, PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,6 +57,14 @@ impl ServiceConfig {
                 .all(|p| p.is_absolute()),
             "absolute supervisor service paths"
         );
+        for path in c.github_profiles.values() {
+            ensure!(
+                path.is_absolute()
+                    && !path.starts_with(&c.workspace)
+                    && !path.starts_with(&c.homes),
+                "GitHub profile must be outside native directories"
+            );
+        }
         let codex = c.codex()?;
         ensure!(
             codex.is_some() || c.claude.is_some(),

@@ -371,7 +371,7 @@ pub async fn save_supervisor_limits(
     limits: &supervisor::SupervisorLimits,
 ) -> Result<Receipt> {
     edit.apply(Change::SupervisorLimits(
-        supervisor::SupervisorLimitsChange::replace(*limits),
+        supervisor::SupervisorLimitsChange::replace(limits.clone()),
     ))
     .await
 }

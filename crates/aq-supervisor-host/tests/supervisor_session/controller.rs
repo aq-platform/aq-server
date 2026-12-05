@@ -85,6 +85,7 @@ impl Fixture {
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
         let config = ServiceConfig {
             database_url: "postgres://unused/test".into(),
+            github_profiles: Default::default(),
             conversation_id: id,
             authority_id: Uuid::new_v4(),
             root: root.path().join("host"),
