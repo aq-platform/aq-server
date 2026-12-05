@@ -12,6 +12,7 @@ pub async fn run(path: &Path) -> Result<()> {
         .max_connections(aq_machine_control::connections::SUPERVISOR_SERVICE_POOL)
         .idle_timeout(aq_machine_control::connections::SECONDARY_IDLE)
         .connect_lazy(&config.database_url)?;
+    let _github = crate::github::start(config.clone(), pool.clone()).await?;
     let database_url = config.database_url.clone();
     let lease_key = format!("central-service:{}", config.conversation_id);
     let mut lease = None;
