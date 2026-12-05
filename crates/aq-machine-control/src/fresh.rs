@@ -54,7 +54,7 @@ pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str,
         (true, held) if !held.is_some_and(supports) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry refused: it applies only to a task held because its binding changed, its delivery was not published, or its last base is out of date; {why}."
+                "Fresh retry refused: it applies only to a task held because its project binding changed, its delivery was not published, or its last base is out of date; {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }

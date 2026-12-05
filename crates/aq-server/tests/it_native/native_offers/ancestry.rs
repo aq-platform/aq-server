@@ -227,6 +227,11 @@ impl Fixture {
                         }
                         json!({"contains":base == NEW,"semantics":"strict_commit_ancestry_v1"})
                     }
+                    // The common fake's repository, which may also publish to main (a
+                    // fast_forward binding's target).
+                    "repo.show" => json!({"repository_id":repository,"binding_generation":1,
+                        "identity":"synthetic-native-repository","mode":"central","object_format":"sha1",
+                        "allowed_targets":["refs/heads/main"]}),
                     "inspect" => json!({"oid":params["oid"], "tree":oid(NEW)}),
                     "retention.inspect"
                         if [OLD, NEW]
