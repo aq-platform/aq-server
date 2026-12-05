@@ -490,6 +490,74 @@ async fn operation_show_still_finds_the_supervisors_own_task_create() {
 const REFUSAL: &str = "Project supervisor can act only on its own project";
 
 #[tokio::test]
+async fn task_create_persists_story_points_and_task_show_returns_them() {
+    let o = owner().await;
+    let mut create = o.create();
+    create["payload"]["story_points"] = json!(5);
+    let id = create["operation_id"].as_str().unwrap();
+    let (status, sent) = o
+        .direct("POST", "/api/v1/actions", Some(create.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["data"]["disposition"], "confirmed", "{sent}");
+    assert_eq!(
+        o.graph.posts.lock().unwrap()[0]["operations"][0]["metadata"]["aq:story_points"],
+        5
+    );
+    let (status, shown) = o
+        .command(
+            "task.show",
+            json!({"params":{"project_id":o.project,"task_id":id}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["data"]["story_points"], 5, "{shown}");
+}
+
+#[tokio::test]
+async fn task_graph_create_persists_story_points_per_node() {
+    let o = owner().await;
+    let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    *o.graph.reply.lock().unwrap() = Some((
+        200,
+        change_set(
+            ids.iter()
+                .map(|id| node(*id, o.workspace, "task", 1))
+                .collect(),
+        ),
+    ));
+    let create = action(
+        "task.graph.create",
+        Subject::Project(o.project, "1"),
+        json!({
+            "operation_id":Uuid::new_v4(),"project_id":o.project,"expected_version":"1",
+            "tasks":[
+                {"id":ids[0],"title":"First","story_points":5},
+                {"id":ids[1],"title":"Second","story_points":2},
+                {"id":ids[2],"title":"Unestimated"}
+            ]
+        }),
+    );
+    let (status, sent) = o.direct("POST", "/api/v1/actions", Some(create)).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["data"]["disposition"], "confirmed", "{sent}");
+    for (id, expected) in ids.into_iter().zip([json!(5), json!(2), Value::Null]) {
+        assert_eq!(
+            o.graph.nodes.lock().unwrap()[&id]["metadata"]["aq:story_points"],
+            expected
+        );
+        let (status, shown) = o
+            .command(
+                "task.show",
+                json!({"params":{"project_id":o.project,"task_id":id}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert_eq!(shown["data"]["story_points"], expected, "{shown}");
+    }
+}
+
+#[tokio::test]
 async fn project_supervisor_activates_and_comments_in_its_own_project() {
     let o = project_owner().await;
     let (id, a) = o.draft();
@@ -711,12 +779,16 @@ async fn project_supervisor_cannot_send_playbook_actions() {
 }
 
 /// Read-only code access (`/v1/supervisor/git`): aq-git's git socket is a fake served by
-/// `git http-backend` that holds both bound projects' repositories.
+/// `git http-backend` that holds both bound projects' repositories, and its operation
+/// socket a fake that syncs each one's `main` from a remote ([`freshness::FakeAqGit`]).
 mod git {
     use super::*;
     use aq_delivery::git_grant::fake::{FakeGitHttp, git};
 
+    mod freshness;
+
     struct Git {
+        aq_git: freshness::FakeAqGit,
         o: Owner,
         fake: FakeGitHttp,
         /// The repositories bound to `o.project` and `o.other`.
@@ -750,15 +822,33 @@ mod git {
             .join(other.to_string());
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--bare", "-q"]);
+        let tree = git(&bare, &["mktree"]);
+        let head = git(&bare, &["commit-tree", &tree, "-m", "other"]);
+        git(&bare, &["update-ref", "refs/heads/main", &head]);
+        let stores = [(mine, fake.repository.clone()), (other, bare)];
+        let aq_git = freshness::FakeAqGit::start(dir.path(), &stores, o.f.skew.clone());
         let mut config = (*o.f.state.config).clone();
         config.delivery = Some(aq_delivery::github::DeliveryConfig {
             git_http_socket: Some(fake.socket.clone()),
             ..Default::default()
         });
         o.f.state.config = std::sync::Arc::new(config);
+        let retention = aq_server::source_retention::SourceRetentionConfig {
+            keep_per_task: 2,
+            max_age: 30 * 86400,
+            git_socket: aq_git.socket.clone(),
+            git_root: dir.path().join("git"),
+            staging_root: dir.path().join("stage"),
+            bulk_concurrency: 1,
+            incomplete_ttl_secs: 60,
+            git_deadline_ms: 30_000,
+        };
+        let retention = aq_server::source_retention::Runtime::new(retention).unwrap();
+        o.f.state.source_retention = Some(std::sync::Arc::new(retention));
         o.machine =
             aq_server::build_worker_router_with_owner_app(o.f.state.clone(), o.owner.clone());
         Git {
+            aq_git,
             o,
             fake,
             mine,
@@ -852,6 +942,8 @@ mod git {
         let auth = format!("http.extraHeader=Authorization: Bearer {}", g.o.token);
         let repository = g.fake.repository.clone();
         let base = g.fake.base.clone();
+        // `main` moves on the remote; each fetch syncs it into aq-git's store.
+        let origin = g.aq_git.remotes[&g.mine].to_str().unwrap().to_owned();
 
         tokio::task::spawn_blocking(move || {
             let checkout = tempfile::tempdir().unwrap();
@@ -863,7 +955,10 @@ mod git {
                     &repository,
                     &["commit-tree", &tree, "-p", parent, "-m", "new tip"],
                 );
-                git(&repository, &["update-ref", "refs/heads/main", &head]);
+                git(
+                    &repository,
+                    &["push", "-q", &origin, &format!("{head}:refs/heads/main")],
+                );
                 head
             };
             let task_ref = format!("refs/heads/aq/{}", Uuid::new_v4());

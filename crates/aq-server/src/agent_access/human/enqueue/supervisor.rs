@@ -76,6 +76,7 @@ fn single(request: &ActionRequest, p: &super::super::commands::Create) -> ApiRes
                 .map_err(|_| ApiError::invalid())?,
             parent_id: p.parent_id,
             priority: p.priority,
+            story_points: p.story_points,
             role: p.role.clone(),
             intelligence_hint: p.intelligence_hint.clone(),
             task_type: p.task_type.clone(),
