@@ -155,6 +155,17 @@ pub struct SupervisorRetries {
     pub last_ms: i64,
 }
 
+/// A configured provider login the provider refused (`needs_reload`): it is
+/// not selected until `provider.credential.reload` stores a newer one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialNeedsReload {
+    pub provider: String,
+    pub account_reference: String,
+    /// `refresh_token_reused` or `invalid_grant`.
+    pub reason: String,
+    pub since_ms: i64,
+}
+
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
@@ -175,6 +186,7 @@ pub struct Sources {
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
+    pub credentials: Vec<CredentialNeedsReload>,
 }
 
 /// The signals of design §7.2, in the order a digest lists them.
@@ -183,6 +195,7 @@ pub struct Sources {
 pub enum Signal {
     DefaultBranchRed,
     Supervisor,
+    Credential,
     RepeatedFailure,
     OperationRunning,
     Hold,
@@ -201,6 +214,7 @@ impl Signal {
         match self {
             Self::DefaultBranchRed => "Default branch red",
             Self::Supervisor => "Supervisors failed or silent",
+            Self::Credential => "Provider logins needing a reload",
             Self::RepeatedFailure => "Steps failing repeatedly",
             Self::OperationRunning => "Operations stuck running",
             Self::Hold => "Holds",
@@ -221,6 +235,8 @@ impl Signal {
             Self::DefaultBranchRed => "default branch red",
             Self::Supervisor if one => "supervisor failed or silent",
             Self::Supervisor => "supervisors failed or silent",
+            Self::Credential if one => "provider login needing a reload",
+            Self::Credential => "provider logins needing a reload",
             Self::RepeatedFailure if one => "step failing repeatedly",
             Self::RepeatedFailure => "steps failing repeatedly",
             Self::OperationRunning if one => "operation stuck running",
@@ -567,6 +583,21 @@ fn throughput(
 }
 
 fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
+    for c in &sources.credentials {
+        let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
+        out.push(finding(
+            Signal::Credential,
+            clean(&c.reason),
+            None,
+            format!("{provider} account {account}"),
+            (1, c.since_ms),
+            format!(
+                "{provider} account {account}: the provider refused its stored login ({}) {} ago, so it is not selected; log in again on the source host and run provider.credential.reload",
+                clean(&c.reason),
+                age(now - c.since_ms)
+            ),
+        ));
+    }
     if let Some((start, newest)) = idle_run(now, &sources.capacity)
         && reached(now, start, settings.limits.digest_no_progress_ms)
     {

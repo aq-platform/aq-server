@@ -27,6 +27,7 @@ use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod credential_reload;
 mod supervisor_login;
 const SECRET: &[u8] = b"synthetic-private-provider-material";
 const REFRESHED: &[u8] = b"synthetic-refreshed-login-material";

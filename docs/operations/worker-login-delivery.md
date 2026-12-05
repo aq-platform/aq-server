@@ -41,6 +41,79 @@ therefore installed on a worker.
   clears by itself when a current login is imported or a running agent writes
   a refreshed one back.
 
+### Staying in step with the Codex CLI (`provider.credential.reload`)
+
+Codex rotates its refresh token on every refresh and the provider then refuses
+the old one (`refresh_token_reused`). The owner's own Codex CLI and AQ's stored
+login are two copies of one login, so a refresh by either strands the other.
+The credential's configured `secret_file` (normally `~/.codex/auth.json`) is
+the shared source; AQ keeps the two together in three ways. Source and store
+are compared as: a Codex login is the same account and a later `last_refresh`.
+
+- **Adopt the CLI's refresh.** Every 60 seconds the server re-reads the
+  `secret_file` of each configured Codex login and, when it holds a newer
+  login of the stored account, stores it as the newest version (an `operator`
+  entry, like `import-login`). Leases issued from older versions stop
+  renewing; new leases serve the CLI's login. A stored version is served
+  without requiring the file to match its startup fingerprint any more, so a
+  CLI refresh no longer makes every lease fail until a restart.
+- **Write AQ's refresh back.** When a node (attempt, hand-started session or
+  supervisor) writes back a refreshed login and the server accepts it, the
+  server also replaces the `secret_file` with it, atomically (owner-only
+  temporary file renamed over it, under the directory lock the supervisor host
+  uses). It is compare-and-swap: only while the file still holds the login the
+  refresh was based on. A file the CLI rotated meanwhile is left alone and is
+  adopted by the next pass. Best effort: an unwritable directory changes
+  nothing.
+- **Reload on request.** `provider.credential.reload` does the first step now,
+  for one credential, probes the provider, and returns `status` (`reloaded` or
+  `unchanged`) and the stored `version` only. It never returns, logs or journals
+  a login or a path.
+
+The command (owner and global supervisor; a project supervisor is refused; not
+an agent command) is `POST /api/provider-credentials/reload` with
+`{"operation_id": "<uuid>", "credential": "<id@version>", "revision": <n>}`,
+and `POST /api/v1/commands/provider.credential.reload` takes the same
+`params`. A retry with the same `operation_id` replays the first response;
+the same ID with other content is `409`. Concurrent retries serialize, and the
+credential swap and receipt commit together. Provider/source refusals replay
+their original HTTP status too; after fixing a refusal, use a new operation ID.
+Refusals are typed and carry no secret: `unknown_credential` (404; not an
+enabled subscription login with a login file that existed at startup), `no_material_store`, `source_unavailable`
+(missing, not an owner-only regular file), `source_invalid` (not a login of
+the provider), `source_not_newer` (the file holds the stored login or an older
+one; with `needs_reload`, any different login of the account is accepted).
+
+Validation checks structure and recency, then sends a read-only authenticated
+GET to the provider's usage endpoint (`https://chatgpt.com/backend-api/wham/usage`
+for Codex, `https://api.anthropic.com/api/oauth/usage` for Claude). Redirects
+are refused. Only a successful HTTP status permits adoption; failed transport
+or other provider refusals return `probe_failed` and retain the stored version.
+The probe does not rotate a refresh token. The source is checked again after
+the probe, so a CLI file replaced during validation is not adopted from an
+outdated read. The server does not refresh tokens itself: workers/CLI do so,
+and AQ publishes accepted worker rotations back to the source as described
+above. An expired access token must first be refreshed by its CLI.
+
+**`needs_reload`.** When the probe answers `refresh_token_reused` or
+`invalid_grant`, the credential is marked `needs_reload`. It is not
+provisionable for selection (a task falls back as for a stale login), and existing login leases are refused. `provider.accounts`
+(`GET /api/human/provider-accounts`) shows
+`login_state: {"state": "needs_reload", "reason": ..., "since_ms": ...}` and
+`provisionable: false` on the account, and the global supervisor digest has a
+"Provider logins needing a reload" finding. Any newer stored version (a reload,
+`import-login`, or a refresh) clears it in the same transaction. The server
+never calls the provider's token endpoint itself. A refusal observed by a
+worker/CLI can also be reported by the owner or global supervisor:
+`provider.credential.report_rejection`
+(`POST /api/provider-credentials/rejected`, owner and global supervisor) takes
+`credential`, `revision`, the provider's `provider_message` (only those two
+answers are accepted; the text is classified and not stored) and optionally the
+stored `version` it was seen on; a report about a superseded version changes
+nothing. A source rejected by the probe is remembered by digest and is not probed
+again until its contents change. Log in again with the CLI on the source host,
+then reload with a new operation ID.
+
 ## Claude: token delivery to connected workers
 
 A Claude `setup-token` does not rotate, so it stays a file on the worker. The

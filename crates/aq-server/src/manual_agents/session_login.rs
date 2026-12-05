@@ -154,6 +154,11 @@ async fn lease(
 
 /// The newest stored login of `held`'s lineage, with its version.
 async fn lease_held(state: &AppState, mut held: Held) -> Result<Response, AppError> {
+    if aq_login_store::rotation::unavailable(&mut held.tx, &held.lineage).await? {
+        return Err(AppError::Conflict(
+            "needs_reload: provider login was refused".into(),
+        ));
+    }
     let source = match (head(&held.lineage), &held.registry.config.material_store) {
         (Some(entry), Some(dir)) => Some(HeadSource::of(entry, dir)),
         (Some(_), None) => return Err(refused()),
@@ -248,6 +253,8 @@ async fn refresh_held(
         return Err(refused());
     } else {
         let now = (state.clock)().timestamp_millis();
+        let previous = head_digest(&held.lineage).to_owned();
+        let shared = bytes.clone();
         let (version, _) = append_locked(
             &mut held.tx,
             &dir,
@@ -261,6 +268,14 @@ async fn refresh_held(
         )
         .await?;
         held.tx.commit().await.map_err(db)?;
+        // The CLI that owns the login file keeps a refresh token the provider accepts.
+        let publish = aq_login_store::rotation::publish_refresh(
+            held.registry.clone(),
+            held.index,
+            previous,
+            shared,
+        );
+        publish.await;
         outcome(true, version, false)
     };
     let status = if outcome.accepted {

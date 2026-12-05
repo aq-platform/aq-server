@@ -7,7 +7,7 @@ use aq_server::agent_access::supervisor_conversation::reply::issue_session_crede
 const TTL_MS: u64 = 3_600_000;
 
 /// A running global Codex supervisor session and its session credential.
-async fn supervisor(c: &Case) -> (Uuid, String) {
+pub(super) async fn supervisor(c: &Case) -> (Uuid, String) {
     let pool = c.f.db.pool().await;
     let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=true,approved_by=$1,revision=1,profile='{\"harness\":\"codex\",\"provider\":\"openai\",\"model\":\"gpt-6\",\"reasoning\":\"high\"}' FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id IS NULL RETURNING c.conversation_id")
         .bind(c.f.actor).fetch_one(&pool).await.unwrap();
