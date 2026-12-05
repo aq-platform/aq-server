@@ -32,6 +32,20 @@ pub struct Account {
     /// Startup key-presence fact only; not authentication/model readiness.
     pub provisionable: bool,
     pub credential_profiles: u32,
+    /// Present only while a stored login needs the owner's current one
+    /// (`provider.credential.reload`); the account is then not provisionable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_state: Option<LoginState>,
+}
+/// A typed reason a configured account cannot be used until it is reloaded.
+/// No login byte, path or provider error text.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LoginState {
+    /// Always `needs_reload`.
+    pub state: &'static str,
+    /// `refresh_token_reused` or `invalid_grant`.
+    pub reason: &'static str,
+    pub since_ms: u64,
 }
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -373,6 +387,7 @@ fn add_snapshot_accounts(accounts: &mut Vec<Account>, sources: &[CodexSource]) {
                 enabled: true,
                 provisionable: false,
                 credential_profiles: 0,
+                login_state: None,
             });
         }
     }
@@ -444,6 +459,7 @@ mod tests {
             enabled: true,
             provisionable: false,
             credential_profiles: 2,
+            login_state: None,
         }
     }
     async fn mock_collector() -> (Mock, Collector, tokio::task::JoinHandle<()>) {

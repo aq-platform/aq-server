@@ -45,6 +45,11 @@ pub fn refreshed(stored: &[u8], new: &[u8]) -> bool {
             .is_some_and(|at| stored.last_refresh.is_none_or(|old| at > old))
 }
 
+/// Whether both are well-formed ChatGPT logins of one account.
+pub fn same_account(stored: &[u8], new: &[u8]) -> bool {
+    matches!((stamp(stored), stamp(new)), (Some(a), Some(b)) if a.account == b.account)
+}
+
 /// Why a login last refreshed more than `limit_days` ago is not leased; None
 /// when it may be (no limit, within it, or a login that records no refresh).
 pub fn stale(bytes: &[u8], limit_days: Option<i64>, now_ms: i64) -> Option<String> {

@@ -1148,6 +1148,54 @@ fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
 }
 
 #[test]
+fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operation_id() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("provider.credential.reload").unwrap();
+    assert_eq!(command.kind, Kind::Mutation);
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert_eq!(
+        available(command, Some(Principal::Supervisor), None).is_ok(),
+        cfg!(feature = "supervisor_full_access")
+    );
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    let route = command.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/provider-credentials/reload")
+    );
+    if let Some(route) = command.supervisor {
+        assert_eq!(
+            route.path,
+            "/v1/supervisor/owner/api/provider-credentials/reload"
+        );
+    }
+    let params = json!({"operation_id": Uuid::new_v4(), "credential": "codex@1", "revision": 3});
+    let forwarded = command
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.body, Some(params));
+}
+
+#[test]
+fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry
+        .get("provider.credential.report_rejection")
+        .unwrap();
+    assert_eq!(command.kind, Kind::Mutation);
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    let route = command.owner.unwrap();
+    assert_eq!(route.path, "/api/provider-credentials/rejected");
+    let params =
+        json!({"credential": "codex@1", "revision": 3, "provider_message": "refresh_token_reused"});
+    let forwarded = command
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.body, Some(params));
+}
+
+#[test]
 fn every_role_settings_value_route_has_show_and_set_commands() {
     let registry = Registry::new(&actions()).unwrap();
     // Read the actual route assembly, not a second manually maintained list.

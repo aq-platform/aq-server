@@ -12,6 +12,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"properties":{"dry_run":{"type":"boolean","default":true}}}"#,
         ),
     ),
+    owner_write(
+        "provider.credential.reload",
+        "intelligence.admin",
+        "Re-read one subscription login (Codex auth.json or Claude token) from its configured source file and store it as the newest version without a server restart; clears needs_reload. Retry with the same operation_id. Returns status and version only, never the login (owner or global supervisor)",
+        post_route(
+            "/api/provider-credentials/reload",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","credential","revision"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this reload; repeat it to retry safely"},"credential":{"type":"string","minLength":3,"maxLength":1100,"pattern":"@","description":"The credential profile as id@version (see the intelligence settings)"},"revision":{"type":"integer","minimum":1,"description":"The configured credential's registry revision"}}}"#,
+        ),
+    ),
+    owner_write(
+        "provider.credential.report_rejection",
+        "intelligence.admin",
+        "Report that the provider refused a stored subscription login (refresh_token_reused or invalid_grant): the credential is marked needs_reload, shown in provider.accounts and the digest, and not selected until provider.credential.reload stores a newer login. Nothing is retried (owner or global supervisor)",
+        post_route(
+            "/api/provider-credentials/rejected",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["credential","revision","provider_message"],"properties":{"credential":{"type":"string","minLength":3,"maxLength":1100,"pattern":"@","description":"The credential profile as id@version"},"revision":{"type":"integer","minimum":1},"provider_message":{"type":"string","minLength":1,"maxLength":4096,"description":"The provider's answer or the CLI's error line; only refresh_token_reused and invalid_grant are accepted, and the text is not stored"},"version":{"type":"integer","minimum":0,"description":"The stored version the refusal was seen on; omitted: the newest"}}}"#,
+        ),
+    ),
     read(
         "performance.delivery.show",
         "dashboard.read",

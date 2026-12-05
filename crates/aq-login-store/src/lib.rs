@@ -7,6 +7,7 @@ pub mod codex;
 pub mod import;
 pub mod operator;
 pub mod refresh;
+pub mod rotation;
 pub mod sources;
 pub mod store;
 
@@ -202,6 +203,13 @@ pub async fn append_locked(
         .execute(&mut **tx)
         .await
         ?;
+    // A newer version answers a `needs_reload` mark (see `rotation`).
+    sqlx::query("DELETE FROM credential_login_states WHERE credential_identity=$1 AND credential_revision=$2 AND base_digest=$3")
+        .bind(&lineage.identity)
+        .bind(lineage.revision as i64)
+        .bind(&lineage.base)
+        .execute(&mut **tx)
+        .await?;
     Ok((sequence, revision_id))
 }
 
@@ -234,20 +242,19 @@ impl HeadSource {
     }
 }
 
-/// The lineage revision `source`, else the configured file (version 0). The
-/// configured file must match its startup fingerprint either way.
+/// The lineage revision `source`, else the configured file (version 0), which
+/// must still match its startup fingerprint. A stored version is served
+/// without reading the configured file: the file is the owner's login source
+/// and the owner's CLI rotates it, so its bytes no longer say which login is
+/// current once a version is stored ([`rotation::reload`] stores a newer one).
 pub fn source_or_configured(
     registry: &LoadedRegistry,
     index: usize,
     source: Option<&HeadSource>,
 ) -> Result<ProtectedMaterial, MaterialError> {
-    let configured = read_configured(registry, index)?;
     match source {
-        None => Ok(configured),
-        Some(s) => {
-            drop(configured);
-            store::read(&s.dir, s.revision_id, &s.digest, s.bytes)
-        }
+        None => read_configured(registry, index),
+        Some(s) => store::read(&s.dir, s.revision_id, &s.digest, s.bytes),
     }
 }
 
@@ -379,7 +386,13 @@ pub async fn mask_stale(
             return Ok(());
         }
     };
-    for (index, _) in stale_logins(conn, loaded, now_ms).await? {
+    let stale = stale_logins(conn, loaded, now_ms).await?;
+    let refused = rotation::needs_reload(conn, loaded).await?;
+    let unavailable = stale
+        .iter()
+        .map(|(index, _)| *index)
+        .chain(refused.iter().map(|r| r.index));
+    for index in unavailable {
         let stale = &loaded.credentials[index];
         for credential in credentials.iter_mut() {
             if credential.profile == stale.profile && credential.revision == stale.revision {

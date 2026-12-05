@@ -27,6 +27,7 @@ pub mod node_storage;
 pub mod notifications;
 pub mod observations;
 
+mod credential_reload;
 pub mod platform_diagnostics;
 pub mod playbooks;
 pub mod profiled_execution;
@@ -303,6 +304,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(profiled_execution::disposition::routes(state.clone()))
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
+        .merge(credential_reload::routes())
         .merge(notifications::api::routes(state.clone()))
         .merge(observations::api::admin_routes(state.clone()))
         .merge(terminal::api::human_routes(state.clone()))
@@ -560,6 +562,7 @@ async fn run_with_listeners_and_dashboard(
     let wakes_task = tokio::spawn(agent_access::wakes::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
+    let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
     tokio::spawn(profiled_execution::source::follow_main(
         state.clone(),
         rx.clone(),
@@ -628,6 +631,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = notification_task.await;
     source_gc_task.abort();
     let _ = source_gc_task.await;
+    login_sync_task.abort();
+    let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
     stall_task.abort();

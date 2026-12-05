@@ -12,6 +12,26 @@ pub struct Accounts {
     pub revision: Option<u64>,
     pub accounts: Vec<Account>,
 }
+/// Marks the account as needing a reload: not provisionable until then.
+/// `reason` is `refresh_token_reused` or `invalid_grant`. An account that is not in the inventory is left out.
+pub fn mark_needs_reload(
+    accounts: &mut Accounts,
+    (provider, account_reference): (&str, &str),
+    (reason, since_ms): (&'static str, u64),
+) {
+    let found = accounts
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider == provider && a.account_reference == account_reference);
+    if let Some(account) = found {
+        account.provisionable = false;
+        account.login_state = Some(super::LoginState {
+            state: "needs_reload",
+            reason,
+            since_ms,
+        });
+    }
+}
 pub fn project(
     revision: Option<u64>,
     credentials: &[AuthorizedCredential],
@@ -29,6 +49,7 @@ pub fn project(
                     enabled: false,
                     provisionable: false,
                     credential_profiles: 0,
+                    login_state: None,
                 });
             account.enabled |= credential.enabled;
             account.provisionable |= credential.enabled && credential.provisionable;
@@ -79,6 +100,19 @@ mod tests {
         assert_eq!(page.source, "startup_configuration");
     }
     #[test]
+    fn a_login_needing_reload_is_a_typed_state_not_a_secret() {
+        let mut page = project(Some(1), &[credential("openai", "team", true, true)], 5);
+        mark_needs_reload(&mut page, ("openai", "team"), ("refresh_token_reused", 9));
+        mark_needs_reload(&mut page, ("openai", "absent"), ("invalid_grant", 9));
+        let value = serde_json::to_value(&page).unwrap();
+        assert_eq!(value["accounts"][0]["provisionable"], false);
+        assert_eq!(
+            value["accounts"][0]["login_state"],
+            serde_json::json!({"state":"needs_reload","reason":"refresh_token_reused","since_ms":9})
+        );
+        assert_eq!(value["accounts"].as_array().unwrap().len(), 1);
+    }
+    #[test]
     fn accounts_are_bounded_deduplicated_and_never_claim_provider_authentication() {
         let credentials = vec![
             credential("openai", "team", true, false),
@@ -95,7 +129,8 @@ mod tests {
                 account_reference: "other".into(),
                 enabled: false,
                 provisionable: false,
-                credential_profiles: 1
+                credential_profiles: 1,
+                login_state: None
             }
         );
         assert_eq!(
@@ -105,7 +140,8 @@ mod tests {
                 account_reference: "team".into(),
                 enabled: true,
                 provisionable: true,
-                credential_profiles: 2
+                credential_profiles: 2,
+                login_state: None
             }
         );
         let value = serde_json::to_value(page).unwrap();

@@ -41,6 +41,68 @@ therefore installed on a worker.
   clears by itself when a current login is imported or a running agent writes
   a refreshed one back.
 
+### Staying in step with the Codex CLI (`provider.credential.reload`)
+
+Codex rotates its refresh token on every refresh and the provider then refuses
+the old one (`refresh_token_reused`). The owner's own Codex CLI and AQ's stored
+login are two copies of one login, so a refresh by either strands the other.
+The credential's configured `secret_file` (normally `~/.codex/auth.json`) is
+the shared source; AQ keeps the two together in three ways. Source and store
+are compared as: a Codex login is the same account and a later `last_refresh`.
+
+- **Adopt the CLI's refresh.** Every 60 seconds the server re-reads the
+  `secret_file` of each configured Codex login and, when it holds a newer
+  login of the stored account, stores it as the newest version (an `operator`
+  entry, like `import-login`). Leases issued from older versions stop
+  renewing; new leases serve the CLI's login. A stored version is served
+  without requiring the file to match its startup fingerprint any more, so a
+  CLI refresh no longer makes every lease fail until a restart.
+- **Write AQ's refresh back.** When a node (attempt, hand-started session or
+  supervisor) writes back a refreshed login and the server accepts it, the
+  server also replaces the `secret_file` with it, atomically (owner-only
+  temporary file renamed over it, under the directory lock the supervisor host
+  uses). It is compare-and-swap: only while the file still holds the login the
+  refresh was based on. A file the CLI rotated meanwhile is left alone and is
+  adopted by the next pass. Best effort: an unwritable directory changes
+  nothing.
+- **Reload on request.** `provider.credential.reload` does the first step now,
+  for one credential, and returns `status` (`reloaded` or `unchanged`) and the
+  stored `version` only. It never returns, logs or journals a login or a path.
+
+The command (owner and global supervisor; a project supervisor is refused; not
+an agent command) is `POST /api/provider-credentials/reload` with
+`{"operation_id": "<uuid>", "credential": "<id@version>", "revision": <n>}`,
+and `POST /api/v1/commands/provider.credential.reload` takes the same
+`params`. A retry with the same `operation_id` replays the first response;
+the same ID with other content is `409`. Refusals are typed and carry no
+secret: `unknown_credential` (404; not an enabled subscription login with a
+login file that existed at startup), `no_material_store`, `source_unavailable`
+(missing, not an owner-only regular file), `source_invalid` (not a login of
+the provider), `source_not_newer` (the file holds the stored login or an older
+one; with `needs_reload`, any different login of the account is accepted).
+
+Validation is structural and by recency (a well-formed ChatGPT login of the
+stored account, newer than the stored one). The server does not refresh the
+login at the provider to prove it: a refresh would rotate the very token being
+adopted and strand the owner's CLI again. The first lease of the reloaded login
+is its probe; if the provider refuses it, report the refusal (next section).
+
+**`needs_reload`.** When a provider answers `refresh_token_reused` or
+`invalid_grant`, the server no longer retries blindly: the credential is marked
+`needs_reload`. It is not provisionable for selection (a task falls back as for
+a stale login), `provider.accounts` (`GET /api/human/provider-accounts`) shows
+`login_state: {"state": "needs_reload", "reason": ..., "since_ms": ...}` and
+`provisionable: false` on the account, and the global supervisor digest has a
+"Provider logins needing a reload" finding. Any newer stored version (a reload,
+`import-login`, or a refresh) clears it in the same transaction. The server
+never calls the provider's token endpoint itself, so the refusal reaches it
+from whoever saw it: `provider.credential.report_rejection`
+(`POST /api/provider-credentials/rejected`, owner and global supervisor) takes
+`credential`, `revision`, the provider's `provider_message` (only those two
+answers are accepted; the text is classified and not stored) and optionally the
+stored `version` it was seen on; a report about a superseded version changes
+nothing. Log in again with the CLI on the source host, then reload.
+
 ## Claude: token delivery to connected workers
 
 A Claude `setup-token` does not rotate, so it stays a file on the worker. The
