@@ -23,8 +23,8 @@ use axum::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 pub use wire::{
-    AdoptRequest, CredentialKind, CredentialProfile, GithubRepository, OnboardRequest,
-    OnboardingConfig, PublicationRequest, Transport,
+    AdoptRequest, CreateRequest, CredentialKind, CredentialProfile, GithubRepository,
+    OnboardRequest, OnboardingConfig, PublicationRequest, Transport,
 };
 
 mod advance;
@@ -44,6 +44,7 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/api/repositories/onboard", post(route))
         .route("/api/repositories/onboard/{operation_id}", get(show))
         .route("/api/repositories/adopt", post(adopt_route))
+        .route("/api/repositories/create", post(create_route))
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 async fn route(
@@ -198,6 +199,55 @@ static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn onboard(state: &AppState, actor: Uuid, request: OnboardRequest) -> Result<Value> {
     let digest = aq_profiles::digest(&json!({"kind":"repository.onboard","request":request}))
         .map_err(|_| bad("invalid onboarding request"))?;
+    run(state, actor, request, digest, None).await
+}
+
+async fn create_route(
+    State(state): State<AppState>,
+    RequireOwner(actor): RequireOwner,
+    Json(request): Json<CreateRequest>,
+) -> Result<Json<Value>> {
+    create(&state, actor.id, request).await.map(Json)
+}
+
+/// `project.create`: create (or adopt an empty) GitHub repository, then
+/// onboard it. Resumes under the same `operation_id`.
+pub async fn create(state: &AppState, actor: Uuid, request: CreateRequest) -> Result<Value> {
+    let digest = aq_profiles::digest(&json!({"kind":"repository.create","request":request}))
+        .map_err(|_| bad("invalid project creation request"))?;
+    let onboarding = request.onboarding().map_err(bad)?;
+    let profile = request
+        .creation_credential_profile
+        .as_ref()
+        .or(request.credential_profile.as_ref())
+        .ok_or_else(|| bad("project creation needs a credential profile"))?;
+    let config = state
+        .config
+        .onboarding
+        .as_ref()
+        .ok_or_else(|| bad("repository onboarding is not configured"))?;
+    match config.credential_profiles.get(profile) {
+        Some(p) if label(profile) && p.kind == CredentialKind::HttpsFineGrainedToken => {}
+        _ => {
+            return Err(bad(
+                "creation credential profile must be a configured token profile",
+            ));
+        }
+    }
+    let plan = wire::CreatePlan {
+        private: request.private,
+        credential_profile: profile.clone(),
+    };
+    run(state, actor, onboarding, digest, Some(plan)).await
+}
+
+async fn run(
+    state: &AppState,
+    actor: Uuid,
+    request: OnboardRequest,
+    digest: String,
+    create: Option<wire::CreatePlan>,
+) -> Result<Value> {
     // Serialise onboarding steps so a concurrent retry cannot race a step.
     let _gate = GATE.lock().await;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
@@ -228,6 +278,7 @@ pub async fn onboard(state: &AppState, actor: Uuid, request: OnboardRequest) -> 
                 wire::NewOnboarding {
                     request: &request,
                     remote_url,
+                    create: create.as_ref(),
                 },
                 (state.clock)().timestamp_millis(),
             )

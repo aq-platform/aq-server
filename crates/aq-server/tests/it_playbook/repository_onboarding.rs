@@ -36,6 +36,17 @@ struct Fake {
     metadata_override: Option<Value>,
     metadata_auth: Vec<Option<String>>,
     rules_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// `project.create`: the repository does not exist until it is created.
+    creation: Option<Creation>,
+}
+#[derive(Default)]
+struct Creation {
+    created: bool,
+    seeded: Option<String>,
+    fail_seed: bool,
+    forbidden: bool,
+    posts: usize,
+    puts: usize,
 }
 type Shared = Arc<Mutex<Fake>>;
 
@@ -46,16 +57,77 @@ async fn repo(
     State(f): State<Shared>,
     Path((owner, name)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> (StatusCode, Json<Value>) {
     let mut f = f.lock().unwrap();
+    if f.creation.as_ref().is_some_and(|c| !c.created) {
+        return (StatusCode::NOT_FOUND, Json(json!({})));
+    }
     f.metadata_auth.push(
         headers
             .get("authorization")
             .map(|h| h.to_str().unwrap().to_owned()),
     );
-    Json(f.metadata_override.clone().unwrap_or_else(
-        || json!({"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":false}),
-    ))
+    (
+        StatusCode::OK,
+        Json(f.metadata_override.clone().unwrap_or_else(
+            || json!({"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":f.creation.is_some()}),
+        )),
+    )
+}
+async fn github_user() -> Json<Value> {
+    Json(json!({"login":"someone"}))
+}
+async fn create_repo(
+    State(f): State<Shared>,
+    Path(owner): Path<String>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut f = f.lock().unwrap();
+    let c = f.creation.as_mut().unwrap();
+    if c.forbidden {
+        return (StatusCode::FORBIDDEN, Json(json!({})));
+    }
+    assert_eq!(
+        (body["private"].clone(), owner.as_str()),
+        (json!(true), "acme")
+    );
+    c.created = true;
+    c.posts += 1;
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "full_name":format!("{owner}/{}", body["name"].as_str().unwrap()),
+            "private":body["private"],
+            "default_branch":f.branch,
+        })),
+    )
+}
+async fn commits(State(f): State<Shared>) -> (StatusCode, Json<Value>) {
+    let f = f.lock().unwrap();
+    match f.creation.as_ref().and_then(|c| c.seeded.clone()) {
+        Some(message) => (
+            StatusCode::OK,
+            Json(json!([{"commit":{"message":message}}])),
+        ),
+        None => (StatusCode::CONFLICT, Json(json!({}))),
+    }
+}
+async fn seed(State(f): State<Shared>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    use base64::Engine as _;
+    let mut f = f.lock().unwrap();
+    assert_eq!(body["branch"], f.branch);
+    assert_eq!(
+        body["content"],
+        base64::engine::general_purpose::STANDARD.encode("# widgets\n")
+    );
+    assert!(body.get("sha").is_none(), "the seed must create a new file");
+    let c = f.creation.as_mut().unwrap();
+    if std::mem::take(&mut c.fail_seed) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+    }
+    c.puts += 1;
+    c.seeded = body["message"].as_str().map(str::to_owned);
+    (StatusCode::CREATED, Json(json!({})))
 }
 async fn rules(
     State(f): State<Shared>,
@@ -120,6 +192,13 @@ async fn onboarding() -> Onboarding {
     let github = Router::new()
         .route("/app/installations/42/access_tokens", post(app_token))
         .route("/repos/{owner}/{name}", get(repo))
+        .route("/user", get(github_user))
+        .route("/orgs/{owner}/repos", post(create_repo))
+        .route("/repos/{owner}/{name}/commits", get(commits))
+        .route(
+            "/repos/{owner}/{name}/contents/README.md",
+            axum::routing::put(seed),
+        )
         .route("/repos/{owner}/{name}/rules/branches/{branch}", get(rules))
         .with_state(fake.clone());
     tasks.push(tokio::spawn(async move {
@@ -186,6 +265,7 @@ async fn onboard(o: &Onboarding, body: Value) -> (StatusCode, Value) {
     .await
 }
 
+mod create;
 mod onboard;
 
 fn adopt_request(op: Uuid) -> Value {

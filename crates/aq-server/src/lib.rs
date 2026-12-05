@@ -43,6 +43,7 @@ pub mod reviews;
 mod role_settings;
 pub mod routing;
 pub mod row_retention;
+pub mod server_control;
 pub mod session_access;
 pub mod source_retention;
 pub mod stall;
@@ -518,6 +519,8 @@ async fn run_with_listeners_and_dashboard(
             .await
             .map_err(|_| anyhow::anyhow!("terminal runtime installation failed"))?;
     }
+    // Fixes the boot id and time that `/api/status` reports.
+    server_control::boot();
     let notification_dispatcher = uuid::Uuid::new_v4();
     notifications::api::service(&state)
         .install(notification_dispatcher)
@@ -558,6 +561,7 @@ async fn run_with_listeners_and_dashboard(
     tokio::spawn(aq_machine_control::warn_widened_bindings(
         state.store.pool.clone(),
     ));
+    let server_control_task = tokio::spawn(server_control::run(state.clone(), rx.clone()));
     let waits_task = tokio::spawn(agent_access::waits::run(state.clone(), rx.clone()));
     let wakes_task = tokio::spawn(agent_access::wakes::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
@@ -621,6 +625,8 @@ async fn run_with_listeners_and_dashboard(
     );
     retention_task.abort();
     let _ = retention_task.await;
+    server_control_task.abort();
+    let _ = server_control_task.await;
     waits_task.abort();
     let _ = waits_task.await;
     wakes_task.abort();

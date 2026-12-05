@@ -1,0 +1,18 @@
+# aq-host-control: the host side of server.restart and server.deploy.
+# See docs/operations/host-control.md. Commands are argument vectors (no shell)
+# and get AQ_HOST_OPERATION_ID, AQ_HOST_KIND, AQ_HOST_COMMIT and
+# AQ_HOST_PREVIOUS_COMMIT in their environment.
+
+# The server's [host_control] spool_dir.
+spool_dir = "/var/lib/aq/host-control"
+# The server's loopback readiness check, as the host reaches it.
+health_url = "http://127.0.0.1:8080/readyz"
+poll_secs = 5
+command_timeout_secs = 1800
+
+# A systemd user service; /usr/local/bin/aq-host-build builds the commit into
+# /opt/aq/builds/<commit> with AQ_SOURCE_REVISION set to it.
+build    = ["/usr/local/bin/aq-host-build"]
+activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
+restart  = ["systemctl", "--user", "restart", "aq-server"]
+rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT
