@@ -1,0 +1,259 @@
+# Supervisor response latency investigation
+
+Date: 2026-12-05. Assignment: `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31`.
+Scope: global and project supervisors; investigation and draft proposals only.
+No production code, settings, deployments, or supervisor sessions were changed.
+
+## Findings and evidence coverage
+
+The strongest immediate recommendation is to verify the deployed server **and
+supervisor fleet** before adding another replay or digest fix. This source tree
+already journals wake cursors, bypasses the input throttle for owner mail,
+orders owner mail first, and suppresses unchanged digest finding sets. Source
+presence does not establish deployment or effectiveness in real sessions.
+The remaining clear source-level delivery cost is a body-less wake pointer.
+
+**Real owner-message to first `supervisor.post` samples: 0, not 10.** There
+are no authorized session telemetry exports in the supplied assignment. On
+2026-12-05, `aq commands` and `aq whoami` exposed project knowledge/task reads
+and task-subtree mail, but no `session.events`, `session.usage`,
+`platform.diagnostics`, supervisor inspection, or deployment-status command.
+`aq knowledge search 'supervisor latency' --limit 10 --json` returned only this
+assignment. No alternate owner route, database credential, or broader principal
+was used. Task receipts and this investigation's tool timings are not supervisor
+owner/reply measurements. Repository fixture logs are not real-session samples.
+Consequently no observed latency, percentile, cache-hit rate, or model-time
+breakdown can be reported here. This is the stated reason for fewer samples;
+the runtime conclusions remain unverified.
+
+This directory has no `.git`; `git status --short` failed with “not a git
+repository.” Commit `2d7f4b91` cannot be inspected or compared to a deployed
+revision here. The supplied instruction also prohibits committing or pushing;
+the runner retains this document as a workspace change. This report does not
+claim that the document is committed.
+
+## Latency breakdown and measurement protocol
+
+Use server-accepted owner message time through the first durable owner-visible
+`supervisor.post`, rather than the assistant's final text or an internal send.
+Also retain browser-send and browser-render times separately when available.
+The following is a measurement specification, not fabricated sample data.
+
+| Component | Required observations and calculation | Evidence available here |
+| --- | --- | --- |
+| Delivery/notifier | Owner message accepted -> controller first observes it; correlate conversation, message ID, cursor and input journal ID | Not measured. Controller timer is 750 ms in `session/service.rs`; this is a configured cadence, not a measured bound or notifier latency. Slow steps can exceed it. |
+| Busy wait and input throttle | First observed -> paste eligible, with distinct busy and rate-limit intervals | Not measured. `deliver.rs` waits for `session.is_idle()`. Owner/central-supervisor mail bypasses the rate limit; system mail can wait until the digest interval expires after the input budget is spent. |
+| Harness startup/resume | Lifecycle launch/adopt/resume -> native input consumption; record warm/resume/fresh classification | Not measured. The persistent CLI is adopted while alive and resumed after eligible restarts; renewal starts fresh. |
+| Model/provider | Consumed input -> first native output, then each model segment between tool results/calls | Not measured. First-output delay includes provider queue/network and prefill; do not call all of it reasoning time. Reasoning cannot be separated without reliable native/provider observations. |
+| Tool round trips | Tool start -> result received, with name, request identity and outcome | Not measured. Pointer requires at least one read invocation for a single message; the inbox page already includes bodies, so a second body read is not always necessary. |
+| Post and delivery | `supervisor.post` call -> durable receipt; separately receipt -> owner-chat render | Not measured. Include the post's tool interval only once in the end-to-end partition. |
+
+For an authorized collection, obtain the applicable `session.events` and
+`session.usage` pages and simultaneous `platform.diagnostics` snapshots. The
+command registry maps events/usage to `/api/observations/sessions/{attempt}/...`;
+these are attempt-scoped observations, so first establish whether each
+persistent supervisor has such a mapping. Do not substitute an unrelated task
+attempt for its supervisor. If missing, use authorized supervisor inspection and
+native transcripts and explicitly report the observation gap.
+
+Retain at least 10 consecutive eligible owner-message/reply pairs across both
+global and project conversations, with sample counts per scope. For each retain
+conversation ID, supervisor instance/CLI ID, owner message ID/cursor, first post
+ID/receipt, UTC timestamps, resolved profile revision/model/reasoning, startup
+class, context tokens, notes bytes, cached/input/output tokens, and tool spans.
+Do not retain message bodies or credentials. A proposed CSV schema is:
+
+```text
+scope,conversation_id,instance_id,owner_message_id,post_id,accepted_ms,observed_ms,eligible_ms,pasted_ms,consumed_ms,first_output_ms,post_call_ms,post_committed_ms,startup_class,profile_revision,context_tokens,notes_bytes,input_tokens,cached_tokens,output_tokens,tool_count,coverage
+```
+
+For multiple owners answered by one post, mark a shared reply instead of
+pretending they are independent model turns. Include unanswered messages as
+censored observations; do not select only fast replies. Annotate restarts,
+renewals, digest wakes, retries, stale observations and missing events. Use
+monotonic spans within a process and report uncertainty when joining wall clocks.
+Partition the critical path into nonoverlapping intervals: startup and idle
+waiting may overlap and must not be added twice; parallel tool durations must
+be unioned rather than summed. Report per-scope and warm/resume/fresh p50/p95
+(nearest-rank, with n), plus raw sample rows and residual unclassified time.
+Use diagnostics to explain contemporaneous lock waits, long statements,
+owner-loop lag and warnings; diagnostics are not a model stopwatch.
+
+## Source observations
+
+All paths below are relative to the repository root. They describe this tree,
+not the deployed product.
+
+* `crates/aq-supervisor-host/src/session/deliver.rs`: `Delivery::read` recovers
+  the newest immutable input journal, `delivery_cursors` merges independent
+  owner/inbox positions monotonically, and `deliver` saves cursors/rate
+  accounting before `type_line`. An uncertain paste is not replayed on adoption.
+  This trades automatic resend for uncertainty; advancing delivery is not proof
+  of model consumption or a read acknowledgement.
+* `crates/aq-supervisor-control/src/read/inbox.rs`: reads and wakes share
+  separate stream cursors, filter unread entries, return bodies and order by
+  owner first. A wake fetches up to 32 messages. The observed packed `after`
+  value `5552469966186575036430` decodes as owner cursor **301**, inbox cursor
+  **14** (`after >> 64`, `after & ((1 << 64) - 1)`). Its size is expected for
+  a packed cursor; repetition with the same message IDs, not its magnitude,
+  would prove replay. The reported 47/48-message pointer exceeds this tree's
+  32-entry wake limit: a useful deployment/version clue, not proof of a cause.
+* `pointer` emits a single `message.body` command with `max_bytes=16384` for
+  one message, or a packed-cursor `message.inbox` command for a batch. It
+  deliberately omits bodies; the existing test
+  `pointers_name_mail_without_pasting_its_body_or_sender_text` confirms that
+  design intent. Inline delivery needs bounded text encoding and tests, not a
+  blind string concatenation into terminal input.
+* `crates/aq-playbook-domain/src/supervisor_digest.rs`: `finding_set` hashes
+  signal/cause/project/subject, excluding changing ages/counts; `should_deliver`
+  suppresses an unchanged set and initial empty digests, while delivering an
+  all-clear once. `supervisor_digest/store.rs::compose_one` compares against
+  the last **delivered** digest under a transaction/advisory lock. A ten-minute
+  composition interval therefore does not imply ten-minute wakes in this tree.
+  Changing finding identities, a different deployed version, or another sender
+  still need to be ruled out from real evidence.
+* `crates/aq-role-settings/src/supervisor.rs`: defaults are 600,000 ms digest
+  interval, 30 inputs/hour, 150,000 context tokens for renewal, 65,536 notes
+  bytes, and 120,000 ms heartbeat staleness. These are defaults, not measured
+  production settings. Owner bypass and owner-first ordering already exist.
+* `session/mod.rs`, `session/launch.rs`, `session/context.rs`, `session/notes.rs`:
+  persistent sessions avoid per-message process starts; fresh renewal is
+  requested at an idle point when reported context exceeds the threshold.
+  Native transcript usage estimates latest prompt plus output; it is not a
+  latency measurement. Notes survive renewal, are copied at idle and are never
+  silently truncated; oversized notes trigger a shortening request.
+* `crates/aq-supervisor-host/src/tool.rs` already advises exact request/UUID
+  reuse plus `operation.show` after uncertain transport. Repeated project sends
+  need receipt/identity tracing before blaming the server's deduplication.
+
+## Ranked recommendations
+
+Gains below are conditional expectations, not measured seconds. Effort is
+engineering time including focused tests; all proposals need owner review.
+
+| Rank | Recommendation | Expected gain | Effort / dependency |
+| --- | --- | --- | --- |
+| 1 | Verify server/fleet revisions and exercise cursor recovery, digest suppression and owner bypass using real sessions before adding new wake logic | If reported replay/unchanged wakes remain, remove all redundant wakes for those identities; avoid repeated prefill/tool work and owner queue contention. At a genuine unchanged 10-minute wake cadence the ceiling is 6 avoided wakes/hour/session, not a measured saving. | 2 days; authorized telemetry/deployment evidence needed |
+| 2 | Include a bounded inline body beside stable pointer/IDs; preserve existing owner-first delivery and throttle bypass | Remove at least one tool invocation and its model/tool turnaround for a short owner message; batch inbox results already contain bodies. No justified seconds estimate yet. | 2 days; benchmark before/after |
+| 3 | Show truthful supervisor activity in owner chat for both scopes | Reduce uncertainty and unnecessary repeat owner messages; no direct model-latency saving claimed | 3 days total, server 1 + dashboard 2 |
+| 4 | Reconcile uncertain sends through retained operation identity | Avoid duplicate mail/posts and their subsequent wakes; saving proportional to actual duplicate rate, currently unknown | 1 day; lost-response fault injection |
+| 5 | Benchmark profile/reasoning and context warmth; retain the persistent idle CLI and tune renewal only after measurement | Warmth avoids measured future restart/resume cost; smaller stable prompts may reduce prefill and improve cache reuse. Lower reasoning may reduce model time at a quality cost. Magnitude unknown. | 2 days; matched benchmark, no production default change yet |
+
+For inline delivery propose **N = 4096 UTF-8 bytes total per wake**, owner
+content first, with message/thread/cursor IDs, explicit truncation and a
+continuation offset. Keep attachment metadata and on-demand attachment reads;
+do not inline binary data. Preserve source attribution, treat body text as
+untrusted data, encode newlines/control characters so they cannot become extra
+terminal commands, and keep cursor journaling before paste. Metadata needs its
+own bounded envelope. Test multi-byte boundaries, multiple owners, large mail,
+unread acknowledgement, crashes and uncertain paste. Busy sessions still wait
+for idle; bypassing the rate limiter does not preempt an active model turn.
+
+For warmth, retain the existing idle persistent process rather than adding
+synthetic keep-alive prompts that consume tokens and create wakes. Compare
+warm/adopted, resumed and fresh sessions at matched context sizes. Record cache
+tokens where supported, explicitly unknown otherwise: a live process does not
+guarantee a provider prompt-cache hit. Keep stable instructions early and place
+changing inbox data later; summarize notes around decisions, pending operations
+and cursors rather than accumulating transcripts. The 64 KiB notes ceiling is
+not a target or a token count. Benchmark a smaller notes target before adopting
+one. Renew only at idle, preserving unresolved request identities and current
+owner work; measure fresh-start overhead and cache loss before lowering the
+150k threshold. No cache behavior or optimal threshold is established here.
+
+The supplied `supervisor-medium` name does not establish its resolved model or
+reasoning setting, and no matching literal was found in the source search.
+Read the selected runtime profile/revision first. Compare its current reasoning
+against one supported lower setting with at least 10 matched requests per
+candidate. Use the same context and request mix (simple response, tool lookup,
+coordination and complex decision); counterbalance order and report cache/warmth.
+Score correctness, action/receipt discipline and escalation quality alongside
+p50/p95 and tool counts. Keep the current profile unless the lower setting
+passes the quality rubric; complex decisions may still warrant higher effort.
+
+## Minimal thinking/working indicator proposal
+
+Already available server-side: `supervisor_sessions` phase, instance, start,
+heartbeat and idle timestamps; `aq-supervisor-control/src/api.rs` projects
+phase/staleness and recent actions. The global role instructions describe
+`supervisor.inspect` with heartbeat, inbox age, notes, actions and terminal tail.
+`session/stream.rs` provides a read-only tmux terminal relay. None of these alone
+proves that the model is thinking: heartbeat is controller liveness, `running`
+includes idle, terminal text is presentation, and an action may have finished.
+The relay is terminal bytes, not a structured model-event stream.
+
+Minimal server addition: extend the existing supervisor read projection with
+`instance_id`, activity (`idle`, `queued`, `reading`, `thinking`, `tool`,
+`working`, `unknown`), optional allowlisted `tool_name`, `observed_at_ms` and
+freshness. Reuse lifecycle/idle observations and durable input/action boundaries;
+project `queued` for accepted but unconsumed input. Emit `reading` only on a
+reliable consumption observation, and `thinking` only when a native event
+supports it. If the harness lacks those signals, show generic `working` for
+observed busy state. A paste or fresh heartbeat alone cannot justify those
+labels. Use structured native tool events when available; audit intent alone
+must not leave “running tool X” permanently set after an uncertain outcome.
+Do not add raw terminal parsing or expose reasoning text as a prerequisite.
+
+Minimal dashboard addition (proposal only; dashboard source is outside this
+workspace): consume the same bounded projection/feed for global and project
+conversation IDs, render one accessible status below the chat, and clear it on
+idle/completion or replace it with “status unavailable” on stale heartbeat or
+disconnect. Reset by instance ID on restart so old events cannot revive stale
+activity. Use the server's freshness policy, not a second invented timer.
+Never stream terminal content/tool arguments into owner chat; show tool names
+only. Validate global/project scope authorization, no-telemetry fallback,
+restart, disconnect, pending owner messages and screen-reader announcements.
+This gives immediate truthful “working” feedback while richer native signals
+can refine it without making up progress.
+
+## Created draft follow-ups
+
+All five were created with `aq task create --parent self --draft` in the
+authorized aq-server project, then independently read with `aq task show ID
+--json`; each returned `task_state: draft`. Estimates and acceptance criteria
+are stored in the tasks. No active task or cross-project task was created.
+
+| Draft ID | Title | Project | Estimate |
+| --- | --- | --- | --- |
+| `87730f89-2a0b-4ef7-814b-909813d65b32` | Measure supervisor owner-message latency and verify deployed wake fixes | aq-server | 2 days |
+| `9642349a-abb6-43ac-aa0a-f7bd8e71c939` | Deliver bounded inline supervisor inbox bodies with owner priority | aq-server | 2 days |
+| `c4da946d-822e-4179-880d-133293c208c4` | Resolve uncertain supervisor sends using retained operation identities | aq-server | 1 day |
+| `cf497dc3-9aa0-48e5-a769-22cd4ec78ab1` | Benchmark supervisor profile, context warmth and renewal policy | aq-server | 2 days |
+| `54781b0c-daa6-4e1e-86dd-72882df8500a` | Expose supervisor activity for global and project owner chats | aq-server, with proposed aq-dashboard coordination | 3 days |
+
+The measurement draft requires 10 real samples or explicit coverage gaps,
+nonoverlapping breakdowns, cache/context statistics and deployed-fix checks.
+The delivery draft requires no body-read call for short mail and boundary,
+priority and crash tests. The uncertain-send draft requires exactly one durable
+send after a lost response with unchanged identity. The profile draft requires
+matched latency/quality evidence before a recommendation. The activity draft
+requires truthful labels, freshness, scope isolation and accessible rendering
+for both chats. Measurement results should precede new replay/digest fixes or
+profile changes; proposals do not authorize deployment or implementation.
+
+## Verification in this sandbox
+
+The only retained file addition is this document; no baseline source file was
+edited. A SHA-256 manifest of all 6,621 supplied files was captured under
+`/tmp` before editing. The focused standard-library checker at
+`/tmp/check-supervisor-latency.py` checks document coverage, five draft IDs,
+source anchors, packed-cursor decoding, whitespace and that manifest. Its first
+run found a Python bytecode cache produced by the migration check; that generated
+cache was removed, and the audit passed on rerun.
+
+| Exact command | Outcome |
+| --- | --- |
+| `python3 /tmp/check-supervisor-latency.py` | Passed after cache cleanup; only this document added and all 6,621 baseline files unchanged |
+| `python3 scripts/migration_catalog.py` | Passed; printed 216 |
+| `python3 scripts/renumber-migrations.py --check` | Unavailable, exit 2: `git merge-base HEAD origin/main` cannot run without Git metadata |
+| `python3 scripts/build-budget.py` | Passed ceilings: 74 integration test binaries, 116,380 aq-server library lines; no `origin/main` comparison available |
+| `export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo; cargo fmt --all --check` | Passed, exit 0 |
+| `export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo; cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0; 7m 15s |
+| `diff -u /dev/null docs/investigations/supervisor-latency.md` | Reviewed the addition; exit 1 is the expected diff status for a new file |
+
+Git fetch/merge/commit were not run: Git metadata is absent and committing is
+prohibited by the assignment. No Rust test module or feature-specific path was
+changed, so runtime test suites and feature-variant Clippy runs were not run.
+Real-session measurement, deployment verification and dashboard rendering were
+not exercised; their absence is documented above, not counted as a passing
+runtime check. Build artifacts and dependency downloads are under `/tmp`.
