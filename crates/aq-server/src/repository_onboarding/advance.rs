@@ -52,11 +52,14 @@ impl Run<'_> {
     }
 
     async fn token(&self) -> std::result::Result<Option<String>, Transition> {
-        let profile = self
-            .request
-            .credential_profile
-            .as_ref()
-            .and_then(|name| self.config.credential_profiles.get(name));
+        self.profile_token(self.request.credential_profile.as_deref())
+            .await
+    }
+    async fn profile_token(
+        &self,
+        name: Option<&str>,
+    ) -> std::result::Result<Option<String>, Transition> {
+        let profile = name.and_then(|name| self.config.credential_profiles.get(name));
         let Some(p) = profile.filter(|p| p.kind == CredentialKind::HttpsFineGrainedToken) else {
             return Ok(None);
         };
@@ -71,11 +74,57 @@ impl Run<'_> {
             })
     }
 
+    /// `project.create`: bring the GitHub repository into being first. Its
+    /// receipt is saved, so a retry that finds it goes straight to register.
+    async fn create_repository(&self, row: &mut Row) -> Result<Option<Transition>> {
+        let Ok(plan) = serde_json::from_value::<wire::CreatePlan>(row.state["create"].clone())
+        else {
+            return Ok(None);
+        };
+        if !row.state["repository_creation"].is_null() {
+            return Ok(None);
+        }
+        let token = match self.profile_token(Some(&plan.credential_profile)).await {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                return Ok(Some(Transition::retry(
+                    "credential_unavailable",
+                    "creation credential profile is not a token",
+                )));
+            }
+            Err(stop) => return Ok(Some(stop)),
+        };
+        let target = wire::CreateTarget {
+            api: &self.config.github_api_url,
+            token: &token,
+            repo: &self.request.github,
+            branch: self.request.default_branch.as_deref().unwrap_or("main"),
+            plan: &plan,
+            operation_id: self.request.operation_id,
+        };
+        match target.ensure().await {
+            Ok(receipt) => {
+                row.state["repository_creation"] = receipt;
+                save(self.state, self.request.operation_id, "started", &row.state).await?;
+                Ok(None)
+            }
+            Err(stop) => Ok(Some(stop)),
+        }
+    }
+
     async fn branch(&self, row: &mut Row) -> Result<ControlFlow<Transition, String>> {
         if let Some(branch) = row.state["default_branch"].as_str() {
             return Ok(ControlFlow::Continue(branch.into()));
         }
         let token = match self.token().await {
+            Ok(None) => {
+                // A created repository is private: read it as its creator.
+                let plan = row.state["create"]["credential_profile"].as_str();
+                self.profile_token(plan).await
+            }
+            other => other,
+        };
+        let token = match token {
             Ok(t) => t,
             Err(stop) => return Ok(ControlFlow::Break(stop)),
         };
@@ -106,6 +155,9 @@ impl Run<'_> {
     }
 
     async fn register(&self, row: &mut Row) -> Result<Transition> {
+        if let Some(stop) = self.create_repository(row).await? {
+            return Ok(stop);
+        }
         let branch = match self.branch(row).await? {
             ControlFlow::Break(stop) => return Ok(stop),
             ControlFlow::Continue(branch) => branch,
