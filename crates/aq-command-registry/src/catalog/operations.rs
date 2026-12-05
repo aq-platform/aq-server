@@ -83,6 +83,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "project.create",
+        "project.admin",
+        "Create a project together with a new GitHub repository (created private by default and seeded with a README on the default branch, or an existing empty one adopted), then bind it as project.onboard does; resumes when repeated with the same operation ID. Never deletes or overwrites a repository",
+        post_route(
+            "/api/repositories/create",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","name","github","transport","publication","template"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely. The project and repository IDs follow from it"},"name":{"type":"string","minLength":1,"description":"The project's name"},"github":{"type":"object","additionalProperties":false,"required":["owner","name"],"description":"The repository to create; an existing empty one of the same visibility is adopted, a non-empty one is refused","properties":{"owner":{"type":"string","minLength":1,"maxLength":100},"name":{"type":"string","minLength":1,"maxLength":100}}},"private":{"type":"boolean","default":true},"default_branch":{"type":"string","default":"main"},"transport":{"enum":["ssh","https"]},"credential_profile":{"type":"string","description":"A configured credential profile of the transport's kind; it creates the repository too when it is a token profile"},"creation_credential_profile":{"type":"string","description":"A configured token profile that creates the repository; needed when credential_profile is not a token profile"},"publication":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["pull_request","fast_forward"]},"wait_for_checks":{"type":"object","additionalProperties":false,"required":["timeout_secs"],"properties":{"timeout_secs":{"type":"integer","minimum":0}}}}},"template":{"type":"object","description":"The project binding without its project, repository, name and publication fields"}}}"#,
+        ),
+    ),
+    owner_write(
         "attempt.cancel",
         "attempt.control",
         "Ask a running attempt to stop",
