@@ -26,8 +26,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir /out && cp target/release/aq-supervisor-host \
         target/aq-playbooks/release/aq-playbooks /out/
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tmux libssl3 git ripgrep \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tmux libssl3 git ripgrep gh \
     && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 755 /usr/local/libexec \
+    && mv /usr/bin/gh /usr/local/libexec/gh \
+    && groupadd --gid 10002 github && useradd --uid 10002 --gid github --no-create-home github \
+    && chown 10002:10002 /usr/local/libexec/gh && chmod 700 /usr/local/libexec/gh \
     && groupadd --gid 10001 native && useradd --uid 10001 --gid native --no-create-home native \
     && install -d -m 700 /host \
     && install -d -m 711 /native-homes \
@@ -38,6 +42,7 @@ COPY --from=build /out/aq-supervisor-host /usr/local/bin/aq-supervisor-host
 COPY --from=build /out/aq-playbooks /usr/local/libexec/aq-playbooks
 # Root owns transport/credential; only the native child runs as 10001.
 # Run in a private PID namespace without a Docker socket or privileged mode.
+COPY --chmod=755 scripts/supervisor-gh.sh /usr/local/bin/gh
 COPY --chmod=755 scripts/supervisor-idle.sh /usr/local/libexec/aq-supervisor-idle
 USER 0:0
 ENTRYPOINT ["/usr/local/bin/aq-supervisor-host"]

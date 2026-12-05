@@ -16,19 +16,27 @@ macro_rules! limits {
         /// What the supervisors wait for, repeat and carry. Fields are in
         /// milliseconds unless the name says otherwise. Fields a stored value
         /// lacks read as their default.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields, default)]
         pub struct SupervisorLimits {
             $($(#[$doc])* pub $name: u64,)*
+            /// Owner-installed GitHub credential profile; absent means disabled.
+            pub github_profile: Option<String>,
+            /// Permit project supervisors as well as the global supervisor.
+            pub github_projects_enabled: bool,
         }
         impl Default for SupervisorLimits {
             fn default() -> Self {
-                Self { $($name: $default,)* }
+                Self { $($name: $default,)* github_profile: None, github_projects_enabled: false }
             }
         }
         impl SupervisorLimits {
             /// Every value in its range; the message names the first that is not.
             pub fn validate(&self) -> Result<(), String> {
+                if let Some(name) = &self.github_profile
+                    && (name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))) {
+                    return Err("github_profile must be a profile name (letters, digits, underscore or dash; 1–64 bytes)".into());
+                }
                 let fields: &[(&str, u64, u64, u64)] =
                     &[$((stringify!($name), self.$name, $least, $most),)*];
                 for &(name, value, least, most) in fields {
@@ -114,7 +122,7 @@ impl SupervisorLimitsChange {
     pub(crate) fn replace(limits: SupervisorLimits) -> Self {
         match serde_json::to_value(limits) {
             Ok(Value::Object(stated)) => Self { stated },
-            _ => unreachable!("the limits are a struct of integers"),
+            _ => unreachable!("the settings serialize as an object"),
         }
     }
 
@@ -147,6 +155,36 @@ impl Serialize for SupervisorLimitsChange {
 mod tests {
     use super::*;
 
+    #[test]
+    fn github_profile_is_opt_in_validated_and_preserved_by_partial_updates() {
+        let defaults = SupervisorLimits::default();
+        assert_eq!(defaults.github_profile, None);
+        assert!(!defaults.github_projects_enabled);
+        let configured: SupervisorLimits =
+            serde_json::from_value(serde_json::json!({"github_profile":"owner-github"})).unwrap();
+        assert!(configured.validate().is_ok());
+        let change =
+            SupervisorLimitsChange::from_request(serde_json::json!({"inspect_actions":7})).unwrap();
+        assert_eq!(
+            change
+                .resolve(configured)
+                .unwrap()
+                .github_profile
+                .as_deref(),
+            Some("owner-github")
+        );
+        for name in ["", "../profile", "contains space"] {
+            let bad = SupervisorLimits {
+                github_profile: Some(name.into()),
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err());
+        }
+        assert!(
+            SupervisorLimitsChange::from_request(serde_json::json!({"github_projects_enabled":1}))
+                .is_err()
+        );
+    }
     #[test]
     fn the_defaults_are_the_specified_numbers_and_valid() {
         let d = SupervisorLimits::default();
@@ -200,7 +238,12 @@ mod tests {
             "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
-        for field in whole.as_object().unwrap().keys() {
+        for field in whole
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|f| !f.starts_with("github_"))
+        {
             let mut zero = whole.clone();
             zero[field] = 0.into();
             let limits: SupervisorLimits = serde_json::from_value(zero).unwrap();
@@ -248,7 +291,7 @@ mod tests {
             digest_interval_ms: 60_000,
             ..Default::default()
         };
-        let resolved = change.resolve(stored).unwrap();
+        let resolved = change.resolve(stored.clone()).unwrap();
         assert_eq!(
             (resolved.inputs_per_hour, resolved.digest_interval_ms),
             (7, 60_000)

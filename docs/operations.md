@@ -978,3 +978,82 @@ the owner update the project's node/group eligibility policy (and group membersh
 where applicable) to admit the intended worker. Extra slots on an excluded node
 do not help. A diagnostic Graph read failure yields no task observation; a later
 successful poll can supply it.
+
+## Host Compose commands
+
+On a manually operated Compose host, `aq start`, `aq stop`, `aq restart` and
+`aq status` manage the saved deployment. The host binary is also distributed
+as `aqv2`; use that name if `aq` still selects the older CLI. Each command has
+`--help`. These commands require local Docker access and refuse `AQ_CHANNEL`.
+
+```sh
+aq start                         # up -d for the whole stack
+aq stop                          # SIGTERM, graceful drain, keep volumes
+aq restart                       # stop and recreate server, reload startup config
+aq restart --service supervisor-host --timeout 180
+aq --local --origin http://127.0.0.1:28080 status
+```
+
+Start and restart poll `docker compose exec -T server aq-server healthcheck`
+(the server's internal `/healthz`), including when production publishes no
+admin port. The default health deadline is 120 seconds; `--timeout` changes
+it. Success exits 0, a health timeout exits 16, and Docker/configuration
+failures exit 1. A timeout leaves the requested services running for inspection.
+`--service` selects one service; start/stop otherwise address the whole stack,
+and restart defaults to `server`. Restart uses `stop` followed by
+`up -d --no-deps --force-recreate`, so Compose reloads environment files.
+Compose honors each service's `stop_grace_period` (server: 60s); the health
+deadline starts after Compose returns. The existing SIGTERM handler drains
+server requests. No volumes are removed.
+
+Discovery reads `com.docker.compose.project`, `.project.working_dir`,
+`.project.config_files` and `.project.environment_file` labels from existing
+containers (including stopped ones). Multiple matching projects are refused;
+select one with `--project-name`. The directory, project name and **ordered**
+files/env-file paths are saved to `$XDG_CONFIG_HOME/aq/cli.toml` (otherwise
+`~/.config/aq/cli.toml`); an existing `/etc/agent-q/cli.toml` is the fallback.
+The saved config works after the stack is stopped. Initial installation without
+containers needs explicit settings, for example:
+
+```sh
+aq start --config ~/.config/aq/cli.toml \
+  --project-dir /opt/agent-q --project-name agent-q \
+  --compose-file compose.yaml --compose-file compose.dev.yaml \
+  --compose-file compose.workers.yaml --compose-file compose.dashboard.yaml \
+  --env-file /etc/agent-q/agent-q.env
+```
+
+Omit `compose.dev.yaml` for production; workers/dashboard overlays are optional.
+Relative file paths resolve inside the project directory. Flags override saved
+values and persist the resulting deployment. Equivalent environment overrides:
+`AQ_CLI_CONFIG`, `AQ_COMPOSE_PROJECT_DIR`, `AQ_COMPOSE_PROJECT_NAME`,
+`AQ_COMPOSE_FILES`, `AQ_COMPOSE_ENV_FILES` (file lists are comma-separated).
+Compose reads its usual project `.env` and receives explicit env files in order;
+AQ never reads their contents or prints Docker output, container logs or env.
+
+The config can also be written directly:
+
+```toml
+project_dir = "/opt/agent-q"
+project_name = "agent-q"
+files = ["compose.yaml", "compose.dev.yaml"]
+env_files = ["/etc/agent-q/agent-q.env"]
+# For a custom service manager, declare ownership:
+# managed_by = "systemd:my-aq.service"
+```
+
+`status` shows service state, health and exit code plus `server.status` health,
+version and source revision. Supply the normal global `--origin` and
+`--cf-access-token-file` options for owner HTTP access, or `--local` for a dev
+server. Without connection options (or if the API is down), Compose status and
+the internal health probe remain available, with an explicit `server.status`
+error. API errors are diagnostic data; successful Compose inspection exits 0.
+
+Updater/systemd ownership is refused with guidance to use `aq-updater status`
+and `systemctl status/restart aq-updater` (or the custom owning unit). Detection
+uses the installed `/etc/agent-q/updater.toml` matching this project, a project
+`updater.toml`, `release.env`, retained updater spool status at the container's
+`/updater/status` mount, or `managed_by` in the CLI config. Custom managers must
+set `managed_by` or a container label `com.agent-q.managed-by` /
+`com.docker.compose.systemd.unit`. A spool mount alone does not imply an active
+updater: the production layout includes it for manually operated stacks too.

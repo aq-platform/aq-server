@@ -2,6 +2,8 @@
 """Exercise fleet provisioning and interrupted upgrades without a Docker daemon."""
 import io
 import json
+import os
+import uuid
 from pathlib import Path
 from runpy import run_path
 import subprocess
@@ -40,6 +42,30 @@ class FleetTest(unittest.TestCase):
             fleet = Fleet(cfg)
         fleet.validate_claude_login = lambda: None
         return fleet
+
+    @unittest.skipUnless(os.geteuid() == 0, 'root-owned profile fixture requires root')
+    def test_github_profiles_mount_read_only_without_copying_secret(self):
+        directory = Path(self.directory)
+        directory.chmod(0o700)
+        profile = directory / 'owner-github'
+        profile.write_text(str(uuid.uuid4()))
+        profile.chmod(0o600)
+        cfg = {'image': IMAGE, 'prefix': PREFIX, 'network': 'supervisors',
+               'github_profiles_dir': self.directory,
+               'service': dict(CODEX, github_profiles={'owner-github': '/github-profiles/owner-github'})}
+        fleet = Fleet(cfg)
+        with patch.object(fleet, 'container', return_value={}):
+            fleet.create(PREFIX + SCOPE, SCOPE)
+        cmd = next(args for args, _ in self.calls if args[:2] == ['docker', 'create'])
+        self.assertIn(f'type=bind,src={directory},dst=/github-profiles,readonly', cmd)
+        payload = next(data for args, data in self.calls if args[:2] == ['docker', 'cp'])
+        self.assertNotIn(profile.read_bytes(), payload)
+        self.assertFalse(fleet.matches_deployment({'Image': IMAGE}, {}))
+        self.assertTrue(fleet.matches_deployment({'Image': IMAGE}, {
+            '/github-profiles': {'Type': 'bind', 'RW': False, 'Source': self.directory}}))
+        profile.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'mode-0600'):
+            Fleet(cfg)
 
     def test_provisions_each_harness_combination(self):
         for codex, claude in [(True, False), (False, True), (True, True)]:

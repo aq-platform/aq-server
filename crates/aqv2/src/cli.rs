@@ -49,6 +49,14 @@ pub struct Commands {
 }
 #[derive(Subcommand)]
 pub enum Command {
+    /// Host: start the Compose stack and wait for server health.
+    Start(crate::host::ServiceArgs),
+    /// Host: gracefully stop the Compose stack.
+    Stop(crate::host::ServiceArgs),
+    /// Host: gracefully recreate a service (default: server), then wait for health.
+    Restart(crate::host::ServiceArgs),
+    /// Host: show Compose service states and server.status.
+    Status(crate::host::DeploymentArgs),
     /// Invoke any registered command: `run task.show --param task_id=ID`.
     Run(RunArgs),
     /// List the commands you may run, with the scope of each grant.
