@@ -88,6 +88,19 @@ limits! {
     diagnostics_query_chars: 200, 1, 10_000;
     /// The most mail messages kept per supervisor.
     mail_retained_messages: 5000, 1, 1_000_000;
+    /// 1 lets `server.restart` run. Off (0) by default: the owner opts in.
+    server_restart_enabled: 0, 0, 1;
+    /// 1 lets `server.deploy` run. Off (0) by default: the owner opts in.
+    server_deploy_enabled: 0, 0, 1;
+    /// The least time from one `server.restart` or `server.deploy` request to
+    /// the next, whatever the first one's outcome; 0 is no cool-down.
+    server_control_cooldown_ms: 300_000, 0, DAY_MS;
+    /// How long a restarted or deployed server has to answer its health check
+    /// before the host rolls a deploy back.
+    server_control_health_timeout_ms: 120_000, 5 * SECOND_MS, HOUR_MS;
+    /// How long the host has for a whole operation (a deploy builds first)
+    /// before the operation ends as `host_timeout`.
+    server_control_timeout_ms: 1_800_000, 60 * SECOND_MS, DAY_MS;
 }
 
 /// A request for the group: the fields it states. A field it leaves out keeps
@@ -160,22 +173,31 @@ mod tests {
                 d.diagnostics_log_lines,
                 d.diagnostics_query_chars,
                 d.mail_retained_messages,
+                d.server_restart_enabled,
+                d.server_deploy_enabled,
+                d.server_control_cooldown_ms,
+                d.server_control_health_timeout_ms,
+                d.server_control_timeout_ms,
             ],
             [
                 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3, 150_000,
-                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000
+                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 300_000,
+                120_000, 1_800_000
             ]
         );
         assert_eq!(d.validate(), Ok(()));
     }
 
     #[test]
-    fn the_four_off_limits_accept_zero_and_the_others_do_not() {
+    fn the_off_limits_accept_zero_and_the_others_do_not() {
         let off = [
             "digest_interval_ms",
             "inputs_per_hour",
             "crashloop_restarts",
             "context_renew_tokens",
+            "server_restart_enabled",
+            "server_deploy_enabled",
+            "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();
         for field in whole.as_object().unwrap().keys() {
