@@ -1,10 +1,12 @@
 //! Repository onboarding requests, external observations and persisted receipts.
 mod adoption;
+mod create;
 mod metadata;
 mod transition;
 pub use transition::Transition;
 
 pub use adoption::{AdoptRequest, Adoption, AdoptionError};
+pub use create::{CreatePlan, CreateRequest, Target as CreateTarget, derived};
 pub use metadata::{Github, Meta};
 
 use crate::{PublicationMode, WaitForChecks};
@@ -219,6 +221,7 @@ pub fn response(row: &Row) -> Value {
         "refusal",
         "error",
         "project",
+        "repository_creation",
         "adopted",
         "default_ref",
         "repository_identity",
@@ -239,6 +242,8 @@ fn branch_ref(branch: &str) -> Option<String> {
 pub struct NewOnboarding<'a> {
     pub request: &'a OnboardRequest,
     pub remote_url: String,
+    /// Set for `project.create`: the repository is created before step one.
+    pub create: Option<&'a CreatePlan>,
 }
 
 pub async fn start(
@@ -250,6 +255,7 @@ pub async fn start(
     let NewOnboarding {
         request,
         remote_url,
+        create,
     } = onboarding;
     sqlx::query(
         "INSERT INTO repository_onboardings \
@@ -261,7 +267,7 @@ pub async fn start(
     .bind(owner.digest)
     .bind(request.project_id)
     .bind(request.repository_id)
-    .bind(json!({"request":request,"remote_url":remote_url}))
+    .bind(json!({"request":request,"remote_url":remote_url,"create":create}))
     .bind(now_ms)
     .execute(conn)
     .await?;
