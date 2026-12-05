@@ -87,6 +87,13 @@ impl Publication {
                 .map_err(|_| conflict());
         }
         let admitted = &self.result.spec.source;
+        // A local named-ref admission already carries the retained, refreshed
+        // remote base. An earlier AQ publication cannot replace that lease.
+        if matches!(&admitted.selection, aq_admission::SourceSelection::NamedRef { reference }
+            if reference.as_str() == self.target.policy.target)
+        {
+            return Ok(Some(sha1(&admitted.resolved_object.hex)));
+        }
         if let Some(head) = current_head(
             &state.store.pool,
             admitted.project_id,

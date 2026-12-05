@@ -18,7 +18,7 @@ use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub(super) mod publication_retry;
-mod rebase;
+pub(super) mod rebase;
 
 const OWNER: &str = "aq.settlement-owner.auto.1";
 const ACTOR: &str = "aq.settlement.default-policy@1";

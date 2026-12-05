@@ -10,6 +10,7 @@ pub mod diff_patch;
 pub mod git_grant;
 pub mod github;
 mod intent;
+pub mod local_integration;
 pub mod main_sync;
 pub mod migration_renumber;
 pub mod offer_source;
