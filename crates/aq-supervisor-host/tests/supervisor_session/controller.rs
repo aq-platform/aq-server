@@ -640,6 +640,8 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
 
 #[path = "deliver.rs"]
 mod deliver;
+#[path = "controller/settings_skew.rs"]
+mod settings_skew;
 
 impl Fixture {
     async fn limits(
