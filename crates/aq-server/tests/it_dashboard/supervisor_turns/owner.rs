@@ -779,12 +779,16 @@ async fn project_supervisor_cannot_send_playbook_actions() {
 }
 
 /// Read-only code access (`/v1/supervisor/git`): aq-git's git socket is a fake served by
-/// `git http-backend` that holds both bound projects' repositories.
+/// `git http-backend` that holds both bound projects' repositories, and its operation
+/// socket a fake that syncs each one's `main` from a remote ([`freshness::FakeAqGit`]).
 mod git {
     use super::*;
     use aq_delivery::git_grant::fake::{FakeGitHttp, git};
 
+    mod freshness;
+
     struct Git {
+        aq_git: freshness::FakeAqGit,
         o: Owner,
         fake: FakeGitHttp,
         /// The repositories bound to `o.project` and `o.other`.
@@ -818,15 +822,33 @@ mod git {
             .join(other.to_string());
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--bare", "-q"]);
+        let tree = git(&bare, &["mktree"]);
+        let head = git(&bare, &["commit-tree", &tree, "-m", "other"]);
+        git(&bare, &["update-ref", "refs/heads/main", &head]);
+        let stores = [(mine, fake.repository.clone()), (other, bare)];
+        let aq_git = freshness::FakeAqGit::start(dir.path(), &stores, o.f.skew.clone());
         let mut config = (*o.f.state.config).clone();
         config.delivery = Some(aq_delivery::github::DeliveryConfig {
             git_http_socket: Some(fake.socket.clone()),
             ..Default::default()
         });
         o.f.state.config = std::sync::Arc::new(config);
+        let retention = aq_server::source_retention::SourceRetentionConfig {
+            keep_per_task: 2,
+            max_age: 30 * 86400,
+            git_socket: aq_git.socket.clone(),
+            git_root: dir.path().join("git"),
+            staging_root: dir.path().join("stage"),
+            bulk_concurrency: 1,
+            incomplete_ttl_secs: 60,
+            git_deadline_ms: 30_000,
+        };
+        let retention = aq_server::source_retention::Runtime::new(retention).unwrap();
+        o.f.state.source_retention = Some(std::sync::Arc::new(retention));
         o.machine =
             aq_server::build_worker_router_with_owner_app(o.f.state.clone(), o.owner.clone());
         Git {
+            aq_git,
             o,
             fake,
             mine,
@@ -920,6 +942,8 @@ mod git {
         let auth = format!("http.extraHeader=Authorization: Bearer {}", g.o.token);
         let repository = g.fake.repository.clone();
         let base = g.fake.base.clone();
+        // `main` moves on the remote; each fetch syncs it into aq-git's store.
+        let origin = g.aq_git.remotes[&g.mine].to_str().unwrap().to_owned();
 
         tokio::task::spawn_blocking(move || {
             let checkout = tempfile::tempdir().unwrap();
@@ -931,7 +955,10 @@ mod git {
                     &repository,
                     &["commit-tree", &tree, "-p", parent, "-m", "new tip"],
                 );
-                git(&repository, &["update-ref", "refs/heads/main", &head]);
+                git(
+                    &repository,
+                    &["push", "-q", &origin, &format!("{head}:refs/heads/main")],
+                );
                 head
             };
             let task_ref = format!("refs/heads/aq/{}", Uuid::new_v4());

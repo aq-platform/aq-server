@@ -1,19 +1,28 @@
 //! Read-only code access: a supervisor bearer with the `owner` scope fetches a
 //! project-bound repository from central aq-git with git smart-HTTP at
 //! `/v1/supervisor/git/<repository>/…`. The global supervisor reads any bound
-//! repository, a project supervisor only its own project's.
+//! repository, a project supervisor only its own project's. Each fetch first
+//! brings aq-git's `main` up to date with the remote ([`freshness`]).
 use crate::read::{Clock, bearer};
 use aq_delivery::git_grant::{Refusal, serve_read};
 use aq_manual_sessions::Error;
 use axum::{
     extract::{Path, Request},
-    http::StatusCode,
+    http::{Method, StatusCode, header},
     response::IntoResponse,
     routing::any,
 };
 use sqlx::PgPool;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
+
+pub mod freshness;
+
+/// Whether `request` asks for the upload-pack ref advertisement, the first
+/// request of every fetch.
+fn advertises_refs(method: &Method, path: &str, query: Option<&str>) -> bool {
+    method == Method::GET && path == "info/refs" && query == Some("service=git-upload-pack")
+}
 
 /// Whether a supervisor of `project` (`None`: the global supervisor) may read
 /// `repository`: some binding names it, and for a project supervisor that
@@ -31,16 +40,21 @@ pub async fn may_read(
 }
 
 /// Mounts `/v1/supervisor/git/{repository}/{*path}` for every method; only a
-/// fetch is forwarded, to aq-git's git socket at `socket`.
+/// fetch is forwarded, to aq-git's git socket at `socket`, after `main` is
+/// refreshed through aq-git's operation socket `operations`.
 pub fn routes<S: Clone + Send + Sync + 'static>(
     pool: PgPool,
     clock: Clock,
     socket: PathBuf,
+    operations: Option<PathBuf>,
 ) -> axum::Router<S> {
-    let auth = bearer(pool.clone(), clock, "owner");
+    let auth = bearer(pool.clone(), clock.clone(), "owner");
+    let refreshes = Arc::new(freshness::Refreshes::default());
     let fetch = any(
         move |Path((repository, path)): Path<(String, String)>, request: Request| {
             let (auth, pool, socket) = (auth.clone(), pool.clone(), socket.clone());
+            let (clock, operations, refreshes) =
+                (clock.clone(), operations.clone(), refreshes.clone());
             async move {
                 let permit = match auth(request.headers().clone()).await {
                     Ok(p) => p,
@@ -59,6 +73,22 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
                     Ok(true) => {}
                     Ok(false) => return refused.into_response(),
                     Err(e) => return Error::from(e).into_response(),
+                }
+                if advertises_refs(request.method(), &path, request.uri().query()) {
+                    let current = refreshes
+                        .ensure(
+                            &pool,
+                            operations.as_deref(),
+                            || clock(),
+                            permit.project,
+                            repository,
+                        )
+                        .await;
+                    if let Err(freshness::Stale(why)) = current {
+                        // git shows a text/plain refusal to the user as `remote:` lines.
+                        let plain = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+                        return (StatusCode::SERVICE_UNAVAILABLE, plain, why).into_response();
+                    }
                 }
                 let (status, why) =
                     match serve_read(&pool, &socket, repository, &path, request).await {
