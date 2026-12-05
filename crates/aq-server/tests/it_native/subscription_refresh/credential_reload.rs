@@ -374,6 +374,12 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, before) = accounts(&c).await;
     assert!(before["accounts"][0].get("login_state").is_none());
+    assert_eq!(before["contract"], "human-provider-accounts-2");
+    let profile = &before["accounts"][0]["profiles"][0];
+    assert_eq!(profile["credential"], identity(&c));
+    assert_eq!(profile["revision"], c.f.selection.credential_revision);
+    assert_eq!(profile["needs_reload"], false);
+    assert!(profile.get("rejection").is_none());
     assert!(masked(&c, None, NOW as i64).await[0].provisionable);
     let (status, text) = reject(&c, "refresh token was already used").await;
     assert_eq!(status, StatusCode::OK, "{text}");
@@ -382,6 +388,12 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     assert_eq!(account["provisionable"], false);
     assert_eq!(account["login_state"]["reason"], "refresh_token_reused");
     assert_eq!(account["login_state"]["state"], "needs_reload");
+    let profile = &account["profiles"][0];
+    assert_eq!(profile["credential"], identity(&c));
+    assert_eq!(profile["needs_reload"], true);
+    assert_eq!(profile["provisionable"], false);
+    assert_eq!(profile["rejection"]["reason"], "refresh_token_reused");
+    assert!(profile["rejection"]["since_ms"].as_u64().unwrap() > 0);
     let refused = lease(&c, id).await;
     assert_eq!(refused.0, StatusCode::CONFLICT);
     assert!(String::from_utf8_lossy(&refused.2).contains("needs_reload"));
@@ -408,6 +420,9 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
     assert_eq!(status, StatusCode::OK, "{text}");
     let (_, cleared) = accounts(&c).await;
     assert!(cleared["accounts"][0].get("login_state").is_none());
+    let profile = &cleared["accounts"][0]["profiles"][0];
+    assert_eq!(profile["needs_reload"], false);
+    assert!(profile.get("rejection").is_none());
     assert!(masked(&c, None, NOW as i64).await[0].provisionable);
     assert_eq!(lease(&c, id).await.0, StatusCode::OK);
     // A refusal reported about a version that is already superseded changes nothing.

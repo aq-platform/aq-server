@@ -12,8 +12,9 @@ pub(crate) fn project(
         now,
     )
 }
-/// [`project`] plus the typed `needs_reload` state of an account whose stored
-/// login the provider refused (`provider.credential.reload` clears it).
+/// [`project`] plus the typed `needs_reload` state of each credential profile
+/// (and its account) whose stored login the provider refused
+/// (`provider.credential.reload` clears it).
 pub(crate) async fn project_with_state(
     state: &AppState,
     now: u64,
@@ -29,6 +30,10 @@ pub(crate) async fn project_with_state(
         aq_provider_quota::inventory::mark_needs_reload(
             &mut accounts,
             (&credential.provider, &credential.account_reference),
+            (
+                &aq_login_store::identity(&credential.profile),
+                credential.revision,
+            ),
             (
                 marked.reason.code(),
                 u64::try_from(marked.marked_at_ms).unwrap_or(0),
