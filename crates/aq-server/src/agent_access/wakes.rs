@@ -370,6 +370,56 @@ fn remaining_budget(
     (retries, elapsed)
 }
 
+/// Same original-task ledger as wake admission; attaching never resets budgets.
+pub(crate) async fn continuation_budget(
+    tx: &mut Transaction<'_, Postgres>,
+    wait: Uuid,
+    binding: &wire::Binding,
+    now: u64,
+) -> Result<lc::RemainingBudgets> {
+    let created: i64 = sqlx::query_scalar("SELECT created_at_ms FROM agent_waits WHERE wait_id=$1")
+        .bind(wait)
+        .fetch_one(&mut **tx)
+        .await?;
+    let failures: Option<i32> =
+        sqlx::query_scalar("SELECT launch_failures FROM agent_wait_wakes WHERE wait_id=$1")
+            .bind(wait)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let budget = lineage_budget(tx, binding.task_id, failures.unwrap_or(0), created, now).await?;
+    if budget.elapsed == 0 || budget.retries == 0 {
+        return Err(WaitError("budget_exhausted"));
+    }
+    Ok(lc::RemainingBudgets {
+        lineage_id: binding.lineage_id,
+        policy: artifact(
+            "aq-server-replacement-policy",
+            wire::Digest::of(
+                format!(
+                    "replacement:{}:{}",
+                    budget.limits.max_wake_attempts, budget.limits.max_wake_lineage_elapsed_ms
+                )
+                .as_bytes(),
+            ),
+        ),
+        ledger_checkpoint: artifact(
+            "aq-native-continuation-ledger",
+            wire::Digest::of(
+                format!(
+                    "{}:{}:{}:{now}",
+                    binding.task_id,
+                    budget.started,
+                    failures.unwrap_or(0)
+                )
+                .as_bytes(),
+            ),
+        ),
+        remaining_failure_retries: budget.retries,
+        remaining_elapsed_ms: budget.elapsed,
+        cost: lc::CostBudget::NotConfigured,
+    })
+}
+
 /// Admit one wake in one transaction. Every early return commits the
 /// recorded disposition; only the winner insert makes the wake running.
 async fn admit_one(state: &AppState, intent: Uuid, now: u64) -> Result<Step> {

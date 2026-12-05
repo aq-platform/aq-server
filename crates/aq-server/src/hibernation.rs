@@ -30,6 +30,8 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod native;
+
 type Result<T> = std::result::Result<T, AppError>;
 
 /// CON-03 maximum suspension window and checkpoint budget.
@@ -245,13 +247,55 @@ pub async fn attach_continuation(
     let row = lock_suspension(&mut tx, continuation_id)
         .await?
         .ok_or_else(|| AppError::NotFound("suspension not found".into()))?;
+    let packet = attach_locked(
+        state,
+        &mut tx,
+        row,
+        AttachmentTarget {
+            node: successor_node,
+            attempt: successor_attempt,
+            admission_id: Uuid::new_v4(),
+            fresh_offer_digest,
+            remaining,
+        },
+    )
+    .await?;
+    tx.commit().await.map_err(db)?;
+    Ok(packet)
+}
+
+struct AttachmentTarget {
+    node: Uuid,
+    attempt: Uuid,
+    admission_id: Uuid,
+    fresh_offer_digest: Digest,
+    remaining: RemainingBudgets,
+}
+
+async fn attach_locked(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    row: Row5,
+    target: AttachmentTarget,
+) -> Result<Packet> {
+    let AttachmentTarget {
+        node: successor_node,
+        attempt: successor_attempt,
+        admission_id,
+        fresh_offer_digest,
+        remaining,
+    } = target;
+    let continuation_id = row.intent.continuation.continuation_id;
     if let Some(packet) = row.continuation_packet {
-        if row.successor_attempt_id != Some(successor_attempt) {
+        if row.successor_attempt_id != Some(successor_attempt)
+            || row.attachment.as_ref().is_none_or(|a| {
+                a.fresh_offer_digest != fresh_offer_digest || a.remaining != remaining
+            })
+        {
             return Err(AppError::Conflict(
                 "continuation already attached to another successor".into(),
             ));
         }
-        tx.commit().await.map_err(db)?;
         return Ok(packet);
     }
     let parking = row
@@ -261,7 +305,7 @@ pub async fn attach_continuation(
                 && p.disposition == SuspensionDisposition::RetainedSuspended
         })
         .ok_or_else(|| AppError::Conflict("continuation needs a retained suspension".into()))?;
-    let wait = waits::continuation_of(&mut tx, row.wait_id)
+    let wait = waits::continuation_of(tx, row.wait_id)
         .await
         .map_err(wait_err)?
         .ok_or(AppError::Internal)?;
@@ -269,13 +313,13 @@ pub async fn attach_continuation(
         .outcome
         .filter(|_| wait.intent_ready)
         .ok_or_else(|| AppError::Conflict("wait outcome not ready".into()))?;
-    let successor = current_binding(state, &mut tx, successor_node, successor_attempt).await?;
+    let successor = current_binding(state, tx, successor_node, successor_attempt).await?;
     let pending_operation_ids = match row.checkpoint.as_ref().map(|c| &c.claim) {
         Some(CheckpointClaim::Supplied { summary, .. }) => summary.pending_operation_ids.clone(),
         _ => Vec::new(),
     };
     let attachment = ContinuationAttachment {
-        admission_id: Uuid::new_v4(),
+        admission_id,
         continuation: row.intent.continuation.clone(),
         predecessor: row.intent.binding.clone(),
         successor,
@@ -303,21 +347,14 @@ pub async fn attach_continuation(
         .bind(digest.as_str())
         .bind(to_json(&packet)?)
         .bind(ms(now(state)))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
-    tx.commit().await.map_err(db)?;
     Ok(packet)
 }
 
 /// Directives pending for one attempt the authenticated node holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Directives {
-    pub suspend: Option<Packet>,
-    pub disk_release: Option<ArtifactRef>,
-    pub continuation: Option<Packet>,
-}
+pub use aq_lifecycle_api::server::Directives;
 pub async fn directives(
     state: &AppState,
     auth: &AuthenticatedNode,
@@ -621,6 +658,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/worker/lifecycle/directives", get(get_directives))
         .route("/v1/worker/lifecycle/packets", post(post_packet))
+        .route("/v1/worker/lifecycle/continuation", post(native::attach))
         .layer(DefaultBodyLimit::max(lc::MAX_EVENT_BYTES))
         .with_state(state)
 }
@@ -682,4 +720,20 @@ async fn owner_disk_release(
     Path(continuation_id): Path<Uuid>,
 ) -> Reply<ArtifactRef> {
     Ok(no_store(issue_disk_release(&state, continuation_id).await?))
+}
+
+pub(crate) async fn fenced_checkpoint(
+    tx: &mut Transaction<'_, Postgres>,
+    fence: &aq_lifecycle_api::server::InputFence,
+) -> Result<lc::Checkpoint> {
+    let row = lock_suspension(tx, fence.continuation.continuation_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("suspension not found".into()))?;
+    let checkpoint = row
+        .checkpoint
+        .ok_or_else(|| conflict("checkpoint not acknowledged"))?;
+    fence
+        .validate_checkpoint(&checkpoint)
+        .map_err(|_| conflict("input fence mismatch"))?;
+    Ok(checkpoint)
 }
