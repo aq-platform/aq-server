@@ -278,6 +278,17 @@ pub async fn check_retry(state: &AppState, runtime: &ReadRuntime) -> Result<()> 
     else {
         return Ok(());
     };
+    // Expiry is a local evidence decision, so it must not depend on the
+    // original principal still existing or on Graph being reachable.
+    if owner_retry::anchor(&state.store.pool, due.request.operation_id)
+        .await
+        .map_err(crate::error::db)?
+        .is_some_and(|a| a.expired((state.clock)()))
+    {
+        let task = due.request.subject.id.parse().map_err(|_| invalid())?;
+        expire_retry(state, due.request.operation_id, task).await?;
+        return Ok(());
+    }
     let Some(user) = state.store.find_user(due.principal_id).await? else {
         return Ok(());
     };
