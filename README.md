@@ -70,3 +70,12 @@ harness's writable skills directory. The installer backs up replaced
 skills alone. Start a new session to load the updated guidance. The installer
 copies skill documents. See the [CLI setup](crates/aqv2/README.md) for the
 `aq` binary and connection modes.
+
+Host operators can use `aq start`, `aq stop`, `aq restart` (defaults to server),
+and `aq status` to manage a Compose deployment; each accepts `--help`.
+The host binary may be named `aqv2`. Deployment labels are discovered once and
+saved, including prod/dev files and optional worker/dashboard overlays. Start
+and restart wait for server health; graceful stop preserves volumes. Updater
+and systemd owned deployments are refused with guidance to their owning service.
+See [host Compose commands](docs/operations.md#host-compose-commands) for initial
+configuration, env files, status authentication and overrides.
