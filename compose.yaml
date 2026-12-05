@@ -146,6 +146,7 @@ services:
     memswap_limit: 256m
     pids_limit: 512
   server:
+    stop_grace_period: 60s
     <<: *runtime
     # The format-1 host updater requires this service name and image variable.
     image: *server-image

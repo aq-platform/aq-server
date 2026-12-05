@@ -16,6 +16,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[path = "cli/host.rs"]
+mod host;
+
 #[path = "cli/channel.rs"]
 mod channel;
 #[path = "cli/result.rs"]
