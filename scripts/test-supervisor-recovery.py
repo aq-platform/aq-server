@@ -117,6 +117,8 @@ class RecoveryTest(unittest.TestCase):
         self.views[scope].update(pending=[], read={MESSAGE: self.now + 1}, action_at=self.now + 1)
 
     def test_fresh_heartbeat_failure_recovers_canary_then_fleet_without_owner_writes(self):
+        disabled = self.fleet.scope_name(DISABLED)
+        disabled_before = copy.deepcopy(self.containers[disabled])
         self.start()
         signals = [c for c in self.commands if c[:2] == ['docker', 'kill']]
         self.assertEqual(len(signals), 1)
@@ -132,6 +134,12 @@ class RecoveryTest(unittest.TestCase):
         self.tick()
         self.assertIn(OTHER, self.recovery.state['operations'])
         self.assertNotIn(DISABLED, self.recovery.state['operations'])
+        self.assertNotIn(DISABLED, self.recovery.state['observations'])
+        # The manually disabled scope's controller is never signalled,
+        # renamed, recreated or re-enabled by recovery or fleet rollout.
+        self.assertEqual(self.containers[disabled], disabled_before)
+        self.assertFalse(any(disabled in arg or DISABLED in arg
+                             for command in self.commands for arg in command))
         self.assertEqual(self.preserved, self.before)
         backup = self.containers[self.fleet.scope_name(SCOPE) + '-recovery-backup']
         self.assertEqual(backup['Image'], OLD)
