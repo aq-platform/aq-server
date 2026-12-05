@@ -1,8 +1,6 @@
-//! An owner's fresh start of a task the offer path holds because the project binding changed
-//! since its last attempt in more than which nodes may run it
-//! (`replacement_project_revision_changed`). A retry reuses the replaced
-//! attempt's retained source, which was exported under the old binding revision, so the hold
-//! has no release of its own. A fresh start releases the attempt as a replacement does and
+//! An owner's fresh start when the project binding changed or a delivery was
+//! definitively unpublished. An ordinary retry reuses the predecessor's retained
+//! source; these holds require a new source admission. A fresh start releases the attempt as a replacement does and
 //! records that the task's attempts so far are no longer its lineage's history: the next
 //! attempt is a first attempt from the project's current pinned source under the current
 //! binding. Nothing is deleted; the earlier attempts and their retained results stay.
@@ -13,13 +11,19 @@ use uuid::Uuid;
 
 /// First `state_format_version` with `task_fresh_starts`.
 pub const FORMAT: u32 = 157;
-/// The only hold a fresh start releases.
+/// A binding change requires a new source admission.
 pub const HOLD: &str = "replacement_project_revision_changed";
+pub const UNPUBLISHED_HOLD: &str = "replacement_after_unpublished_delivery_needs_new_source";
+
+pub fn supports(code: &str) -> bool {
+    matches!(code, HOLD | UNPUBLISHED_HOLD)
+}
 
 /// An owner's fresh start, as recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshStart {
     pub operation_id: Uuid,
+    pub hold_code: String,
     pub reason: String,
     pub actor: String,
     pub recorded_at_ms: i64,
@@ -29,7 +33,10 @@ pub struct FreshStart {
 
 impl FreshStart {
     fn valid(&self) -> bool {
-        holds::valid_owner_reason(&self.reason) && !self.actor.is_empty() && self.recorded_at_ms > 0
+        supports(&self.hold_code)
+            && holds::valid_owner_reason(&self.reason)
+            && !self.actor.is_empty()
+            && self.recorded_at_ms > 0
     }
 }
 
@@ -37,17 +44,17 @@ impl FreshStart {
 /// code the offer path records, if any): the code and the message of the refusal. A plain
 /// retry is refused for a hold that is neither a budget nor quarantine ([`holds::retry_refusal`]);
 /// quarantine additionally requires an explicit reason at admission. A fresh retry
-/// only for a task that is not held by [`HOLD`], and says so. The caller passes a fresh retry
+/// is refused unless its hold is supported by [`supports`]. The caller passes a fresh retry
 /// whose last base is out of date (aq-server `replacement::fresh_base`) as a plain one.
 pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str, String)> {
     match (fresh, held) {
         (false, Some(code)) if !holds::is_budget_hold(code) && code != "stall_quarantined" => {
             Some((code, holds::retry_refusal(code)))
         }
-        (true, held) if held != Some(HOLD) => {
+        (true, held) if !held.is_some_and(supports) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry refused: it applies only to a task held because the project binding changed or whose last base is out of date, and {why}."
+                "Fresh retry refused: it applies only to a task held because its binding changed, its delivery was not published, or its last base is out of date; {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }
@@ -120,7 +127,7 @@ pub async fn record(
     .bind(task)
     .bind(f.operation_id)
     .bind(released)
-    .bind(HOLD)
+    .bind(&f.hold_code)
     .bind(&f.reason)
     .bind(&f.actor)
     .bind(f.recorded_at_ms)
@@ -138,10 +145,10 @@ pub async fn record(
 }
 
 /// The system comment of a fresh start: the task's history shows who started it fresh and why.
-pub fn comment(actor: &str, reason: &str) -> String {
+pub fn comment(actor: &str, reason: &str, hold: &str) -> String {
     format!(
-        "AQ: an owner ({actor}) started this task fresh: it was held because {} (hold reason: {HOLD}). Its next attempt is a first attempt from the project's current source under the current binding; its earlier attempts and their retained results stay on record and no longer count against its budgets. Owner's reason: {reason}",
-        holds::phrase(HOLD)
+        "AQ: an owner ({actor}) started this task fresh: it was held because {} (hold reason: {hold}). Its next attempt is a first attempt from the project's current source under the current binding; its earlier attempts and their retained results stay on record and no longer count against its budgets. Owner's reason: {reason}",
+        holds::phrase(hold)
     )
 }
 /// Names a recorded fresh start in the task's history: one system comment whose id is derived
@@ -166,7 +173,7 @@ pub async fn post(
         id,
         thread,
         &author,
-        &comment(&f.actor, &f.reason),
+        &comment(&f.actor, &f.reason, &f.hold_code),
         now,
     )
     .await
@@ -180,7 +187,7 @@ pub async fn post(
 mod tests {
     use super::*;
     #[test]
-    fn a_fresh_retry_is_only_for_the_binding_change_hold() {
+    fn a_fresh_retry_accepts_holds_requiring_new_source() {
         // A plain retry: unchanged (a budget is overridden, another hold refused).
         assert_eq!(refusal(false, None), None);
         assert_eq!(refusal(false, Some("stall_quarantined")), None);
@@ -188,7 +195,11 @@ mod tests {
         let (code, text) = refusal(false, Some(HOLD)).unwrap();
         assert_eq!(code, HOLD);
         assert!(text.contains("fresh=true"), "{text}");
-        // A fresh retry is for that hold alone.
+        let (code, text) = refusal(false, Some(UNPUBLISHED_HOLD)).unwrap();
+        assert_eq!(code, UNPUBLISHED_HOLD);
+        assert!(text.contains("fresh=true"), "{text}");
+        assert_eq!(refusal(true, Some(UNPUBLISHED_HOLD)), None);
+        // Other safety holds still refuse a fresh retry.
         assert_eq!(refusal(true, Some(HOLD)), None);
         let (code, text) = refusal(true, Some("stall_quarantined")).unwrap();
         assert_eq!(code, "stall_quarantined");
@@ -198,7 +209,12 @@ mod tests {
         assert!(text.contains("it is not held"), "{text}");
         let budget = refusal(true, Some("lineage_retry_budget_exhausted")).unwrap();
         assert_eq!(budget.0, "lineage_retry_budget_exhausted");
-        for case in [Some(HOLD), Some("stall_quarantined"), None] {
+        for case in [
+            Some(HOLD),
+            Some(UNPUBLISHED_HOLD),
+            Some("stall_quarantined"),
+            None,
+        ] {
             if let Some((_, text)) = refusal(true, case).or(refusal(false, case)) {
                 assert!(text.chars().count() <= 256, "{text}");
             }
@@ -206,9 +222,12 @@ mod tests {
     }
     #[test]
     fn the_comment_names_the_actor_the_hold_and_the_reason() {
-        let text = comment("owner@localhost", "ceilings raised");
+        let text = comment("owner@localhost", "ceilings raised", HOLD);
         assert!(text.contains("owner@localhost"), "{text}");
         assert!(text.contains(HOLD), "{text}");
         assert!(text.ends_with("Owner's reason: ceilings raised"), "{text}");
+        let text = comment("owner@localhost", "sibling landed first", UNPUBLISHED_HOLD);
+        assert!(text.contains(UNPUBLISHED_HOLD), "{text}");
+        assert!(text.contains("delivery was not published"), "{text}");
     }
 }

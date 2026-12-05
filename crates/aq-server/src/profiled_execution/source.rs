@@ -105,6 +105,7 @@ async fn ancestry_wait(
 }
 /// A fixed commit and its central retention handle; `evidence` names its origin.
 struct Fixed {
+    selection: Option<SourceSelection>,
     hex: String,
     retention_handle: Uuid,
     evidence: Option<(&'static str, Value)>,
@@ -131,6 +132,7 @@ pub async fn observe_retained(
         return Err(refused());
     }
     let fixed = Fixed {
+        selection: None,
         hex: retained.base.hex.clone(),
         retention_handle: retained.operation_id,
         evidence: repin.map(|p| ("retained", json!({ "predecessor": p }))),
@@ -151,6 +153,7 @@ pub async fn observe_handoff(
     let handoff =
         json!({"predecessor": base.predecessor, "candidate_operation_id": base.retention_handle});
     let fixed = Fixed {
+        selection: None,
         hex: base.oid.clone(),
         retention_handle: base.retention_handle,
         evidence: Some(("handoff", handoff)),
@@ -183,7 +186,62 @@ impl<'a> Observer<'a> {
         context: &TaskContext,
         enrolled: bool,
     ) -> Result<Observation, AppError> {
-        self.observe(None, enrolled, Some(context)).await
+        let fixed = self.unpublished_fresh_source(context).await?;
+        self.observe(fixed, enrolled, Some(context)).await
+    }
+    async fn unpublished_fresh_source(
+        self,
+        context: &TaskContext,
+    ) -> Result<Option<Fixed>, AppError> {
+        let task = context.revision.task_id;
+        let pool = &self.state.store.pool;
+        let fresh = {
+            let mut conn = pool.acquire().await.map_err(|_| AppError::Internal)?;
+            aq_profiled_state::replacement_sql::unpublished_fresh_start(&mut conn, task)
+                .await
+                .map_err(|_| AppError::Internal)?
+        };
+        if !fresh {
+            return Ok(None);
+        }
+        let binding = &self.project.project.binding;
+        let publication = binding.publication.as_ref().ok_or_else(refused)?;
+        let scope = aq_delivery::main_sync::Scope::new(
+            binding.project_id,
+            binding.repository_id,
+            binding.repository_binding_generation,
+            &publication.target,
+        );
+        let runtime = self.state.source_retention.as_ref().ok_or_else(refused)?;
+        let clock = || u64::try_from((self.state.clock)().timestamp_millis()).unwrap_or(0);
+        let follower =
+            aq_delivery::main_sync::MainFollower::new(pool, &runtime.config.git_socket, clock);
+        let limits = aq_delivery::main_sync::limits(pool)
+            .await
+            .map_err(|_| refused())?;
+        let synced = follower
+            .refresh(&scope, &limits)
+            .await
+            .map_err(|_| refused())?;
+        let required = selection::offer_ancestry(self.state, (&scope).into(), context)
+            .await
+            .map_err(|_| refused())?;
+        required
+            .verify_or_refresh(&follower, &synced.head, None)
+            .await
+            .map_err(|_| refused())?;
+        Ok(Some(Fixed {
+            selection: Some(SourceSelection::NamedRef {
+                reference: aq_admission::Label::new(synced.reference.clone())
+                    .map_err(|_| refused())?,
+            }),
+            hex: synced.head.clone(),
+            retention_handle: synced.retention_handle,
+            evidence: Some((
+                "main_sync",
+                serde_json::to_value(synced).map_err(|_| AppError::Internal)?,
+            )),
+        }))
     }
     fn repository(self) -> Repository {
         let b = &self.project.project.binding;

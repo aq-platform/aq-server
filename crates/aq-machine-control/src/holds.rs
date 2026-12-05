@@ -50,7 +50,7 @@ pub fn phrase(code: &str) -> String {
             "the project binding changed beyond which nodes may run it since its last attempt, whose input a retry would reuse (an owner retry with fresh=true starts it again from the project's current source)"
         }
         "replacement_after_unpublished_delivery_needs_new_source" => {
-            "its delivery was not published, so a retry needs a new source"
+            "its delivery was not published (retry with fresh=true to use the current target branch head)"
         }
         "replacement_lineage_history_unknown" => "its attempt history cannot be read",
         "replacement_prior_execution_uncertain" => "its last attempt may still be running",
@@ -90,8 +90,8 @@ pub fn retry_refusal(code: &str) -> String {
     if code == "stall_quarantined" {
         return "Retry refused: the stall ladder quarantined it. Retry with an explicit reason to release the quarantine; stop proof and retained source are still required.".into();
     }
-    // The binding-change phrase names the fresh retry option.
-    if code == crate::fresh::HOLD {
+    // Holds requiring a new source name the fresh retry option.
+    if crate::fresh::supports(code) {
         return format!("Retry refused: {}.", phrase(code));
     }
     format!(
