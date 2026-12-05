@@ -31,7 +31,7 @@ pub enum Scope {
 /// What a digest compares with: the `supervisor` Settings group and the
 /// delivery limit on a merge queue wait. Read at each tick, so an owner edit
 /// applies at the next digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub limits: SupervisorLimits,
     pub longest_merge_queue_wait_ms: u64,

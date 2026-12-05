@@ -166,3 +166,71 @@ that loss window in the cutover record. There is no compatibility path.
 
 Deployment, qualification, backups, and production cutover are operator actions;
 this source change does not perform them.
+
+## Enable GitHub CLI access
+
+The supervisor image includes a `gh` proxy on PATH. Access defaults to off.
+The owner installs a named credential profile, then selects that name in the
+`supervisor-limits` Settings group. No credential is supplied by AQ itself.
+
+On the fleet host, provision a canonical root-owned mode-0700 directory with
+one root-owned mode-0600 file per profile (single-line token, at most 4096
+bytes). Keep it outside workspaces and native homes. Add the directory to the
+private manager configuration as `github_profiles_dir`, and the profile paths
+to its `service` object, for example:
+
+```json
+{
+  "github_profiles_dir": "/secure/supervisor-github",
+  "service": {
+    "github_profiles": {
+      "owner-github": "/github-profiles/owner-github"
+    }
+  }
+}
+```
+
+These fields supplement the existing manager/service configuration. The manager
+mounts that directory read-only at `/github-profiles`; it copies only profile
+names and paths, never token bytes. Upgrade existing containers using the
+procedure above to install the new image and mount. For a directly managed
+container, mount the protected files yourself and configure `github_profiles`
+in ServiceConfig.
+
+Read `GET /api/settings/supervisor-limits` as the owner. Save through the same
+owner Settings endpoint with `PUT`, using the returned revision and a fresh
+operation UUID:
+
+```json
+{
+  "limits": {"github_profile": "owner-github", "github_projects_enabled": false},
+  "expected_revision": "<revision returned by GET>",
+  "operation_id": "<fresh UUID>"
+}
+```
+
+Only the global supervisor receives access by default. The independent
+`github_projects_enabled` switch opts project supervisors into the selected
+profile too; leave it false unless intended. Set `github_profile` to null to
+disable access. Settings and scope are checked on every invocation, so changing
+them affects the next command; it does not interrupt a running command. Rotate
+a token by atomically replacing its file with the same ownership and mode.
+
+Ensure the fleet network (or its configured `egress_network`) can reach
+GitHub over HTTPS. Ask the global supervisor to run `gh auth status` and
+`gh repo view OWNER/REPOSITORY`. Always name the repository explicitly: the
+proxy runs outside the workspace, under a separate UID. It supports `api`,
+`repo`, `pr`, `issue`, `run`, `workflow`, `release`, `search`, `status`,
+`ruleset`, and `auth status`. Credential management, aliases and extensions are
+unavailable. The actual binary and credentials are inaccessible to the native
+agent. Only the GitHub subprocess receives `GH_TOKEN`, in memory; output is
+captured and redacted before it reaches the agent or terminal. A private
+temporary configuration directory is removed after each invocation, and no
+GitHub login is written into the workspace.
+
+The supervisor action log records `command: gh`, redacted `target.argv` and
+`target.exit_code`, including denied invocations. An interrupted invocation
+retains its audit intent with a null exit code. Execution is refused if the
+initial audit write fails. Output is limited to 4 MiB per stream. Use normal
+GitHub token permissions appropriate to the operations the owner authorizes;
+this mechanism neither grants permissions nor creates a credential.

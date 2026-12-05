@@ -157,7 +157,7 @@ impl Candidate {
 
             Change::SupervisorLimits(limits) => {
                 self.state.supervisor_limits = limits
-                    .resolve(self.state.supervisor_limits)
+                    .resolve(self.state.supervisor_limits.clone())
                     .map_err(|_| Error::Internal)?;
                 self.state.supervisor_limits_revision
             }

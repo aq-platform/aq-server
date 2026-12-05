@@ -71,6 +71,28 @@ class Fleet:
             raise ValueError('a leased Codex login takes native and native_digest only')
         self.codex = bool(configured)
 
+        self.github_dir = None
+        profiles = cfg['service'].get('github_profiles', {})
+        if profiles:
+            directory = Path(cfg['github_profiles_dir'])
+            if (not directory.is_absolute() or directory != directory.resolve(strict=True)
+                    or any(c in str(directory) for c in ',"\n\r')):
+                raise ValueError('canonical GitHub profile directory required')
+            info = directory.stat()
+            if info.st_uid != 0 or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+                raise ValueError('root-owned private GitHub profile directory required')
+            for name, path in profiles.items():
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name) or path != '/github-profiles/' + name:
+                    raise ValueError('GitHub profiles must name protected mounted files')
+                info = (directory / name).lstat()
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode)
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                        or not 1 <= info.st_size <= 4096):
+                    raise ValueError('root-owned mode-0600 GitHub profile file required')
+            self.github_dir = directory
+        elif 'github_profiles_dir' in cfg:
+            raise ValueError('GitHub profile directory requires service.github_profiles')
+
         self.claude_dir = None
         claude = cfg['service'].get('claude')
         if claude is not None:
@@ -172,6 +194,13 @@ class Fleet:
             return False
         if '/login' in mounts:
             return False
+        github = mounts.get('/github-profiles')
+        if self.github_dir is None:
+            if github is not None:
+                return False
+        elif (github is None or github['Type'] != 'bind' or github['RW']
+              or github['Source'] != str(self.github_dir)):
+            return False
         claude = mounts.get(CLAUDE_LOGIN)
         if self.claude_dir is None:
             return claude is None
@@ -261,6 +290,8 @@ class Fleet:
                '--mount', 'type=volume,src=' + volume + ',dst=/state',
                '--mount', 'type=volume,src=' + name + '-workspace,dst=/workspace',
                '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
+        if self.github_dir:
+            cmd.extend(['--mount', f'type=bind,src={self.github_dir},dst=/github-profiles,readonly'])
         if self.claude_dir:
             self.validate_claude_login()
             cmd.extend(['--mount', f'type=bind,src={self.claude_dir},dst={CLAUDE_LOGIN},readonly'])

@@ -450,7 +450,7 @@ pub async fn tick<E: Debug>(
             .await
             .map_err(|_| Error::Unknown)?;
         let settings = Settings {
-            limits,
+            limits: limits.clone(),
             longest_merge_queue_wait_ms: delivery.longest_merge_queue_wait_ms,
         };
         let sources = gather(pool, now, &limits).await?;
