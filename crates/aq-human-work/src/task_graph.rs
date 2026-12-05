@@ -94,6 +94,9 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 300))]
     pub priority: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 1000))]
+    pub story_points: Option<u16>,
     /// The role the task expects; it must exist. Absent: the project's
     /// default role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +138,9 @@ impl Task {
     fn valid(&self) -> bool {
         self.valid_identity()
             && self.valid_description()
+            && self
+                .story_points
+                .is_none_or(|n| (1..=crate::MAX_STORY_POINTS).contains(&n))
             && hints_valid(
                 self.priority,
                 [&self.role, &self.intelligence_hint, &self.task_type],
@@ -169,6 +175,9 @@ impl Task {
             self.priority,
             [&self.role, &self.intelligence_hint, &self.task_type],
         );
+        if let Some(points) = self.story_points {
+            m[crate::STORY_POINTS_KEY] = json!(points);
+        }
         #[cfg(feature = "project_environments")]
         needs(&mut m, &self.needs);
         json!({"op":"create_node","id":self.id,"kind":"task","title":self.title,"body":self.body,"acceptance_criteria":self.acceptance_criteria,"labels":self.labels,"task_state":self.task_state,"metadata":m})
@@ -349,6 +358,40 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_create_preserves_story_points_per_node() {
+        let project = Uuid::from_u128(1);
+        let mut request = json!({
+            "operation_id":Uuid::from_u128(2),"project_id":project,"expected_version":"1",
+            "tasks":[
+                {"id":Uuid::from_u128(3),"title":"Estimated","story_points":5,"priority":42},
+                {"id":Uuid::from_u128(4),"title":"Boundary","story_points":1000},
+                {"id":Uuid::from_u128(5),"title":"Unestimated"},
+                {"id":Uuid::from_u128(6),"title":"Null estimate","story_points":null}
+            ]
+        });
+        let graph: GraphCreate = serde_json::from_value(request.clone()).unwrap();
+        assert!(graph.valid());
+        let ops = graph.plan_operations(project, Author::Owner(Uuid::from_u128(7)));
+        for (op, expected) in ops.iter().zip([Some(5), Some(1000), None, None]) {
+            assert_eq!(op["metadata"][crate::STORY_POINTS_KEY], json!(expected));
+            if expected.is_none() {
+                assert!(op["metadata"].get(crate::STORY_POINTS_KEY).is_none());
+            }
+            let mut stored = op.clone();
+            stored["version"] = json!(1);
+            stored["content_revision"] = json!(1);
+            let shown = crate::projection::node(&stored, "task").unwrap();
+            assert_eq!(shown["story_points"], json!(expected));
+        }
+        assert_eq!(ops[0]["metadata"]["aq:priority"], 42);
+        for points in [0, 1001] {
+            request["tasks"][0]["story_points"] = json!(points);
+            let invalid: GraphCreate = serde_json::from_value(request.clone()).unwrap();
+            assert!(!invalid.valid());
+        }
+    }
 
     #[test]
     fn a_draft_graph_plans_nested_tasks_under_live_ancestors() {
