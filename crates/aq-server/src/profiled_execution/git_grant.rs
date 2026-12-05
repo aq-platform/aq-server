@@ -57,7 +57,12 @@ pub(super) async fn confirm(
     }
 }
 pub fn routes(state: AppState) -> axum::Router<AppState> {
-    let routes = aq_supervisor_control::git_routes(&state.store.pool, &state.clock, socket(&state));
+    let operations = state
+        .source_retention
+        .as_ref()
+        .map(|r| &*r.config.git_socket);
+    let (pool, clock) = (&state.store.pool, &state.clock);
+    let routes = aq_supervisor_control::git_routes(pool, clock, socket(&state), operations);
     let routes = routes.route("/v1/git/{repository}/{*path}", any(proxy));
     let routes = routes.route("/v1/git/grants/{attempt}", get(grant));
     routes.merge(workspaces::routes()).with_state(state)

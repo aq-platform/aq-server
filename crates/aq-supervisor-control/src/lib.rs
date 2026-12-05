@@ -45,20 +45,23 @@ pub fn machine_routes<S: Clone + Send + Sync + 'static>(
     }
 }
 /// The supervisor git route `/v1/supervisor/git` on the machine listener,
-/// forwarding fetches to aq-git's git `socket`: mounted only with
-/// supervisor_full_access and a configured socket.
+/// forwarding fetches to aq-git's git `socket` once aq-git's operation socket
+/// `operations` has synced `main`: mounted only with supervisor_full_access
+/// and a configured git socket.
 pub fn git_routes<S: Clone + Send + Sync + 'static>(
     pool: &sqlx::PgPool,
     clock: &Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
     socket: Option<&std::path::Path>,
+    operations: Option<&std::path::Path>,
 ) -> axum::Router<S> {
     #[cfg(feature = "supervisor_full_access")]
     if let Some(socket) = socket {
         let clock = clock.clone();
         let clock: read::Clock = Arc::new(move || clock().timestamp_millis() as u64);
-        return git::routes(pool.clone(), clock, socket.to_owned());
+        let operations = operations.map(std::path::Path::to_owned);
+        return git::routes(pool.clone(), clock, socket.to_owned(), operations);
     }
-    let _ = (pool, clock, socket);
+    let _ = (pool, clock, socket, operations);
     axum::Router::new()
 }
 /// Scope identity is immutable; the caller supplies owner authorization. These

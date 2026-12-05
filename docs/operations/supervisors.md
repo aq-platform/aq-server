@@ -130,6 +130,15 @@ authorized project. Run it again to refresh the trees. In the same turn,
 `repo_read` lists a directory or reads one tracked UTF-8 file. Use an empty path
 to list the root, and choose `main` (the default) or `aq/<task-id>` as the ref.
 
+Each `repo_sync` first syncs the project's `refs/heads/main` from its remote
+into aq-git (`repo.retain_ref`, recorded like the main sync loop's), so a sync
+after AQ publishes to `main` reads the published tree without an owner
+`repo.sync`. Concurrent syncs of one repository share that refresh, and pack
+requests and `repo_read` reach no remote. If the sync cannot complete (aq-git or
+the remote is unavailable, or aq-git's operation socket is not configured),
+`repo_sync` fails with a `remote:` message that says so, instead of serving a
+`main` that may be stale.
+
 A Git subprocess has up to 60 seconds. The broker limits file reads and raw
 directory listings to 128 KiB, individual Git pack files to 128 MiB, and a
 session's repository storage to 256 MiB. Each broker can sync up to 32 projects.
