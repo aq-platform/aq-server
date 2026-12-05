@@ -588,3 +588,157 @@ async fn a_request_needs_a_reason() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+/// Criterion: a restart keeps running attempts. Attempts run on the workers;
+/// the server keeps their state in the database, so the restarted server (a
+/// new connection pool under a new boot) takes the same worker back: it
+/// re-registers, renews the grant it held and reports its result, which is
+/// accepted, not cancelled.
+#[tokio::test]
+async fn a_running_attempt_survives_a_restart_and_its_worker_reconnects() {
+    use aq_server::{
+        store::{NewNode, Store},
+        tokens::{new_node_credential, verifier},
+    };
+    use aq_worker_protocol::*;
+    const NOW: u64 = 1_000_000;
+    let f = started().await;
+    f.settings(true, false, 0).await;
+    let store = &f.state.store;
+    let now = Utc::now();
+    store
+        .create_enrollment(
+            "host-code",
+            f.owner,
+            now,
+            now + chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap();
+    let node = store
+        .redeem_enrollment(
+            "host-code",
+            NewNode {
+                name: "worker".into(),
+                credential_hash: verifier(&new_node_credential()),
+                worker_version: "0.1.0".into(),
+                protocol_version: 1,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = NodeIdentity {
+        node_id: node.id,
+        boot_id: Uuid::new_v4(),
+    };
+    let register = || RegisterRequest {
+        identity: identity.clone(),
+        operation_id: Uuid::new_v4(),
+        protocol_version: EXECUTION_PROTOCOL_VERSION,
+        worker_version: "0.1.0".into(),
+        capabilities: vec![FAKE_HARNESS_CAPABILITY.into()],
+    };
+    store.execution_register(&register()).await.unwrap();
+    let spec = ExecutionSpec {
+        bindings: None,
+        project_id: Uuid::new_v4(),
+        harness: FAKE_HARNESS_CAPABILITY.into(),
+        resolved_spec_digest: String::new(),
+        fixture_output: "fixture finished".into(),
+        resources: Resources {
+            slots: 1,
+            cpu_millis: 100,
+            memory_bytes: 1024,
+            disk_bytes: 1024,
+        },
+        required_capabilities: vec![FAKE_HARNESS_CAPABILITY.into()],
+    }
+    .seal();
+    let offer = Offer {
+        offer_id: Uuid::new_v4(),
+        identity: identity.clone(),
+        attempt: AttemptRef {
+            attempt_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        },
+        spec,
+        offer_expires_at_ms: NOW + 30_000,
+        reservation_ttl_ms: 30_000,
+    };
+    store.execution_offer(Uuid::new_v4(), &offer).await.unwrap();
+    let accepted = store
+        .execution_accept(
+            &AcceptRequest {
+                identity: identity.clone(),
+                operation_id: Uuid::new_v4(),
+                offer_id: offer.offer_id,
+                attempt: offer.attempt.clone(),
+                resolved_spec_digest: offer.spec.resolved_spec_digest.clone(),
+                reservation_id: Uuid::new_v4(),
+                reservation_deadline_ms: 500_000,
+                reservation_remaining_ms: 20_000,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    // The restart, handed to the host and settled by the restarted server.
+    let op = Uuid::new_v4();
+    assert_eq!(
+        f.restart(op, "reload provider credentials").await.0,
+        StatusCode::ACCEPTED
+    );
+    let after = restarted();
+    f.host_answers(op, Outcome::Succeeded, None, None, &after)
+        .await;
+    assert_eq!(f.row(op).await["state"], "succeeded");
+
+    // The restarted process has its own pool; the worker, which kept running,
+    // reconnects with the identity and grant it had.
+    let restarted_store = Store::connect_with(f._db.options()).await.unwrap();
+    restarted_store
+        .execution_register(&register())
+        .await
+        .unwrap();
+    let renewed = restarted_store
+        .execution_renew(
+            &RenewRequest {
+                identity: identity.clone(),
+                operation_id: Uuid::new_v4(),
+                attempt: offer.attempt.clone(),
+                grant_sequence: accepted.grant.grant_sequence,
+            },
+            NOW + 10_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.grant.grant_sequence,
+        accepted.grant.grant_sequence + 1,
+        "the attempt's grant continues"
+    );
+    let result = restarted_store
+        .execution_result(
+            &ResultReport {
+                identity: identity.clone(),
+                report_id: Uuid::new_v4(),
+                supersedes_report_id: None,
+                attempt: offer.attempt.clone(),
+                resolved_spec_digest: offer.spec.resolved_spec_digest.clone(),
+                outcome: ProcessOutcome::Success,
+                stop_certainty: StopCertainty::ConfirmedStopped,
+                claimed_success: true,
+                output: "finished".into(),
+                artifacts: vec![],
+                pending_operation_ids: vec![],
+            },
+            NOW + 20_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.disposition, ResultDisposition::Accepted);
+}
