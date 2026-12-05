@@ -303,8 +303,9 @@ the old controller's clean stop, and an allowed native inbox/body/ack command
 after replacement are all required. Both receipt and command must follow the
 replacement request. Heartbeats, starts and cursor
 projection alone cannot open the gate. If no suitable queued mail exists, the
-journal reports why the canary is blocked. New scope provisioning under recovery
-also waits for this evidence. No owner message is fabricated to make it pass.
+journal reports why the canary is blocked. New scope provisioning also waits for
+this evidence; without recovery configuration it reports `No verified runtime`
+and creates no container. No owner message is fabricated to make it pass.
 A delivery journal may have advanced a cursor before an uncertain paste; a
 real queued-to-read transition qualifies that mail without replaying the paste.
 

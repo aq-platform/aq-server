@@ -234,10 +234,11 @@ class Fleet:
                 # A dead PID namespace may retain an uncertain generation.
                 print('Retained supervisor is stopped: ' + scope, flush=True)
             return
-        if self.recovery:
-            runtime = self.recovery.preflight()
-            if self.recovery.state['promotion'] != runtime:
-                raise ValueError('fleet rollout awaits native canary delivery and tool evidence')
+        if self.recovery is None:
+            raise ValueError('No verified runtime: configure manager recovery before fleet rollout')
+        runtime = self.recovery.preflight()
+        if self.recovery.state['promotion'] != runtime:
+            raise ValueError('fleet rollout awaits native canary delivery and tool evidence')
         self.create(name, scope)
 
     def upgrade(self, scope):
