@@ -203,8 +203,13 @@ impl Controller {
         Ok(())
     }
     pub(super) async fn report_error(&self, now: u64) {
-        let _ = sqlx::query("UPDATE supervisor_sessions SET last_error='Controller step failed; retrying',heartbeat_at_ms=$2 WHERE conversation_id=$1")
+        let _ = sqlx::query("UPDATE supervisor_sessions SET last_error='Controller step failed; retrying',heartbeat_at_ms=$2,controller_error_since_ms=COALESCE(controller_error_since_ms,$2),controller_errors=controller_errors+1 WHERE conversation_id=$1")
             .bind(self.config.conversation_id).bind(now as i64).execute(&self.pool).await;
+    }
+    pub(super) async fn report_success(&self, now: u64) -> Result<()> {
+        sqlx::query("UPDATE supervisor_sessions SET last_controller_step_at_ms=$2,controller_error_since_ms=NULL,controller_errors=0,last_error=NULL WHERE conversation_id=$1")
+            .bind(self.config.conversation_id).bind(now as i64).execute(&self.pool).await?;
+        Ok(())
     }
     async fn renew(
         &mut self,

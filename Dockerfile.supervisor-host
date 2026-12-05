@@ -26,6 +26,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir /out && cp target/release/aq-supervisor-host \
         target/aq-playbooks/release/aq-playbooks /out/
 FROM debian:bookworm-slim
+ARG AQ_SOURCE_REVISION=unknown
+ARG CARGO_FEATURES=""
+LABEL org.opencontainers.image.revision="${AQ_SOURCE_REVISION}" \
+      io.agent-q.supervisor-features="${CARGO_FEATURES}"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tmux libssl3 git ripgrep gh \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 755 /usr/local/libexec \

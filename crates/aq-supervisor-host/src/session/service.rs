@@ -34,6 +34,8 @@ pub async fn run(path: &Path) -> Result<()> {
                     // Never print provider/config/SQL error chains, which can contain secrets.
                     controller.report_error(now()).await;
                     eprintln!("Supervisor controller step failed; retrying");
+                } else if controller.report_success(now()).await.is_err() {
+                    controller.report_error(now()).await;
                 }
             }
         }

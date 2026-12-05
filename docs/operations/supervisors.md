@@ -239,3 +239,113 @@ retains its audit intent with a null exit code. Execution is refused if the
 initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
+
+## Manager recovery and release preflight
+
+A fresh controller heartbeat is not proof that the controller can read settings
+or process restart/inbox work. The host reports `last_controller_step_at_ms` only
+after a whole successful pass, plus `controller_error_since_ms` and consecutive
+`controller_errors`. The independent fleet manager also samples sustained
+`last_error` and timestamps delivery cursor progress, so an older controller without
+these reports can be rescued. It never asks the failing supervisor to recover
+itself and never edits enable controls, selected profiles, owner settings,
+mail, notes, or worker attempts.
+Native inbox activity cannot hide a controller that persistently fails its
+settings/control pass, just as a fresh heartbeat cannot hide that failure.
+
+Install `supervisor_recovery.py` alongside `supervisor-service-manager.py`.
+Enable recovery in the existing private manager configuration with a `recovery`
+object containing:
+
+- `state_file`: an absolute journal path in a private persistent manager directory
+  owned by the manager user. Retain this file and the existing configuration lock
+  across manager restarts. Run only one manager for that configuration.
+- `server_container`: the deployed server container name.
+- `runtime`: the previously approved immutable pair: `server_image` and
+  `supervisor_image` (local `sha256:` image IDs), `revision` (the full source
+  commit), `features` (the exact shared `CARGO_FEATURES` build argument, empty
+  for defaults), and `harnesses` (a map of configured harness names `codex` and/or
+  `claude` to their approved executable SHA-256 digests).
+- Optional `failure_ms`, `stop_ms`, `verify_ms`: sustained failure, clean stop,
+  and canary evidence windows; defaults are 120000, 120000 and 180000 ms.
+
+Approval is an operator input in the private configuration. Recovery cannot
+create an approval or approve a product gate. Build both image closures from
+that commit and feature set. Pass `AQ_SOURCE_REVISION` and `CARGO_FEATURES` to
+both Dockerfiles; the final fleet image inherits the supervisor labels. The
+manager rejects an unlabelled legacy image, skewed server, different native
+closure, missing image, or absent approved runtime before stopping any scope.
+It hashes the native executables inside the immutable supervisor image with no
+network. It checks the deployed server identity on every reconciliation and
+revalidates image/native closures after manager restart or approval changes.
+
+Run the release preflight before enabling rollout:
+
+```sh
+python3 scripts/supervisor-service-manager.py /secure/fleet.json preflight
+```
+
+This command exits nonzero with an explicit blocked reason when the pair is
+unverified. Passing establishes runtime compatibility inputs; autonomous fleet
+promotion additionally requires a canary's **observed native delivery**. The
+manager chooses one previously enabled, failed scope with pending mail. A
+successful full controller pass, a read receipt for mail still pending after
+the old controller's clean stop, and an allowed native inbox/body/ack command
+after replacement are all required. Both receipt and command must follow the
+replacement request. Heartbeats, starts and cursor
+projection alone cannot open the gate. If no suitable queued mail exists, the
+journal reports why the canary is blocked. New scope provisioning under recovery
+also waits for this evidence. No owner message is fabricated to make it pass.
+A delivery journal may have advanced a cursor before an uncertain paste; a
+real queued-to-read transition qualifies that mail without replaying the paste.
+
+The manager journals a stable recovery operation ID and stable action IDs
+before effects. It removes automatic restart from the original container and
+sends **SIGTERM only**, allowing the existing controller shutdown path to revoke
+credentials and prove native termination even when its settings reader fails.
+It requires both a fresh stopped report and container exit code zero, then
+renames the original to `<scope-container>-recovery-backup`. The replacement
+uses the same scope state, workspace and native-home volumes and the configured
+read-only credential-profile mounts. An interrupted rename/create is resumed by
+inspecting those retained containers. No scope is enabled by recovery; a manual
+disable pauses an in-flight operation, and a profile/control revision change
+raises an incident before further actuation.
+
+A stop or verification deadline raises an actionable incident and holds fleet
+promotion. Verification failure requests a clean SIGTERM stop of the candidate
+and retains it for inspection, without forcing termination.
+Candidates start with Docker restart disabled; the normal restart
+policy is restored only after verification, so a bad replacement cannot escape
+the manager's retry budget through Docker restarts.
+Transient action errors have at most three durable attempts, with
+backoff. An incident is latched across manager restarts. Inspect `reason`,
+`events`, `deployment` (the exact approved pair and native digests),
+`original` (image, container, mounts and original restart policy), and
+retained Docker logs. Keep the journal and clean backup as rollback evidence;
+recovery never deletes the backup or automatically restarts a known bad image.
+Another recovery of the same scope pauses while a prior operation's backup
+remains; an operator must review and retire that backup first.
+Resolve the cause and review the retained scope before an operator retires or
+archives an incident journal. Do not delete an in-flight journal to reset its
+retry budget. No path uses Docker's timed stop, SIGKILL, owner settings changes,
+or gate approval to make qualification pass.
+
+Focused fault injection (simulated Docker/SQL, not a live native qualification):
+
+```sh
+python3 scripts/test-supervisor-service-manager.py
+python3 scripts/test-supervisor-recovery.py
+```
+
+The existing real broker/tmux/PostgreSQL delivery regression is
+`controller::deliver::dashboard_mail_is_read_and_answered_by_the_same_live_cli`
+in `aq-supervisor-host`'s `supervisor_session` test binary. The new
+`controller::deliver::settings_outage_blocks_restart_but_clean_stop_and_replacement_deliver_queued_mail`
+regression faults the settings read without editing settings values, checks that
+restart cannot run, then proves clean shutdown and a replacement's real broker
+inbox read using the retained state/workspace and unchanged profile/notes. These
+tests use the fixture CLI with real broker calls, not provider subscriptions.
+A deployed recovery
+qualification must retain the manager journal with the canary's actual receipt,
+command audit and cursor evidence, followed by fleet promotion evidence. A unit
+test's simulated snapshots do not substitute for that record.

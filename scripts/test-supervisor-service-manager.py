@@ -109,6 +109,13 @@ class FleetTest(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 Fleet(dict(cfg, **extra))
 
+    def test_recovery_candidate_starts_without_docker_restart_loop(self):
+        fleet = self.fleet(codex=True, claude=False)
+        with patch.object(fleet, 'container', return_value={}):
+            fleet.create(PREFIX + SCOPE, SCOPE, restart_policy='no')
+        cmd = next(args for args, _ in self.calls if args[:2] == ['docker', 'create'])
+        self.assertEqual(cmd[cmd.index('--restart') + 1], 'no')
+
     def test_disabled_stale_stop_is_rejected_before_moving_controller(self):
         fleet = self.fleet()
         record = {'State': {'Running': True}}
@@ -135,6 +142,18 @@ class FleetTest(unittest.TestCase):
             fleet.upgrade(SCOPE)
             ready.assert_called_once_with(PREFIX + SCOPE, SCOPE)
         self.assertIn((['docker', 'rm', 'original'], None), self.calls)
+
+    def test_manual_upgrade_never_escalates_a_slow_clean_shutdown(self):
+        fleet = self.fleet()
+        record = {'Id': 'original', 'State': {'Running': True}}
+        with (patch.object(fleet, 'container', side_effect=[record, None, record]),
+              patch.object(fleet, 'require_disabled'),
+              patch.object(fleet, 'require_stopped'),
+              patch.object(fleet, 'require_owned')):
+            with self.assertRaisesRegex(ValueError, 'without forced termination'):
+                fleet.upgrade(SCOPE)
+        self.assertIn((['docker', 'kill', '--signal', 'SIGTERM', 'original'], None), self.calls)
+        self.assertFalse(any(args[1] in ['stop', 'rename', 'rm'] for args, _ in self.calls))
 
 
 if __name__ == '__main__':

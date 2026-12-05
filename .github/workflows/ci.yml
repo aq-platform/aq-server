@@ -43,6 +43,10 @@ jobs:
           python3 scripts/migration_catalog.py
           python3 scripts/test-migration-catalog.py
           python3 scripts/test-renumber-migrations.py
+      - name: Supervisor fleet recovery and release preflight fault injection
+        run: |
+          python3 scripts/test-supervisor-service-manager.py
+          python3 scripts/test-supervisor-recovery.py
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: Verify the pinned standalone worker and public contracts
