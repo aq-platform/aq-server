@@ -84,7 +84,9 @@ pub async fn settle_after_record(
     state: &AppState,
     report_id: Uuid,
 ) -> Result<Option<AutoSettlement>> {
-    settle_after_record_at(state, report_id, None).await
+    // Boxed: the settlement future is large, and callers (publication, the
+    // sweeps, result recording) await it inline on a bounded stack.
+    Box::pin(settle_after_record_at(state, report_id, None)).await
 }
 
 async fn settle_after_record_at(

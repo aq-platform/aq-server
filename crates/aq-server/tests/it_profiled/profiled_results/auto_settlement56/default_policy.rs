@@ -23,26 +23,36 @@ async fn outgoing_dependency_edits_do_not_invalidate_a_default_policy_result() {
         .await;
         env.recovery.cas.store(true, Ordering::SeqCst);
         let task = env.f.selection.lineage.task_id;
+        // Another task starts depending on this one: Graph serves the
+        // dependent and the outgoing edge, and moves this task's version.
+        env.recovery.edit_task(|_| {});
         {
             let mut context = env.recovery.context.lock().unwrap();
-            // Tombstones are ignored just as an absent removed edge is.
-            context["edges"] = json!([{"source":task,"target":Uuid::new_v4(),"edge_type":"blocks","deleted":removed}]);
+            let mut dependent = context["node"].clone();
+            dependent["id"] = json!(Uuid::new_v4());
+            let workspace = env.f.selection.lineage.workspace_id;
+            context["edges"] = json!([{"id":Uuid::new_v4(),"workspace_id":workspace,
+                "source":task,"target":dependent["id"],"edge_type":"blocks","description":null,
+                "version":1,"source_revision":null,"target_revision":null,"deleted":false,
+                "created_at":"2026-12-05T00:00:00Z"}]);
+            context["nodes"] = json!([dependent]);
         }
-        env.recovery.edit_task(|_| {});
-        env.check(
-            CheckedSource {
-                id: env.source,
-                checkpoint: &env.checkpoint,
-            },
-            &env.validator,
-            "passed",
-        )
-        .await;
+        let mut edits = 1;
+        if removed {
+            // It stops depending on it again: Graph omits the removed edge.
+            env.recovery.edit_task(|_| {});
+            let mut context = env.recovery.context.lock().unwrap();
+            context["edges"] = json!([]);
+            context["nodes"] = json!([]);
+            edits += 1;
+        }
+        // The pilot launch has no required checks; delivery is not required.
+        assert!(env.validator.is_empty());
         let s = env.settle().await;
         assert_eq!(s.disposition, AutoDisposition::Confirmed, "{s:?}");
         assert_eq!(
             env.bodies.lock().unwrap()[0]["operations"][0]["expected_version"],
-            json!(env.expected_version + 1)
+            json!(env.expected_version + edits)
         );
         assert!(!env.holds_task().await);
     }

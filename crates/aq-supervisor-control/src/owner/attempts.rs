@@ -35,8 +35,12 @@ pub(super) async fn authorize(
     let attempt: Uuid = id
         .parse()
         .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid attempt ID"))?;
+    // The launch's spec names its project; its source observation (never null)
+    // pins the same project for a launch whose spec does not carry it.
     let actual: Option<String> = sqlx::query_scalar(
-        "SELECT execution_spec#>>'{lifecycle,project_id}' FROM profiled_launches WHERE attempt_id=$1",
+        "SELECT COALESCE(l.execution_spec#>>'{lifecycle,project_id}',o.project_id::text)
+         FROM profiled_launches l JOIN admission_source_observations o ON o.observation_id=l.source_observation_id
+         WHERE l.attempt_id=$1",
     )
     .bind(attempt)
     .fetch_optional(pool)
