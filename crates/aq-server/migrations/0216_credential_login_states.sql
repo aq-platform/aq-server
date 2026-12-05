@@ -29,4 +29,4 @@ CREATE TABLE credential_reload_operations (
  PRIMARY KEY (actor_id, operation_id)
 );
 
-UPDATE meta SET value='215' WHERE key='state_format_version';
+UPDATE meta SET value='216' WHERE key='state_format_version';
