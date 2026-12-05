@@ -7,7 +7,8 @@ server by `it_dashboard::supervisor_turns::stream::list_matches_the_dashboard_co
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `phase` | string | Session phase, `unavailable` for stale or absent heartbeat, or `stopped` for a disabled supervisor without a live session. |
+| `phase` | string | Session phase, `unavailable` for stale or absent heartbeat, `stopped` for a disabled supervisor without a live session, or `degraded` while the controller is alive (fresh heartbeat) but its steps fail. A successful step returns it to the session phase. |
+| `last_error` | string or null | While `degraded`: the failing controller stage, how many steps failed in a row and since when (fixed text, never settings values or native output). Null otherwise. |
 | `running_since_ms` | integer or null | Retained session start time while its recorded phase is running. |
 | `restarts` | integer | Session restart count; zero before first start. |
 | `unread_count` | integer | Inbox messages not acknowledged as read, including delivered messages. |
