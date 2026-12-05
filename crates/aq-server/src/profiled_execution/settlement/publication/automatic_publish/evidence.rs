@@ -17,12 +17,15 @@ impl Prepared<'_> {
         result: Option<&Value>,
         head: Option<&SourceHead>,
     ) -> Value {
-        self.target
+        let mut evidence = self
+            .target
             .evidence(&self.base, self.candidate.oid())
-            .render(phase, result, head)
+            .render(phase, result, head);
+        evidence["recorded_head"] = json!(self.recorded);
+        evidence
     }
     /// Replaces this owner's fence with the final evidence. A published head
-    /// advances by compare-and-swap from the exact expected_old; if the recorded
+    /// advances by compare-and-swap from the frozen recorded AQ head; if that
     /// head moved meanwhile, the publication is recorded indeterminate (held).
     pub(super) async fn record(&self, state: &AppState, recorded: Recorded) -> Result<Step> {
         let publication = self.publication;

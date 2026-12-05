@@ -161,7 +161,8 @@ async fn moved_target_that_conflicts_is_unpublished_rework_and_never_advances_so
             target_moved(&moved),
             json!({"ok":true,"result":{"candidate_id":"OP","state":"conflicted","candidate":null,
                 "clean_prefix":{"algorithm":"sha1","hex":moved},"retention_handle":"OP","conflict_step":0,
-                "conflicting_paths":[],"conflict_path_count":1,"conflict_paths_truncated":false}}),
+                "conflicting_paths":[{"encoding":"hex","value":"7372632f6c69622e7273"}],
+                "conflict_path_count":1,"conflict_paths_truncated":false}}),
         ],
     )
     .await;
@@ -176,12 +177,15 @@ async fn moved_target_that_conflicts_is_unpublished_rework_and_never_advances_so
     assert!(head_of(env).await.is_none());
     // B4 never replaces it from the same immutable export: the conflict would recur.
     let mut tx = pool.begin().await.unwrap();
-    let task = results::load_locked(&env.f.state, &mut tx, env.report.report_id)
+    let result = results::load_locked(&env.f.state, &mut tx, env.report.report_id)
         .await
-        .unwrap()
-        .spec
-        .task
-        .task_id;
+        .unwrap();
+    // A publication conflict preserves the original result and checkpoint.
+    let retained = aq_server::source_retention::load_confirmed_locked(&mut tx, env.source, &result)
+        .await
+        .unwrap();
+    assert_eq!(retained.manifest.checkpoint.hex, env.checkpoint);
+    let task = result.spec.task.task_id;
     tx.rollback().await.unwrap();
     let assessed = aq_server::profiled_execution::replacement::assess_task(&env.f.state, task, NOW)
         .await
