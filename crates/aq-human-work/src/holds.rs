@@ -349,21 +349,20 @@ pub async fn graph_completion_wait(pool: &PgPool, hold: &Hold) -> Option<Value> 
     )
 }
 
-/// The retry approval has a durable check date even if its request was interrupted.
+/// Pending approvals retain their check date. Expired evidence waits remain an
+/// operator escalation while the same predecessor holds the task; selecting the
+/// latest intent before filtering prevents an old lapse resurfacing after success.
 pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Option<Value> {
-    let (operation, next, owner_available, predecessor, reason): (
-        Uuid,
-        i64,
-        bool,
-        Option<Uuid>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT i.operation_id,floor(extract(epoch FROM i.next_check_at)*1000)::bigint,
-          COALESCE(u.role='owner',false),i.predecessor,
-          CASE WHEN i.released_at IS NULL THEN to_jsonb(i)->>'wait_reason' END
+    let row = sqlx::query(
+        "SELECT i.operation_id,floor(extract(epoch FROM i.next_check_at)*1000)::bigint AS next_check_ms,
+          COALESCE(u.role='owner',false) AS owner_available,i.predecessor,
+          CASE WHEN i.released_at IS NULL THEN to_jsonb(i)->>'wait_reason' END AS wait_reason,
+          d.disposition,d.response->>'reason' AS refusal,
+          EXISTS(SELECT 1 FROM execution_attempts a
+            WHERE a.attempt_id=i.predecessor AND a.task_id=i.task_id AND a.holds_task) AS holding
          FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
          LEFT JOIN users u ON u.id=d.principal_id
-         WHERE i.project_id=$1 AND i.task_id=$2 AND d.disposition IN ('pending','unknown')
+         WHERE i.project_id=$1 AND i.task_id=$2
          ORDER BY d.created_at DESC,i.operation_id DESC LIMIT 1",
     )
     .bind(project)
@@ -371,6 +370,26 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
     .fetch_optional(pool)
     .await
     .ok()??;
+    let operation: Uuid = row.get("operation_id");
+    let next: i64 = row.get("next_check_ms");
+    let owner_available: bool = row.get("owner_available");
+    let predecessor: Option<Uuid> = row.get("predecessor");
+    let reason: Option<String> = row.get("wait_reason");
+    let disposition: String = row.get("disposition");
+    let refusal: Option<String> = row.get("refusal");
+    let holding: bool = row.get("holding");
+    if !matches!(disposition.as_str(), "pending" | "unknown") {
+        if !holding {
+            return None;
+        }
+        return retry_escalation(
+            operation,
+            predecessor,
+            reason,
+            &disposition,
+            refusal.as_deref(),
+        );
+    }
     let (owner, wake, message) = match (owner_available, reason.as_deref()) {
         (false, _) => (
             "project_owner",
@@ -408,6 +427,22 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
         "hold_reason":reason,"message":message,"blocker_owner":owner,
         "wake_condition":wake,"next_check_at_ms":next}),
     )
+}
+
+/// The refusal and original blocker are durable owner records, not a new retry.
+pub(crate) fn retry_escalation(
+    operation: Uuid,
+    predecessor: Option<Uuid>,
+    reason: Option<String>,
+    disposition: &str,
+    refusal: Option<&str>,
+) -> Option<Value> {
+    (disposition == "rejected" && refusal == Some("owner_retry_evidence_wait_expired")).then(|| {
+        json!({"code":"owner_retry_evidence_wait_expired","operation_id":operation,
+            "attempt_id":predecessor,"hold_reason":reason,"blocker_owner":"aq_operator",
+            "wake_condition":"original_retry_evidence_reviewed",
+            "message":"The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence."})
+    })
 }
 
 /// A granted attempt whose agent has not started within its launch deadline (Settings ›

@@ -956,3 +956,38 @@ fn blockers_beyond_the_previous_context_limit_still_prevent_readiness() {
     assert_eq!(r["state"], "waiting");
     assert_eq!(r["blockers"][69]["satisfied"], false);
 }
+
+#[test]
+fn expired_owner_retry_escalates_with_original_evidence_reason() {
+    let operation = Uuid::new_v4();
+    let attempt = Some(Uuid::new_v4());
+    for blocker in [
+        "replacement_effects_unreconciled",
+        "replacement_source_retention_unknown",
+    ] {
+        let shown = crate::holds::retry_escalation(
+            operation,
+            attempt,
+            Some(blocker.into()),
+            "rejected",
+            Some("owner_retry_evidence_wait_expired"),
+        )
+        .unwrap();
+        assert_eq!(shown["operation_id"], json!(operation));
+        assert_eq!(shown["attempt_id"], json!(attempt));
+        assert_eq!(shown["hold_reason"], blocker);
+        assert_eq!(shown["code"], "owner_retry_evidence_wait_expired");
+        assert_eq!(shown["blocker_owner"], "aq_operator");
+        assert_eq!(shown["wake_condition"], "original_retry_evidence_reviewed");
+        assert!(shown.get("next_check_at_ms").is_none());
+    }
+    for (disposition, reason) in [
+        ("confirmed", None),
+        ("conflict", None),
+        ("rejected", Some("retry_predecessor_abandoned")),
+    ] {
+        assert!(
+            crate::holds::retry_escalation(operation, attempt, None, disposition, reason).is_none()
+        );
+    }
+}

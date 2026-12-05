@@ -158,11 +158,18 @@ async fn owner_retry_with_pending_recovery_and_unretained_source_reaches_a_bound
     sweep.await.unwrap();
     let result = result.expect("retry terminates on the first due check after its deadline");
     assert_eq!(result["reason"], "owner_retry_evidence_wait_expired");
-    assert!(
-        aq_human_work::owner_retry_wait(&pool, x.project(), task)
-            .await
-            .is_none()
+    let escalation = aq_human_work::owner_retry_wait(&pool, x.project(), task)
+        .await
+        .expect("an expired retry remains visible with its original blocker");
+    assert_eq!(escalation["code"], "owner_retry_evidence_wait_expired");
+    assert_eq!(escalation["operation_id"], json!(operation));
+    assert_eq!(escalation["attempt_id"], json!(start.binding.attempt_id));
+    assert_eq!(
+        escalation["hold_reason"],
+        "replacement_effects_unreconciled"
     );
+    assert_eq!(escalation["blocker_owner"], "aq_operator");
+    assert!(escalation.get("next_check_at_ms").is_none());
     assert_eq!(
         live_claims(&x).await,
         1,
@@ -198,6 +205,32 @@ async fn owner_retry_with_pending_recovery_and_unretained_source_reaches_a_bound
         x.act(&request).await.1["data"],
         result,
         "terminal refusal replays exactly"
+    );
+    let next = retry_request(&x);
+    let (status, body) = x.act(&next).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let waiting = aq_human_work::owner_retry_wait(&pool, x.project(), task)
+        .await
+        .unwrap();
+    assert_eq!(waiting["code"], "owner_retry_pending");
+    assert_eq!(waiting["operation_id"], next["operation_id"]);
+
+    let actor = x.f.state.store.find_user(x.f.actor).await.unwrap().unwrap();
+    aq_server::profiled_execution::disposition::abandon(
+        &x.f.state,
+        &actor,
+        start.binding.attempt_id,
+        &aq_server::profiled_execution::disposition::Request {
+            operation_id: Uuid::new_v4(),
+            reason: "operator reviewed unretained stopped work".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        aq_human_work::owner_retry_wait(&pool, x.project(), task)
+            .await
+            .is_none()
     );
 }
 

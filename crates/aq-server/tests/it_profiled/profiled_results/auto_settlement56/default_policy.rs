@@ -292,6 +292,13 @@ async fn version_conflict_holds_and_never_overwrites() {
     assert_eq!(s.disposition, AutoDisposition::Held, "{s:?}");
     assert_eq!(s.reason.as_deref(), Some("graph_version_conflict"));
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    // Incident 378f4aa1: a terminal completion conflict is held, not rework.
+    // Replaying facts reconciliation cannot manufacture replacement proofs;
+    // the approved retry must eventually escalate this missing evidence.
+    let facts = settlement::record_replacement_facts(&env.f.state, env.report.report_id)
+        .await
+        .unwrap();
+    assert!(!facts.changed && !facts.source_retained && !facts.effects_quiescent);
     // Re-evaluation never re-dispatches the stale expected version.
     let s = env.settle().await;
     assert_eq!(s.reason.as_deref(), Some("graph_version_conflict"));
