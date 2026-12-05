@@ -438,9 +438,9 @@ fn frozen_commit<'a>(
     policy: &SourceSelection,
     observed: &'a source::Observation,
 ) -> Option<&'a str> {
-    match policy {
-        SourceSelection::Immutable { .. } => None,
-        SourceSelection::NamedRef { .. } => Some(observed.admission.resolved_object.hex.as_str()),
+    match (policy, &observed.admission.selection) {
+        (SourceSelection::Immutable { .. }, SourceSelection::Immutable { .. }) => None,
+        _ => Some(observed.admission.resolved_object.hex.as_str()),
     }
 }
 async fn first_eligible_task<F, Fut>(

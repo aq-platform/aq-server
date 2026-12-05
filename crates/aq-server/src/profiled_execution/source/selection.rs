@@ -10,11 +10,16 @@ impl Selected {
         let mut evidence = BTreeMap::new();
         let selection = fixed.as_ref().map_or_else(
             || policy.source.clone(),
-            |fixed| SourceSelection::Immutable {
-                object: ObjectId {
-                    format: ObjectFormat::Sha1,
-                    hex: fixed.hex.clone(),
-                },
+            |fixed| {
+                fixed
+                    .selection
+                    .clone()
+                    .unwrap_or_else(|| SourceSelection::Immutable {
+                        object: ObjectId {
+                            format: ObjectFormat::Sha1,
+                            hex: fixed.hex.clone(),
+                        },
+                    })
             },
         );
         // The export transfer (or handoff candidate) is the retained byte owner.
@@ -38,6 +43,10 @@ impl Selected {
         enrolled: bool,
         _offer: Option<&TaskContext>,
     ) -> Result<ObjectId, AppError> {
+        if let Some(synced) = self.evidence.get("main_sync") {
+            let synced = serde_json::from_value(synced.clone()).map_err(|_| refused())?;
+            return self.apply_sync(reader, synced);
+        }
         let reference = match &self.selection {
             SourceSelection::Immutable { object } => return Ok(object.clone()),
             SourceSelection::NamedRef { reference } => reference.as_str().to_owned(),
@@ -251,7 +260,7 @@ impl Selected {
 /// The merges an offer's base must contain: those of the task's completed
 /// blockers. A Context that omitted relationships cannot list every blocker,
 /// so Graph's relationship pages list them, checked against its aggregate.
-async fn offer_ancestry(
+pub(super) async fn offer_ancestry(
     state: &AppState,
     repository: aq_delivery::commands::GitTarget,
     offer: &TaskContext,
