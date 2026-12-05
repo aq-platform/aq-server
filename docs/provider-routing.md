@@ -39,6 +39,13 @@ bypasses capacity or credentials. Policy is retained in route history and compac
 task metadata. Older catalogs and artifacts remain frozen; enabling `host_v13`
 uses the normal new-namespace procedure.
 
+An owner route (`task.route.set`) is different: its `harnesses` and `providers`
+are limits, not preferences. Selection treats them as `required_harnesses` and
+`required_providers` of the route's policy (where the route's own `balancing`
+states none, with the default weights otherwise). The route is read from task
+metadata at every placement, so a retry is limited the same way. A node without
+a listed harness and provider serves no candidate for the task.
+
 Every candidate trace records provider/cell headroom, raw account and preferred
 window usage, freshness, remaining budget per hour, ceiling status, weights and
 score. These traces are retained in the resolved selection and its decision.
