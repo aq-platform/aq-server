@@ -148,21 +148,38 @@ async fn moved_target_reapplies_the_retained_result_and_publishes() {
 /// re-applied candidate conflicts, and nothing advances the source head.
 #[tokio::test]
 async fn moved_target_that_conflicts_is_unpublished_rework_and_never_advances_source() {
+    Box::pin(moved_target_conflict(false)).await;
+}
+
+/// A malformed conflict reply is not proof of a conflict. Keep the successful
+/// result held with its original checkpoint, rather than reworking it.
+#[tokio::test]
+async fn malformed_rebased_conflict_reply_keeps_the_retained_result_held() {
+    Box::pin(moved_target_conflict(true)).await;
+}
+
+async fn moved_target_conflict(malformed: bool) {
     use aq_server::profiled_execution::settlement::publication;
     let p = publish_env().await;
     let env = &p.env;
     let pool = env.f.db.pool().await;
     let moved = "d".repeat(40);
+    let mut conflicted = json!({"ok":true,"result":{"candidate_id":"OP","state":"conflicted","candidate":null,
+        "clean_prefix":{"algorithm":"sha1","hex":moved},"retention_handle":"OP","conflict_step":0,
+        "conflicting_paths":[{"encoding":"hex","value":"7372632f6c69622e7273"}],
+        "conflict_path_count":1,"conflict_paths_truncated":false}});
+    if malformed {
+        // This was the invalid fixture in the original regression: it claimed
+        // one untruncated path but supplied none, so protocol validation refused it.
+        conflicted["result"]["conflicting_paths"] = json!([]);
+    }
     let peer = git_peer(
         pool.clone(),
         p.socket.clone(),
         vec![
             ready_candidate(&"c".repeat(40)),
             target_moved(&moved),
-            json!({"ok":true,"result":{"candidate_id":"OP","state":"conflicted","candidate":null,
-                "clean_prefix":{"algorithm":"sha1","hex":moved},"retention_handle":"OP","conflict_step":0,
-                "conflicting_paths":[{"encoding":"hex","value":"7372632f6c69622e7273"}],
-                "conflict_path_count":1,"conflict_paths_truncated":false}}),
+            conflicted,
         ],
     )
     .await;
@@ -172,21 +189,36 @@ async fn moved_target_that_conflicts_is_unpublished_rework_and_never_advances_so
         .unwrap();
     let sent = peer.await.unwrap();
     assert_eq!(sent.len(), 3, "no push of a conflicted candidate");
-    env.assert_not_completed(&s, AutoDisposition::ReworkRequired, "delivery_unpublished")
-        .await;
+    if malformed {
+        env.assert_not_completed(&s, AutoDisposition::Held, "delivery_evidence_missing")
+            .await;
+        assert!(evidence_rows(env).await.is_empty(), "fence released");
+    } else {
+        env.assert_not_completed(&s, AutoDisposition::ReworkRequired, "delivery_unpublished")
+            .await;
+        let rows = evidence_rows(env).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "unpublished");
+        assert_eq!(rows[0].1["result"]["reason"], "conflicted");
+        assert_eq!(rows[0].1["expected_old"]["hex"], moved);
+        assert_eq!(rows[0].1["candidate_operation_id"], sent[2]["operation_id"]);
+    }
     assert!(head_of(env).await.is_none());
-    // B4 never replaces it from the same immutable export: the conflict would recur.
     let mut tx = pool.begin().await.unwrap();
     let result = results::load_locked(&env.f.state, &mut tx, env.report.report_id)
         .await
         .unwrap();
-    // A publication conflict preserves the original result and checkpoint.
+    // Neither a conflict nor an invalid reply releases the original checkpoint.
     let retained = aq_server::source_retention::load_confirmed_locked(&mut tx, env.source, &result)
         .await
         .unwrap();
     assert_eq!(retained.manifest.checkpoint.hex, env.checkpoint);
     let task = result.spec.task.task_id;
     tx.rollback().await.unwrap();
+    if malformed {
+        return;
+    }
+    // B4 never replaces it from the same immutable export: the conflict would recur.
     let assessed = aq_server::profiled_execution::replacement::assess_task(&env.f.state, task, NOW)
         .await
         .unwrap();
@@ -199,4 +231,14 @@ async fn moved_target_that_conflicts_is_unpublished_rework_and_never_advances_so
         ),
         "{assessed:?}"
     );
+    // Replaying final conflict evidence never creates another candidate or push.
+    std::fs::remove_file(&p.socket).unwrap();
+    let calls = silent_git(&p.socket);
+    let again = publication::deliver_then_settle(&env.f.state, &p.delivery, env.report.report_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.disposition, AutoDisposition::ReworkRequired);
+    assert_eq!(again.reason.as_deref(), Some("delivery_unpublished"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

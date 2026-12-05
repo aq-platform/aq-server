@@ -38,6 +38,10 @@ that the original source-owner confirmation is still readable after rework.
 Its conflict reply must include a hex-encoded path for its declared count of
 one: an empty list with `conflict_paths_truncated=false` is a protocol error,
 not evidence of a conflicting candidate.
+The companion malformed-reply regression exercises that invalid reply explicitly:
+the publication fence is released, delivery stays held, and the same source-owner
+confirmation remains readable. The valid-conflict case also checks the recorded
+conflict reason, rebased candidate identity and base, and replay without Git I/O.
 
 ## Recovery of the reported results
 
@@ -48,6 +52,7 @@ not a claim that the objects were inspected or any result was recovered here.
 | Result | Reported state | Recovery |
 | --- | --- | --- |
 | `11160b05` (CI-LOCAL), `a38f1d00` (CI receipt), `69726056` (CP2), `1ddbc654` (HANDOFF-FIX) | Unpublished delivery rework | Recover the original imported checkpoint if its central retention is still active. The new publisher does not reopen final rework rows. |
+| CP2's other held result (task `4d15effb`; result ID not supplied) | A second unpublished hold was reported | Obtain its exact report ID and digest first, then use the same retention checks and recovery procedure. |
 | `e17e573f-e661-49f0-b89d-1da22b64f3ba` (HANDOFF-FIX, current admitted base) | Same hold; publication lookup cannot find it | Inspect the automatic publisher's evidence and original source confirmation; a current admitted base alone does not establish which target was used for publication. |
 | `beccceed` (HANDOFF-FIX) | Already on main via publication `5ddf84ad`, according to the task report | Verify that exact publication and settle the outstanding task/attempt ownership. It does not need another source publication. |
 
@@ -81,3 +86,32 @@ If the central checkpoint is no longer available, recovery requires an
 independently preserved exact patch or a fresh attempt. An owner-authorized
 fresh retry is also available when source recovery is not chosen. Neither
 inspection nor this document grants authority to publish or complete a task.
+
+## Sandbox verification (2026-12-05)
+
+The supplied tree already included the publisher/base-selection changes and the
+valid conflict-path fixture. This follow-up adds the malformed-reply regression,
+final conflict-evidence assertions and replay coverage. The production publisher
+code remains as supplied.
+
+Cargo checks use `CARGO_TARGET_DIR=/tmp/aq-target` and
+`CARGO_HOME=/tmp/aq-cargo`. Database tests use a disposable PostgreSQL 15 instance
+under `/tmp`, with `DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres`.
+They use synthetic Git/Graph peers and do not inspect the live held results.
+
+| Command | Outcome |
+| --- | --- |
+| `cargo test -p aq-server --test it_profiled --locked profiled_results::auto_settlement56::publication:: -- --test-threads=1` | Passed: 12 tests, including the previously failing conflict regression and the malformed-reply regression. |
+| `cargo test -p aq-server --features project_environments --test it_profiled --locked profiled_results::auto_settlement56:: -- --test-threads=2` | Passed: 65 tests on the final Rust source, including publication, playbook recovery, redispatch and replacement cases. |
+| `cargo test -p aq-server --test it_dashboard --locked dashboard_task_knowledge::lifecycle::owner_completes_a_task_by_hand_only_when_nothing_else_owns_its_outcome -- --exact` | Passed: 1 test, covering all four completion rejection codes. |
+| `cargo test -p aq-delivery --lib --locked` | Passed: 159 tests. |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+| `python3 scripts/migration_catalog.py` | Passed: 216 contiguous migrations. |
+| `python3 scripts/build-budget.py` | Passed against ceilings: 74 test binaries; aq-server 116531 library lines. Main-relative comparison unavailable. |
+| `python3 scripts/renumber-migrations.py --check` | Unavailable: exit 2 because the snapshot has no Git metadata or `origin/main`. No migration was changed. |
+
+The supplied `/aq/main` comparison copy is absent. The temporary database was
+stopped after testing. No commit, push or live publication/recovery was performed.
