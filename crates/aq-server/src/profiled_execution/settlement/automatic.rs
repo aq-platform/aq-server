@@ -84,6 +84,14 @@ pub async fn settle_after_record(
     state: &AppState,
     report_id: Uuid,
 ) -> Result<Option<AutoSettlement>> {
+    settle_after_record_at(state, report_id, None).await
+}
+
+async fn settle_after_record_at(
+    state: &AppState,
+    report_id: Uuid,
+    observed: Option<aq_admission::TaskRevision>,
+) -> Result<Option<AutoSettlement>> {
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
     if super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
@@ -145,7 +153,17 @@ pub async fn settle_after_record(
         }
         Verdict::Hold(reason) => ("held", reason),
         Verdict::Complete => {
-            let task = r.spec.task.clone();
+            let Some(observed) = observed else {
+                let original = rebase::retained_context(&mut tx, &r).await;
+                tx.rollback().await.map_err(db)?;
+                let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
+                return Box::pin(settle_after_record_at(state, report_id, Some(task))).await;
+            };
+            let task = rebase::expected_for(&r, &observed).clone();
+            let mut evidence = evidence;
+            if task != r.spec.task {
+                evidence["expected_task"] = json!(task);
+            }
             let row =
                 prepare_locked(state, &mut tx, &r, &task, evidence, time, "Default policy").await?;
             return dispatch(state, tx, &row, &r).await.map(Some);
@@ -224,6 +242,18 @@ pub(crate) async fn recover_held_for_retry_exact(
         .map_err(db)?,
         _ => report,
     };
+    let report = match report {
+        Some(_) => report,
+        None => sqlx::query_scalar(
+            "SELECT h.report_id FROM profiled_result_heads h JOIN execution_attempts a USING(attempt_id)
+             JOIN profiled_auto_settlements s ON s.report_id=h.report_id
+             WHERE a.task_id=$1 AND a.holds_task AND s.disposition='held' AND s.reason='graph_version_conflict'",
+        )
+        .bind(task)
+        .fetch_optional(&state.store.pool)
+        .await
+        .map_err(db)?,
+    };
     if let Some(report) = report
         && aq_delivery::git_grant::is_retry_report(&state.store.pool, report, predecessor)
             .await
@@ -280,7 +310,11 @@ async fn replacement_facts(
             .await?
             .is_none();
     let reworked = match settlement {
-        Some(ref s) => s.disposition == AutoDisposition::ReworkRequired,
+        Some(ref s) => {
+            s.disposition == AutoDisposition::ReworkRequired
+                || (s.disposition == AutoDisposition::Held
+                    && s.reason.as_deref() == Some(VERSION_CONFLICT))
+        }
         None if owner_retry || (!view.revoked && view.cancellation_id.is_none()) => {
             cancelled_retry
                 || aq_delivery::git_grant::held_report(&mut *tx, r.spec.task.task_id)
@@ -653,6 +687,9 @@ async fn dispatch(
         .ok_or(crate::error::AppError::Internal)?;
     let s = status(&row)?;
     tx.commit().await.map_err(db)?;
+    if s.disposition == AutoDisposition::Held && s.reason.as_deref() == Some(VERSION_CONFLICT) {
+        Box::pin(replacement_facts_after_rework(state, report_id)).await;
+    }
     Ok(s)
 }
 

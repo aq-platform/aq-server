@@ -1,0 +1,75 @@
+//! Attempt mutations name an attempt, whose launch pins its project.
+use axum::{
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use uuid::Uuid;
+
+fn target<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    if method != Method::POST {
+        return None;
+    }
+    match path.split('/').collect::<Vec<_>>()[..] {
+        [
+            "",
+            "api",
+            "execution",
+            "attempts",
+            id,
+            "cancel" | "disposition",
+        ] => Some(id),
+        _ => None,
+    }
+}
+
+pub(super) async fn authorize(
+    pool: &sqlx::PgPool,
+    project: Uuid,
+    method: &Method,
+    path: &str,
+) -> Result<bool, Response> {
+    let Some(id) = target(method, path) else {
+        return Ok(false);
+    };
+    let error = |status, message| aq_manual_sessions::Error(status, message).into_response();
+    let attempt: Uuid = id
+        .parse()
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid attempt ID"))?;
+    let actual: Option<String> = sqlx::query_scalar(
+        "SELECT execution_spec#>>'{lifecycle,project_id}' FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?
+    .flatten();
+    match actual.and_then(|p| p.parse::<Uuid>().ok()) {
+        Some(actual) if actual == project => Ok(true),
+        Some(_) => Err(error(
+            StatusCode::FORBIDDEN,
+            "Project supervisor can act only on its own project",
+        )),
+        None => Err(error(StatusCode::NOT_FOUND, "Attempt not found")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_registered_attempt_mutations_use_launch_scope() {
+        for verb in ["cancel", "disposition"] {
+            let path = format!("/api/execution/attempts/id/{verb}");
+            assert_eq!(target(&Method::POST, &path), Some("id"));
+            assert_eq!(target(&Method::GET, &path), None);
+        }
+        for path in [
+            "/api/execution/attempts/id/unknown",
+            "/api/execution/attempts/id/disposition/extra",
+            "/api/supervisors/id/control",
+        ] {
+            assert_eq!(target(&Method::POST, path), None);
+        }
+    }
+}
