@@ -65,11 +65,24 @@ impl Publication {
         let Some(base) = self.base(state, delivery).await? else {
             return Ok(None);
         };
-        let Some(candidate) = self.candidate(delivery, &base).await? else {
+        self.prepare_on(delivery, self.target.clone(), (base.clone(), base))
+            .await
+    }
+    /// The candidate for `target` built on `base`; `recorded` is the head AQ had
+    /// recorded when the publication started (the compare-and-swap's old value).
+    pub(super) async fn prepare_on(
+        &self,
+        delivery: &DeliveryService,
+        target: PublicationTarget,
+        (recorded, base): (ObjectId, ObjectId),
+    ) -> Result<Option<Prepared<'_>>> {
+        let Some(candidate) = self.candidate(delivery, &target, &base).await? else {
             return Ok(None);
         };
         Ok(Some(Prepared {
             publication: self,
+            target,
+            recorded,
             base,
             candidate,
         }))
@@ -115,9 +128,10 @@ impl Publication {
     async fn candidate(
         &self,
         delivery: &DeliveryService,
+        target: &PublicationTarget,
         base: &ObjectId,
     ) -> Result<Option<Candidate>> {
-        let report_id = self.target.report_id;
+        let report_id = target.report_id;
         // Candidate creation has no remote effect; it may run before the fence.
         let checkpoint = SavedCheckpoint {
             task: self.result.spec.task.task_id,
@@ -125,7 +139,7 @@ impl Publication {
             oid: &self.checkpoint,
         };
         let created = delivery
-            .create_candidate(checkpoint.request(&self.target, base))
+            .create_candidate(checkpoint.request(target, base))
             .await;
         let candidate = match created {
             Ok(receipt) => match receipt.outcome {

@@ -78,19 +78,32 @@ async fn claimed_changes_that_did_not_land_are_reworked() {
     }
 }
 
+fn target_moved(observed: &str) -> Value {
+    json!({"ok":true,"operation_state":"complete","result":{"outcome":"rejected","reason":"target_moved",
+        "observed_target":{"algorithm":"sha1","hex":observed},"observed_at":"2026-11-05T00:00:00Z"}})
+}
+
+/// 11ea08ad: main advanced outside AQ while the attempt ran, so the publish was
+/// refused with `target_moved`. The successful, retained result is re-applied on the
+/// observed head and published, never reworked into a hold that discards it
+/// (`replacement_after_unpublished_delivery_needs_new_source`).
 #[tokio::test]
-async fn moved_target_is_unpublished_rework_and_never_advances_source() {
+async fn moved_target_reapplies_the_retained_result_and_publishes() {
     use aq_server::profiled_execution::settlement::publication;
     let p = publish_env().await;
     let env = &p.env;
     let pool = env.f.db.pool().await;
+    let (moved, rebased) = ("d".repeat(40), "e".repeat(40));
     let peer = git_peer(
         pool.clone(),
         p.socket.clone(),
         vec![
             ready_candidate(&"c".repeat(40)),
-            json!({"ok":true,"operation_state":"complete","result":{"outcome":"rejected","reason":"target_moved",
-                "observed_target":{"algorithm":"sha1","hex":"d".repeat(40)},"observed_at":"2026-11-05T00:00:00Z"}}),
+            target_moved(&moved),
+            ready_candidate(&rebased),
+            json!({"ok":true,"operation_state":"complete","result":{"outcome":"applied","target":"refs/heads/main",
+                "old":{"algorithm":"sha1","hex":moved},"new":{"algorithm":"sha1","hex":rebased},
+                "acknowledged_at":"2026-11-05T00:00:01Z"}}),
         ],
     )
     .await;
@@ -98,22 +111,69 @@ async fn moved_target_is_unpublished_rework_and_never_advances_source() {
         .await
         .unwrap()
         .unwrap();
-    peer.await.unwrap();
-    env.assert_not_completed(&s, AutoDisposition::ReworkRequired, "delivery_unpublished")
-        .await;
-    let source = &admitted(env).await;
-    assert!(
-        publication::current_head(
-            &pool,
-            source.project_id,
-            source.repository_id,
-            source.repository_binding_generation,
-            "refs/heads/main",
-        )
+    let sent = peer.await.unwrap();
+    assert_eq!(s.disposition, AutoDisposition::Confirmed, "{s:?}");
+    assert_eq!(s.evidence["delivery"]["state"], "published", "{s:?}");
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1, "one Graph completion");
+    // The same retained checkpoint, built again on the observed head under new
+    // operations; the refused push is never sent again.
+    assert_eq!(sent[2]["operation"], "candidate.create");
+    assert_eq!(sent[2]["params"]["base"]["hex"], json!(moved));
+    assert_eq!(
+        sent[2]["params"]["sources"], sent[0]["params"]["sources"],
+        "same retained source"
+    );
+    assert_ne!(sent[2]["operation_id"], sent[0]["operation_id"]);
+    assert_eq!(sent[3]["operation"], "publish");
+    assert_eq!(sent[3]["params"]["expected_old"]["hex"], json!(moved));
+    assert_eq!(sent[3]["params"]["candidate_id"], sent[2]["operation_id"]);
+    assert_ne!(sent[3]["operation_id"], sent[1]["operation_id"]);
+    let head = head_of(env).await.expect("source head");
+    assert_eq!(
+        (head.oid.as_str(), head.previous.as_str()),
+        (rebased.as_str(), moved.as_str())
+    );
+    assert_eq!(head.sequence, 1);
+    // Replay is idempotent and does no aq-git I/O.
+    std::fs::remove_file(&p.socket).unwrap();
+    let again = publication::deliver_then_settle(&env.f.state, &p.delivery, env.report.report_id)
         .await
         .unwrap()
-        .is_none()
-    );
+        .unwrap();
+    assert_eq!(again.disposition, AutoDisposition::Confirmed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// A result that really conflicts with the moved target is still reworked: the
+/// re-applied candidate conflicts, and nothing advances the source head.
+#[tokio::test]
+async fn moved_target_that_conflicts_is_unpublished_rework_and_never_advances_source() {
+    use aq_server::profiled_execution::settlement::publication;
+    let p = publish_env().await;
+    let env = &p.env;
+    let pool = env.f.db.pool().await;
+    let moved = "d".repeat(40);
+    let peer = git_peer(
+        pool.clone(),
+        p.socket.clone(),
+        vec![
+            ready_candidate(&"c".repeat(40)),
+            target_moved(&moved),
+            json!({"ok":true,"result":{"candidate_id":"OP","state":"conflicted","candidate":null,
+                "clean_prefix":{"algorithm":"sha1","hex":moved},"retention_handle":"OP","conflict_step":0,
+                "conflicting_paths":[],"conflict_path_count":1,"conflict_paths_truncated":false}}),
+        ],
+    )
+    .await;
+    let s = publication::deliver_then_settle(&env.f.state, &p.delivery, env.report.report_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = peer.await.unwrap();
+    assert_eq!(sent.len(), 3, "no push of a conflicted candidate");
+    env.assert_not_completed(&s, AutoDisposition::ReworkRequired, "delivery_unpublished")
+        .await;
+    assert!(head_of(env).await.is_none());
     // B4 never replaces it from the same immutable export: the conflict would recur.
     let mut tx = pool.begin().await.unwrap();
     let task = results::load_locked(&env.f.state, &mut tx, env.report.report_id)
