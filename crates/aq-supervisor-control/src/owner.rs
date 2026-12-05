@@ -18,6 +18,8 @@ tokio::task_local! {
     pub static DELEGATED_OWNER: ReadOwner;
 }
 
+mod questions;
+
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
 fn owner_uri(uri: &Uri) -> Option<Uri> {
@@ -48,7 +50,7 @@ async fn action_payload(
 async fn project_body(
     pool: &sqlx::PgPool,
     project: uuid::Uuid,
-    target: (&Method, &Uri),
+    target: (&Method, &mut Uri),
     body: Body,
 ) -> Result<Body, Response> {
     let (method, uri) = target;
@@ -62,6 +64,9 @@ async fn project_body(
         )
         .into_response()
     };
+    if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
+        return Ok(body);
+    }
     if !names_only(project, method, uri.path(), json.as_ref()) {
         return Err(refusal());
     }
@@ -163,13 +168,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);
             let (parts, body) = request.into_parts();
-            let uri = match owner_uri(&parts.uri) {
+            let mut uri = match owner_uri(&parts.uri) {
                 Some(uri) => uri,
                 None => return StatusCode::BAD_REQUEST.into_response(),
             };
             let body = match permit.project {
                 Some(project) => {
-                    match project_body(&pool, project, (&parts.method, &uri), body).await {
+                    match project_body(&pool, project, (&parts.method, &mut uri), body).await {
                         Ok(body) => body,
                         Err(response) => return response,
                     }
