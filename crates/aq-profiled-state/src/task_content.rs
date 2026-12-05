@@ -178,6 +178,20 @@ mod tests {
     }
 
     #[test]
+    fn adding_or_removing_a_dependent_preserves_the_tasks_own_blockers() {
+        // Startup omits outgoing blocks edges. Neither their addition nor
+        // their removal changes the incoming blocker that the work used.
+        for removed in [false, true] {
+            let mut edges = dependency();
+            if !removed {
+                edges.push(edge(11, 2, 4, "blocks"));
+            }
+            let revision = rebased_for(raw_node(4, 3), edges).unwrap();
+            assert_eq!((revision.version, revision.content_revision), (4, 3));
+        }
+    }
+
+    #[test]
     fn a_content_or_dependency_edit_keeps_the_pinned_version() {
         for (field, value) in [
             ("title", json!("Another title")),

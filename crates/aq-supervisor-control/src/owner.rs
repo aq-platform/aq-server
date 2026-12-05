@@ -18,6 +18,7 @@ tokio::task_local! {
     pub static DELEGATED_OWNER: ReadOwner;
 }
 
+mod attempts;
 mod questions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
@@ -65,6 +66,9 @@ async fn project_body(
         .into_response()
     };
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
+        return Ok(body);
+    }
+    if attempts::authorize(pool, project, method, uri.path()).await? {
         return Ok(body);
     }
     if !names_only(project, method, uri.path(), json.as_ref()) {
