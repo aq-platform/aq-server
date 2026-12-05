@@ -345,6 +345,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-host-control"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "aq-human-cursor"
 version = "0.1.0"
 dependencies = [
@@ -957,6 +975,7 @@ dependencies = [
  "aq-environment-templates",
  "aq-environments",
  "aq-history-caps",
+ "aq-host-control",
  "aq-human-cursor",
  "aq-human-http",
  "aq-human-work",

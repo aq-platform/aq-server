@@ -1,0 +1,11 @@
+[Unit]
+Description=aq-host-control: carries out the AQ server's restart and deploy requests
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/aq-host-control --config /etc/aq/host-control.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

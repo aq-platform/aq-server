@@ -10,6 +10,7 @@ autotests = false
 
 [dependencies]
 aq-supervisor-control = { path = "../aq-supervisor-control" }
+aq-host-control = { path = "../aq-host-control" }
 aq-human-http = { path = "../aq-human-http" }
 aq-manual-sessions = { path = "../aq-manual-sessions" }
 aq-routing = { path = "../aq-routing" }

@@ -267,6 +267,15 @@ mod tests {
         }
     }
 
+    /// `server.restart` and `server.deploy` name no project: only the owner and
+    /// the global supervisor reach them.
+    #[test]
+    fn project_supervisors_cannot_restart_or_deploy_the_server() {
+        for path in ["/api/server/restart", "/api/server/deploy"] {
+            assert!(!names_only(P, &Method::POST, path, None), "{path}");
+        }
+    }
+
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
     /// refuses an attempt launched in another project.
     #[test]

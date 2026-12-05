@@ -1,0 +1,744 @@
+//! `server.restart` and `server.deploy`: Settings gate, guards, audit rows,
+//! the host's receipt (including a rolled-back deploy, run through the real
+//! executor) and what `server.status` reports afterwards.
+use aq_host_control::{
+    ErrorCode, Kind, Outcome, Receipt,
+    executor::{Steps, execute},
+    spool::Spool,
+};
+use aq_role_settings::{self as settings, supervisor::SupervisorLimits};
+use aq_server::{
+    AppState, config::Config, identity::verifier_from_config, server_control, test_support::TestDb,
+};
+use async_trait::async_trait;
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use chrono::{TimeZone, Utc};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const T0: i64 = 1_000_000_000;
+
+struct Fixture {
+    _db: TestDb,
+    state: AppState,
+    pool: sqlx::PgPool,
+    app: Router,
+    owner: Uuid,
+    spool: tempfile::TempDir,
+    repo: tempfile::TempDir,
+    /// The server's clock, in milliseconds.
+    now: Arc<AtomicI64>,
+    main: String,
+    side: String,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+async fn started() -> Fixture {
+    let db = TestDb::create().await;
+    let store = db.store().await;
+    let time = Utc.timestamp_millis_opt(T0).unwrap();
+    store
+        .bootstrap_owner("owner@localhost", "dev", "owner@localhost", time)
+        .await
+        .unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "--quiet", "-b", "main"]);
+    git(
+        repo.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "one"],
+    );
+    let main = git(repo.path(), &["rev-parse", "HEAD"]);
+    git(repo.path(), &["checkout", "--quiet", "-b", "side"]);
+    git(
+        repo.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "side"],
+    );
+    let side = git(repo.path(), &["rev-parse", "HEAD"]);
+    git(repo.path(), &["checkout", "--quiet", "main"]);
+    let config: Config = toml::from_str(&format!(
+        r#"
+format_version=1
+environment="development"
+[server]
+admin_bind="127.0.0.1:0"
+worker_bind="127.0.0.1:0"
+public_origin="http://127.0.0.1:8080"
+[auth]
+mode="dev"
+dev_email="owner@localhost"
+[bootstrap]
+owner_email="owner@localhost"
+enabled=true
+[host_control]
+spool_dir={:?}
+repository={:?}
+main_ref="main"
+fetch=false
+"#,
+        spool.path().display().to_string(),
+        repo.path().display().to_string()
+    ))
+    .unwrap();
+    let pool = db.pool().await;
+    let owner = sqlx::query_scalar("SELECT id FROM users WHERE role='owner'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let now = Arc::new(AtomicI64::new(T0));
+    let clock = {
+        let now = now.clone();
+        Arc::new(move || {
+            Utc.timestamp_millis_opt(now.load(Ordering::SeqCst))
+                .unwrap()
+        })
+    };
+    let state = AppState {
+        internal_work: Default::default(),
+        identity: verifier_from_config(&config.auth, reqwest::Client::new()),
+        config: Arc::new(config),
+        store,
+        clock,
+        agent_access: None,
+        source_retention: None,
+    };
+    Fixture {
+        _db: db,
+        app: aq_server::build_admin_router(state.clone()),
+        pool,
+        state,
+        owner,
+        spool,
+        repo,
+        now,
+        main,
+        side,
+    }
+}
+
+impl Fixture {
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("x-aq-dev-email", "owner@localhost")
+            .header("X-AQ-Request", "1")
+            .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    async fn settings(&self, restart: bool, deploy: bool, cooldown_ms: u64) {
+        let pool = &self.pool;
+        let (_, revision) = settings::supervisor_limits(pool).await.unwrap();
+        let limits = SupervisorLimits {
+            server_restart_enabled: restart.into(),
+            server_deploy_enabled: deploy.into(),
+            server_control_cooldown_ms: cooldown_ms,
+            server_control_health_timeout_ms: 30_000,
+            ..SupervisorLimits::default()
+        };
+        settings::save_supervisor_limits(
+            settings::Writer::new(pool, self.owner, T0).edit(revision, Uuid::new_v4()),
+            &limits,
+        )
+        .await
+        .unwrap();
+    }
+    async fn restart(&self, operation: Uuid, reason: &str) -> (StatusCode, Value) {
+        let body = json!({"operation_id": operation, "reason": reason});
+        self.call("POST", "/api/server/restart", Some(body)).await
+    }
+    async fn deploy(&self, operation: Uuid, commit: &str) -> (StatusCode, Value) {
+        let body = json!({"operation_id": operation, "commit": commit, "reason": "ship the fix"});
+        self.call("POST", "/api/server/deploy", Some(body)).await
+    }
+    fn spool(&self) -> Spool {
+        Spool::new(self.spool.path())
+    }
+    fn request_of(&self, operation: Uuid) -> aq_host_control::Request {
+        self.spool()
+            .pending()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.operation_id == operation)
+            .expect("the request is in the spool")
+    }
+    async fn row(&self, operation: Uuid) -> Value {
+        let (_, all) = self.call("GET", "/api/server/operations", None).await;
+        all["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["operation_id"] == json!(operation))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+    async fn control(&self, boot: &server_control::Boot) -> Value {
+        server_control::status(&self.state, boot).await
+    }
+    /// The host's receipt for a request it has claimed, then the server's settle.
+    async fn host_answers(
+        &self,
+        operation: Uuid,
+        outcome: Outcome,
+        error: Option<ErrorCode>,
+        commit: Option<&str>,
+        boot: &server_control::Boot,
+    ) {
+        let request = self.request_of(operation);
+        assert!(
+            self.spool().claim(operation).unwrap(),
+            "the host claims it once"
+        );
+        let receipt = Receipt {
+            commit: commit.map(str::to_string),
+            detail: "host".into(),
+            finished_at_ms: T0,
+            ..Receipt::new(&request, outcome, error)
+        };
+        self.spool().write_receipt(&receipt).unwrap();
+        let settled = server_control::settle_open(&self.state, boot)
+            .await
+            .unwrap();
+        assert_eq!(settled, Some(operation));
+    }
+}
+
+fn restarted() -> server_control::Boot {
+    server_control::Boot {
+        id: Uuid::new_v4(),
+        at_ms: T0 + 5_000,
+    }
+}
+
+#[tokio::test]
+async fn both_commands_are_off_by_default_and_the_refusal_is_audited_with_its_reason() {
+    let f = started().await;
+    let op = Uuid::new_v4();
+    let (status, body) = f.restart(op, "reload credentials").await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::FORBIDDEN, &json!("disabled")),
+        "{body}"
+    );
+    let (status, body) = f.deploy(Uuid::new_v4(), &f.main).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::FORBIDDEN, &json!("disabled")),
+        "{body}"
+    );
+    assert!(
+        f.spool().pending().unwrap().is_empty(),
+        "nothing was handed to the host"
+    );
+    let row = f.row(op).await;
+    assert_eq!(row["state"], "refused");
+    assert_eq!(row["error"], "disabled");
+    assert_eq!(row["reason"], "reload credentials");
+    assert_eq!(row["requested_via"], "owner");
+    // Each command has its own Setting.
+    f.settings(true, false, 0).await;
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "now on").await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
+async fn a_restart_is_handed_to_the_host_and_settled_by_the_restarted_server() {
+    let f = started().await;
+    f.settings(true, false, 0).await;
+    let before = f.control(server_control::boot()).await;
+    assert_eq!(before["restart_enabled"], true);
+    assert_eq!(before["deploy_enabled"], false);
+    assert_eq!(before["configured"], true);
+
+    let op = Uuid::new_v4();
+    let (status, accepted) = f.restart(op, "reload provider credentials").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["state"], "requested");
+    let waiting = f.spool().pending().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (
+            waiting[0].operation_id,
+            waiting[0].kind,
+            waiting[0].reason.as_str()
+        ),
+        (op, Kind::Restart, "reload provider credentials")
+    );
+    assert_eq!(waiting[0].health_timeout_secs, 30);
+
+    // A retry answers as the first call did; another request is refused meanwhile.
+    let (status, again) = f.restart(op, "reload provider credentials").await;
+    assert_eq!(
+        (status, &again["operation_id"]),
+        (StatusCode::OK, &json!(op))
+    );
+    let (status, busy) = f.restart(Uuid::new_v4(), "again").await;
+    assert_eq!(
+        (status, &busy["error"]),
+        (StatusCode::CONFLICT, &json!("in_progress")),
+        "{busy}"
+    );
+    let (status, reused) = f.deploy(op, &f.main).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reused}");
+    assert_eq!(
+        f.control(server_control::boot()).await["open_operation"]["operation_id"],
+        json!(op)
+    );
+
+    // The server was restarted by the host; the new process finds the receipt.
+    let after = restarted();
+    f.host_answers(op, Outcome::Succeeded, None, None, &after)
+        .await;
+    let row = f.row(op).await;
+    assert_eq!(row["state"], "succeeded");
+    assert_eq!(row["error"], Value::Null);
+    assert_eq!(row["settled_boot_id"], json!(after.id));
+    assert_eq!(
+        row["boot_id"],
+        json!(server_control::boot().id),
+        "asked of the old boot"
+    );
+    let status = f.control(&after).await;
+    assert_eq!(status["boot_id"], json!(after.id));
+    assert_eq!(status["booted_at_ms"], json!(after.at_ms));
+    assert_ne!(status["boot_id"], before["boot_id"]);
+    assert_eq!(status["open_operation"], Value::Null);
+    assert_eq!(status["last_operation"]["state"], "succeeded");
+    // /api/status carries the same block.
+    let (_, whole) = f.call("GET", "/api/status", None).await;
+    assert_eq!(whole["control"]["configured"], true);
+}
+
+#[tokio::test]
+async fn the_cool_down_counts_from_the_last_request_whatever_its_outcome() {
+    let f = started().await;
+    f.settings(true, true, 60_000).await;
+    let op = Uuid::new_v4();
+    assert_eq!(f.restart(op, "first").await.0, StatusCode::ACCEPTED);
+    f.host_answers(
+        op,
+        Outcome::Failed,
+        Some(ErrorCode::ActivationFailed),
+        None,
+        &restarted(),
+    )
+    .await;
+    assert_eq!(f.row(op).await["error"], "activation_failed");
+
+    f.now.store(T0 + 20_000, Ordering::SeqCst);
+    let (status, body) = f.restart(Uuid::new_v4(), "too soon").await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("cooling_down")),
+        "{body}"
+    );
+    assert_eq!(body["retry_after_ms"], json!(40_000));
+    let (status, body) = f.deploy(Uuid::new_v4(), &f.main).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::CONFLICT, &json!("cooling_down")),
+        "{body}"
+    );
+
+    f.now.store(T0 + 60_000, Ordering::SeqCst);
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "later").await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
+async fn only_one_of_two_simultaneous_requests_is_admitted() {
+    let f = started().await;
+    f.settings(true, true, 0).await;
+    let (a, b) = tokio::join!(
+        f.restart(Uuid::new_v4(), "one"),
+        f.restart(Uuid::new_v4(), "two")
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::ACCEPTED, StatusCode::CONFLICT],
+        "{a:?} {b:?}"
+    );
+    assert_eq!(f.spool().pending().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_deploy_must_be_a_commit_on_main() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    for (commit, status, error) in [
+        ("main", StatusCode::BAD_REQUEST, "invalid_commit"),
+        (&f.main[..12], StatusCode::BAD_REQUEST, "invalid_commit"),
+        (f.side.as_str(), StatusCode::FORBIDDEN, "not_on_main"),
+        (&"0".repeat(40), StatusCode::FORBIDDEN, "not_on_main"),
+    ] {
+        let (got, body) = f.deploy(Uuid::new_v4(), commit).await;
+        assert_eq!(
+            (got, &body["error"]),
+            (status, &json!(error)),
+            "{commit}: {body}"
+        );
+    }
+    assert!(f.spool().pending().unwrap().is_empty());
+    let (status, body) = f.deploy(Uuid::new_v4(), &f.main).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["commit"], json!(f.main));
+}
+
+#[tokio::test]
+async fn a_deploy_updates_the_deployed_commit_when_the_host_reports_it() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let op = Uuid::new_v4();
+    assert_eq!(f.deploy(op, &f.main).await.0, StatusCode::ACCEPTED);
+    let boot = restarted();
+    f.host_answers(op, Outcome::Succeeded, None, Some(&f.main), &boot)
+        .await;
+    let status = f.control(&boot).await;
+    assert_eq!(status["deployed_commit"], json!(f.main));
+    assert_eq!(f.row(op).await["state"], "succeeded");
+}
+
+/// The host's steps for a build that never becomes healthy.
+struct Unhealthy {
+    previous: String,
+}
+#[async_trait]
+impl Steps for Unhealthy {
+    async fn build(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn migrate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn activate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn restart(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        Ok(())
+    }
+    async fn rollback(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        Ok(())
+    }
+    async fn healthy(&self, expect: Option<&str>, _: Duration) -> bool {
+        expect == Some(self.previous.as_str())
+    }
+}
+
+#[tokio::test]
+async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    // A first deploy succeeds, so there is a previous commit to go back to.
+    let first = Uuid::new_v4();
+    assert_eq!(f.deploy(first, &f.main).await.0, StatusCode::ACCEPTED);
+    f.host_answers(first, Outcome::Succeeded, None, Some(&f.main), &restarted())
+        .await;
+
+    // The next deploy's request names the previous commit; the host's new
+    // build is never healthy, so the real executor rolls back.
+    git(
+        f.repo.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "two"],
+    );
+    let next = git(f.repo.path(), &["rev-parse", "HEAD"]);
+    let op = Uuid::new_v4();
+    let (status, accepted) = f.deploy(op, &next).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["previous_commit"], json!(f.main));
+    let request = f.request_of(op);
+    assert!(f.spool().claim(op).unwrap());
+    let receipt = execute(
+        &Unhealthy {
+            previous: f.main.clone(),
+        },
+        &request,
+        &|| T0,
+    )
+    .await;
+    assert_eq!(receipt.outcome, Outcome::RolledBack);
+    f.spool().write_receipt(&receipt).unwrap();
+
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        Some(op)
+    );
+    let row = f.row(op).await;
+    assert_eq!(
+        (row["state"].as_str(), row["error"].as_str()),
+        (Some("rolled_back"), Some("health_check_failed"))
+    );
+    assert_eq!(
+        f.control(&boot).await["deployed_commit"],
+        json!(f.main),
+        "the failed commit is not deployed"
+    );
+}
+
+#[tokio::test]
+async fn an_operation_the_host_never_answers_times_out_and_is_withdrawn() {
+    let f = started().await;
+    f.settings(true, false, 0).await;
+    let op = Uuid::new_v4();
+    assert_eq!(f.restart(op, "host is down").await.0, StatusCode::ACCEPTED);
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        None,
+        "not yet due"
+    );
+    f.now.store(T0 + 1_800_001, Ordering::SeqCst);
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        Some(op)
+    );
+    let row = f.row(op).await;
+    assert_eq!(
+        (row["state"].as_str(), row["error"].as_str()),
+        (Some("timed_out"), Some("host_timeout"))
+    );
+    assert!(
+        f.spool().pending().unwrap().is_empty(),
+        "a late host does not run it"
+    );
+    // The next request is no longer blocked by it.
+    assert_eq!(
+        f.restart(Uuid::new_v4(), "again").await.0,
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
+async fn every_outcome_is_told_to_the_global_supervisor_for_the_owner() {
+    let f = started().await;
+    f.settings(true, false, 0).await;
+    let op = Uuid::new_v4();
+    assert_eq!(
+        f.restart(op, "reload credentials").await.0,
+        StatusCode::ACCEPTED
+    );
+    f.host_answers(op, Outcome::Succeeded, None, None, &restarted())
+        .await;
+    let notices: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE '%server.restart%'",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("succeeded") && notices[0].contains("reload credentials"),
+        "{notices:?}"
+    );
+    assert!(notices[0].contains(&op.to_string()));
+}
+
+#[tokio::test]
+async fn a_request_needs_a_reason() {
+    let f = started().await;
+    f.settings(true, false, 0).await;
+    let (status, body) = f.restart(Uuid::new_v4(), "  ").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = f
+        .call(
+            "POST",
+            "/api/server/restart",
+            Some(json!({"operation_id": Uuid::new_v4()})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// Criterion: a restart keeps running attempts. Attempts run on the workers;
+/// the server keeps their state in the database, so the restarted server (a
+/// new connection pool under a new boot) takes the same worker back: it
+/// re-registers, renews the grant it held and reports its result, which is
+/// accepted, not cancelled.
+#[tokio::test]
+async fn a_running_attempt_survives_a_restart_and_its_worker_reconnects() {
+    use aq_server::{
+        store::{NewNode, Store},
+        tokens::{new_node_credential, verifier},
+    };
+    use aq_worker_protocol::*;
+    const NOW: u64 = 1_000_000;
+    let f = started().await;
+    f.settings(true, false, 0).await;
+    let store = &f.state.store;
+    let now = Utc::now();
+    store
+        .create_enrollment(
+            "host-code",
+            f.owner,
+            now,
+            now + chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap();
+    let node = store
+        .redeem_enrollment(
+            "host-code",
+            NewNode {
+                name: "worker".into(),
+                credential_hash: verifier(&new_node_credential()),
+                worker_version: "0.1.0".into(),
+                protocol_version: 1,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = NodeIdentity {
+        node_id: node.id,
+        boot_id: Uuid::new_v4(),
+    };
+    let register = || RegisterRequest {
+        identity: identity.clone(),
+        operation_id: Uuid::new_v4(),
+        protocol_version: EXECUTION_PROTOCOL_VERSION,
+        worker_version: "0.1.0".into(),
+        capabilities: vec![FAKE_HARNESS_CAPABILITY.into()],
+    };
+    store.execution_register(&register()).await.unwrap();
+    let spec = ExecutionSpec {
+        bindings: None,
+        project_id: Uuid::new_v4(),
+        harness: FAKE_HARNESS_CAPABILITY.into(),
+        resolved_spec_digest: String::new(),
+        fixture_output: "fixture finished".into(),
+        resources: Resources {
+            slots: 1,
+            cpu_millis: 100,
+            memory_bytes: 1024,
+            disk_bytes: 1024,
+        },
+        required_capabilities: vec![FAKE_HARNESS_CAPABILITY.into()],
+    }
+    .seal();
+    let offer = Offer {
+        offer_id: Uuid::new_v4(),
+        identity: identity.clone(),
+        attempt: AttemptRef {
+            attempt_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        },
+        spec,
+        offer_expires_at_ms: NOW + 30_000,
+        reservation_ttl_ms: 30_000,
+    };
+    store.execution_offer(Uuid::new_v4(), &offer).await.unwrap();
+    let accepted = store
+        .execution_accept(
+            &AcceptRequest {
+                identity: identity.clone(),
+                operation_id: Uuid::new_v4(),
+                offer_id: offer.offer_id,
+                attempt: offer.attempt.clone(),
+                resolved_spec_digest: offer.spec.resolved_spec_digest.clone(),
+                reservation_id: Uuid::new_v4(),
+                reservation_deadline_ms: 500_000,
+                reservation_remaining_ms: 20_000,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    // The restart, handed to the host and settled by the restarted server.
+    let op = Uuid::new_v4();
+    assert_eq!(
+        f.restart(op, "reload provider credentials").await.0,
+        StatusCode::ACCEPTED
+    );
+    let after = restarted();
+    f.host_answers(op, Outcome::Succeeded, None, None, &after)
+        .await;
+    assert_eq!(f.row(op).await["state"], "succeeded");
+
+    // The restarted process has its own pool; the worker, which kept running,
+    // reconnects with the identity and grant it had.
+    let restarted_store = Store::connect_with(f._db.options()).await.unwrap();
+    restarted_store
+        .execution_register(&register())
+        .await
+        .unwrap();
+    let renewed = restarted_store
+        .execution_renew(
+            &RenewRequest {
+                identity: identity.clone(),
+                operation_id: Uuid::new_v4(),
+                attempt: offer.attempt.clone(),
+                grant_sequence: accepted.grant.grant_sequence,
+            },
+            NOW + 10_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.grant.grant_sequence,
+        accepted.grant.grant_sequence + 1,
+        "the attempt's grant continues"
+    );
+    let result = restarted_store
+        .execution_result(
+            &ResultReport {
+                identity: identity.clone(),
+                report_id: Uuid::new_v4(),
+                supersedes_report_id: None,
+                attempt: offer.attempt.clone(),
+                resolved_spec_digest: offer.spec.resolved_spec_digest.clone(),
+                outcome: ProcessOutcome::Success,
+                stop_certainty: StopCertainty::ConfirmedStopped,
+                claimed_success: true,
+                output: "finished".into(),
+                artifacts: vec![],
+                pending_operation_ids: vec![],
+            },
+            NOW + 20_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.disposition, ResultDisposition::Accepted);
+}

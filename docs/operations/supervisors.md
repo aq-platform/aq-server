@@ -10,6 +10,11 @@ and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
 Stop revokes credentials after proving tmux and the native UID's processes gone.
 
+The global supervisor can also restart the AQ server itself (`server.restart`,
+to reload credentials read at startup) and deploy a merged commit
+(`server.deploy`). Both are off until the owner enables them in Settings and
+need the host program described in [host-control.md](host-control.md).
+
 ## Local fleet manager
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator

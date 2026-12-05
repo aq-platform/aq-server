@@ -133,6 +133,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "server.restart",
+        "server.admin",
+        "Restart the AQ server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_restart_enabled). Running attempts keep running and their workers reconnect; the server reloads what it reads at startup, such as provider credentials. Refused while another restart or deploy is in progress and during the cool-down; answers 202 with the operation, and server.status then shows the new boot",
+        post_route(
+            "/api/server/restart",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":1024,"description":"Why; recorded in the audit log and told to the owner"}}}"#,
+        ),
+    ),
+    owner_write(
+        "server.deploy",
+        "server.admin",
+        "Deploy a commit of main and restart the server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main; the host builds it, migrates, restarts and rolls back to the previous build if the server is not healthy in time (typed error health_check_failed). server.status shows the deployed commit",
+        post_route(
+            "/api/server/deploy",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","commit","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"A full commit id on main"},"reason":{"type":"string","minLength":1,"maxLength":1024,"description":"Why; recorded in the audit log and told to the owner"}}}"#,
+        ),
+    ),
+    owner_write(
         "notification.retry",
         "notification.admin",
         "Retry a notification delivery whose outcome is unknown, accepting a possible duplicate",

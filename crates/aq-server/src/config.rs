@@ -60,6 +60,10 @@ pub struct Config {
     /// Absent in development: the update API then answers `updates_unavailable`.
     #[serde(default)]
     pub updates: Option<UpdatesConfig>,
+    /// `[host_control]`: the spool the host's `aq-host-control` reads, for
+    /// `server.restart` and `server.deploy`. Absent: both answer `not_configured`.
+    #[serde(default)]
+    pub host_control: Option<aq_host_control::config::HostControlConfig>,
     #[serde(default)]
     pub agent_access: Option<crate::agent_access::AgentAccessConfig>,
     #[serde(default)]
@@ -330,6 +334,10 @@ fn validate_runtime_requirements(c: &Config) -> Result<(), (String, String)> {
     {
         return invalid("updates.spool_dir", "must be an absolute path".into());
     }
+    if let Some(h) = &c.host_control {
+        h.validate()
+            .map_err(|(key, message)| (key.to_string(), message.to_string()))?;
+    }
     if c.provider_quota.len() > 32 {
         return invalid("provider_quota", "at most 32 quota sources".into());
     }
@@ -488,6 +496,7 @@ mod tests {
             workers: Default::default(),
             projects: Default::default(),
             updates: None,
+            host_control: None,
             agent_access: None,
             source_retention: None,
             result_media: None,

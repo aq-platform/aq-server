@@ -32,7 +32,8 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/api/enrollments", post(create_enrollment))
         .route("/api/workers/{id}/revoke", post(revoke_worker))
         .route("/api/users", get(list_users).post(create_user))
-        .merge(crate::updates::update_routes());
+        .merge(crate::updates::update_routes())
+        .merge(crate::server_control::routes());
 
     routes.merge(crate::platform_diagnostics::routes())
 }
@@ -100,6 +101,8 @@ struct StatusResponse {
     update: serde_json::Value,
     /// `[workers.install]`: the hosted worker installer as published now.
     worker_install: Option<serde_json::Value>,
+    /// This boot, the deployed commit and `server.restart` / `server.deploy`.
+    control: serde_json::Value,
 }
 
 async fn status(State(state): State<AppState>, _user: CurrentUser) -> Json<StatusResponse> {
@@ -108,6 +111,7 @@ async fn status(State(state): State<AppState>, _user: CurrentUser) -> Json<Statu
         health: "ok",
         update: crate::updates::status_summary(&state),
         worker_install: state.config.workers.install.published(),
+        control: crate::server_control::status(&state, crate::server_control::boot()).await,
     })
 }
 

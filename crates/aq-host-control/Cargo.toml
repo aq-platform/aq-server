@@ -1,0 +1,26 @@
+[package]
+name = "aq-host-control"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# `server.restart` and `server.deploy` (host integration). The library is the
+# contract between the AQ server and the host: the request and receipt files in
+# a spool directory, the guards, the main-ancestry check and the deploy/rollback
+# sequence. The `aq-host-control` binary is the host side that runs it.
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
