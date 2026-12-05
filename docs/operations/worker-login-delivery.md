@@ -100,7 +100,15 @@ above. An expired access token must first be refreshed by its CLI.
 provisionable for selection (a task falls back as for a stale login), and existing login leases are refused. `provider.accounts`
 (`GET /api/human/provider-accounts`) shows
 `login_state: {"state": "needs_reload", "reason": ..., "since_ms": ...}` and
-`provisionable: false` on the account, and the global supervisor digest has a
+`provisionable: false` on the account, and on the refused entry of the
+account's `profiles` `needs_reload: true`, `provisionable: false` and
+`rejection: {"reason": ..., "since_ms": ...}`. Each `profiles` entry
+(contract `human-provider-accounts-2`, `schema_version` 2) names one configured
+credential profile: `credential` (`id@version`, the value
+`provider.credential.reload` and `report_rejection` take), `id`, `version`,
+`revision`, `enabled`, `provisionable` and `needs_reload`; never login bytes,
+paths or endpoints. Contract `-2` only adds `profiles`; every `-1` field,
+including the `credential_profiles` count, is unchanged. The global supervisor digest has a
 "Provider logins needing a reload" finding. Any newer stored version (a reload,
 `import-login`, or a refresh) clears it in the same transaction. The server
 never calls the provider's token endpoint itself. A refusal observed by a
