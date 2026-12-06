@@ -256,6 +256,18 @@ pub enum Messages {
 pub struct Chat {
     #[arg(long)]
     pub once: Option<String>,
+    /// List open owner decisions in supervisor chat.
+    #[arg(long, conflicts_with_all = ["once", "decision"])]
+    pub decisions: bool,
+    /// Reply to the selected owner decision with the text from --once.
+    #[arg(long, requires_all = ["once", "decision_revision"])]
+    pub decision: Option<uuid::Uuid>,
+    /// Revision shown when listing decisions.
+    #[arg(long, requires = "decision", value_parser = clap::value_parser!(i64).range(1..))]
+    pub decision_revision: Option<i64>,
+    /// Keep this ID and repeat the same reply to retry after interruption.
+    #[arg(long, requires = "decision")]
+    pub operation_id: Option<uuid::Uuid>,
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub timeout: u64,
     #[command(flatten)]

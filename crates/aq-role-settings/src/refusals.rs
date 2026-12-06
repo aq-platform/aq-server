@@ -7,7 +7,7 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,29 +326,42 @@ async fn store(
     refusal: &OfferRefusal,
     now_ms: i64,
 ) -> Result<()> {
-    let RefusedTask { task, project } = subject;
     let kept = crate::settings(pool).await?.limits.refusals_kept;
-    let value = serde_json::to_value(refusal).map_err(|_| crate::Error::Internal)?;
     let mut tx = pool.begin().await?;
+    record_in(&mut tx, subject, refusal, now_ms, kept).await?;
+    Ok(tx.commit().await?)
+}
+
+/// Record a refusal in the caller's transaction when it also owns a decision on it.
+pub async fn record_in(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: RefusedTask,
+    refusal: &OfferRefusal,
+    now_ms: i64,
+    kept: u32,
+) -> Result<()> {
+    let RefusedTask { task, project } = subject;
+    let value = serde_json::to_value(refusal).map_err(|_| crate::Error::Internal)?;
     sqlx::query(
         "INSERT INTO task_offer_refusals(task_id,project_id,refusal,recorded_at_ms) VALUES($1,$2,$3,$4)
          ON CONFLICT(task_id) DO UPDATE SET project_id=EXCLUDED.project_id,refusal=EXCLUDED.refusal,recorded_at_ms=EXCLUDED.recorded_at_ms
-         WHERE task_offer_refusals.refusal IS DISTINCT FROM EXCLUDED.refusal",
+         WHERE (task_offer_refusals.project_id,task_offer_refusals.refusal)
+            IS DISTINCT FROM (EXCLUDED.project_id,EXCLUDED.refusal)",
     )
     .bind(task)
     .bind(project)
     .bind(value)
     .bind(now_ms)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
         "DELETE FROM task_offer_refusals WHERE task_id NOT IN
          (SELECT task_id FROM task_offer_refusals ORDER BY recorded_at_ms DESC,task_id LIMIT $1)",
     )
     .bind(i64::from(kept))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    Ok(tx.commit().await?)
+    Ok(())
 }
 /// A later offer of `task` composed: nothing to show. A failure only logs;
 /// the next composed offer clears it.
