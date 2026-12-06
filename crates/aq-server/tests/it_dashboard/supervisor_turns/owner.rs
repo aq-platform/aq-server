@@ -1183,6 +1183,40 @@ mod platform_diagnostics {
         assert_eq!((texts, warnings, errors), (vec!["line 4", "line 3"], 4, 1));
     }
 
+    /// Task b4c5d6e7: the delivery dispatcher's ticks, claims and failures
+    /// reach `delivery_dispatch`, whatever their level; ticks are kept apart
+    /// so passes do not push out claims; other targets keep the WARN floor.
+    #[test]
+    fn the_server_layer_keeps_the_dispatchers_ticks_claims_and_failures() {
+        use aq_server::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET, ring_layer};
+        use tracing_subscriber::layer::SubscriberExt;
+        let id = Uuid::new_v4();
+        let subscriber = tracing_subscriber::registry().with(ring_layer());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: DISPATCH_TICK_TARGET, %id, "tick");
+            tracing::info!(target: DISPATCH_TARGET, %id, "claim");
+            tracing::warn!(target: DISPATCH_TARGET, %id, "failure");
+            tracing::info!(%id, "other info");
+            tracing::debug!(%id, "other debug");
+        });
+        let ring = LogRing::global();
+        let mine = |lines: Vec<LogLine>| -> Vec<(String, String)> {
+            let lines = lines
+                .into_iter()
+                .filter(|l| l.text.contains(&id.to_string()));
+            lines.map(|l| (l.level.to_owned(), l.text)).collect()
+        };
+        let (ticks, lines) = ring.dispatch_recent(10_000);
+        let text = |level: &str, message: &str| (level.to_owned(), format!("{message} id={id}"));
+        assert_eq!(mine(ticks), [text("DEBUG", "tick")]);
+        assert_eq!(
+            mine(lines),
+            [text("WARN", "failure"), text("INFO", "claim")]
+        );
+        // Only the failure is also a server warning.
+        assert_eq!(mine(ring.recent(10_000).0), [text("WARN", "failure")]);
+    }
+
     #[tokio::test]
     async fn global_supervisor_and_owner_read_diagnostics_and_a_project_supervisor_is_refused() {
         let path = owner_path("platform.diagnostics");
@@ -1203,7 +1237,13 @@ mod platform_diagnostics {
         let (status, out) = o.supervisor("GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["bounds"], json!({"rows": 200, "query_chars": 200}));
-        for part in ["server_log", "postgres", "owner_loop", "event_rate"] {
+        for part in [
+            "server_log",
+            "delivery_dispatch",
+            "postgres",
+            "owner_loop",
+            "event_rate",
+        ] {
             assert!(out[part].is_object(), "{part} in {out}");
         }
         let text = out.to_string();

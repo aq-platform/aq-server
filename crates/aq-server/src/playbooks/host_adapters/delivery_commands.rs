@@ -246,17 +246,26 @@ impl Service {
         )
         .await?;
         tx.commit().await?;
-        let mut completed = 0;
+        use crate::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET};
+        let (claimed, mut completed, mut failed) = (due.len(), 0, 0);
         for operation in due {
             match self.run_delivery(operation).await {
-                Ok(true) => completed += 1,
+                Ok(true) => {
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, %operation,
+                        "delivery dispatch completed an operation");
+                    completed += 1
+                }
                 Err(Error::Overloaded) => return Err(Error::Overloaded),
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%operation, ?error, "delivery step failed; retried next pass")
+                    failed += 1;
+                    tracing::warn!(target: DISPATCH_TARGET, %namespace, %operation, ?error,
+                        "delivery step failed; retried next pass")
                 }
             }
         }
+        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, claimed, completed, failed,
+            "delivery dispatch tick: operations");
         Ok(completed)
     }
 

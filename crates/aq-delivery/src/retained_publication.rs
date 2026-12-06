@@ -150,8 +150,36 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             ));
         }
     }
+    // Each `result.publication.redispatch` of the result and the publication
+    // operation that carried it out: the first dispatch for a queued first
+    // publication, the operator's re-dispatch for an authorized one.
+    let requests: Vec<(Uuid, Option<Uuid>, Option<Uuid>, Value)> = sqlx::query_as(
+        "SELECT q.operation_id,q.publication_operation_id,
+           COALESCE((SELECT r.operation_id FROM retained_publication_redispatches r
+                     WHERE r.authorization_id=q.operation_id),
+                    CASE WHEN q.publication_operation_id IS NULL THEN d.operation_id END),
+           q.request->'state'
+         FROM retained_publication_redispatch_requests q
+         LEFT JOIN retained_publication_dispatches d ON d.report_id=q.report_id
+         WHERE q.report_id=$1 ORDER BY q.created_at,q.operation_id LIMIT 25",
+    )
+    .bind(identity.report_id)
+    .fetch_all(pool)
+    .await?;
+    let redispatches: Vec<Value> = requests
+        .into_iter()
+        .map(|(operation, fence, dispatched, requested)| {
+            let state = if dispatched.is_some() {
+                json!("dispatched")
+            } else {
+                requested.clone()
+            };
+            json!({"operation_id":operation,"requested":requested,"state":state,
+                "fence_operation_id":fence,"publication_operation_id":dispatched})
+        })
+        .collect();
     Ok(
-        json!({"identity":identity,"operations":operations,"next_after":more.then_some(cursor).flatten(),
+        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"next_after":more.then_some(cursor).flatten(),
         "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation; it never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
     )
 }
