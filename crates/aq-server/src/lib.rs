@@ -606,6 +606,12 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
+    #[cfg(feature = "supervisor_full_access")]
+    let followthrough_task = tokio::spawn(stall::followthrough::run(
+        state.clone(),
+        admin_app.clone(),
+        rx.clone(),
+    ));
     let worker_app = build_worker_router_inner(state, None, Some(admin_app.clone()));
     let serving = tokio::try_join!(
         async {
@@ -643,6 +649,11 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        followthrough_task.abort();
+        let _ = followthrough_task.await;
+    }
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();

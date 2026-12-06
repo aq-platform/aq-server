@@ -140,6 +140,21 @@ impl<'a> NewEntry<'a> {
                 self.at,
             )
             .await?;
+            #[cfg(feature = "supervisor_full_access")]
+            if let Ok(expected) = crate::stall::followthrough::RECOVERY
+                .try_with(|recovery| (recovery.operation, recovery.attempt))
+                && expected.0 == self.operation.operation_id
+            {
+                let predecessor: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT predecessor FROM owner_task_retry_intents WHERE operation_id=$1",
+                )
+                .bind(self.operation.operation_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if predecessor != Some(expected.1) {
+                    return Err(ApiError::for_status(StatusCode::CONFLICT));
+                }
+            }
         }
         self.reserve(&mut tx, principal, admission.and_then(|a| a.reservation))
             .await?;
