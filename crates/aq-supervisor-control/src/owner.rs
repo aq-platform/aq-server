@@ -74,10 +74,10 @@ async fn project_body(
     if !names_only(project, method, uri.path(), json.as_ref()) {
         return Err(refusal());
     }
-    // An owner handler binds tasks to its project's Graph workspace. Shared workspaces are
-    // refused, except for reading the project's own binding: that writes nothing, and
-    // `repo_sync` needs it (the repository id) whatever the workspace sharing.
-    if !reads_own_binding(project, method, uri.path()) {
+    // Graph actions require an exclusive workspace. Binding reads and retained
+    // publication recovery bind their data directly to the project.
+    if !reads_own_binding(project, method, uri.path()) && !publication_recovery(method, uri.path())
+    {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
             .fetch_one(pool)
@@ -88,6 +88,25 @@ async fn project_body(
         }
     }
     Ok(body)
+}
+
+fn publication_recovery(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            [
+                "",
+                "api",
+                "projects",
+                _,
+                "results",
+                _,
+                "revisions",
+                _,
+                "publication",
+                "reconcile" | "redispatch"
+            ]
+        )
 }
 
 /// Whether the request is `GET /api/projects/<project>` (no query), the `project.show` read.
@@ -116,16 +135,11 @@ pub async fn approving_owner(
 /// is `project`: each segment after `projects` in `path` (no query), and for
 /// `POST /api/v1/actions` the body's `payload.project_id` and project subject.
 /// Replacing the binding (`project.set`) and any `playbook.*` action are
-/// refused: either would reach past the project. So is
-/// `result.publication.redispatch`, which only an owner or the global
-/// supervisor may authorize.
+/// refused: either would reach past the project.
 pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option<&Value>) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     // project.set could repoint the binding at another project's workspace.
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
-        return false;
-    }
-    if segments.ends_with(&["publication", "redispatch"]) {
         return false;
     }
     // An unparsable id still counts as named, so it can only refuse.
@@ -317,6 +331,7 @@ mod tests {
         for suffix in [
             "publication",
             "publication/reconcile",
+            "publication/redispatch",
             "integration/check",
             "delivery/ancestry",
         ] {
@@ -333,20 +348,6 @@ mod tests {
             };
             assert!(names_only(P, &method, &path(P), None));
             assert!(!names_only(P, &method, &path(Q), None));
-        }
-    }
-
-    /// A publication redispatch is for the owner or the global supervisor (no
-    /// project, so no `names_only` check), never a project supervisor.
-    #[test]
-    fn project_supervisors_cannot_redispatch_a_publication() {
-        let result = Uuid::from_u128(3);
-        for project in [P, Q] {
-            let path = format!(
-                "/api/projects/{project}/results/{result}/revisions/{}/publication/redispatch",
-                "a".repeat(64)
-            );
-            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
         }
     }
 

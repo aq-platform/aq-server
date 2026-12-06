@@ -5578,7 +5578,7 @@
           }
         }
       },
-      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+      "summary": "Queue first publication of an exact retained result or authorize one more push under its recorded lease and lift its publication hold; never forces",
       "target": {
         "rule": "own"
       }

@@ -45,7 +45,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.publication.redispatch",
         "result.publication.redispatch",
-        "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+        "Queue first publication of an exact retained result or authorize one more push under its recorded lease and lift its publication hold; never forces",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/redispatch",
             &[],
