@@ -865,6 +865,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-research"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "aq-responses-transport"
 version = "0.1.0"
 dependencies = [
@@ -1002,6 +1012,7 @@ dependencies = [
  "aq-provider-quota",
  "aq-release",
  "aq-request-site",
+ "aq-research",
  "aq-result-media",
  "aq-review-protocol",
  "aq-role-settings",
