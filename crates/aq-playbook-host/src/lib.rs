@@ -2,8 +2,8 @@
 //! are registered. Synchronous engine work runs only on one dedicated OS thread.
 use aq_playbooks_model::{Artifact, CommandContract, EventEnvelope, Registry};
 use aq_playbooks_runner::{
-    Authority, CancellationResult, DispatchResult, Engine, EngineConfig, Host, IndexQuery, Intent,
-    IntentStatus, KeyedAdmissionRequest, Storage,
+    Authority, CancellationResult, DispatchResult, EffectQueueKind, Engine, EngineConfig, Host,
+    IndexQuery, Intent, IntentStatus, KeyedAdmissionRequest, Storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -990,19 +990,23 @@ pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {
     })
 }
 
+fn effect_queued<S: Storage>(engine: &Engine<S>, kind: EffectQueueKind) -> Result<bool, Error> {
+    let page = engine
+        .query(&IndexQuery::Effects {
+            kind,
+            scope_after: None,
+            limit: 1,
+        })
+        .map_err(engine_error)?;
+    Ok(!page.items.is_empty())
+}
+
 fn cancel_effect<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
     now_ms: i64,
 ) -> Result<bool, Error> {
-    let page = engine
-        .query(&IndexQuery::Effects {
-            kind: runner::EffectQueueKind::Cancel,
-            scope_after: None,
-            limit: 1,
-        })
-        .map_err(engine_error)?;
-    if page.items.is_empty() {
+    if !effect_queued(engine, EffectQueueKind::Cancel)? {
         return Ok(false);
     }
     // This owner serializes all engine calls. Do not invoke dispatch_next in

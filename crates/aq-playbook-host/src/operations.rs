@@ -109,6 +109,13 @@ fn tick<S: Storage>(
             // tick, ahead of the other runs' work, so the command's own
             // deadline is not spent waiting for the next quantum.
             for _ in 0..FOLLOW_UP_DISPATCHES {
+                // The owner serializes engine work. When both queues are
+                // empty, avoid opening the cancellation and dispatch commits.
+                if !effect_queued(engine, EffectQueueKind::Dispatch)?
+                    && !effect_queued(engine, EffectQueueKind::Cancel)?
+                {
+                    break;
+                }
                 now_ms = now_ms.max(guarded.host.transition_time(now_ms));
                 match engine.dispatch_next(&mut guarded, now_ms) {
                     Ok(Some(_)) => dispatched += 1,

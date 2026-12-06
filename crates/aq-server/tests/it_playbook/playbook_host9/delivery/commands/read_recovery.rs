@@ -25,6 +25,8 @@ use aq_server::playbooks::{
 /// for the publication; a rejected read ends the run as `failed`.
 const DRAFT: &str = include_str!("../../../fixtures/delivery_publishes_the_result.draft.json");
 
+mod scheduling;
+
 /// The retained identity `branch.publish` is fenced on, for result `p` at `head`.
 fn identity(task: Uuid, p: &Pending, head: &str) -> Value {
     json!({"task": task, "project": p.project_id, "result_head": head,
@@ -59,23 +61,43 @@ async fn recovery() -> Recovery {
 }
 
 async fn start(h: &D) -> Driver {
-    use aq_playbook_host::{Error, postgres_client as pg, postgres_storage as store, protected};
-    use std::time::Duration;
-    h.service.retire_runtime(&h.runtime).await.unwrap();
-    // The harness namespace is Host10 with or without spec 0017.
     let source = builtin::delivery(false);
+    let driver = open_driver(h).await;
+    install_draft(h, &driver, source, serde_json::from_str(DRAFT).unwrap()).await;
+    driver
+}
+
+async fn install_draft(
+    h: &D,
+    driver: &Driver,
+    source: aq_playbook_authoring::SourceRecord,
+    draft: Value,
+) -> String {
     let catalog = request::pinned_catalog(&source).unwrap();
     let artifact = draft::seal(&draft::Workspace {
-        markdown: "Publish the branch of a ready result.".into(),
+        markdown: source.purpose.clone(),
         record: request::engine_record(&source, "delivery-read-recovery"),
         catalog: request::catalog_for(&source, &catalog).unwrap(),
         facts: BTreeMap::new(),
-        draft: serde_json::from_str(DRAFT).unwrap(),
+        draft: serde_json::from_value(draft).unwrap(),
     })
     .unwrap();
+    let digest = artifact.digest.clone();
+    driver.install(artifact).await.unwrap();
+    driver
+        .activate(source.binding, digest.clone(), h.grant, 1)
+        .await
+        .unwrap();
+    digest
+}
+
+async fn open_driver(h: &D) -> Driver {
+    use aq_playbook_host::{Error, postgres_client as pg, postgres_storage as store, protected};
+    use std::time::Duration;
+    h.service.retire_runtime(&h.runtime).await.unwrap();
     let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(h.f.db.options().get_database().unwrap());
-    let driver = Driver::start(h.service.clone(), Default::default(), move || {
+    Driver::start(h.service.clone(), Default::default(), move || {
         let config: pg::Config = url.as_str().parse().unwrap();
         let client = config.connect(pg::NoTls).map_err(|_| Error::Unknown)?;
         let keys =
@@ -89,13 +111,7 @@ async fn start(h: &D) -> Driver {
         )
     })
     .await
-    .unwrap();
-    driver.install(artifact.clone()).await.unwrap();
-    driver
-        .activate(source.binding, artifact.digest, h.grant, 1)
-        .await
-        .unwrap();
-    driver
+    .unwrap()
 }
 
 /// One `branch.publish` operation: its run, status, frozen request and output.
