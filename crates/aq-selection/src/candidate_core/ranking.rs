@@ -97,8 +97,11 @@ pub(super) fn rank(
     rows.sort_by(|a, b| {
         let at = a.trace.balancing.as_ref().unwrap();
         let bt = b.trace.balancing.as_ref().unwrap();
+        // An active credit preference ranks its account first among eligible
+        // rows; capacity, requirements and cooldowns already removed the rest.
         at.over_hard_ceiling
             .cmp(&bt.over_hard_ceiling)
+            .then_with(|| bt.credit_preferred().cmp(&at.credit_preferred()))
             .then_with(|| bt.score.total_cmp(&at.score))
         // Stable profile/harness order breaks exact ties deterministically.
     });

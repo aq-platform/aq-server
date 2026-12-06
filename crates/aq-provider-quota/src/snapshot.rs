@@ -1,6 +1,9 @@
 //! Sanitized, host-refreshed subscription metadata. Never reads login files.
 use super::*;
+mod credits;
 mod reset;
+use credits::prepaid_credits;
+pub use credits::{credit_preference_status, measurement as prepaid_measurement};
 use reset::reset_credits;
 
 pub(super) fn read(source: &CodexSource, now: u64) -> Option<Collected> {
@@ -32,9 +35,16 @@ pub(super) fn read(source: &CodexSource, now: u64) -> Option<Collected> {
         now,
         &source.provider_id,
     )?);
+    let prepaid_credits = prepaid_credits(
+        account.get("prepaid_credits"),
+        observed,
+        now,
+        &source.provider_id,
+    );
     Some(Collected {
         windows,
         reset_credits,
+        prepaid_credits,
     })
 }
 

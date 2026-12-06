@@ -586,6 +586,41 @@
       ],
       "type": "object"
     },
+    "CreditPreferenceReason": {
+      "oneOf": [
+        {
+          "enum": [
+            "policy_expired",
+            "balance_missing",
+            "balance_stale",
+            "balance_exhausted"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "Fresh positive balance: the account stays preferred past its included limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "CreditPreferenceStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "ends_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "selection_reason": {
+          "$ref": "#/$defs/CreditPreferenceReason",
+          "description": "Why selection does or does not prefer the account now."
+        }
+      },
+      "required": [
+        "ends_at",
+        "selection_reason"
+      ],
+      "type": "object"
+    },
     "Digest": {
       "pattern": "^sha256:[0-9a-f]{64}$",
       "type": "string"
@@ -2039,6 +2074,42 @@
       ],
       "type": "object"
     },
+    "PrepaidCredits": {
+      "additionalProperties": false,
+      "properties": {
+        "balance": {
+          "description": "Decimal balance exactly as reported, when stated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_credits": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "observation": {
+          "$ref": "#/$defs/Observation"
+        },
+        "state": {
+          "$ref": "#/$defs/ResetCreditState",
+          "description": "`known` only with an explicit `has_credits` and `unlimited` report."
+        },
+        "unlimited": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "observation"
+      ],
+      "type": "object"
+    },
     "Principal": {
       "additionalProperties": false,
       "properties": {
@@ -2285,11 +2356,33 @@
             }
           ]
         },
+        "credit_preference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditPreferenceStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The owner's credit preference for this account, when one is set."
+        },
         "preferred_window_id": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "prepaid_credits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrepaidCredits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Prepaid credit balance, independent of banked resets and of the\nincluded windows. Read only; never purchased or reloaded."
         },
         "provider_id": {
           "type": "string"

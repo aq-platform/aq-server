@@ -46,6 +46,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","decision_needed"],"properties":{"project_id":{"type":"string","format":"uuid","description":"Your project's ID"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"decision_needed":{"type":"string","minLength":1,"maxLength":4096,"description":"The decision needed, and why it is not yours to make"}}}"#,
         ),
     ),
+    // Global only: the path names no project, so the owner bridge refuses a
+    // project supervisor. The supervisor routes are set in `catalog()`.
+    owner_write(
+        "supervisor.owner_escalate",
+        op::MESSAGE_SEND,
+        "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+        post_route(
+            "/api/owner-escalations",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","decision_id","revision","decision","choices","recommended_choice"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"task_title":{"type":"string","minLength":1,"maxLength":120,"description":"Only with task_id"},"decision_id":{"type":"string","format":"uuid","description":"Your stable ID for this decision; the owner's answer names it"},"revision":{"type":"integer","minimum":1,"description":"The decision's revision; raise it when the decision or choices change"},"decision":{"type":"string","minLength":1,"maxLength":600,"description":"The exact decision needed"},"choices":{"type":"array","minItems":2,"maxItems":6,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":80}},"recommended_choice":{"type":"string","minLength":1,"maxLength":80,"description":"One of choices"},"rationale":{"type":"string","minLength":1,"maxLength":300},"resolved":{"type":"boolean","default":false,"description":"true closes this decision revision once the owner answered"}}}"#,
+        ),
+    ),
+    read(
+        "supervisor.owner_escalation.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "One owner escalation's notification and delivery state: whether a Discord route exists, each delivery's status (failed, unknown, retrying or accepted with the Discord message ID that a reply refers to). Acceptance is not an owner answer (global supervisor and owner)",
+    )
+    .with_owner(Some(Route::get(
+        "/api/owner-escalations/{decision_id}/revisions/{revision}",
+        &[],
+    ))),
     agent(
         mutation(
             "question.ask",

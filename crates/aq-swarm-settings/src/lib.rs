@@ -5,7 +5,7 @@ pub mod placement;
 pub mod providers;
 mod store;
 use serde::{Deserialize, Serialize};
-pub use store::{levels, lock, operation, read, save, set_limits, set_mode};
+pub use store::{levels, limits, lock, operation, read, save, set_limits, set_mode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -63,6 +63,36 @@ pub struct Limits {
     pub provider_limits: Vec<ProviderLimit>,
     #[serde(default)]
     pub cell_limits: Vec<IndividualCellLimit>,
+    /// Owner credit preferences, one per account. Absent from older settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credit_preferences: Vec<CreditPreference>,
+}
+/// Keep one provider account preferred past its included usage limit while a
+/// fresh positive prepaid credit balance is observed, until `ends_at_ms`.
+/// Never buys credits, enables automatic reloads or redeems resets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditPreference {
+    pub provider: String,
+    pub account_reference: String,
+    pub ends_at_ms: u64,
+}
+/// Set (`ends_at_ms`) or remove (`null`) one account's credit preference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditPreferenceChange {
+    pub provider: String,
+    pub account_reference: String,
+    pub ends_at_ms: Option<u64>,
+}
+impl Limits {
+    /// The preference for exactly this provider account.
+    pub fn credit_preference(&self, provider: &str, account_reference: &str) -> Option<u64> {
+        self.credit_preferences
+            .iter()
+            .find(|p| p.provider == provider && p.account_reference == account_reference)
+            .map(|p| p.ends_at_ms)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +104,8 @@ pub struct LimitsRequest {
     pub supervisor_capacity: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancing: Option<aq_selection::BalancingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_preference: Option<CreditPreferenceChange>,
     pub operation_id: uuid::Uuid,
     pub expected_revision: String,
     pub provider: Option<ProviderLimit>,
@@ -199,5 +231,60 @@ mod balancing_tests {
         assert_eq!(policy.usage_weight, 4);
         assert_eq!(policy.stale_after_ms, 60000);
         assert_eq!(policy.hard_ceiling_percent, 95);
+        assert!(old.credit_preferences.is_empty());
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("credit_preferences")
+        );
+    }
+    #[test]
+    fn credit_preferences_are_account_scoped_replaced_and_removed() {
+        let levels = [LevelCell {
+            provider: "openai".into(),
+            intelligence_class: "standard".into(),
+            display_name: "Standard".into(),
+        }];
+        let change = |account: &str, ends: Option<u64>| CreditPreferenceChange {
+            provider: "openai".into(),
+            account_reference: account.into(),
+            ends_at_ms: ends,
+        };
+        let mut limits = Limits::default();
+        limits
+            .set_credit_preference(change("Codex ChatGPT", Some(10)), &levels)
+            .unwrap();
+        limits
+            .set_credit_preference(change("Codex ChatGPT", Some(20)), &levels)
+            .unwrap();
+        assert_eq!(
+            limits.credit_preference("openai", "Codex ChatGPT"),
+            Some(20)
+        );
+        assert_eq!(limits.credit_preference("openai", "other"), None);
+        let mut unknown = change("Codex ChatGPT", Some(1));
+        unknown.provider = "nobody".into();
+        assert!(limits.set_credit_preference(unknown, &levels).is_err());
+        assert!(
+            limits
+                .set_credit_preference(change("", Some(1)), &levels)
+                .is_err()
+        );
+        assert!(
+            limits
+                .set_credit_preference(change("x", Some(0)), &levels)
+                .is_err()
+        );
+        limits
+            .set_credit_preference(change("Codex ChatGPT", None), &levels)
+            .unwrap();
+        assert!(limits.credit_preferences.is_empty());
+        let request: LimitsRequest = serde_json::from_value(serde_json::json!({
+            "operation_id": uuid::Uuid::from_u128(1), "expected_revision":"1",
+            "provider":null,"cell":null,
+            "credit_preference":{"provider":"openai","account_reference":"Codex ChatGPT","ends_at_ms":1}
+        }))
+        .unwrap();
+        assert_eq!(request.credit_preference.unwrap().ends_at_ms, Some(1));
     }
 }

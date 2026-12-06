@@ -197,12 +197,12 @@ impl GraphPayload for TaskRoleSet {
 impl GraphPayload for TaskNeedsSet {
     common!("task.needs.set", "task", aq_agent_grants::op::TASK_EDIT);
     fn valid(&self) -> bool {
-        true
+        aq_project_policy::environments::check_needs(&self.labels()).is_ok()
     }
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
-        let needs = (self.needs.as_ref()).filter(|n| !n.0.is_empty());
+        let needs = self.labels();
         let key = aq_project_policy::environments::NEEDS_KEY;
-        metadata_patch(c, key, needs.map(|n| json!(n.0)))
+        metadata_patch(c, key, (!needs.is_empty()).then(|| json!(needs)))
     }
 }
 
