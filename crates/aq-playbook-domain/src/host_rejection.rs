@@ -218,6 +218,8 @@ pub fn view_of(rejection: &Rejection) -> RejectionView {
 /// through one call; these are the ways that call can end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchPath {
+    PluginArtifactLookup,
+    PluginRunLookup,
     /// The registered host adapter of a catalog or plugin command
     /// (`work.read`, delivery and routing commands among them).
     HostAdapter,
@@ -237,6 +239,8 @@ pub enum DispatchPath {
 impl DispatchPath {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::PluginArtifactLookup => "plugin_artifact_lookup",
+            Self::PluginRunLookup => "plugin_run_lookup",
             Self::HostAdapter => "host_adapter",
             Self::UnavailablePlugin => "unavailable_plugin",
             Self::GrantBinding => "grant_binding",
@@ -494,6 +498,16 @@ mod tests {
         let lines = std::sync::Arc::default();
         let capture = Capture(std::sync::Arc::clone(&lines));
         let answers = [
+            (
+                aq_playbook_host::PluginLookupFailure::ArtifactPins.outcome(),
+                DispatchPath::PluginArtifactLookup,
+                ("unknown", FailureClass::Unavailable, "outcome_unknown"),
+            ),
+            (
+                aq_playbook_host::PluginLookupFailure::Run.outcome(),
+                DispatchPath::PluginRunLookup,
+                ("unknown", FailureClass::Unavailable, "outcome_unknown"),
+            ),
             (
                 DispatchResult::Rejected {
                     reason: Error::Overloaded.to_string(),

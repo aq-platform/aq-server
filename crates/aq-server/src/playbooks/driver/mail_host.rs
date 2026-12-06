@@ -18,6 +18,21 @@ pub(super) struct MailHost {
     pub(super) lose_host_reply: Arc<Mutex<Option<String>>>,
 }
 impl DomainHost for MailHost {
+    fn plugin_lookup_failed(
+        &self,
+        intent: &Intent,
+        failure: aq_playbook_host::PluginLookupFailure,
+        at: i64,
+    ) -> DispatchResult {
+        use aq_playbook_host::PluginLookupFailure;
+        let path = match failure {
+            PluginLookupFailure::ArtifactPins => DispatchPath::PluginArtifactLookup,
+            PluginLookupFailure::Run => DispatchPath::PluginRunLookup,
+        };
+        let result = failure.outcome();
+        self.diagnose(intent, &result, path, at);
+        result
+    }
     fn transition_time(&self, _: i64) -> i64 {
         self.service.current_time()
     }

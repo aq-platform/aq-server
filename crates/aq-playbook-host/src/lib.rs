@@ -48,7 +48,34 @@ pub struct AcquiredOwner {
     pub incarnation: String,
 }
 
+/// A catalog lookup that prevented a plugin dispatch from reaching its adapter.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginLookupFailure {
+    ArtifactPins,
+    Run,
+}
+
+impl PluginLookupFailure {
+    pub fn outcome(self) -> DispatchResult {
+        DispatchResult::Unknown {
+            reason: match self {
+                Self::ArtifactPins => "cannot read plugin artifact pins",
+                Self::Run => "cannot read plugin run",
+            }
+            .into(),
+        }
+    }
+}
+
 pub trait DomainHost: Host {
+    fn plugin_lookup_failed(
+        &self,
+        _intent: &Intent,
+        failure: PluginLookupFailure,
+        _at: i64,
+    ) -> DispatchResult {
+        failure.outcome()
+    }
     fn set_mode(&mut self, mode: HostMode);
     /// Use the caller's logical time unless this host owns a live clock.
     fn transition_time(&self, now_ms: i64) -> i64 {
@@ -824,15 +851,18 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
         if let Some(stale) = self.stale_artifacts
             && plugins::command_plugin(&intent.command.name).is_some()
         {
+            let at = self.host.transition_time(0);
             let Ok(state) = self.engine.snapshot() else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin artifact pins".into(),
-                };
+                return self.host.plugin_lookup_failed(
+                    intent,
+                    PluginLookupFailure::ArtifactPins,
+                    at,
+                );
             };
             let Some(run) = state.runs.get(&intent.run) else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin run".into(),
-                };
+                return self
+                    .host
+                    .plugin_lookup_failed(intent, PluginLookupFailure::Run, at);
             };
             if stale.contains(&run.artifact)
                 || state
