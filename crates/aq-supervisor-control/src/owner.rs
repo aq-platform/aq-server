@@ -299,6 +299,22 @@ mod tests {
         }
     }
 
+    /// `supervisor.owner_escalate` and its status read name no project, even
+    /// when the body names the supervisor's own: only the global supervisor
+    /// reaches the owner directly.
+    #[test]
+    fn project_supervisors_cannot_escalate_to_the_owner_directly() {
+        let body = json!({"project_id": P.to_string()});
+        assert!(!names_only(
+            P,
+            &Method::POST,
+            "/api/owner-escalations",
+            Some(&body)
+        ));
+        let show = format!("/api/owner-escalations/{Q}/revisions/1");
+        assert!(!names_only(P, &Method::GET, &show, None));
+    }
+
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
     /// refuses an attempt launched in another project.
     #[test]

@@ -360,6 +360,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // notifications/api.rs::inbox (`Page`), ::inspect
         "/api/notifications" => NOTIFICATION_INBOX,
         "/api/notifications/{message}" => NONE,
+        // notifications/escalations.rs::show
+        "/api/owner-escalations/{decision_id}/revisions/{revision}" => NONE,
         // playbooks/inspection/catalog.rs::activations, ::definitions
         "/api/playbooks/inspection/catalog/activations"
         | "/api/playbooks/inspection/catalog/definitions" => PLAYBOOK_CATALOG,
