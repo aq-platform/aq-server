@@ -54,6 +54,7 @@ pub fn engine_record(record: &SourceRecord, facts_version: &str) -> draft::Sourc
         events: record.events.clone(),
         capabilities: record.capabilities.clone(),
         facts_version: facts_version.to_owned(),
+        callables: Default::default(),
     }
 }
 
