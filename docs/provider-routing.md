@@ -52,3 +52,6 @@ score. These traces are retained in the resolved selection and its decision.
 Usage freshness/reset deadlines also bound the offer's lifetime. The swarm read
 adds `provider_split`, a map counting current slot holders by provider, including
 starting reservations; unknown providers have their own entry.
+
+Previously stored routes with legacy `pinned` intent keep their preference
+behavior, including fallback when their preferred provider has no capacity.

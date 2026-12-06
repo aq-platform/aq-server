@@ -301,7 +301,11 @@ impl CompactRoute {
     /// honored the same way.
     fn policy(&self) -> Option<BalancingPolicy> {
         let mut policy = self.balancing.as_deref().cloned();
-        if self.s != Source::Owner || (self.h.is_empty() && self.p.is_empty()) {
+        // Only older route records carry Pinned. Their lists were preferences.
+        if self.i == ProviderIntent::Pinned
+            || self.s != Source::Owner
+            || (self.h.is_empty() && self.p.is_empty())
+        {
             return policy;
         }
         let p = policy.get_or_insert_with(BalancingPolicy::default);
@@ -521,11 +525,13 @@ mod tests {
     #[test]
     fn legacy_pinned_metadata_retains_order_for_preferences() {
         let mut compact = route().compact(1).unwrap();
+        compact.s = Source::Owner;
         compact.i = ProviderIntent::Pinned;
         compact.h = vec!["claude".into(), "codex".into()];
         compact.pf = vec!["codex".into()];
         compact.p = vec!["openai".into(), "anthropic".into()];
         let snapshot = compact.limits();
+        assert!(snapshot.balancing.is_none());
         assert!(!snapshot.pinned);
         assert_eq!(snapshot.providers, ["openai", "anthropic"]);
         assert_eq!(compact.preferred_harnesses(), ["codex", "claude"]);
