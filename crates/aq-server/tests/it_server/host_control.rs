@@ -589,6 +589,28 @@ async fn a_request_needs_a_reason() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+/// `server.release_checks` is read-only and refuses before it reads GitHub:
+/// a partial commit, then a server without `[host_control.release_checks]`.
+/// Qualification itself is tested against run records in aq-delivery
+/// (`github::tests::release_checks`).
+#[tokio::test]
+async fn release_checks_need_a_full_commit_and_their_configuration() {
+    let f = started().await;
+    let (status, body) = f
+        .call("GET", "/api/server/release-checks/abc123", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_commit");
+    let path = format!("/api/server/release-checks/{}", f.main);
+    let (status, body) = f.call("GET", &path, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "not_configured");
+    // Nothing was requested of the host.
+    assert!(f.spool().pending().unwrap().is_empty());
+    let (_, all) = f.call("GET", "/api/server/operations", None).await;
+    assert!(all["operations"].as_array().unwrap().is_empty());
+}
+
 /// Criterion: a restart keeps running attempts. Attempts run on the workers;
 /// the server keeps their state in the database, so the restarted server (a
 /// new connection pool under a new boot) takes the same worker back: it

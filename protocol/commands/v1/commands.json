@@ -6138,6 +6138,45 @@
     {
       "cli": [
         "server",
+        "release-checks"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "server.release_checks",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:87010aad1603deb223bec3b37c8a42148fcf646636f73b4355d55670d2ba9734",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "commit": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "commit"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/server/release-checks/{commit}"
+          }
+        }
+      },
+      "summary": "Whether a commit of the configured AQ Server release may be deployed: the exact repository, push event, branch, commit, workflow, run id and conclusion of each required GitHub Actions workflow (ci.yml and server-image.yml on main by default), read through the server's GitHub App with no credential exposed. state is qualified only when every required run succeeded, pending until each has finished, and failed, cancelled or superseded otherwise; runs for a pull request, another branch or another commit are listed as ignored and never qualify. rollout cross-checks the deployed commit and any open or last server.deploy; ready_to_deploy is true only when nothing blocks (not_ready says what does). Read-only: deploying stays server.deploy",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "server",
         "status"
       ],
       "grant": "dashboard.read",

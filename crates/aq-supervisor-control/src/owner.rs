@@ -283,6 +283,9 @@ mod tests {
         for path in ["/api/server/restart", "/api/server/deploy"] {
             assert!(!names_only(P, &Method::POST, path, None), "{path}");
         }
+        // `server.release_checks` is the global supervisor's read before a deploy.
+        let read = format!("/api/server/release-checks/{}", "a".repeat(40));
+        assert!(!names_only(P, &Method::GET, &read, None), "{read}");
     }
 
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then

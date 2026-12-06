@@ -123,6 +123,75 @@ the owner chat.
 If the host stops between claiming a request and writing its receipt, the next
 start writes a failed receipt for it rather than running it again.
 
+## Release checks before a deploy (`server.release_checks`)
+
+`server.deploy` checks only that the commit is on `main`. Before asking for
+one, the global supervisor (or the owner) reads
+`server.release_checks` (`GET /api/server/release-checks/<commit>`) to see
+whether that exact commit passed the protected AQ Server release builds. It
+is read-only: it writes nothing, adds no deploy gate and leaves
+`server.deploy` and its guards unchanged. Deploying stays owner-controlled
+through the `server_deploy_enabled` Setting and `aq-host-control`.
+
+The server reads GitHub with its own `[delivery.github]` App, using an
+installation token limited to the one repository. It sends only `GET`
+requests, and no token reaches the caller or the result. The supervisor needs
+no GitHub profile, and the App gets no new write access.
+
+The answer has:
+
+| Field | Meaning |
+| --- | --- |
+| `repository`, `event` (`push`), `branch`, `commit` | what was checked |
+| `branch_head` | the branch head when read |
+| `checks[]` | one per required workflow file: `workflow`, `verdict`, and `run` (`id`, `run_attempt`, `name`, `path`, `event`, `head_branch`, `head_sha`, `status`, `conclusion`, `html_url`) of the newest qualifying run |
+| `state` | `qualified`: every required run succeeded. `pending`: one has not finished or does not exist yet. Otherwise `failed` (a run failed, timed out or could not start), `cancelled` (cancelled while the commit is still the branch head) or `superseded` (cancelled after the branch moved on, or `stale`) |
+| `ignored_runs[]` | runs on the commit that do not count, with a `reason`: `not_a_push` (pull request, merge queue, dispatch), `other_branch`, `other_commit`, `other_repository`, `not_required` |
+| `rollout` | `deployed_commit`, `deploy_enabled`, `open_operation` and `last_operation`, as `server.status` shows them |
+| `ready_to_deploy`, `not_ready[]` | `true` only when `state` is `qualified` and nothing blocks. Otherwise `not_ready` names the blockers: `checks_<state>`, `operation_in_progress`, `already_deployed`, `last_deploy_of_commit_failed`, `deploy_disabled` |
+
+Refusals: `invalid_commit` (400), `not_configured` (503, no
+`[host_control.release_checks]` or no `[delivery.github]`),
+`github_unavailable` (502, with GitHub's typed `github_error`; for example
+`github_status` with "Resource not accessible by integration" when the App
+lacks `actions: read`).
+
+### Operator configuration (still to install)
+
+1. Add to the server file, next to `[host_control]`, and restart the server
+   once:
+
+   ```toml
+   [host_control.release_checks]
+   repository = "aq-platform/aq-server"
+   # branch    = "main"                              # default
+   # workflows = ["ci.yml", "server-image.yml"]      # default
+   ```
+
+2. The `[delivery.github]` App must have an installation for the repository's
+   owner (`installations`), and the repository permissions **Actions: read**
+   and **Contents: read** (Metadata is implied). Delivery already reads check
+   runs and job logs with this App; check the App's settings if it was
+   installed without Actions.
+
+### Verifying it
+
+As the owner (or the global supervisor through its owner bridge), take the
+newest commit on `main`, then run:
+
+```sh
+sha=$(git ls-remote https://github.com/aq-platform/aq-server refs/heads/main | cut -f1)
+aq --json server release-checks --commit "$sha"
+# compare with GitHub's own record, read-only:
+gh run list -R aq-platform/aq-server --commit "$sha" --json databaseId,workflowName,event,headBranch,status,conclusion
+```
+
+Expect `state: pending` while either workflow runs, then `qualified` with
+the same run ids and `success` conclusions that `gh run list` shows for the
+`push` event. A pull-request or merge-queue run on the same commit appears
+only in `ignored_runs`. Before a deploy, `ready_to_deploy` must be `true`;
+`rollout` shows what runs now and whether another deploy is in flight.
+
 ## Migrations and rollback
 
 The server applies its migrations at boot (the `migrate` command is only for a
