@@ -106,5 +106,6 @@ pub async fn continuous_locked(
         base,
     )
     .await?;
-    Ok(renewable(&lineage, lease.material_digest.as_str()))
+    Ok(!crate::rotation::unavailable(tx, &lineage).await?
+        && renewable(&lineage, lease.material_digest.as_str()))
 }

@@ -371,18 +371,29 @@ pub async fn save_supervisor_limits(
     limits: &supervisor::SupervisorLimits,
 ) -> Result<Receipt> {
     edit.apply(Change::SupervisorLimits(
-        supervisor::SupervisorLimitsChange::replace(*limits),
+        supervisor::SupervisorLimitsChange::replace(limits.clone()),
     ))
     .await
 }
 /// The `supervisor` limits and their revision; the defaults at revision 0
 /// until saved. Read at the point of use, so an owner edit applies at once.
+///
+/// Only the `supervisor` column is read, so supervisor controllers keep
+/// working when another Settings group gains fields this build does not know.
+/// Unknown fields of the group itself are ignored
+/// ([`supervisor::SupervisorLimits`]); a known field with a malformed value
+/// is [`Error::Internal`].
 pub async fn supervisor_limits(pool: &PgPool) -> Result<(supervisor::SupervisorLimits, i64)> {
-    let settings = settings(pool).await?;
-    Ok((
-        settings.supervisor_limits,
-        settings.supervisor_limits_revision,
-    ))
+    let row = sqlx::query(
+        "SELECT supervisor,supervisor_limits_revision FROM role_settings WHERE singleton",
+    )
+    .fetch_one(pool)
+    .await?;
+    let limits = match row.get::<Option<serde_json::Value>, _>("supervisor") {
+        Some(value) => serde_json::from_value(value).map_err(|_| Error::Internal)?,
+        None => supervisor::SupervisorLimits::default(),
+    };
+    Ok((limits, row.get("supervisor_limits_revision")))
 }
 /// Replace the global supervisor document (its role text). `expected_revision`
 /// is its revision as last read, 0 before the first save.

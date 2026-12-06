@@ -379,6 +379,8 @@ mod git_peer;
 #[path = "auto_settlement56/graph_peer.rs"]
 mod graph_peer;
 use graph_peer::GraphPeer;
+#[path = "auto_settlement56/local_integration.rs"]
+mod local_integration;
 #[path = "auto_settlement56/publication.rs"]
 mod publication;
 #[path = "auto_settlement56/replacement.rs"]

@@ -65,16 +65,32 @@ impl Publication {
         let Some(base) = self.base(state, delivery).await? else {
             return Ok(None);
         };
-        let Some(candidate) = self.candidate(delivery, &base).await? else {
+        let recorded = self.recorded_head(state, &base).await?;
+        self.prepare_on(delivery, self.target.clone(), (recorded, base))
+            .await
+    }
+    /// The candidate for `target` built on `base`; `recorded` is the head AQ had
+    /// recorded when the publication started (the compare-and-swap's old value).
+    pub(super) async fn prepare_on(
+        &self,
+        delivery: &DeliveryService,
+        target: PublicationTarget,
+        (recorded, base): (ObjectId, ObjectId),
+    ) -> Result<Option<Prepared<'_>>> {
+        let Some(candidate) = self.candidate(delivery, &target, &base).await? else {
             return Ok(None);
         };
         Ok(Some(Prepared {
             publication: self,
+            target,
+            recorded,
             base,
             candidate,
         }))
     }
-    // Candidate base and expected_old are one OID: replay the frozen base before reading a head.
+    // Start on the retained lineage's own base. AQ's last published head can be
+    // older even when admission observed current main; applying there can conflict
+    // before any publish. A moved target is handled by the definitive refusal.
     async fn base(&self, state: &AppState, delivery: &DeliveryService) -> Result<Option<ObjectId>> {
         let report_id = self.target.report_id;
         if let Some(inputs) = delivery
@@ -87,19 +103,8 @@ impl Publication {
                 .map_err(|_| conflict());
         }
         let admitted = &self.result.spec.source;
-        if let Some(head) = current_head(
-            &state.store.pool,
-            admitted.project_id,
-            admitted.repository_id,
-            admitted.repository_binding_generation,
-            &self.target.policy.target,
-        )
-        .await?
-        {
-            return Ok(Some(sha1(&head.oid)));
-        }
-        // A handoff successor's admitted base is its predecessor's saved commit; the
-        // target still holds the lineage's original base (review C-1).
+        // A handoff successor's admitted base is its predecessor's saved commit;
+        // publish the accumulated changes from the lineage's original base (C-1).
         let mut conn = state.store.pool.acquire().await.map_err(db)?;
         let base = aq_machine_control::lineage_base(
             &mut conn,
@@ -112,12 +117,44 @@ impl Publication {
         }
         Ok(base.as_deref().map(sha1))
     }
+
+    /// The compare-and-swap head is independent of the candidate's base. Replay
+    /// the fenced value so another publication cannot be overwritten after a crash.
+    async fn recorded_head(&self, state: &AppState, base: &ObjectId) -> Result<ObjectId> {
+        let fenced: Option<Value> = sqlx::query_scalar(
+            "SELECT evidence FROM profiled_delivery_evidence WHERE attempt_id=$1
+             AND source_operation_id=$2 AND state='indeterminate' AND evidence->>'phase'='publishing'",
+        )
+        .bind(self.result.report.binding.attempt_id)
+        .bind(self.source_op)
+        .fetch_optional(&state.store.pool)
+        .await
+        .map_err(db)?;
+        if let Some(evidence) = fenced {
+            // Older fences used one head for both values.
+            let recorded = evidence
+                .get("recorded_head")
+                .unwrap_or(&evidence["expected_old"]);
+            return serde_json::from_value(recorded.clone()).map_err(|_| conflict());
+        }
+        let admitted = &self.result.spec.source;
+        let current = current_head(
+            &state.store.pool,
+            admitted.project_id,
+            admitted.repository_id,
+            admitted.repository_binding_generation,
+            &self.target.policy.target,
+        )
+        .await?;
+        Ok(current.map_or_else(|| base.clone(), |head| sha1(&head.oid)))
+    }
     async fn candidate(
         &self,
         delivery: &DeliveryService,
+        target: &PublicationTarget,
         base: &ObjectId,
     ) -> Result<Option<Candidate>> {
-        let report_id = self.target.report_id;
+        let report_id = target.report_id;
         // Candidate creation has no remote effect; it may run before the fence.
         let checkpoint = SavedCheckpoint {
             task: self.result.spec.task.task_id,
@@ -125,7 +162,7 @@ impl Publication {
             oid: &self.checkpoint,
         };
         let created = delivery
-            .create_candidate(checkpoint.request(&self.target, base))
+            .create_candidate(checkpoint.request(target, base))
             .await;
         let candidate = match created {
             Ok(receipt) => match receipt.outcome {

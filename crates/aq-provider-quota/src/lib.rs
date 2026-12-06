@@ -32,6 +32,51 @@ pub struct Account {
     /// Startup key-presence fact only; not authentication/model readiness.
     pub provisionable: bool,
     pub credential_profiles: u32,
+    /// Present only while a stored login needs the owner's current one
+    /// (`provider.credential.reload`); the account is then not provisionable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_state: Option<LoginState>,
+    /// One entry per configured credential profile of the account, in
+    /// configuration order (`human-provider-accounts-2`). Public metadata and
+    /// typed state only, never login material.
+    pub profiles: Vec<CredentialProfile>,
+}
+/// A configured credential profile of an account and its reload state.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct CredentialProfile {
+    /// `id@version`: the `credential` that `provider.credential.reload` and
+    /// `provider.credential.report_rejection` take.
+    pub credential: String,
+    pub id: String,
+    pub version: String,
+    /// The `revision` those commands take.
+    pub revision: u64,
+    pub enabled: bool,
+    /// Startup key-presence fact; false while `needs_reload`.
+    pub provisionable: bool,
+    /// The provider refused the stored login; cleared by
+    /// `provider.credential.reload` (or any newer stored version).
+    pub needs_reload: bool,
+    /// The last refusal, present only while `needs_reload`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<Rejection>,
+}
+/// Why and when the provider last refused a profile's stored login.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Rejection {
+    /// `refresh_token_reused` or `invalid_grant`.
+    pub reason: &'static str,
+    pub since_ms: u64,
+}
+/// A typed reason a configured account cannot be used until it is reloaded.
+/// No login byte, path or provider error text.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LoginState {
+    /// Always `needs_reload`.
+    pub state: &'static str,
+    /// `refresh_token_reused` or `invalid_grant`.
+    pub reason: &'static str,
+    pub since_ms: u64,
 }
 
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -373,6 +418,8 @@ fn add_snapshot_accounts(accounts: &mut Vec<Account>, sources: &[CodexSource]) {
                 enabled: true,
                 provisionable: false,
                 credential_profiles: 0,
+                login_state: None,
+                profiles: Vec::new(),
             });
         }
     }
@@ -444,6 +491,8 @@ mod tests {
             enabled: true,
             provisionable: false,
             credential_profiles: 2,
+            login_state: None,
+            profiles: Vec::new(),
         }
     }
     async fn mock_collector() -> (Mock, Collector, tokio::task::JoinHandle<()>) {

@@ -3732,6 +3732,236 @@
     {
       "cli": [
         "project",
+        "create"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.create",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:b23fe10965a8f049485f360eb04a168235d3ab6a28434d8cd5cb4731dfe666a2",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "creation_credential_profile": {
+                "description": "A configured token profile that creates the repository; needed when credential_profile is not a token profile",
+                "type": "string"
+              },
+              "credential_profile": {
+                "description": "A configured credential profile of the transport's kind; it creates the repository too when it is a token profile",
+                "type": "string"
+              },
+              "default_branch": {
+                "default": "main",
+                "type": "string"
+              },
+              "github": {
+                "additionalProperties": false,
+                "description": "The repository to create; an existing empty one of the same visibility is adopted, a non-empty one is refused",
+                "properties": {
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "owner": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "name"
+                ],
+                "type": "object"
+              },
+              "name": {
+                "description": "The project's name",
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely. The project and repository IDs follow from it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "private": {
+                "default": true,
+                "type": "boolean"
+              },
+              "publication": {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "pull_request",
+                      "fast_forward"
+                    ]
+                  },
+                  "wait_for_checks": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "timeout_secs": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "timeout_secs"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              },
+              "template": {
+                "description": "The project binding without its project, repository, name and publication fields",
+                "type": "object"
+              },
+              "transport": {
+                "enum": [
+                  "ssh",
+                  "https"
+                ]
+              }
+            },
+            "required": [
+              "operation_id",
+              "name",
+              "github",
+              "transport",
+              "publication",
+              "template"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/repositories/create"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:b23fe10965a8f049485f360eb04a168235d3ab6a28434d8cd5cb4731dfe666a2",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "creation_credential_profile": {
+                "description": "A configured token profile that creates the repository; needed when credential_profile is not a token profile",
+                "type": "string"
+              },
+              "credential_profile": {
+                "description": "A configured credential profile of the transport's kind; it creates the repository too when it is a token profile",
+                "type": "string"
+              },
+              "default_branch": {
+                "default": "main",
+                "type": "string"
+              },
+              "github": {
+                "additionalProperties": false,
+                "description": "The repository to create; an existing empty one of the same visibility is adopted, a non-empty one is refused",
+                "properties": {
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "owner": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "name"
+                ],
+                "type": "object"
+              },
+              "name": {
+                "description": "The project's name",
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely. The project and repository IDs follow from it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "private": {
+                "default": true,
+                "type": "boolean"
+              },
+              "publication": {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "pull_request",
+                      "fast_forward"
+                    ]
+                  },
+                  "wait_for_checks": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "timeout_secs": {
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "timeout_secs"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              },
+              "template": {
+                "description": "The project binding without its project, repository, name and publication fields",
+                "type": "object"
+              },
+              "transport": {
+                "enum": [
+                  "ssh",
+                  "https"
+                ]
+              }
+            },
+            "required": [
+              "operation_id",
+              "name",
+              "github",
+              "transport",
+              "publication",
+              "template"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/repositories/create"
+          }
+        }
+      },
+      "summary": "Create a project together with a new GitHub repository (created private by default and seeded with a README on the default branch, or an existing empty one adopted), then bind it as project.onboard does; resumes when repeated with the same operation ID. Never deletes or overwrites a repository",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "disable"
       ],
       "grant": "project.admin",
@@ -4278,6 +4508,194 @@
         }
       },
       "summary": "Provider accounts",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "provider",
+        "credential",
+        "reload"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "provider.credential.reload",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:4601a67cd575cb9971bf8087446c63e64c9827c780acc092be7ad373aa751fff",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "credential": {
+                "description": "The credential profile as id@version (see the intelligence settings)",
+                "maxLength": 1100,
+                "minLength": 3,
+                "pattern": "@",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this reload; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "description": "The configured credential's registry revision",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation_id",
+              "credential",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/provider-credentials/reload"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:4601a67cd575cb9971bf8087446c63e64c9827c780acc092be7ad373aa751fff",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "credential": {
+                "description": "The credential profile as id@version (see the intelligence settings)",
+                "maxLength": 1100,
+                "minLength": 3,
+                "pattern": "@",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this reload; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "description": "The configured credential's registry revision",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "operation_id",
+              "credential",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/provider-credentials/reload"
+          }
+        }
+      },
+      "summary": "Re-read one subscription login (Codex auth.json or Claude token) from its configured source file, validate it with a read-only provider probe, and store it as the newest version without a server restart; clears needs_reload. Retry with the same operation_id. Returns status and version only, never the login (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "provider",
+        "credential",
+        "report-rejection"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "provider.credential.report_rejection",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:0836527a96bfdf8d17f86bf97dd0b277aeb968dad2961c4d960237ab750a7015",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "credential": {
+                "description": "The credential profile as id@version",
+                "maxLength": 1100,
+                "minLength": 3,
+                "pattern": "@",
+                "type": "string"
+              },
+              "provider_message": {
+                "description": "The provider's answer or the CLI's error line; only refresh_token_reused and invalid_grant are accepted, and the text is not stored",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "version": {
+                "description": "The stored version the refusal was seen on; omitted: the newest",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "credential",
+              "revision",
+              "provider_message"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/provider-credentials/rejected"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:0836527a96bfdf8d17f86bf97dd0b277aeb968dad2961c4d960237ab750a7015",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "credential": {
+                "description": "The credential profile as id@version",
+                "maxLength": 1100,
+                "minLength": 3,
+                "pattern": "@",
+                "type": "string"
+              },
+              "provider_message": {
+                "description": "The provider's answer or the CLI's error line; only refresh_token_reused and invalid_grant are accepted, and the text is not stored",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "version": {
+                "description": "The stored version the refusal was seen on; omitted: the newest",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "credential",
+              "revision",
+              "provider_message"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/provider-credentials/rejected"
+          }
+        }
+      },
+      "summary": "Report that the provider refused a stored subscription login (refresh_token_reused or invalid_grant): the credential is marked needs_reload, shown in provider.accounts and the digest, and not selected until provider.credential.reload stores a newer login. Nothing is retried (owner or global supervisor)",
       "target": {
         "rule": "own"
       }

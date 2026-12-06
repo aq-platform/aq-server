@@ -73,13 +73,20 @@ impl GraphPayload for aq_human_work::TaskComplete {
     fn not_held() -> bool {
         true
     }
-    fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
+    fn refusal(&self, c: &Current<'_>) -> Option<&'static str> {
         // Settlement completes work that ran. This is for work finished
         // outside AQ, so never for a task a playbook manages: the playbook
         // would read the completion as an accepted result it has no receipt for.
-        if c.node["task_state"] != "active"
-            || c.node["metadata"].get("aq:playbook_namespace").is_some()
-        {
+        if c.node["task_state"] != "active" {
+            Some("task_not_active")
+        } else if c.node["metadata"].get("aq:playbook_namespace").is_some() {
+            Some("task_managed_by_playbook")
+        } else {
+            None
+        }
+    }
+    fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
+        if self.refusal(c).is_some() {
             return Err(ApiError::invalid());
         }
         Ok(vec![

@@ -12,6 +12,7 @@ pub async fn run(path: &Path) -> Result<()> {
         .max_connections(aq_machine_control::connections::SUPERVISOR_SERVICE_POOL)
         .idle_timeout(aq_machine_control::connections::SECONDARY_IDLE)
         .connect_lazy(&config.database_url)?;
+    let _github = crate::github::start(config.clone(), pool.clone()).await?;
     let database_url = config.database_url.clone();
     let lease_key = format!("central-service:{}", config.conversation_id);
     let mut lease = None;
@@ -27,12 +28,21 @@ pub async fn run(path: &Path) -> Result<()> {
                 match holds_lease(&mut lease, &database_url, &lease_key).await {
                     Ok(true) => (),
                     Ok(false) => anyhow::bail!("supervisor controller already running"),
-                    Err(_) => { controller.report_error(now()).await; continue; }
+                    Err(_) => {
+                        controller.report_error("lease", now()).await;
+                        eprintln!("Supervisor controller lease check failed; retrying");
+                        continue;
+                    }
                 }
+                // A failed step records its stage itself (Controller::step).
+                // Never print provider/config/SQL error chains, which can
+                // contain secrets: only the fixed stage name.
                 if controller.step(now()).await.is_err() {
-                    // Never print provider/config/SQL error chains, which can contain secrets.
-                    controller.report_error(now()).await;
-                    eprintln!("Supervisor controller step failed; retrying");
+                    eprintln!(
+                        "Supervisor controller step failed at the {} stage ({} in a row); retrying",
+                        controller.stage(),
+                        controller.consecutive_failures()
+                    );
                 }
             }
         }

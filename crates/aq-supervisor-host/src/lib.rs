@@ -1,6 +1,7 @@
 //! Persistent supervisor sessions and the separate internal work controller.
 pub mod config;
 pub mod credentials;
+pub mod github;
 pub mod internal;
 pub mod mcp;
 #[cfg(feature = "supervisor_full_access")]

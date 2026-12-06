@@ -124,7 +124,7 @@ fn reads(path: &str) -> Reads {
 }
 /// Apply the project scope and the metadata profile default. Refuse escaped
 /// keys and any explicit project outside the caller's scope.
-fn narrowed(query: Option<&str>, project: Uuid, default_native: bool) -> Option<String> {
+pub(crate) fn narrowed(query: Option<&str>, project: Uuid, default_native: bool) -> Option<String> {
     let mut pairs = Vec::new();
     let mut named = false;
     let mut profile = false;

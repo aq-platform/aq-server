@@ -61,7 +61,7 @@ again. Follow them in interactive sessions and in AQ task sessions.
   | `it_playbook` | `playbook_*`, `project_bindings`, `repository_onboarding`, `real_*`, `actual_*`, `codex_*` |
   | `it_dashboard` | `dashboard_*`, `human_*`, `supervisor_*`, `central_sessions`, `session_inspection`, `terminal_output_poll`, `terminal_store`, `notification_*` |
   | `it_access` | `agent_access`, `messaging`, `graph_mutations`, `intelligence`, `scheduling_reads`, `worker_*`, `observation*`, `stall_ladder`, `image_labels` |
-  | `it_server` | `authz`, `cli`, `config`, `enrollment`, `execution`, `health`, `identity`, `readiness`, `updates` |
+  | `it_server` | `authz`, `cli`, `config`, `enrollment`, `execution`, `health`, `host_control`, `identity`, `readiness`, `updates` |
 
   `tests/common` is compiled once per binary (`main.rs` declares it; modules
   write `use crate::common;`). A module's own submodules live in a directory
@@ -200,6 +200,11 @@ by raising the budget. Raising a budget needs the owner's review, as for
   `Dockerfile.worker` keys its cache by the verified archive digest. Without
   either, cargo's mtime check reuses another branch's build. 458f682d hit this,
   and `cargo clean -p` of the workspace crates missed the `vendor/` path crates.
+  A third way, which rebuilds only the crates whose inputs changed, is
+  `scripts/content-mtimes.py` in the same `RUN`, as in
+  `Dockerfile.supervisor-host`. It needs a cache id that only builds running
+  the script use (change the id when the scheme changes);
+  `python3 scripts/test-content-mtimes.py` checks it against real cargo.
 - **Release-only settings stay out of CI images.** ThinLTO and opt-level 3
   live only in `[profile.release]`. CI, smoke and test images build with
   `--build-arg CARGO_PROFILE=ci-image`: no LTO, workspace crates at

@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub mod artifact_upload;
 mod inspection;
 mod peer;
+pub mod server;
 mod waits;
 pub use inspection::*;
 pub use peer::*;

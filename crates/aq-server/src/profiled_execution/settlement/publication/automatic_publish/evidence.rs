@@ -2,6 +2,10 @@ use super::*;
 
 pub(super) struct Prepared<'a> {
     pub(super) publication: &'a Publication,
+    /// The original target, or after a `target_moved` refusal its rebased one.
+    pub(super) target: PublicationTarget,
+    /// The head AQ had recorded (or the lineage base) when publication started.
+    pub(super) recorded: ObjectId,
     pub(super) base: ObjectId,
     pub(super) candidate: Candidate,
 }
@@ -13,13 +17,15 @@ impl Prepared<'_> {
         result: Option<&Value>,
         head: Option<&SourceHead>,
     ) -> Value {
-        self.publication
+        let mut evidence = self
             .target
             .evidence(&self.base, self.candidate.oid())
-            .render(phase, result, head)
+            .render(phase, result, head);
+        evidence["recorded_head"] = json!(self.recorded);
+        evidence
     }
     /// Replaces this owner's fence with the final evidence. A published head
-    /// advances by compare-and-swap from the exact expected_old; if the recorded
+    /// advances by compare-and-swap from the frozen recorded AQ head; if that
     /// head moved meanwhile, the publication is recorded indeterminate (held).
     pub(super) async fn record(&self, state: &AppState, recorded: Recorded) -> Result<Step> {
         let publication = self.publication;
@@ -31,7 +37,7 @@ impl Prepared<'_> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,57))")
             .bind(format!(
                 "aq-d1-source-head:{}:{}",
-                admitted.repository_id, publication.target.policy.target
+                admitted.repository_id, self.target.policy.target
             ))
             .execute(&mut *tx)
             .await
@@ -63,12 +69,12 @@ impl Prepared<'_> {
                     admitted.project_id,
                     admitted.repository_id,
                     admitted.repository_binding_generation,
-                    &publication.target.policy.target,
+                    &self.target.policy.target,
                 )
                 .await?;
-                if let Some(head) = publication
+                if let Some(head) = self
                     .target
-                    .advance(current.as_ref(), &self.base, head)
+                    .advance(current.as_ref(), (&self.recorded, &self.base), head)
                     .map_err(|_| conflict())?
                 {
                     ("published", outcome, Some(head))

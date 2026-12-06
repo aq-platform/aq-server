@@ -2,8 +2,9 @@
 """Run the scoped central fleet. Private config, Docker access, no native agent.
 
 Manages labelled, per-conversation containers and their harness logins.
-Reconciliation preserves retained controllers. Explicit upgrades replace one
-disabled controller while retaining its conversation, state and workspace.
+Configured recovery replaces failed enabled controllers behind an approved
+runtime and native canary gate. Explicit upgrades replace one disabled
+controller while retaining its conversation, state and workspace.
 """
 import argparse
 from datetime import datetime
@@ -20,6 +21,7 @@ import tarfile
 import time
 
 import uuid
+from supervisor_recovery import Recovery
 
 SCOPE_LABEL = 'io.agent-q.supervisor.scope'
 CLAUDE_NATIVE = '/opt/claude/claude'
@@ -71,6 +73,28 @@ class Fleet:
             raise ValueError('a leased Codex login takes native and native_digest only')
         self.codex = bool(configured)
 
+        self.github_dir = None
+        profiles = cfg['service'].get('github_profiles', {})
+        if profiles:
+            directory = Path(cfg['github_profiles_dir'])
+            if (not directory.is_absolute() or directory != directory.resolve(strict=True)
+                    or any(c in str(directory) for c in ',"\n\r')):
+                raise ValueError('canonical GitHub profile directory required')
+            info = directory.stat()
+            if info.st_uid != 0 or not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+                raise ValueError('root-owned private GitHub profile directory required')
+            for name, path in profiles.items():
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name) or path != '/github-profiles/' + name:
+                    raise ValueError('GitHub profiles must name protected mounted files')
+                info = (directory / name).lstat()
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode)
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                        or not 1 <= info.st_size <= 4096):
+                    raise ValueError('root-owned mode-0600 GitHub profile file required')
+            self.github_dir = directory
+        elif 'github_profiles_dir' in cfg:
+            raise ValueError('GitHub profile directory requires service.github_profiles')
+
         self.claude_dir = None
         claude = cfg['service'].get('claude')
         if claude is not None:
@@ -90,6 +114,8 @@ class Fleet:
             raise ValueError('Claude subscription directory requires service.claude')
         if not self.codex and self.claude_dir is None:
             raise ValueError('at least one supervisor harness is required')
+        self.recovery = Recovery(self, run, private) if 'recovery' in cfg else None
+        self.recovery_notice = False
 
     def validate_claude_login(self):
         info = self.claude_dir.stat()
@@ -129,12 +155,22 @@ class Fleet:
             raise ValueError('disable the supervisor and wait for its stopped report before upgrading')
 
     def reconcile(self):
+        if self.recovery is None and not self.recovery_notice:
+            print('No verified runtime: configure private manager recovery; automatic supervisor recovery blocked', flush=True)
+            self.recovery_notice = True
         try:
             scopes = self.enabled_scopes()
         except Exception:
             print('Supervisor fleet could not read enabled conversations', flush=True)
             return
+        try:
+            handled = self.recovery.reconcile(scopes) if self.recovery else set()
+        except Exception:
+            print('Supervisor recovery unavailable; inspect database, private journal and retained containers', flush=True)
+            return
         for scope in scopes:
+            if scope in handled:
+                continue
             try:
                 self.ensure(scope)
             except Exception:
@@ -172,6 +208,13 @@ class Fleet:
             return False
         if '/login' in mounts:
             return False
+        github = mounts.get('/github-profiles')
+        if self.github_dir is None:
+            if github is not None:
+                return False
+        elif (github is None or github['Type'] != 'bind' or github['RW']
+              or github['Source'] != str(self.github_dir)):
+            return False
         claude = mounts.get(CLAUDE_LOGIN)
         if self.claude_dir is None:
             return claude is None
@@ -191,6 +234,11 @@ class Fleet:
                 # A dead PID namespace may retain an uncertain generation.
                 print('Retained supervisor is stopped: ' + scope, flush=True)
             return
+        if self.recovery is None:
+            raise ValueError('No verified runtime: configure manager recovery before fleet rollout')
+        runtime = self.recovery.preflight()
+        if self.recovery.state['promotion'] != runtime:
+            raise ValueError('fleet rollout awaits native canary delivery and tool evidence')
         self.create(name, scope)
 
     def upgrade(self, scope):
@@ -223,8 +271,11 @@ class Fleet:
             self.require_owned(record, name, scope)
             self.require_stopped(scope)
             if record['State']['Running']:
-                run(['docker', 'stop', '--timeout', '60', record['Id']])
+                run(['docker', 'update', '--restart=no', record['Id']])
+                run(['docker', 'kill', '--signal', 'SIGTERM', record['Id']])
                 record = self.container(name)
+                if record['State']['Running']:
+                    raise ValueError('clean controller shutdown pending; retry upgrade without forced termination')
             if record['State']['Status'] != 'exited' or record['State']['ExitCode'] != 0:
                 raise ValueError('retained controller needs a clean exit before upgrade')
             self.require_stopped(scope)
@@ -251,16 +302,18 @@ class Fleet:
             time.sleep(0.5)
         raise ValueError('replacement did not report stopped; leave the scope disabled and retry')
 
-    def create(self, name, scope):
+    def create(self, name, scope, restart_policy='unless-stopped'):
         volume = name + '-state'
         run(['docker', 'volume', 'create', '--label', SCOPE_LABEL + '=' + scope, volume])
         cmd = ['docker', 'create', '--name', name, '--label', SCOPE_LABEL + '=' + scope,
                '--network', self.cfg['network'], '--read-only', '--tmpfs', '/tmp:rw,mode=1777',
                '--mount', 'type=volume,src=' + name + '-homes,dst=/native-homes', '--cpus', '0.5', '--memory', '2g', '--memory-swap', '2g',
-               '--pids-limit', '512', '--stop-timeout', '60', '--restart', 'unless-stopped', '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
+               '--pids-limit', '512', '--stop-timeout', '60', '--restart', restart_policy, '--ulimit', 'core=0', '--security-opt', 'no-new-privileges',
                '--mount', 'type=volume,src=' + volume + ',dst=/state',
                '--mount', 'type=volume,src=' + name + '-workspace,dst=/workspace',
                '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2']
+        if self.github_dir:
+            cmd.extend(['--mount', f'type=bind,src={self.github_dir},dst=/github-profiles,readonly'])
         if self.claude_dir:
             self.validate_claude_login()
             cmd.extend(['--mount', f'type=bind,src={self.claude_dir},dst={CLAUDE_LOGIN},readonly'])
@@ -280,16 +333,31 @@ class Fleet:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('config', type=Path)
-    parser.add_argument('command', nargs='?', choices=['upgrade'])
+    parser.add_argument('command', nargs='?', choices=['upgrade', 'preflight'])
     parser.add_argument('scope', nargs='?')
     args = parser.parse_args()
-    if (args.command is None) != (args.scope is None):
-        parser.error('upgrade requires exactly one conversation UUID')
+    if (args.command == 'upgrade') != (args.scope is not None):
+        parser.error('only upgrade requires exactly one conversation UUID')
     config = args.config.absolute()
     lock_path = config.with_name(config.name + '.lock')
     lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock_fd) as lock:
-        if args.command == 'upgrade':
+        if args.command == 'preflight':
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                fleet = Fleet(json.loads(private(config)))
+                if fleet.recovery is None:
+                    raise ValueError('No verified runtime: configure manager recovery')
+                fleet.recovery.preflight()
+                print('Supervisor release preflight passed; fleet promotion still requires native canary evidence', flush=True)
+            except ValueError as error:
+                from supervisor_recovery import Blocked
+                print(str(error) if isinstance(error, Blocked) else 'No verified runtime: inspect private recovery configuration', flush=True)
+                raise SystemExit(1) from None
+            except (OSError, KeyError, subprocess.CalledProcessError):
+                print('Release preflight unavailable: inspect deployed pair and harnesses', flush=True)
+                raise SystemExit(1) from None
+        elif args.command == 'upgrade':
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 Fleet(json.loads(private(config))).upgrade(args.scope)

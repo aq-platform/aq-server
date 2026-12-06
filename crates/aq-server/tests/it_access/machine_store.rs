@@ -408,6 +408,53 @@ async fn accepts_new_work_follows_desired() {
     assert!(!mc::accepts_new_work(&mut c, ids[0]).await.unwrap());
 }
 
+/// Task 9d2a04a6: a worker that holds no machine key but reports the key of a
+/// drained machine runs on that machine and takes no new work; a report naming
+/// a running machine changes nothing.
+#[tokio::test]
+async fn keyless_node_on_a_draining_machine_accepts_no_new_work() {
+    let db = TestDb::create().await;
+    let pool = migrated(&db).await;
+    let ids = machine(&pool, 1).await;
+    let keyless = node(&pool, "desk-worker").await;
+    sqlx::query("INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,1)")
+        .bind(keyless)
+        .bind(json!({"machine": {"key": "desk"}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let who = owner(&pool).await;
+    let mut c = pool.acquire().await.unwrap();
+    assert_eq!(
+        mc::machine_of(&mut c, keyless).await.unwrap().machine_key,
+        None
+    );
+    assert!(mc::accepts_new_work(&mut c, keyless).await.unwrap());
+    mc::set_desired(
+        &mut c,
+        "desk",
+        DesiredState::Draining,
+        owner_change(1, who, now()),
+    )
+    .await
+    .unwrap();
+    assert!(!mc::accepts_new_work(&mut c, ids[0]).await.unwrap());
+    assert!(!mc::accepts_new_work(&mut c, keyless).await.unwrap());
+    assert_eq!(
+        mc::offer_hold(&mut c, keyless).await.unwrap(),
+        Some("machine is not running (draining or stopped)")
+    );
+    mc::set_desired(
+        &mut c,
+        "desk",
+        DesiredState::Running,
+        owner_change(2, who, now()),
+    )
+    .await
+    .unwrap();
+    assert!(mc::accepts_new_work(&mut c, keyless).await.unwrap());
+}
+
 /// Review I3: a revoke racing a slot mint waits for it, so no minted sibling
 /// stays live.
 #[tokio::test]

@@ -313,7 +313,7 @@ pub async fn owner_settled(conn: &mut PgConnection, attempt: Uuid) -> sqlx::Resu
         .bind(attempt).fetch_one(conn).await
 }
 
-/// Reworked attempts, results the delivery playbook held (their facts never release them, see
+/// Reworked or Graph-version-conflicted attempts, results the delivery playbook held (their facts never release them, see
 /// `aq_delivery::git_grant::held_gate`) or verified platform interruptions awaiting settlement,
 /// in report order after `after`. The cursor carries no authority.
 pub async fn reworked_without_facts(
@@ -329,7 +329,7 @@ pub async fn reworked_without_facts(
          LEFT JOIN profiled_auto_settlements s ON s.report_id=r.report_id \
          WHERE a.kind='profiled_v1' AND a.holds_task \
          AND h.state#>>'{stop,kind}' IN ('stopped','not_started') \
-         AND ((s.disposition='rework_required' AND
+         AND (((s.disposition='rework_required' OR (s.disposition='held' AND s.reason='graph_version_conflict')) AND
                (h.state#>>'{retention,kind}' IS DISTINCT FROM 'retained' OR h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent')) \
               OR (s.disposition IS NULL AND h.state->>'revoked'='false' AND h.state->>'cancellation_id' IS NULL \
                   AND (h.state#>>'{retention,kind}' IS DISTINCT FROM 'retained' OR h.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent') \

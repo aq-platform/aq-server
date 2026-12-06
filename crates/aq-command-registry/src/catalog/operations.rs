@@ -12,6 +12,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"properties":{"dry_run":{"type":"boolean","default":true}}}"#,
         ),
     ),
+    owner_write(
+        "provider.credential.reload",
+        "intelligence.admin",
+        "Re-read one subscription login (Codex auth.json or Claude token) from its configured source file, validate it with a read-only provider probe, and store it as the newest version without a server restart; clears needs_reload. Retry with the same operation_id. Returns status and version only, never the login (owner or global supervisor)",
+        post_route(
+            "/api/provider-credentials/reload",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","credential","revision"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this reload; repeat it to retry safely"},"credential":{"type":"string","minLength":3,"maxLength":1100,"pattern":"@","description":"The credential profile as id@version (see the intelligence settings)"},"revision":{"type":"integer","minimum":1,"description":"The configured credential's registry revision"}}}"#,
+        ),
+    ),
+    owner_write(
+        "provider.credential.report_rejection",
+        "intelligence.admin",
+        "Report that the provider refused a stored subscription login (refresh_token_reused or invalid_grant): the credential is marked needs_reload, shown in provider.accounts and the digest, and not selected until provider.credential.reload stores a newer login. Nothing is retried (owner or global supervisor)",
+        post_route(
+            "/api/provider-credentials/rejected",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["credential","revision","provider_message"],"properties":{"credential":{"type":"string","minLength":3,"maxLength":1100,"pattern":"@","description":"The credential profile as id@version"},"revision":{"type":"integer","minimum":1},"provider_message":{"type":"string","minLength":1,"maxLength":4096,"description":"The provider's answer or the CLI's error line; only refresh_token_reused and invalid_grant are accepted, and the text is not stored"},"version":{"type":"integer","minimum":0,"description":"The stored version the refusal was seen on; omitted: the newest"}}}"#,
+        ),
+    ),
     read(
         "performance.delivery.show",
         "dashboard.read",
@@ -83,6 +103,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "project.create",
+        "project.admin",
+        "Create a project together with a new GitHub repository (created private by default and seeded with a README on the default branch, or an existing empty one adopted), then bind it as project.onboard does; resumes when repeated with the same operation ID. Never deletes or overwrites a repository",
+        post_route(
+            "/api/repositories/create",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","name","github","transport","publication","template"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely. The project and repository IDs follow from it"},"name":{"type":"string","minLength":1,"description":"The project's name"},"github":{"type":"object","additionalProperties":false,"required":["owner","name"],"description":"The repository to create; an existing empty one of the same visibility is adopted, a non-empty one is refused","properties":{"owner":{"type":"string","minLength":1,"maxLength":100},"name":{"type":"string","minLength":1,"maxLength":100}}},"private":{"type":"boolean","default":true},"default_branch":{"type":"string","default":"main"},"transport":{"enum":["ssh","https"]},"credential_profile":{"type":"string","description":"A configured credential profile of the transport's kind; it creates the repository too when it is a token profile"},"creation_credential_profile":{"type":"string","description":"A configured token profile that creates the repository; needed when credential_profile is not a token profile"},"publication":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"enum":["pull_request","fast_forward"]},"wait_for_checks":{"type":"object","additionalProperties":false,"required":["timeout_secs"],"properties":{"timeout_secs":{"type":"integer","minimum":0}}}}},"template":{"type":"object","description":"The project binding without its project, repository, name and publication fields"}}}"#,
+        ),
+    ),
+    owner_write(
         "attempt.cancel",
         "attempt.control",
         "Ask a running attempt to stop",
@@ -120,6 +150,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/supervisors/{id}/control",
             &[("id", "conversation_id")],
             r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","expected_revision","enabled"],"properties":{"conversation_id":{"type":"string","format":"uuid","description":"The supervisor's conversation, as supervisor.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"enabled":{"type":"boolean"},"intelligence_profile":{"type":"object","additionalProperties":false,"required":["profile_id","candidate_id"],"description":"A level and one of its candidates","properties":{"profile_id":{"type":"string","description":"The level document's id"},"candidate_id":{"type":"string","description":"provider:model:reasoning, as the list shows it"}}}}}"#,
+        ),
+    ),
+    owner_write(
+        "server.restart",
+        "server.admin",
+        "Restart the AQ server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_restart_enabled). Running attempts keep running and their workers reconnect; the server reloads what it reads at startup, such as provider credentials. Refused while another restart or deploy is in progress and during the cool-down; answers 202 with the operation, and server.status then shows the new boot",
+        post_route(
+            "/api/server/restart",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":1024,"description":"Why; recorded in the audit log and told to the owner"}}}"#,
+        ),
+    ),
+    owner_write(
+        "server.deploy",
+        "server.admin",
+        "Deploy a commit of main and restart the server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main; the host builds it, migrates, restarts and rolls back to the previous build if the server is not healthy in time (typed error health_check_failed). server.status shows the deployed commit",
+        post_route(
+            "/api/server/deploy",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","commit","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"commit":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"A full commit id on main"},"reason":{"type":"string","minLength":1,"maxLength":1024,"description":"Why; recorded in the audit log and told to the owner"}}}"#,
         ),
     ),
     owner_write(

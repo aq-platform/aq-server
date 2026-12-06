@@ -18,6 +18,9 @@ tokio::task_local! {
     pub static DELEGATED_OWNER: ReadOwner;
 }
 
+mod attempts;
+mod questions;
+
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
 fn owner_uri(uri: &Uri) -> Option<Uri> {
@@ -48,7 +51,7 @@ async fn action_payload(
 async fn project_body(
     pool: &sqlx::PgPool,
     project: uuid::Uuid,
-    target: (&Method, &Uri),
+    target: (&Method, &mut Uri),
     body: Body,
 ) -> Result<Body, Response> {
     let (method, uri) = target;
@@ -62,6 +65,12 @@ async fn project_body(
         )
         .into_response()
     };
+    if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
+        return Ok(body);
+    }
+    if attempts::authorize(pool, project, method, uri.path()).await? {
+        return Ok(body);
+    }
     if !names_only(project, method, uri.path(), json.as_ref()) {
         return Err(refusal());
     }
@@ -163,13 +172,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);
             let (parts, body) = request.into_parts();
-            let uri = match owner_uri(&parts.uri) {
+            let mut uri = match owner_uri(&parts.uri) {
                 Some(uri) => uri,
                 None => return StatusCode::BAD_REQUEST.into_response(),
             };
             let body = match permit.project {
                 Some(project) => {
-                    match project_body(&pool, project, (&parts.method, &uri), body).await {
+                    match project_body(&pool, project, (&parts.method, &mut uri), body).await {
                         Ok(body) => body,
                         Err(response) => return response,
                     }
@@ -267,6 +276,15 @@ mod tests {
         }
     }
 
+    /// `server.restart` and `server.deploy` name no project: only the owner and
+    /// the global supervisor reach them.
+    #[test]
+    fn project_supervisors_cannot_restart_or_deploy_the_server() {
+        for path in ["/api/server/restart", "/api/server/deploy"] {
+            assert!(!names_only(P, &Method::POST, path, None), "{path}");
+        }
+    }
+
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
     /// refuses an attempt launched in another project.
     #[test]
@@ -280,7 +298,7 @@ mod tests {
     #[test]
     fn retained_publication_inspection_and_recovery_stay_in_the_supervisors_project() {
         let result = Uuid::from_u128(3);
-        for suffix in ["publication", "publication/reconcile"] {
+        for suffix in ["publication", "publication/reconcile", "integration/check"] {
             let path = |project| {
                 format!(
                     "/api/projects/{project}/results/{result}/revisions/{}/{suffix}",

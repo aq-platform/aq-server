@@ -134,6 +134,10 @@ pub async fn write_back(
         return Err(refused());
     }
     let now = (state.clock)().timestamp_millis();
+    let (previous, shared) = (
+        aq_login_store::head_digest(&lineage).to_owned(),
+        bytes.clone(),
+    );
     let (version, _) = append_locked(
         &mut tx,
         &dir,
@@ -147,6 +151,8 @@ pub async fn write_back(
     )
     .await?;
     tx.commit().await.map_err(db)?;
+    // The CLI that owns the login file keeps a refresh token the provider accepts.
+    aq_login_store::rotation::publish_refresh(registry, index, previous, shared).await;
     Ok(RefreshOutcome {
         accepted: true,
         version,

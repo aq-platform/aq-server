@@ -28,21 +28,47 @@ use uuid::Uuid;
 fn hash(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
-async fn register(store: &Store) -> (String, NodeIdentity) {
+
+#[test]
+fn installed_permit_wire_matches_pinned_contract() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/worker-lifecycle/v1/fixtures.json"
+    ))
+    .unwrap();
+    let request: aq_server::execution_permits::PermitRequest =
+        serde_json::from_value(fixtures["permit_request"].clone()).unwrap();
+    assert_eq!(json!(request), fixtures["permit_request"]);
+    let response: aq_server::execution_permits::PermitIssued =
+        serde_json::from_value(fixtures["permit_issued"].clone()).unwrap();
+    assert_eq!(json!(response), fixtures["permit_issued"]);
+    response
+        .permit
+        .validate_at(
+            &response.permit.session,
+            &request.manifest_digest,
+            request.now_boot_ms,
+        )
+        .unwrap();
+}
+async fn register(store: &Store, pool: &sqlx::PgPool) -> (String, NodeIdentity) {
     let now = Utc::now();
-    let owner = store
+    let _owner = store
         .bootstrap_owner("owner@localhost", "dev", "owner@localhost", now)
         .await
-        .unwrap()
         .unwrap();
+    let owner: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE role='owner' LIMIT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let enrollment = Uuid::new_v4().to_string();
     store
-        .create_enrollment("enroll", owner.id, now, now + Duration::minutes(5))
+        .create_enrollment(&enrollment, owner, now, now + Duration::minutes(5))
         .await
         .unwrap();
     let token = new_node_credential();
     let node = store
         .redeem_enrollment(
-            "enroll",
+            &enrollment,
             NewNode {
                 name: "artifacts".into(),
                 credential_hash: verifier(&token),
@@ -116,7 +142,7 @@ fn graph_offer(identity: &NodeIdentity) -> (GraphBinding, Offer) {
     };
     (graph, offer)
 }
-fn router(store: Store, path: &std::path::Path) -> Router {
+fn state(store: Store, path: &std::path::Path) -> AppState {
     let settings = SourceRetentionConfig {
         keep_per_task: 2,
         max_age: 30 * 86400,
@@ -128,7 +154,7 @@ fn router(store: Store, path: &std::path::Path) -> Router {
         git_deadline_ms: 30_000,
     };
     let config:Config=toml::from_str("format_version=1\nenvironment='development'\n[server]\nadmin_bind='127.0.0.1:0'\nworker_bind='127.0.0.1:0'\npublic_origin='http://127.0.0.1:8080'\n[auth]\nmode='dev'\ndev_email='owner@localhost'\n[bootstrap]\nowner_email='owner@localhost'\nenabled=true\n").unwrap();
-    let state = AppState {
+    AppState {
         internal_work: Default::default(),
         agent_access: None,
         source_retention: Some(Arc::new(Runtime::new(settings).unwrap())),
@@ -136,11 +162,11 @@ fn router(store: Store, path: &std::path::Path) -> Router {
         config: Arc::new(config),
         store,
         clock: Arc::new(Utc::now),
-    };
-    build_worker_router(state)
+    }
 }
 struct Harness {
     app: Router,
+    state: AppState,
     token: String,
     identity: NodeIdentity,
     task_id: Uuid,
@@ -153,14 +179,16 @@ impl Harness {
     async fn new() -> Self {
         let db = TestDb::create().await;
         let store = db.store().await;
-        let (token, identity) = register(&store).await;
+        let (token, identity) = register(&store, &db.pool().await).await;
         let (graph, offer) = graph_offer(&identity);
         let task_id = Uuid::new_v4();
         store.execution_offer(task_id, &offer).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         crate::common::set_source_limits(&db.pool().await, 2 * 1024 * 1024, 4096).await;
+        let state = state(store, dir.path());
         Self {
-            app: router(store, dir.path()),
+            app: build_worker_router(state.clone()),
+            state,
             token,
             identity,
             task_id,
@@ -249,6 +277,7 @@ async fn artifact_upload_commit_returns_lifecycle_receipt_and_replays() {
     upload_exact_chunks(&h, &transfer, &payload).await;
     let receipt = commit_and_replay(&h, &transfer, &payload).await;
     fetch_retained_range(&h, &receipt, &payload).await;
+    fetch_cross_node(&h, &receipt, &payload).await;
     reject_digest_mismatch(&h).await;
 }
 async fn begin_and_replay(h: &Harness, payload: &[u8]) -> String {
@@ -449,36 +478,198 @@ async fn effects_reconcile_reports_missing_operations() {
             "manifest_digest":"e".repeat(64),"machine_boot_id":h.identity.boot_id,"now_boot_ms":1,"span_ms":1000}))
         .await;
     assert_eq!(code, StatusCode::OK);
+    let fence = checkpoint_fence(&h, vec![known, unknown]).await;
     let (code, pending) = h
         .json(
             "/v1/worker/lifecycle/effects",
-            json!({"attempt_id":h.offer.attempt.attempt_id,"operation_ids":[known,unknown]}),
+            json!({"fence":fence,"operation_ids":[known,unknown]}),
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{pending}");
-    let obs: lc::EffectsObservation = serde_json::from_value(pending).unwrap();
+    let response: aq_lifecycle_api::server::EffectsResponse =
+        serde_json::from_value(pending).unwrap();
+    assert_eq!(response.fence, fence);
+    let obs = response.observation;
     assert_eq!(
         obs,
         lc::EffectsObservation::Pending {
             operation_ids: vec![unknown]
         }
     );
+    let (code, _) = h.json("/v1/execution/permits", json!({"operation_id":unknown,"attempt_id":h.offer.attempt.attempt_id,
+        "manifest_digest":"e".repeat(64),"machine_boot_id":h.identity.boot_id,"now_boot_ms":1,"span_ms":1000})).await;
+    assert_eq!(code, StatusCode::OK);
     let (code, done) = h
         .json(
             "/v1/worker/lifecycle/effects",
-            json!({"attempt_id":h.offer.attempt.attempt_id,"operation_ids":[known]}),
+            json!({"fence":fence,"operation_ids":[known,unknown]}),
         )
         .await;
     assert_eq!(code, StatusCode::OK, "{done}");
     assert!(matches!(
-        serde_json::from_value::<lc::EffectsObservation>(done).unwrap(),
+        serde_json::from_value::<aq_lifecycle_api::server::EffectsResponse>(done)
+            .unwrap()
+            .observation,
         lc::EffectsObservation::Reconciled { .. }
     ));
     let (code, _) = h
         .json(
             "/v1/worker/lifecycle/effects",
-            json!({"attempt_id":h.offer.attempt.attempt_id,"operation_ids":[known,known]}),
+            json!({"fence":fence,"operation_ids":[known,known]}),
         )
         .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = h
+        .json(
+            "/v1/worker/lifecycle/effects",
+            json!({"fence":fence,"operation_ids":[known]}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let mut stale = fence.clone();
+    stale.checkpoint_digest = lc::Digest::of(b"stale input");
+    let (code, _) = h
+        .json(
+            "/v1/worker/lifecycle/effects",
+            json!({"fence":stale,"operation_ids":[known,unknown]}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+}
+
+async fn checkpoint_fence(
+    h: &Harness,
+    operations: Vec<Uuid>,
+) -> aq_lifecycle_api::server::InputFence {
+    use aq_lifecycle_api as api;
+    use aq_server::agent_access::waits;
+    let (scope, binding) =
+        waits::caller_identity(&h.state, h.identity.node_id, h.offer.attempt.attempt_id)
+            .await
+            .unwrap();
+    let predicate = api::Predicate::Single {
+        member: api::Member {
+            member_id: Uuid::new_v4(),
+            // Registration accepts only owner-row conditions; a fresh mailbox
+            // thread stays pending without further fixtures.
+            condition: api::Condition::Message {
+                thread_id: Uuid::new_v4(),
+                exclusive_cursor: 0,
+                sender: api::SenderConstraint::AnyAuthorized,
+            },
+        },
+    };
+    let wait_id = Uuid::new_v4();
+    let request = api::Request::seal(
+        Uuid::new_v4(),
+        api::Command::RegisterWait(api::WaitRegistration {
+            scope,
+            binding: binding.clone(),
+            wait_id,
+            wait_generation: 1,
+            continuation_generation: 1,
+            policy: waits::default_policy().reference,
+            predicate_digest: api::canonical_digest(&predicate).unwrap(),
+            predicate,
+            preference: api::WaitPreference::Hibernate,
+        }),
+    )
+    .unwrap();
+    let response = waits::register(
+        &h.state,
+        h.identity.node_id,
+        h.offer.attempt.attempt_id,
+        &request,
+    )
+    .await
+    .unwrap();
+    let api::ResponseBody::WaitRegistered(registered) = response.body else {
+        panic!("registration refused: {:?}", response.body);
+    };
+    aq_server::hibernation::issue_suspension(&h.state, wait_id)
+        .await
+        .unwrap();
+    let summary = lc::SummaryClaim {
+        text: lc::SummaryText::new("synthetic suspension").unwrap(),
+        context_references: vec![],
+        pending_operation_ids: operations,
+    };
+    let checkpoint = lc::Checkpoint {
+        binding,
+        continuation: registered.continuation,
+        claim: lc::CheckpointClaim::Supplied {
+            summary_digest: lc::canonical_digest(&summary).unwrap(),
+            summary,
+        },
+    };
+    let packet =
+        lc::Packet::seal(Uuid::new_v4(), lc::Message::Checkpoint(checkpoint.clone())).unwrap();
+    let (code, receipt) = h.json("/v1/worker/lifecycle/packets", json!(packet)).await;
+    assert_eq!(code, StatusCode::OK, "{receipt}");
+    serde_json::from_value::<lc::Receipt>(receipt)
+        .unwrap()
+        .validate_against(&packet)
+        .unwrap();
+    api::server::InputFence {
+        binding: checkpoint.binding.clone(),
+        continuation: checkpoint.continuation.clone(),
+        checkpoint_digest: lc::canonical_digest(&checkpoint).unwrap(),
+    }
+}
+
+async fn fetch_cross_node(h: &Harness, receipt: &lc::RetentionReceipt, payload: &[u8]) {
+    let (token, identity) = register(&h.state.store, &h._db.pool().await).await;
+    let (_, mut offer) = graph_offer(&identity);
+    offer.spec.project_id = h.offer.spec.project_id;
+    offer.spec.bindings.as_mut().unwrap().graph = Some(h.graph.clone());
+    offer.spec = offer.spec.seal();
+    // Synthetic successor admission fixture, using actual authenticated HTTP.
+    // This is not the production suspension release owner.
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(h.offer.attempt.attempt_id)
+        .execute(&h._db.pool().await)
+        .await
+        .unwrap();
+    h.state
+        .store
+        .execution_offer(h.task_id, &offer)
+        .await
+        .unwrap();
+    let path = format!(
+        "/v1/execution/artifacts/retained/{}?attempt_id={}",
+        receipt.receipt_id, offer.attempt.attempt_id
+    );
+    let request = |credential: &str| {
+        Request::get(&path)
+            .header("authorization", format!("Bearer {credential}"))
+            .header("x-aq-request", "1")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = h.app.clone().oneshot(request(&token)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        payload
+    );
+    let response = h.app.clone().oneshot(request(&h.token)).await.unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "uploader credential does not authorize the successor"
+    );
+    let response = h
+        .app
+        .clone()
+        .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

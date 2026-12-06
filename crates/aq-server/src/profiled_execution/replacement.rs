@@ -39,7 +39,16 @@ pub async fn assess_task_in(
     task: Uuid,
     now: u64,
 ) -> Result<Assessment, AppError> {
-    let assessment = assess_on(conn, task, now, assess).await?;
+    let assessment = assess_on(conn, task, now, assess, false).await?;
+    if matches!(
+        assessment,
+        Assessment::Replace(_) | Assessment::Blocked(aq_machine_control::fresh::UNPUBLISHED_HOLD)
+    ) && super::local_integration::exhausted(conn, task).await?
+    {
+        return Ok(Assessment::Blocked(
+            "retained_integration_attempt_exhausted",
+        ));
+    }
     if let Assessment::Replace(_) = assessment
         && let Some(held) =
             (aq_delivery::git_grant::held_gate(conn, task).await).map_err(internal)?
@@ -54,6 +63,7 @@ async fn assess_on(
     task: Uuid,
     now: u64,
     decide: fn(&[Prior], &Limits, u64) -> Assessment,
+    fresh: bool,
 ) -> Result<Assessment, AppError> {
     // H3 rung 5: a quarantined lineage is never replaced until an owner acts.
     if sql::lineage_quarantined(conn, task)
@@ -64,9 +74,10 @@ async fn assess_on(
     }
     // D1: replacing an attempt with the same immutable export repeats a failed
     // legacy publication. That lineage needs a new source admission.
-    if sql::delivery_unpublished(conn, task)
-        .await
-        .map_err(internal)?
+    if !fresh
+        && sql::delivery_unpublished(conn, task)
+            .await
+            .map_err(internal)?
     {
         return Ok(Assessment::Blocked(
             "replacement_after_unpublished_delivery_needs_new_source",
@@ -106,7 +117,7 @@ pub async fn assess_task_for_revision(
         && aq_machine_control::holds::is_budget_hold(code)
     {
         let mut conn = state.store.pool.acquire().await.map_err(internal)?;
-        let closing = assess_on(&mut conn, task, now, assess_for_fresh_start).await?;
+        let closing = assess_on(&mut conn, task, now, assess_for_fresh_start, false).await?;
         let fenced = sql::fence_revision(&mut *conn, closing, project_revision)
             .await
             .map_err(internal)?;
@@ -188,14 +199,14 @@ pub async fn override_budget(
 pub async fn release(state: &AppState, task: Uuid, r: &Replacement) -> Result<(), AppError> {
     release_as(state, task, r, None, None).await
 }
-/// Verify the predecessor when a changed project binding requires a new lineage.
+/// Verify stop, retention and effects before an owner starts a new source lineage.
 pub async fn fresh_predecessor(
     state: &AppState,
     task: Uuid,
     now: u64,
 ) -> Result<Assessment, AppError> {
     let mut conn = state.store.pool.acquire().await.map_err(internal)?;
-    assess_on(&mut conn, task, now, assess_for_fresh_start).await
+    assess_on(&mut conn, task, now, assess_for_fresh_start, true).await
 }
 
 /// The stamped owner must finish this release before normal scheduling can offer it.
@@ -233,6 +244,14 @@ pub async fn release_as(
     if !replacement.needs_release && fresh.is_none() && owner_operation.is_none() {
         return Ok(());
     }
+    let integration =
+        match fresh.filter(|f| f.hold_code == aq_machine_control::fresh::UNPUBLISHED_HOLD) {
+            Some(f) => {
+                super::local_integration::prepare(state, replacement.predecessor, f.operation_id)
+                    .await?
+            }
+            None => None,
+        };
     let db = |_: sqlx::Error| AppError::Internal;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sql::lock_release(&mut tx, task, replacement.predecessor)
@@ -266,6 +285,7 @@ pub async fn release_as(
         ));
     };
     if let Some(f) = fresh
+        && f.hold_code == aq_machine_control::fresh::HOLD
         && sql::predecessor_project_revision(&mut *tx, locked.predecessor)
             .await
             .map_err(internal)?
@@ -275,8 +295,20 @@ pub async fn release_as(
             "predecessor already uses this binding".into(),
         ));
     }
+    if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::UNPUBLISHED_HOLD)
+        && !sql::delivery_unpublished(&mut tx, task)
+            .await
+            .map_err(internal)?
+    {
+        return Err(AppError::Conflict(
+            "unpublished delivery hold changed".into(),
+        ));
+    }
     if locked.predecessor != replacement.predecessor {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
+    }
+    if let Some(plan) = &integration {
+        super::local_integration::record(&mut tx, plan).await?;
     }
     if locked.needs_release {
         sql::record_release(&mut tx, task, &locked, now)

@@ -23,6 +23,25 @@ fn main() {
             export(&path, &content, check);
         }
     }
+    for (name, value) in [
+        ("schemas.json", aq_lifecycle_api::server::schemas()),
+        ("fixtures.json", support::server::fixtures()),
+    ] {
+        let content = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+        export(
+            &base.join("artifacts").join(format!("server-{name}")),
+            &content,
+            check,
+        );
+        let root = base.join("../..");
+        if root.join("protocol").is_dir() {
+            export(
+                &root.join("protocol/worker-lifecycle/v1").join(name),
+                &content,
+                check,
+            );
+        }
+    }
 }
 
 fn export(path: &Path, content: &str, check: bool) {

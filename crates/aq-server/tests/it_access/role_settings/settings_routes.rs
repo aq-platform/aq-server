@@ -346,7 +346,10 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "heartbeat_stale_ms": 120000, "notes_max_bytes": 65536, "inspect_actions": 50,
         "inspect_terminal_lines": 100, "inspect_terminal_max_bytes": 16384,
         "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
-        "mail_retained_messages": 5000});
+        "mail_retained_messages": 5000, "server_restart_enabled": 0,
+        "server_deploy_enabled": 0, "server_control_cooldown_ms": 300000,
+        "server_control_health_timeout_ms": 120000, "server_control_timeout_ms": 1800000,
+        "github_profile": null, "github_projects_enabled": false});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));

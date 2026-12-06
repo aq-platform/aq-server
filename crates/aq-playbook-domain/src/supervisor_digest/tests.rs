@@ -923,3 +923,23 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
         assert!(gap.detail.contains("progress is unknown"));
     }
 }
+
+#[test]
+fn a_provider_login_needing_reload_is_a_global_finding_without_secrets() {
+    let mut s = sources();
+    s.credentials = vec![CredentialNeedsReload {
+        provider: "openai".into(),
+        account_reference: "Codex ChatGPT".into(),
+        reason: "refresh_token_reused".into(),
+        since_ms: NOW - 5 * MINUTE_MS,
+    }];
+    assert!(of(&project(&s), Signal::Credential).is_empty());
+    let found = global(&s);
+    let found = of(&found, Signal::Credential);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].cause, "refresh_token_reused");
+    assert!(found[0].detail.contains("openai account Codex ChatGPT"));
+    assert!(found[0].detail.contains("provider.credential.reload"));
+    let text = render(Scope::Global, NOW, &global(&s));
+    assert!(text.contains("Provider logins needing a reload"));
+}

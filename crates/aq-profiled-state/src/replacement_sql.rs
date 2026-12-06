@@ -160,10 +160,39 @@ pub async fn delivery_unpublished(
     if format(conn).await? < AUTO_SETTLEMENT_FORMAT {
         return Ok(false);
     }
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements s JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1 AND s.disposition='rework_required' AND s.reason='delivery_unpublished' AND s.evidence->>'decided_by' IS DISTINCT FROM 'playbook')")
+    let history = if aq_machine_control::fresh::has_fresh_starts(conn).await? {
+        aq_machine_control::current_lineage_sql!()
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements s JOIN execution_attempts a USING(attempt_id) WHERE a.task_id=$1 AND s.disposition='rework_required' AND s.reason='delivery_unpublished' AND s.evidence->>'decided_by' IS DISTINCT FROM 'playbook'{history})"
+    );
+    Ok(sqlx::query_scalar(&query)
         .bind(task)
         .fetch_one(&mut *conn)
         .await?)
+}
+
+/// The next offer after an unpublished delivery must observe a new target head.
+/// Once an attempt is recorded in the new lineage, ordinary source reuse applies.
+pub async fn unpublished_fresh_start(
+    conn: &mut sqlx::PgConnection,
+    task: uuid::Uuid,
+) -> Result<bool, aq_machine_control::Error> {
+    if !aq_machine_control::fresh::has_fresh_starts(conn).await? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT COALESCE((SELECT hold_code=$2 FROM task_fresh_starts WHERE task_id=$1 ORDER BY recorded_at_ms DESC LIMIT 1),FALSE)",
+        " AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=$1",
+        aq_machine_control::current_lineage_sql!(),
+        ")"
+    ))
+    .bind(task)
+    .bind(aq_machine_control::fresh::UNPUBLISHED_HOLD)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// The limit hold an owner request overrides (`task.retry`, `task.dependency.add` with

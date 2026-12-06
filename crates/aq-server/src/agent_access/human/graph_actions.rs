@@ -77,6 +77,11 @@ pub(crate) trait GraphPayload:
     fn roles(&self) -> Vec<&str> {
         vec![]
     }
+    /// Why the subject's current state refuses the action, as a reason code the
+    /// rejected operation records, before anything is written.
+    fn refusal(&self, _current: &Current<'_>) -> Option<&'static str> {
+        None
+    }
     fn operations(&self, current: &Current<'_>) -> ApiResult<Vec<Value>>;
     fn retirement(&self) -> Option<aq_human_work::epic_retirement::dispatch::Action<'_>> {
         None

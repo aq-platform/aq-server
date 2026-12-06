@@ -17,6 +17,7 @@ mod client;
 #[cfg(feature = "project_environments")]
 mod environment;
 pub mod flags;
+pub mod host;
 mod input;
 mod json;
 pub mod render;
@@ -401,6 +402,9 @@ fn registry_group_help(group: &str, program: &str) -> Option<String> {
 pub async fn run(cli: cli::Cli) -> Result<Value> {
     if let Some(operation) = cli.commands.command.unsupported() {
         return Err(unsupported(operation));
+    }
+    if let Some(result) = host::run(&cli).await {
+        return result;
     }
     // Describing a built-in command needs no connection.
     if let cli::Command::Run(args) = &cli.commands.command

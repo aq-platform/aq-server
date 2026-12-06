@@ -82,7 +82,8 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
             .filter(|synced| synced.fresh((self.now_ms)(), limits.main_freshness_ms)))
     }
 
-    pub(super) async fn refresh(&self, scope: &Scope, limits: &DeliveryLimits) -> Result<MainSync> {
+    /// Retain the remote head now, bypassing the freshness cache.
+    pub async fn refresh(&self, scope: &Scope, limits: &DeliveryLimits) -> Result<MainSync> {
         let synced = self.retain(scope, limits.git_transfer_timeout_ms).await?;
         if !synced.fresh((self.now_ms)(), limits.main_freshness_ms) {
             return Err(DeliveryError::Protocol);

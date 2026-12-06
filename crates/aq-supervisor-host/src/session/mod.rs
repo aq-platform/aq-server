@@ -126,6 +126,11 @@ pub struct Controller {
     identity: crate::subscription::Identity,
     delivery: Option<deliver::Delivery>,
     stream: Option<stream::Relay>,
+    /// The stage the current step is in; a failed step reports it.
+    stage: &'static str,
+    /// Failed steps in a row and when the first of them failed.
+    failures: u64,
+    failing_since: Option<u64>,
 }
 impl Controller {
     pub fn new(config: ServiceConfig, pool: PgPool) -> Result<Self> {
@@ -151,6 +156,9 @@ impl Controller {
             identity: crate::subscription::Identity::NATIVE,
             delivery: None,
             stream: None,
+            stage: "control",
+            failures: 0,
+            failing_since: None,
         })
     }
     /// Integration fixtures point at the built host binary, never a different runtime.
@@ -196,15 +204,46 @@ impl Controller {
     }
     async fn record(&mut self, state: &State, now: u64) -> Result<()> {
         self.retain(state)?;
-        sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms,idle_since_ms,restarts,last_restart_reason) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(conversation_id) DO UPDATE SET instance_id=EXCLUDED.instance_id,phase=EXCLUDED.phase,harness=EXCLUDED.harness,provider=EXCLUDED.provider,model=EXCLUDED.model,reasoning=EXCLUDED.reasoning,cli_session_id=EXCLUDED.cli_session_id,started_at_ms=EXCLUDED.started_at_ms,heartbeat_at_ms=EXCLUDED.heartbeat_at_ms,idle_since_ms=EXCLUDED.idle_since_ms,restarts=EXCLUDED.restarts,last_restart_reason=EXCLUDED.last_restart_reason,last_error=NULL")
+        sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms,idle_since_ms,restarts,last_restart_reason) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(conversation_id) DO UPDATE SET instance_id=EXCLUDED.instance_id,phase=EXCLUDED.phase,harness=EXCLUDED.harness,provider=EXCLUDED.provider,model=EXCLUDED.model,reasoning=EXCLUDED.reasoning,cli_session_id=EXCLUDED.cli_session_id,started_at_ms=EXCLUDED.started_at_ms,heartbeat_at_ms=EXCLUDED.heartbeat_at_ms,idle_since_ms=EXCLUDED.idle_since_ms,restarts=EXCLUDED.restarts,last_restart_reason=EXCLUDED.last_restart_reason")
             .bind(state.conversation).bind(state.instance).bind(&state.phase)
             .bind(state.profile["harness"].as_str().context("harness")?).bind(state.profile["provider"].as_str().context("provider")?).bind(state.profile["model"].as_str().context("model")?).bind(state.profile["reasoning"].as_str().context("reasoning")?)
             .bind(&state.cli_id).bind(i64::try_from(state.started)?).bind(i64::try_from(now)?).bind(state.idle_since.map(i64::try_from).transpose()?).bind(i64::try_from(state.restarts)?).bind(&state.reason).execute(&self.pool).await?;
         Ok(())
     }
-    pub(super) async fn report_error(&self, now: u64) {
-        let _ = sqlx::query("UPDATE supervisor_sessions SET last_error='Controller step failed; retrying',heartbeat_at_ms=$2 WHERE conversation_id=$1")
-            .bind(self.config.conversation_id).bind(now as i64).execute(&self.pool).await;
+    /// Records a failed step at `stage`. The heartbeat stays fresh (the
+    /// controller is alive), and `last_error` says it is degraded: which stage
+    /// failed, how many steps in a row and since when. Only fixed stage names
+    /// are written, never the error chain, which can carry settings, SQL or
+    /// native output.
+    pub(crate) async fn report_error(&mut self, stage: &'static str, now: u64) {
+        self.failures = self.failures.saturating_add(1);
+        let since = *self.failing_since.get_or_insert(now);
+        let message = failure_message(stage, self.failures, since);
+        let _ = sqlx::query(
+            "UPDATE supervisor_sessions SET last_error=$3,heartbeat_at_ms=$2,controller_error_since_ms=COALESCE(controller_error_since_ms,$2),controller_errors=controller_errors+1 WHERE conversation_id=$1",
+        )
+        .bind(self.config.conversation_id)
+        .bind(now as i64)
+        .bind(message)
+        .execute(&self.pool)
+        .await;
+    }
+    /// Persist every successful pass independently of the liveness heartbeat,
+    /// including after adoption of a session from an earlier controller.
+    async fn recovered(&mut self, now: u64) -> Result<()> {
+        sqlx::query("UPDATE supervisor_sessions SET last_controller_step_at_ms=$2,controller_error_since_ms=NULL,controller_errors=0,last_error=NULL WHERE conversation_id=$1")
+            .bind(self.config.conversation_id).bind(now as i64).execute(&self.pool).await?;
+        self.failures = 0;
+        self.failing_since = None;
+        Ok(())
+    }
+    /// The stage the last step reached; the stage that failed if it failed.
+    pub fn stage(&self) -> &'static str {
+        self.stage
+    }
+    /// Failed steps in a row; 0 after a successful step.
+    pub fn consecutive_failures(&self) -> u64 {
+        self.failures
     }
     async fn renew(
         &mut self,
@@ -300,10 +339,29 @@ impl Controller {
         self.record(&state, now).await?;
         Ok(state)
     }
-    /// One complete control/settings, reconciliation, credential and heartbeat pass.
+    /// One complete control/settings, reconciliation, credential and heartbeat
+    /// pass. A failure is recorded with its stage (`report_error`); a
+    /// success clears an earlier failure's signal.
     pub async fn step(&mut self, now: u64) -> Result<()> {
+        self.stage = "control";
+        let outcome = match self.reconcile(now).await {
+            Ok(()) => {
+                self.stage = "health";
+                self.recovered(now).await
+            }
+            Err(error) => Err(error),
+        };
+        if outcome.is_err() {
+            self.report_error(self.stage, now).await;
+        }
+        outcome
+    }
+    async fn reconcile(&mut self, now: u64) -> Result<()> {
         let control = self.control().await?;
-        let (limits, _) = aq_role_settings::supervisor_limits(&self.pool).await?;
+        // Disable and an owner revision are honored before Settings are read,
+        // so a Settings value this build cannot read never keeps a supervisor
+        // running against the owner's wish.
+        self.stage = "stop";
         if !control.enabled {
             self.stop(now).await?;
             return Ok(());
@@ -315,9 +373,12 @@ impl Controller {
             self.stop(now).await?;
             return Ok(());
         }
+        self.stage = "settings";
+        let (limits, _) = aq_role_settings::supervisor_limits(&self.pool).await?;
         let mut state = match self.state.clone() {
             Some(state) if state.phase != "stopped" => state,
             _ => {
+                self.stage = "admission";
                 // Admission is repeated under the swarm lock by begin_admitted.
                 if crate::config::swarm_wait(&self.pool, Some(&control.profile))
                     .await?
@@ -325,6 +386,7 @@ impl Controller {
                 {
                     return Ok(());
                 }
+                self.stage = "start";
                 return self.begin_admitted(&control, &limits, now).await;
             }
         };
@@ -332,16 +394,19 @@ impl Controller {
             && state.last_restart_request != Some(request.operation_id)
         {
             if !request.renew {
+                self.stage = "restart";
                 return self.requested_restart(state, request, &limits, now).await;
             }
             // supervisor.renew: handled once, then the idle-point renewal below.
             state.last_restart_request = Some(request.operation_id);
             renew_at_idle(&mut state, "requested by the supervisor".into());
         }
+        self.stage = "record";
         self.record(&state, now).await?;
         if state.phase == "crashlooping" {
             return Ok(());
         }
+        self.stage = "session";
         if self.exists().await? {
             let session = self.adopt(&state).await?;
             if let Some(code) = self.pane_exit().await? {
@@ -352,6 +417,7 @@ impl Controller {
                     state.cli_id = id;
                 }
                 session.stop().await?;
+                self.stage = "restart";
                 return self
                     .restart(
                         state,
@@ -411,6 +477,7 @@ impl Controller {
                         self.retain(&state)?;
                         session.stop().await?;
                         let reason = format!("renewed ({})", renewal.reason);
+                        self.stage = "restart";
                         return self
                             .restart(state, &limits, now, &reason, RestartMode::Fresh)
                             .await;
@@ -420,6 +487,7 @@ impl Controller {
                     state.idle_since = None;
                 } else if state.login_stale {
                     session.stop().await?;
+                    self.stage = "restart";
                     return self
                         .restart(
                             state,
@@ -433,6 +501,7 @@ impl Controller {
                     && self.login_digest(&state.profile)? != state.login
                 {
                     session.stop().await?;
+                    self.stage = "restart";
                     return self
                         .restart(
                             state,
@@ -446,13 +515,17 @@ impl Controller {
             } else {
                 state.idle_since = None;
             }
+            self.stage = "credential";
             self.renew(&mut state, &limits, now).await?;
+            self.stage = "delivery";
             self.deliver(&session, &state, &limits, now).await?;
             if self.leased(&state) {
+                self.stage = "login";
                 self.write_back_login(&mut state).await?;
             }
             state.phase = "running".into();
         } else if state.phase == "running" {
+            self.stage = "restart";
             return self
                 .restart(
                     state,
@@ -463,11 +536,15 @@ impl Controller {
                 )
                 .await;
         } else {
+            self.stage = "launch";
             self.launch(&mut state, &limits, now).await?;
         }
+        self.stage = "record";
         self.record(&state, now).await?;
+        self.stage = "terminal";
         self.publish_terminal(&state, &limits, now).await?;
         self.stream(&state)?;
+        self.stage = "acknowledge";
         self.acknowledge_restart(&state).await
     }
     async fn begin_admitted(
@@ -730,6 +807,23 @@ impl Controller {
             .bind(self.config.conversation_id).bind(self.state.as_ref().map_or_else(Uuid::new_v4, |s| s.instance)).bind(now as i64).execute(&self.pool).await?;
         Ok(())
     }
+}
+
+/// The `last_error` of a degraded controller: the stage, the run of failures
+/// and when it began. Fixed text only, so it never carries private settings or
+/// native output.
+fn failure_message(stage: &str, failures: u64, since_ms: u64) -> String {
+    let since = i64::try_from(since_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || format!("{since_ms} ms"),
+            |t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+    let steps = if failures == 1 { "step" } else { "steps" };
+    format!(
+        "Controller degraded: {stage} stage failed ({failures} {steps} in a row since {since}); retrying"
+    )
 }
 
 /// Replacing private files is atomic for the root controller and native readers.

@@ -386,6 +386,17 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
             red_since_ms: row.try_get("red_since_ms")?,
         })
     }).fetch_all(&mut *db).await?;
+    let credentials = sqlx::query("SELECT provider,account_reference,reason,marked_at_ms FROM credential_login_states ORDER BY marked_at_ms,provider,account_reference LIMIT 32")
+        .try_map(|row: PgRow| {
+            Ok(CredentialNeedsReload {
+                provider: row.try_get("provider")?,
+                account_reference: row.try_get("account_reference")?,
+                reason: row.try_get("reason")?,
+                since_ms: row.try_get("marked_at_ms")?,
+            })
+        })
+        .fetch_all(&mut *db)
+        .await?;
     tx.commit().await?;
     Ok(Sources {
         default_branch_checks,
@@ -400,6 +411,7 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         completions,
         supervisors,
         retries,
+        credentials,
     })
 }
 
@@ -438,7 +450,7 @@ pub async fn tick<E: Debug>(
             .await
             .map_err(|_| Error::Unknown)?;
         let settings = Settings {
-            limits,
+            limits: limits.clone(),
             longest_merge_queue_wait_ms: delivery.longest_merge_queue_wait_ms,
         };
         let sources = gather(pool, now, &limits).await?;

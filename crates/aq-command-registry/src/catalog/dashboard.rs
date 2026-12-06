@@ -241,7 +241,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "server.status",
         "dashboard.read",
-        "The server's version, health and update state",
+        "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
         "/api/status",
     ),
     owner(

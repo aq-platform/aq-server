@@ -43,6 +43,10 @@ jobs:
           python3 scripts/migration_catalog.py
           python3 scripts/test-migration-catalog.py
           python3 scripts/test-renumber-migrations.py
+      - name: Supervisor fleet recovery and release preflight fault injection
+        run: |
+          python3 scripts/test-supervisor-service-manager.py
+          python3 scripts/test-supervisor-recovery.py
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: Verify the pinned standalone worker and public contracts
@@ -55,6 +59,8 @@ jobs:
         run: |
           python3 scripts/check-dashboard-candidate.py
           python3 scripts/test-dashboard-candidate.py
+      - name: Verify the supervisor image's content-addressed cargo cache
+        run: python3 scripts/test-content-mtimes.py
       - name: Verify the pinned playbook source closure
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract

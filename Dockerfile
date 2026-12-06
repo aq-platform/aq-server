@@ -74,11 +74,13 @@ ARG AQ_VERSION=unknown
 # Required: python3 scripts/migration_catalog.py (build.rs validates the value).
 ARG AQ_STATE_FORMAT
 ARG AQ_PROTOCOL_MAX=1
+ARG CARGO_FEATURES=""
 LABEL org.opencontainers.image.title="agent-q-server" \
       org.opencontainers.image.revision="${AQ_SOURCE_REVISION}" \
       org.opencontainers.image.version="${AQ_VERSION}" \
       io.agent-q.protocol-max="${AQ_PROTOCOL_MAX}" \
-      io.agent-q.state-format="${AQ_STATE_FORMAT}"
+      io.agent-q.state-format="${AQ_STATE_FORMAT}" \
+      io.agent-q.supervisor-features="${CARGO_FEATURES}"
 COPY --from=build /out/aq-server /usr/local/bin/aq-server
 COPY --from=aq-git-build /src/target/release/aq-git /usr/local/bin/aq-git
 COPY --from=git-build /opt/aq-git-runtime /opt/aq-git-runtime

@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn outgoing_dependency_edits_do_not_invalidate_a_default_policy_result() {
+    // The task's incoming (satisfied) blockers stay unchanged. Graph still
+    // advances its version when another task starts or stops depending on it.
+    for removed in [false, true] {
+        let (f, _, report) = Box::pin(prepare_with_policy_checks(
+            true,
+            true,
+            None,
+            true,
+            Some(default_policy("not_required")),
+            true,
+        ))
+        .await;
+        let env = finish_auto_env(
+            f,
+            report,
+            axum::http::StatusCode::OK,
+            ReportSource::Legacy { changed: true },
+        )
+        .await;
+        env.recovery.cas.store(true, Ordering::SeqCst);
+        let task = env.f.selection.lineage.task_id;
+        // Another task starts depending on this one: Graph serves the
+        // dependent and the outgoing edge, and moves this task's version.
+        env.recovery.edit_task(|_| {});
+        {
+            let mut context = env.recovery.context.lock().unwrap();
+            let mut dependent = context["node"].clone();
+            dependent["id"] = json!(Uuid::new_v4());
+            let workspace = env.f.selection.lineage.workspace_id;
+            context["edges"] = json!([{"id":Uuid::new_v4(),"workspace_id":workspace,
+                "source":task,"target":dependent["id"],"edge_type":"blocks","description":null,
+                "version":1,"source_revision":null,"target_revision":null,"deleted":false,
+                "created_at":"2026-12-05T00:00:00Z"}]);
+            context["nodes"] = json!([dependent]);
+        }
+        let mut edits = 1;
+        if removed {
+            // It stops depending on it again: Graph omits the removed edge.
+            env.recovery.edit_task(|_| {});
+            let mut context = env.recovery.context.lock().unwrap();
+            context["edges"] = json!([]);
+            context["nodes"] = json!([]);
+            edits += 1;
+        }
+        // The pilot launch has no required checks; delivery is not required.
+        assert!(env.validator.is_empty());
+        let s = env.settle().await;
+        assert_eq!(s.disposition, AutoDisposition::Confirmed, "{s:?}");
+        assert_eq!(
+            env.bodies.lock().unwrap()[0]["operations"][0]["expected_version"],
+            json!(env.expected_version + edits)
+        );
+        assert!(!env.holds_task().await);
+    }
+}
+
+#[tokio::test]
 async fn false_pass_result_does_not_complete_task() {
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     // The worker claims success; with no server-owned evidence it only holds.
@@ -277,7 +335,22 @@ async fn graph_permission_restoration_replays_only_the_original_completion() {
 
 #[tokio::test]
 async fn version_conflict_holds_and_never_overwrites() {
-    let env = auto_env("not_required", axum::http::StatusCode::CONFLICT).await;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
+    ))
+    .unwrap();
+    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
+    profile["capabilities"] = json!(["read.get", "read.context"]);
+    let env = Box::pin(auto_env_source(
+        "not_required",
+        axum::http::StatusCode::CONFLICT,
+        ReportSetup {
+            graph_profile: Some(profile.clone()),
+            ..ReportSetup::default()
+        },
+    ))
+    .await;
+    super::replacement::seed_agent_binding(&env, &profile).await;
     let (checkpoint, validator) = (env.checkpoint.clone(), env.validator.clone());
     env.check(
         CheckedSource {
@@ -292,6 +365,12 @@ async fn version_conflict_holds_and_never_overwrites() {
     assert_eq!(s.disposition, AutoDisposition::Held, "{s:?}");
     assert_eq!(s.reason.as_deref(), Some("graph_version_conflict"));
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    // A terminal completion conflict keeps the claim, but reconciles the
+    // server-owned source and effects so an approved retry can replace it.
+    let facts = settlement::record_replacement_facts(&env.f.state, env.report.report_id)
+        .await
+        .unwrap();
+    assert!(!facts.changed && facts.source_retained && facts.effects_quiescent);
     // Re-evaluation never re-dispatches the stale expected version.
     let s = env.settle().await;
     assert_eq!(s.reason.as_deref(), Some("graph_version_conflict"));

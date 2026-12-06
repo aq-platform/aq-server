@@ -81,7 +81,7 @@ async fn authorize(
         project_id: p.project_id,
     })
 }
-/// A fresh retry of a task not held by the binding change, whose latest attempt's replacement
+/// A fresh retry without a hold requiring new source, whose latest attempt's replacement
 /// leaves its retained base for the moving ref ([`replacement::fresh_base`]): it is then a plain
 /// retry, and that replacement starts on the project's current source.
 async fn stale_base(
@@ -90,7 +90,7 @@ async fn stale_base(
     task: Uuid,
     held: Option<&str>,
 ) -> std::result::Result<bool, AppError> {
-    if held == Some(aq_machine_control::fresh::HOLD) {
+    if held.is_some_and(aq_machine_control::fresh::supports) {
         return Ok(false);
     }
     let workspace = crate::project_bindings::current(state, project)
@@ -155,8 +155,7 @@ async fn fresh(
 fn rejected() -> Outcome {
     existing::disposition(actions::Disposition::Rejected)
 }
-/// A fresh retry (owner decision 2026-11-19) of a task held because the project binding
-/// changed: the held attempt is released as for a replacement, and the task's next attempt is a
+/// A fresh retry of a task held because its binding changed or delivery was unpublished: the held attempt is released as for a replacement, and the task's next attempt is a
 /// first attempt from the project's current source. Its earlier results stay retained.
 async fn fresh_start(
     state: &AppState,
@@ -168,7 +167,10 @@ async fn fresh_start(
     anchor: Option<&owner_retry::Anchor>,
 ) -> std::result::Result<Outcome, AppError> {
     use aq_machine_control::fresh;
-    if !matches!(assessment, replacement::Assessment::Blocked(c) if c == fresh::HOLD) {
+    let replacement::Assessment::Blocked(code) = assessment else {
+        return Ok(Outcome::refused("fresh_retry_not_applicable"));
+    };
+    if !fresh::supports(code) {
         return Ok(Outcome::refused("fresh_retry_not_applicable"));
     }
     let now = now(state)?;
@@ -184,6 +186,7 @@ async fn fresh_start(
     let reason = request.reason.as_deref().map(str::trim);
     let f = fresh::FreshStart {
         operation_id: p.operation_id,
+        hold_code: code.into(),
         reason: reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON).into(),
         actor: user.email.clone(),
         recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
@@ -278,6 +281,17 @@ pub async fn check_retry(state: &AppState, runtime: &ReadRuntime) -> Result<()> 
     else {
         return Ok(());
     };
+    // Expiry is a local evidence decision, so it must not depend on the
+    // original principal still existing or on Graph being reachable.
+    if owner_retry::anchor(&state.store.pool, due.request.operation_id)
+        .await
+        .map_err(crate::error::db)?
+        .is_some_and(|a| a.expired((state.clock)()))
+    {
+        let task = due.request.subject.id.parse().map_err(|_| invalid())?;
+        expire_retry(state, due.request.operation_id, task).await?;
+        return Ok(());
+    }
     let Some(user) = state.store.find_user(due.principal_id).await? else {
         return Ok(());
     };

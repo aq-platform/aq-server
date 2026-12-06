@@ -213,7 +213,8 @@ subject revision and the single `expected_versions` entry (`task` or
   `task.graph.create`; a malformed list is `422`.
 - `task.route.set` puts an owner route on the task: `class` is
   `<parent>-<effort>` (for example `standard-high`), with optional `harnesses`
-  and `providers` limits. It is refused (`422`) when Settings assigns no profile
+  and `providers` limits: selection admits only a candidate on a listed
+  harness and provider, on every attempt. It is refused (`422`) when Settings assigns no profile
   to the class. `task.route.clear` removes the route and has no fields beyond
   the common ones. Both write Graph metadata `aq:route` against the expected
   task version and record the change in the route history; a stale version

@@ -69,7 +69,7 @@ pub(super) fn fingerprint(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-pub(super) fn read_protected_file(
+pub fn read_protected_file(
     path: &std::path::Path,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, &'static str> {
     let opened = OpenOptions::new()

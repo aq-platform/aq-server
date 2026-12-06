@@ -8,6 +8,7 @@ Ask first whether other tasks in the project are stuck for the same reason. AQ's
 
 Use these decisions as guidance when handling stuck work:
 - Retry it with task.retry when the cause is gone or was never in the task itself: a timeout, a flaky check, an environment that has changed since. Trying again is cheap, because AQ's retry and return limits stop a task that keeps failing, so you do not need certainty before a retry.
+- For a definitively unpublished local fast-forward result, task.retry with fresh=true supplies the retained patch, source provenance and original criteria to one integration attempt on current main. Reuse the same operation ID when retrying the request. Run applicable CI on its exact retained result head and record the commands and exit codes with result.integration.check. Red CI and substantive conflicts stay scoped to that attempt; a check receipt grants no independent human approval.
 - Deliver the retained result when its work is good and only its delivery is in the way. The hold notice and task.work say whether that path exists for this result.
 - Fix the cause: file an active task with task.create that removes it (a database the sandbox lacks, a broken check, a missing tool), with requirements and acceptance criteria. Then make each stuck task wait on it with task.dependency.add and "resume_held": true. That turns the hold into a wait on your fix task, and the stuck tasks resume when it completes.
 - Change the task with task.edit when its own instructions make it fail, or end it with task.cancel when it should not be done.

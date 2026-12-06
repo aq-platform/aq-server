@@ -2,6 +2,16 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    owner_write(
+        "result.integration.check",
+        "result.integration.check",
+        "Attest executed applicable CI commands on an exact retained local integration head; all exits must be zero before ordinary publication; grants no human phase approval",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/integration/check",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","operation_id","head","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"operation_id":{"type":"string","format":"uuid"},"head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#,
+        ),
+    ),
     read(
         "result.publication.show",
         op::RESULT_READ,

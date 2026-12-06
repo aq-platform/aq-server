@@ -10,6 +10,11 @@ and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
 Stop revokes credentials after proving tmux and the native UID's processes gone.
 
+The global supervisor can also restart the AQ server itself (`server.restart`,
+to reload credentials read at startup) and deploy a merged commit
+(`server.deploy`). Both are off until the owner enables them in Settings and
+need the host program described in [host-control.md](host-control.md).
+
 ## Local fleet manager
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
@@ -125,6 +130,15 @@ authorized project. Run it again to refresh the trees. In the same turn,
 `repo_read` lists a directory or reads one tracked UTF-8 file. Use an empty path
 to list the root, and choose `main` (the default) or `aq/<task-id>` as the ref.
 
+Each `repo_sync` first syncs the project's `refs/heads/main` from its remote
+into aq-git (`repo.retain_ref`, recorded like the main sync loop's), so a sync
+after AQ publishes to `main` reads the published tree without an owner
+`repo.sync`. Concurrent syncs of one repository share that refresh, and pack
+requests and `repo_read` reach no remote. If the sync cannot complete (aq-git or
+the remote is unavailable, or aq-git's operation socket is not configured),
+`repo_sync` fails with a `remote:` message that says so, instead of serving a
+`main` that may be stale.
+
 A Git subprocess has up to 60 seconds. The broker limits file reads and raw
 directory listings to 128 KiB, individual Git pack files to 128 MiB, and a
 session's repository storage to 256 MiB. Each broker can sync up to 32 projects.
@@ -135,6 +149,16 @@ Tools expose current scoped reads, task creation, task editing, priority and
 dependencies. Project supervisors can only discover, read and mutate their own
 project; the global supervisor has access to every AQ command. Tools check
 the current owner identity, enabled control, session credential and scope.
+The owner bridge admits a project supervisor's request only when it names that
+project (a `/projects/{id}/` path segment, `payload.project_id` or a project
+subject), or a resource the bridge maps to it (for example `attempt.cancel` and
+`attempt.abandon` on an attempt launched in it). A read whose path names only
+a task does neither, so it is refused with `403 manual_session_refused`
+("Project supervisor can act only on its own project").
+`task.route.history` (`GET /api/tasks/{id}/routes`) is such a read: project
+supervisors cannot use it, while the owner and the global supervisor can. A
+project supervisor sees a task's current route in the `routing` object of
+`task.work` (with `prefer_harnesses` and `prefer_providers`) instead.
 Discover schemas with
 `aq-supervisor-host tool commands [NAME]`; invoke NAME with one CommandRequest
 JSON on stdin. Files attached to an owner message are read with
@@ -166,3 +190,182 @@ that loss window in the cutover record. There is no compatibility path.
 
 Deployment, qualification, backups, and production cutover are operator actions;
 this source change does not perform them.
+
+## Enable GitHub CLI access
+
+The supervisor image includes a `gh` proxy on PATH. Access defaults to off.
+The owner installs a named credential profile, then selects that name in the
+`supervisor-limits` Settings group. No credential is supplied by AQ itself.
+
+On the fleet host, provision a canonical root-owned mode-0700 directory with
+one root-owned mode-0600 file per profile (single-line token, at most 4096
+bytes). Keep it outside workspaces and native homes. Add the directory to the
+private manager configuration as `github_profiles_dir`, and the profile paths
+to its `service` object, for example:
+
+```json
+{
+  "github_profiles_dir": "/secure/supervisor-github",
+  "service": {
+    "github_profiles": {
+      "owner-github": "/github-profiles/owner-github"
+    }
+  }
+}
+```
+
+These fields supplement the existing manager/service configuration. The manager
+mounts that directory read-only at `/github-profiles`; it copies only profile
+names and paths, never token bytes. Upgrade existing containers using the
+procedure above to install the new image and mount. For a directly managed
+container, mount the protected files yourself and configure `github_profiles`
+in ServiceConfig.
+
+Read `GET /api/settings/supervisor-limits` as the owner. Save through the same
+owner Settings endpoint with `PUT`, using the returned revision and a fresh
+operation UUID:
+
+```json
+{
+  "limits": {"github_profile": "owner-github", "github_projects_enabled": false},
+  "expected_revision": "<revision returned by GET>",
+  "operation_id": "<fresh UUID>"
+}
+```
+
+Only the global supervisor receives access by default. The independent
+`github_projects_enabled` switch opts project supervisors into the selected
+profile too; leave it false unless intended. Set `github_profile` to null to
+disable access. Settings and scope are checked on every invocation, so changing
+them affects the next command; it does not interrupt a running command. Rotate
+a token by atomically replacing its file with the same ownership and mode.
+
+Ensure the fleet network (or its configured `egress_network`) can reach
+GitHub over HTTPS. Ask the global supervisor to run `gh auth status` and
+`gh repo view OWNER/REPOSITORY`. Always name the repository explicitly: the
+proxy runs outside the workspace, under a separate UID. It supports `api`,
+`repo`, `pr`, `issue`, `run`, `workflow`, `release`, `search`, `status`,
+`ruleset`, and `auth status`. Credential management, aliases and extensions are
+unavailable. The actual binary and credentials are inaccessible to the native
+agent. Only the GitHub subprocess receives `GH_TOKEN`, in memory; output is
+captured and redacted before it reaches the agent or terminal. A private
+temporary configuration directory is removed after each invocation, and no
+GitHub login is written into the workspace.
+
+The supervisor action log records `command: gh`, redacted `target.argv` and
+`target.exit_code`, including denied invocations. An interrupted invocation
+retains its audit intent with a null exit code. Execution is refused if the
+initial audit write fails. Output is limited to 4 MiB per stream. Use normal
+GitHub token permissions appropriate to the operations the owner authorizes;
+this mechanism neither grants permissions nor creates a credential.
+
+## Manager recovery and release preflight
+
+A fresh controller heartbeat is not proof that the controller can read settings
+or process restart/inbox work. The host reports `last_controller_step_at_ms` only
+after a whole successful pass, plus `controller_error_since_ms` and consecutive
+`controller_errors`. The independent fleet manager also samples sustained
+`last_error` and timestamps delivery cursor progress, so an older controller without
+these reports can be rescued. It never asks the failing supervisor to recover
+itself and never edits enable controls, selected profiles, owner settings,
+mail, notes, or worker attempts.
+Native inbox activity cannot hide a controller that persistently fails its
+settings/control pass, just as a fresh heartbeat cannot hide that failure.
+
+Install `supervisor_recovery.py` alongside `supervisor-service-manager.py`.
+Enable recovery in the existing private manager configuration with a `recovery`
+object containing:
+
+- `state_file`: an absolute journal path in a private persistent manager directory
+  owned by the manager user. Retain this file and the existing configuration lock
+  across manager restarts. Run only one manager for that configuration.
+- `server_container`: the deployed server container name.
+- `runtime`: the previously approved immutable pair: `server_image` and
+  `supervisor_image` (local `sha256:` image IDs), `revision` (the full source
+  commit), `features` (the exact shared `CARGO_FEATURES` build argument, empty
+  for defaults), and `harnesses` (a map of configured harness names `codex` and/or
+  `claude` to their approved executable SHA-256 digests).
+- Optional `failure_ms`, `stop_ms`, `verify_ms`: sustained failure, clean stop,
+  and canary evidence windows; defaults are 120000, 120000 and 180000 ms.
+
+Approval is an operator input in the private configuration. Recovery cannot
+create an approval or approve a product gate. Build both image closures from
+that commit and feature set. Pass `AQ_SOURCE_REVISION` and `CARGO_FEATURES` to
+both Dockerfiles; the final fleet image inherits the supervisor labels. The
+manager rejects an unlabelled legacy image, skewed server, different native
+closure, missing image, or absent approved runtime before stopping any scope.
+It hashes the native executables inside the immutable supervisor image with no
+network. It checks the deployed server identity on every reconciliation and
+revalidates image/native closures after manager restart or approval changes.
+
+Run the release preflight before enabling rollout:
+
+```sh
+python3 scripts/supervisor-service-manager.py /secure/fleet.json preflight
+```
+
+This command exits nonzero with an explicit blocked reason when the pair is
+unverified. Passing establishes runtime compatibility inputs; autonomous fleet
+promotion additionally requires a canary's **observed native delivery**. The
+manager chooses one previously enabled, failed scope with pending mail. A
+successful full controller pass, a read receipt for mail still pending after
+the old controller's clean stop, and an allowed native inbox/body/ack command
+after replacement are all required. Both receipt and command must follow the
+replacement request. Heartbeats, starts and cursor
+projection alone cannot open the gate. If no suitable queued mail exists, the
+journal reports why the canary is blocked. New scope provisioning also waits for
+this evidence; without recovery configuration it reports `No verified runtime`
+and creates no container. No owner message is fabricated to make it pass.
+A delivery journal may have advanced a cursor before an uncertain paste; a
+real queued-to-read transition qualifies that mail without replaying the paste.
+
+The manager journals a stable recovery operation ID and stable action IDs
+before effects. It removes automatic restart from the original container and
+sends **SIGTERM only**, allowing the existing controller shutdown path to revoke
+credentials and prove native termination even when its settings reader fails.
+It requires both a fresh stopped report and container exit code zero, then
+renames the original to `<scope-container>-recovery-backup`. The replacement
+uses the same scope state, workspace and native-home volumes and the configured
+read-only credential-profile mounts. An interrupted rename/create is resumed by
+inspecting those retained containers. No scope is enabled by recovery; a manual
+disable pauses an in-flight operation, and a profile/control revision change
+raises an incident before further actuation.
+
+A stop or verification deadline raises an actionable incident and holds fleet
+promotion. Verification failure requests a clean SIGTERM stop of the candidate
+and retains it for inspection, without forcing termination.
+Candidates start with Docker restart disabled; the normal restart
+policy is restored only after verification, so a bad replacement cannot escape
+the manager's retry budget through Docker restarts.
+Transient action errors have at most three durable attempts, with
+backoff. An incident is latched across manager restarts. Inspect `reason`,
+`events`, `deployment` (the exact approved pair and native digests),
+`original` (image, container, mounts and original restart policy), and
+retained Docker logs. Keep the journal and clean backup as rollback evidence;
+recovery never deletes the backup or automatically restarts a known bad image.
+Another recovery of the same scope pauses while a prior operation's backup
+remains; an operator must review and retire that backup first.
+Resolve the cause and review the retained scope before an operator retires or
+archives an incident journal. Do not delete an in-flight journal to reset its
+retry budget. No path uses Docker's timed stop, SIGKILL, owner settings changes,
+or gate approval to make qualification pass.
+
+Focused fault injection (simulated Docker/SQL, not a live native qualification):
+
+```sh
+python3 scripts/test-supervisor-service-manager.py
+python3 scripts/test-supervisor-recovery.py
+```
+
+The existing real broker/tmux/PostgreSQL delivery regression is
+`controller::deliver::dashboard_mail_is_read_and_answered_by_the_same_live_cli`
+in `aq-supervisor-host`'s `supervisor_session` test binary. The new
+`controller::deliver::settings_outage_blocks_restart_but_clean_stop_and_replacement_deliver_queued_mail`
+regression faults the settings read without editing settings values, checks that
+restart cannot run, then proves clean shutdown and a replacement's real broker
+inbox read using the retained state/workspace and unchanged profile/notes. These
+tests use the fixture CLI with real broker calls, not provider subscriptions.
+A deployed recovery
+qualification must retain the manager journal with the canary's actual receipt,
+command audit and cursor evidence, followed by fleet promotion evidence. A unit
+test's simulated snapshots do not substitute for that record.

@@ -378,6 +378,15 @@ impl<'a> PollDiagnostics<'a> {
 }
 
 /// A task this poll leaves for a later one or another node; never a refused poll.
+/// A source observation that fails for one task refuses the whole poll; name the
+/// task, so "background offer assembly refused" points at the work that blocks
+/// this node rather than at the node (task 9d2a04a6).
+fn unobserved(diagnostics: &PollDiagnostics<'_>, task: Uuid, error: &AppError) {
+    if matches!(error, AppError::Conflict(_)) {
+        diagnostics.record(Some(task), "source_observation_unavailable");
+        tracing::warn!(task_id = %task, ?error, "offer source observation refused");
+    }
+}
 fn not_offered(reason: &str) -> bool {
     aq_role_settings::refusals::is_refusal(reason) || reason.starts_with(compose::INELIGIBLE)
 }
@@ -438,9 +447,9 @@ fn frozen_commit<'a>(
     policy: &SourceSelection,
     observed: &'a source::Observation,
 ) -> Option<&'a str> {
-    match policy {
-        SourceSelection::Immutable { .. } => None,
-        SourceSelection::NamedRef { .. } => Some(observed.admission.resolved_object.hex.as_str()),
+    match (policy, &observed.admission.selection) {
+        (SourceSelection::Immutable { .. }, SourceSelection::Immutable { .. }) => None,
+        _ => Some(observed.admission.resolved_object.hex.as_str()),
     }
 }
 async fn first_eligible_task<F, Fut>(
@@ -1207,7 +1216,7 @@ async fn offers(
                     skipped.insert(task.task_id);
                     continue;
                 }
-                fresh => fresh?,
+                fresh => fresh.inspect_err(|e| unobserved(&diagnostics, task.task_id, e))?,
             }
         };
         let source_operation = token.request().operation_id;
@@ -1302,7 +1311,7 @@ async fn offers(
                 skipped.insert(task.task_id);
                 continue;
             }
-            observed => observed?,
+            observed => observed.inspect_err(|e| unobserved(&diagnostics, task.task_id, e))?,
         };
         let stage = Uuid::new_v4();
         let assemble = async {

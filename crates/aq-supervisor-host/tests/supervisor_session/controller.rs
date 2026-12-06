@@ -85,6 +85,7 @@ impl Fixture {
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
         let config = ServiceConfig {
             database_url: "postgres://unused/test".into(),
+            github_profiles: Default::default(),
             conversation_id: id,
             authority_id: Uuid::new_v4(),
             root: root.path().join("host"),
@@ -639,6 +640,8 @@ async fn failed_resume_falls_back_to_a_fresh_cli_session() {
 
 #[path = "deliver.rs"]
 mod deliver;
+#[path = "controller/settings_skew.rs"]
+mod settings_skew;
 
 impl Fixture {
     async fn limits(
