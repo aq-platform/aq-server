@@ -1,0 +1,445 @@
+//! Task f3941b27: a retained result whose publication stayed indeterminate,
+//! while its exact original head is already an ancestor of the published main.
+//! The owner receipt (`delivery/ancestry`) carries CI on that exact main SHA;
+//! the server checks ancestry and reverts through aq-git reads (a scripted
+//! peer here), records delivery once and lets the policy decide.
+use super::*;
+use aq_delivery::main_sync::{self, MainSync};
+use aq_server::profiled_execution::{
+    human_results, replacement, settlement::publication::ancestry as observed,
+};
+use std::collections::HashMap;
+use tower::ServiceExt;
+
+const MAIN: &str = "5555555555555555555555555555555555555555";
+const PRE: &str = "1111111111111111111111111111111111111111";
+const POST: &str = "2222222222222222222222222222222222222222";
+const OTHER: &str = "3333333333333333333333333333333333333333";
+
+fn patch(path: &str, pre: &str, post: &str) -> Vec<u8> {
+    format!("diff --git a/{path} b/{path}\nindex {pre}..{post} 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n").into_bytes()
+}
+
+/// Patch bytes by (base, target) commit.
+type Patches = HashMap<(String, String), Vec<u8>>;
+
+/// Scripted central aq-git: reads only. Every request is kept, so a test can
+/// prove nothing was published.
+struct Git {
+    contains: Arc<AtomicBool>,
+    patches: Arc<Mutex<Patches>>,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+impl Git {
+    fn start(socket: &std::path::Path) -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let git = Self {
+            contains: Arc::new(AtomicBool::new(true)),
+            patches: Arc::default(),
+            requests: Arc::default(),
+        };
+        let (contains, patches, requests) = (
+            git.contains.clone(),
+            git.patches.clone(),
+            git.requests.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let p = &req["params"];
+                let result = match req["operation"].as_str().unwrap() {
+                    "capabilities" => {
+                        json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
+                    }
+                    "contains" => json!({"contains":contains.load(Ordering::SeqCst),
+                        "semantics":"strict_commit_ancestry_v1"}),
+                    "diff.patch" => {
+                        let key = (
+                            p["base"]["hex"].as_str().unwrap().to_owned(),
+                            p["target"]["hex"].as_str().unwrap().to_owned(),
+                        );
+                        let bytes = patches.lock().unwrap()[&key].clone();
+                        json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
+                            "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
+                            "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
+                    }
+                    other => panic!("unexpected aq-git operation {other}"),
+                };
+                requests.lock().unwrap().push(req.clone());
+                let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
+                let stream = reader.get_mut();
+                stream
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        git
+    }
+    fn operations(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|r| r["operation"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+struct Held {
+    env: AutoEnv,
+    git: Git,
+    base: String,
+    _dir: tempfile::TempDir,
+}
+
+/// A D3 result accepted on every gate but delivery, whose publication is
+/// indeterminate; main has been synced at [`MAIN`].
+async fn held(human: bool) -> Held {
+    let mut env = if human {
+        Box::pin(human_gated()).await
+    } else {
+        // A replaceable lineage, as the local-integration recovery tests seed it.
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
+        ))
+        .unwrap();
+        let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
+        profile["capabilities"] = json!(["read.get", "read.context"]);
+        let setup = ReportSetup {
+            graph_profile: Some(profile.clone()),
+            ..ReportSetup::default()
+        };
+        let env = Box::pin(auto_env_source(
+            "required",
+            axum::http::StatusCode::OK,
+            setup,
+        ))
+        .await;
+        super::replacement::seed_agent_binding(&env, &profile).await;
+        let pool = env.f.db.pool().await;
+        super::replacement::seed_native_offer_clock(&pool, env.report.binding.attempt_id).await;
+        let (checkpoint, validator) = (env.checkpoint.clone(), env.validator.clone());
+        let source = CheckedSource {
+            id: env.source,
+            checkpoint: &checkpoint,
+        };
+        env.check(source, &validator, "passed").await;
+        env.delivery("indeterminate").await;
+        env.assert_not_completed(
+            &env.settle().await,
+            AutoDisposition::Held,
+            "delivery_indeterminate",
+        )
+        .await;
+        env
+    };
+    if human {
+        env.delivery("indeterminate").await;
+    }
+    let pool = env.f.db.pool().await;
+    let admitted = admitted(&env).await;
+    sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
+        .bind(admitted.project_id)
+        .bind(json!({"mode":"fast_forward","target":"refs/heads/main"}))
+        .execute(&pool).await.unwrap();
+    let synced = MainSync {
+        schema_version: 1,
+        project_id: admitted.project_id,
+        repository_id: admitted.repository_id,
+        binding_generation: admitted.repository_binding_generation,
+        reference: "refs/heads/main".into(),
+        head: MAIN.into(),
+        retention_handle: Uuid::new_v4(),
+        synced_at_ms: NOW,
+    };
+    main_sync::record(&pool, &synced, NOW).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("git.sock");
+    let git = Git::start(&socket);
+    env.f.state.source_retention = Some(Arc::new(
+        aq_server::source_retention::Runtime::new(
+            aq_server::source_retention::SourceRetentionConfig {
+                keep_per_task: 2,
+                max_age: 30 * 86400,
+                staging_root: dir.path().join("staging"),
+                git_root: dir.path().join("git"),
+                git_socket: socket,
+                bulk_concurrency: 2,
+                incomplete_ttl_secs: 60,
+                git_deadline_ms: 30_000,
+            },
+        )
+        .unwrap(),
+    ));
+    let base = admitted.resolved_object.hex;
+    // The original change: one file from PRE to POST.
+    let original = patch("f", PRE, POST);
+    git.patches
+        .lock()
+        .unwrap()
+        .insert((base.clone(), env.checkpoint.clone()), original);
+    Held {
+        env,
+        git,
+        base,
+        _dir: dir,
+    }
+}
+
+/// A result behind the owner's human review gate (no D3 policy actor).
+async fn human_gated() -> AutoEnv {
+    let (mut f, _, mut report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(settlement_owner39::policy()),
+        false,
+    ))
+    .await;
+    let source = Uuid::new_v4();
+    report.source_receipt_ids.push(source);
+    let auth = context(&f).await;
+    results::record(&f.state, &auth, &report).await.unwrap();
+    let checkpoint = retained_checkpoint(&f, &report, source, true).await;
+    let version = f.profiled.offer.manifest.bindings.task_revision;
+    let graph = GraphPeer::install(&mut f, version, axum::http::StatusCode::OK).await;
+    AutoEnv {
+        f,
+        report,
+        source,
+        checkpoint,
+        check_id: String::new(),
+        validator: String::new(),
+        expected_version: version,
+        writes: graph.writes,
+        bodies: graph.bodies,
+        recovery: graph.recovery,
+        _directory: graph.directory,
+        _task_ref: None,
+    }
+}
+
+impl Held {
+    fn later(&self, bytes: Vec<u8>) {
+        let key = (self.env.checkpoint.clone(), MAIN.to_owned());
+        self.git.patches.lock().unwrap().insert(key, bytes);
+    }
+    fn receipt(&self, operation: Uuid, exit: i32) -> Value {
+        let b = &self.env.report.binding;
+        json!({"operation_id":operation,"attempt_id":b.attempt_id,
+            "assignment_generation":b.assignment_generation,"original_head":self.env.checkpoint,
+            "published_head":MAIN,"commands":[{"command":"cargo nextest run --workspace","exit_code":exit}]})
+    }
+    async fn observe(&self, body: Value) -> (axum::http::StatusCode, Value) {
+        let env = &self.env;
+        let revision: String = sqlx::query_scalar(
+            "SELECT report_digest FROM profiled_result_reports WHERE report_id=$1",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&env.f.db.pool().await)
+        .await
+        .unwrap();
+        let path = format!(
+            "/api/projects/{}/results/{}/revisions/{revision}/delivery/ancestry",
+            env.f.selection.lineage.project_id, env.report.report_id
+        );
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = human_results::routes()
+            .with_state(env.f.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    async fn delivery_row(&self) -> (String, Value) {
+        let rows = evidence_rows(&self.env).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows.into_iter().next().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
+    let held = Box::pin(held(false)).await;
+    // Main moved on with an unrelated change after the original head.
+    held.later(patch("g", OTHER, PRE));
+    let env = &held.env;
+    // The existing recovery paths leave it held: no replacement (fresh or
+    // ordinary) is admitted, and a D1 replay neither publishes nor settles.
+    let task = env.f.selection.lineage.task_id;
+    let state = &env.f.state;
+    for assessment in [
+        replacement::fresh_predecessor(state, task, NOW)
+            .await
+            .unwrap(),
+        replacement::assess_task(state, task, NOW).await.unwrap(),
+    ] {
+        assert_eq!(
+            assessment.blocked(),
+            Some("replacement_effects_unreconciled")
+        );
+    }
+    let delivery = aq_delivery::DeliveryService::new(
+        env.f.db.pool().await,
+        &state.source_retention.as_ref().unwrap().config.git_socket,
+    );
+    let replayed =
+        settlement::publication::deliver_then_settle(state, &delivery, env.report.report_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(replayed.reason.as_deref(), Some("delivery_indeterminate"));
+    let operation = Uuid::new_v4();
+    // The frozen binding: another head, generation or main SHA is refused.
+    for (key, value) in [
+        ("original_head", json!("f".repeat(40))),
+        ("published_head", json!("6".repeat(40))),
+        ("assignment_generation", json!(99)),
+        ("attempt_id", json!(Uuid::new_v4())),
+    ] {
+        let mut body = held.receipt(operation, 0);
+        body[key] = value;
+        let (status, body) = held.observe(body).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{key}: {body}");
+    }
+    assert!(
+        held.git.operations().is_empty(),
+        "refused before any Git read"
+    );
+    assert!(env.holds_task().await);
+
+    let (status, body) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["verdict"], "delivered");
+    assert_eq!(body["settlement"]["disposition"], "confirmed", "{body}");
+    let (state, evidence) = held.delivery_row().await;
+    assert_eq!(state, "published");
+    assert_eq!(evidence["kind"], aq_delivery::delivered_ancestry::KIND);
+    assert_eq!(evidence["published_head"], MAIN);
+    assert_eq!(evidence["original_head"], env.checkpoint);
+    assert_eq!(evidence["source_base"], held.base);
+    assert_eq!(evidence["attempt_id"], json!(env.report.binding.attempt_id));
+    assert_eq!(evidence["commands"][0]["exit_code"], 0);
+    assert_eq!(
+        evidence["previous"]["evidence"]["publisher"],
+        "synthetic-delivery-owner"
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1, "one Graph completion");
+    assert!(!env.holds_task().await, "the hold is released");
+
+    // Repeated reconciliation, with the same or a new operation ID: no new
+    // evidence, Git read, settlement or publication.
+    let reads = held.git.operations();
+    for operation in [operation, Uuid::new_v4()] {
+        let (status, body) = held.observe(held.receipt(operation, 0)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["verdict"], "delivered");
+        assert_eq!(body["settlement"]["disposition"], "confirmed");
+    }
+    assert_eq!(held.git.operations(), reads);
+    assert_eq!(held.delivery_row().await.1, evidence);
+    assert_eq!(
+        settlement::settle_after_record(&env.f.state, env.report.report_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .disposition,
+        AutoDisposition::Confirmed
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 1);
+    // Reads only: ancestry, then both patches (each after its capability).
+    assert_eq!(
+        reads,
+        [
+            "contains",
+            "capabilities",
+            "diff.patch",
+            "capabilities",
+            "diff.patch"
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
+    let held = Box::pin(held(false)).await;
+    // A later commit on main restored the original file content.
+    held.later(patch("f", POST, PRE));
+    let env = &held.env;
+    for attempt in 0..2 {
+        let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{attempt}: {body}");
+        assert_eq!(body["verdict"], "held");
+        assert_eq!(body["reason"], observed::REVERTED);
+        assert_eq!(body["settlement"]["disposition"], "held");
+        assert_eq!(body["settlement"]["reason"], "delivery_indeterminate");
+    }
+    let (state, evidence) = held.delivery_row().await;
+    assert_eq!(state, "indeterminate");
+    assert_eq!(evidence["publisher"], "synthetic-delivery-owner");
+    assert_eq!(
+        evidence["ancestry_observation"]["reason"],
+        observed::REVERTED
+    );
+    env.assert_not_completed(
+        &env.settle().await,
+        AutoDisposition::Held,
+        "delivery_indeterminate",
+    )
+    .await;
+
+    // Neither red CI on main nor a head outside main's ancestry delivers.
+    let (_, body) = held.observe(held.receipt(Uuid::new_v4(), 1)).await;
+    assert_eq!(body["reason"], observed::CI_FAILED, "{body}");
+    held.later(patch("g", OTHER, PRE));
+    held.git.contains.store(false, Ordering::SeqCst);
+    let (_, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
+    assert_eq!(body["reason"], observed::NOT_IN_MAIN, "{body}");
+    assert_eq!(held.delivery_row().await.0, "indeterminate");
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    assert!(env.holds_task().await);
+}
+
+#[tokio::test]
+async fn an_owner_checkpoint_gate_is_never_auto_approved() {
+    let held = Box::pin(held(true)).await;
+    held.later(patch("g", OTHER, PRE));
+    let env = &held.env;
+    for _ in 0..2 {
+        let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["verdict"], "delivered");
+        assert!(body["settlement"].is_null(), "{body}");
+    }
+    // The delivery fact is recorded; the human decision is still open.
+    assert_eq!(held.delivery_row().await.0, "published");
+    assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 0);
+    let evaluations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_settlement_evaluations WHERE attempt_id=$1",
+    )
+    .bind(env.report.binding.attempt_id)
+    .fetch_one(&env.f.db.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(evaluations, 0);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0, "no Graph completion");
+    assert!(env.holds_task().await, "the owner gate keeps the task");
+}
