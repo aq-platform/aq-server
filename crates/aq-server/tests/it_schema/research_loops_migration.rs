@@ -151,5 +151,5 @@ async fn research_loops_migration_applies_with_its_constraints() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(version.parse::<u32>().unwrap() >= 220, "{version}");
+    assert!(version.parse::<u32>().unwrap() >= 223, "{version}");
 }
