@@ -952,6 +952,10 @@ async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once
     assert!(c.env.holds_task().await);
 }
 
+#[cfg(feature = "supervisor_full_access")]
+#[path = "publication_recovery/followthrough.rs"]
+mod followthrough;
+
 #[tokio::test]
 async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
@@ -985,7 +989,7 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     };
     let mut db = c.pool.acquire().await.unwrap();
     let old = plan(&mut db).await.pop().unwrap();
-    delivery_store::sent(&mut db, &old, NOW as i64)
+    delivery_store::sent(&mut db, &old, NOW as i64, Uuid::new_v4())
         .await
         .unwrap();
     assert!(plan(&mut db).await.is_empty());
@@ -1004,7 +1008,7 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     let fresh = plan(&mut db).await.pop().unwrap();
     assert_eq!(fresh.pending, old.pending);
     assert_ne!(fresh.facts, old.facts, "the new event has a distinct ID");
-    delivery_store::sent(&mut db, &fresh, NOW as i64)
+    delivery_store::sent(&mut db, &fresh, NOW as i64, Uuid::new_v4())
         .await
         .unwrap();
     assert!(plan(&mut db).await.is_empty());
