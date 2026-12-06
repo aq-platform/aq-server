@@ -516,6 +516,9 @@ fn the_owner_decides_when_every_authorized_path_failed() {
     for _ in 0..4 {
         let effects = step(&mut l, &obs, &policy);
         ran.extend(runs(&effects));
+        for effect in &effects {
+            l.settle(effect.id(), Outcome::Done, obs.now_ms);
+        }
         asked.extend(
             effects
                 .into_iter()

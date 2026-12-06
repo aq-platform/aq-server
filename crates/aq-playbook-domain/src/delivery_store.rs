@@ -1263,12 +1263,13 @@ async fn emission(
 }
 
 /// Records that `aq.work.result_ready` was sent for `due` at `now_ms`.
-pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64) -> Result<()> {
-    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts) VALUES($1,$2,$3,$4) ON CONFLICT(task_id) DO UPDATE SET emitted_result_id=$2,emitted_at_ms=$3,emitted_facts=$4,checked_at_ms=0")
+pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64, event: Uuid) -> Result<()> {
+    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts,emitted_event_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(task_id) DO UPDATE SET emitted_result_id=$2,emitted_at_ms=$3,emitted_facts=$4,emitted_event_id=$5,checked_at_ms=0")
         .bind(due.pending.task_id)
         .bind(due.pending.result_id)
         .bind(now_ms)
         .bind(&due.facts)
+        .bind(event)
         .execute(db)
         .await?;
     Ok(())
