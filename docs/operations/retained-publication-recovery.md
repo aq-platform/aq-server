@@ -185,6 +185,50 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Announce a result whose publication was never dispatched
+
+Migration 0220 covers the case where `result.publication.show` lists **no**
+operation for a `result_ready` result (live 2026-12-06: aq-worker result
+`ef88c769`, zero operations after 90 minutes; four aq-server results the same).
+Nothing was dispatched, so `reconcile` (which needs a
+`publication_operation_id`) cannot help. Two emitter defects could cause it:
+
+- The result's last `aq.work.result_ready` counted as outstanding while any run
+  of it was not in the engine's run history, with no bound. A run lost across
+  a server restart before it requested the publication therefore held the
+  result back for good. Such a run now holds it back only within Settings
+  `longest_check_wait_ms` + `decision_repeat_ms` of the announcement (62
+  minutes by default). Once a run has requested the result's `branch.publish`,
+  the result still waits for that run.
+- One result whose Graph task could not be read (or whose event could not be
+  built) rolled back the whole announcement pass, every pass, so that no
+  result of the namespace was announced. It is now skipped (looked at again
+  behind the others), and the pass reports `announcing results` in the driver's
+  reason.
+
+To announce such a result at once, an owner or the global supervisor runs the
+same `result.publication.redispatch`. For a result with no dispatch, it resets
+the result's announcement state, so the next delivery pass sends
+`aq.work.result_ready` and the playbook run dispatches the first publication.
+It pushes nothing itself and refuses a result with a delivery decision. The
+receipt has `state: announce_requested`, `publication_operation_id: null` and
+`previous_announcement` (the emission it replaced, as evidence of why the
+result waited). Repeating the operation ID returns the same receipt. For
+`ef88c769` (use the aq-worker project's ID, as in `result.publication.show`):
+
+```sh
+aq run result.publication.redispatch \
+  --param project_id=AQ_WORKER_PROJECT \
+  --param repository_id=05bc6a33-1f3f-5e71-97ba-56c855715cb5 \
+  --param report_id=ef88c769-9f9d-4c55-ab5a-d667a2839088 \
+  --param revision=c2053a658b5d823b28463cc0f2ece5577b0cfef50e55aae291c6bb67f63de0b8 \
+  --param operation_id=$(uuidgen) --json
+```
+
+Then `result.publication.show` lists the new `branch.publish` operation after
+the next delivery pass. If it still lists none, the driver's reason for
+`announcing results` names what fails.
+
 ## Evidence and release prerequisites
 
 The source-only sandbox authenticated the exact result/retained commit above;

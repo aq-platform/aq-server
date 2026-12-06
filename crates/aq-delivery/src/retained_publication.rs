@@ -613,7 +613,8 @@ async fn observe_dispatch(
 /// lease, and the end of the result's publication hold, so that delivery
 /// announces it again. The host's next `branch.publish` of the result pushes.
 /// Repeating the operation ID returns the same receipt; another ID for the same
-/// dispatch conflicts.
+/// dispatch conflicts. A result with no dispatch at all is announced again
+/// instead (see [`announce`]), so that its first publication is dispatched.
 pub async fn authorize_redispatch(
     pool: &PgPool,
     identity: &Identity,
@@ -654,7 +655,8 @@ pub async fn authorize_redispatch(
         .execute(&mut *tx)
         .await?;
     if let Some(stored) = sqlx::query_scalar::<_, Value>(
-        "SELECT request FROM retained_publication_redispatch_requests WHERE operation_id=$1",
+        "SELECT request FROM retained_publication_redispatch_requests WHERE operation_id=$1
+         UNION ALL SELECT request FROM retained_publication_announcements WHERE operation_id=$1 LIMIT 1",
     )
     .bind(operation)
     .fetch_optional(&mut *tx)
@@ -670,11 +672,7 @@ pub async fn authorize_redispatch(
             "result is no longer held and eligible",
         ));
     }
-    let Some(dispatch) = current_dispatch(&mut tx, identity.report_id).await? else {
-        return Err(DeliveryError::InvalidInput(
-            "no dispatched publication to redispatch",
-        ));
-    };
+    let dispatch = current_dispatch(&mut tx, identity.report_id).await?;
     let published: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
            AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
@@ -690,6 +688,9 @@ pub async fn authorize_redispatch(
             "the exact result is already published",
         ));
     }
+    let Some(dispatch) = dispatch else {
+        return announce(tx, identity, operation, actor).await;
+    };
     let cleared = sqlx::query(
         "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3",
     )
@@ -710,6 +711,59 @@ pub async fn authorize_redispatch(
         // Another operation already authorized a redispatch of this dispatch.
         return Err(DeliveryError::IdempotencyConflict);
     }
+    tx.commit().await?;
+    Ok(receipt)
+}
+
+/// `result.publication.redispatch` of an eligible result that has no publication
+/// dispatched at all (`result.publication.show` lists no operation): nothing can be
+/// sent again, so delivery is asked to announce the result again instead. Its
+/// announcement state is reset, so the delivery playbook's next pass sends
+/// `aq.work.result_ready` at once, whatever an earlier announcement's run left
+/// on record, and the run dispatches the first publication. Pushes nothing
+/// itself. A result with a delivery decision is not announced again. The
+/// receipt keeps the announcement state it replaced, as evidence of why the
+/// result waited.
+async fn announce(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    identity: &Identity,
+    operation: Uuid,
+    actor: Uuid,
+) -> Result<Value> {
+    let decided: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(identity.report_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if decided.is_some() {
+        return Err(DeliveryError::InvalidInput(
+            "no dispatched publication to redispatch, and the result has a delivery decision",
+        ));
+    }
+    let previous: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('emitted_result_id',emitted_result_id,'emitted_at_ms',emitted_at_ms,
+           'checked_at_ms',checked_at_ms) FROM delivery_tasks WHERE task_id=$1 FOR UPDATE",
+    )
+    .bind(identity.task_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE delivery_tasks SET emitted_result_id=NULL,emitted_at_ms=0,emitted_facts=NULL,checked_at_ms=0
+         WHERE task_id=$1",
+    )
+    .bind(identity.task_id)
+    .execute(&mut *tx)
+    .await?;
+    let receipt = json!({"operation_id":operation,"state":"announce_requested","identity":identity,
+        "actor_id":actor,"publication_operation_id":null,"target_ref":task_branch(identity.task_id),
+        "hold_cleared":false,"previous_announcement":previous});
+    sqlx::query("INSERT INTO retained_publication_announcements(operation_id,report_id,actor_id,request) VALUES($1,$2,$3,$4)")
+        .bind(operation)
+        .bind(identity.report_id)
+        .bind(actor)
+        .bind(&receipt)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(receipt)
 }

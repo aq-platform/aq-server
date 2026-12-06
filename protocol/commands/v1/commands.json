@@ -5578,7 +5578,7 @@
           }
         }
       },
-      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold, or announce a result with no dispatched publication to delivery again; never forces",
       "target": {
         "rule": "own"
       }

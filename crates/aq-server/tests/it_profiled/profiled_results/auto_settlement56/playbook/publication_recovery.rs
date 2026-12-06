@@ -951,3 +951,67 @@ async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once
     assert!(c.decision().await.is_some());
     assert!(c.env.holds_task().await);
 }
+
+// Live 2026-12-06 (aq-worker result ef88c769): a result_ready result whose
+// publication was never dispatched has nothing to send again. The owner's (or
+// the global supervisor's) redispatch then asks delivery to announce it again,
+// so that its run dispatches the first publication; it pushes nothing itself.
+#[tokio::test]
+async fn an_owner_redispatch_of_a_never_dispatched_result_announces_it_again() {
+    let c = Box::pin(Case::new()).await;
+    // The last announcement's run left no end on record (lost across a restart).
+    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts,checked_at_ms) VALUES($1,$2,$3,'facts',$3)")
+        .bind(c.id.task_id)
+        .bind(c.id.report_id)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let authorize =
+        |operation, actor| publication::authorize_redispatch(&c.pool, &c.id, operation, actor);
+    let operation = Uuid::new_v4();
+    let receipt = authorize(operation, c.env.f.actor).await.unwrap();
+    assert_eq!(receipt["state"], "announce_requested");
+    assert_eq!(receipt["publication_operation_id"], Value::Null);
+    assert_eq!(receipt["hold_cleared"], false);
+    assert_eq!(
+        receipt["previous_announcement"],
+        json!({"emitted_result_id": c.id.report_id, "emitted_at_ms": NOW, "checked_at_ms": NOW}),
+        "the receipt keeps why the result waited"
+    );
+    let emission: (Option<Uuid>, i64, Option<String>, i64) = sqlx::query_as(
+        "SELECT emitted_result_id,emitted_at_ms,emitted_facts,checked_at_ms FROM delivery_tasks WHERE task_id=$1",
+    )
+    .bind(c.id.task_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        emission,
+        (None, 0, None, 0),
+        "the next delivery pass announces the result at once"
+    );
+    assert_eq!(
+        authorize(operation, c.env.f.actor).await.unwrap(),
+        receipt,
+        "a replay"
+    );
+    assert!(matches!(
+        authorize(operation, Uuid::new_v4()).await,
+        Err(aq_delivery::DeliveryError::IdempotencyConflict)
+    ));
+    assert!(c.pushes().is_empty(), "the command itself never pushes");
+    assert_eq!(c.decision().await, None);
+    assert!(c.env.holds_task().await);
+    // A result a playbook has decided on is not announced again.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',1)")
+        .bind(c.id.report_id)
+        .bind(c.id.task_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        authorize(Uuid::new_v4(), c.env.f.actor).await,
+        Err(aq_delivery::DeliveryError::InvalidInput(_))
+    ));
+}

@@ -176,16 +176,33 @@ impl Service {
         )
         .await?;
         let contract = self.registry().events["aq.work.result_ready"].clone();
-        let mut count = 0;
+        let (mut count, mut failed) = (0, false);
         for d in due {
-            let Some(node) = host
+            // One result whose Graph task cannot be read, or whose event cannot
+            // be built, must not roll back the announcement of every other
+            // result in this pass (and in every later one). It is looked at
+            // again behind the others; the pass reports the failure.
+            let node = host
                 .graph
                 .node(d.pending.workspace_id, d.pending.task_id)
-                .await?
-            else {
-                continue;
-            };
-            let Some((id, event)) = d.event(&node, ns_key, now, &contract)? else {
+                .await;
+            let event = node
+                .and_then(|node| match node {
+                    Some(node) => d.event(&node, ns_key, now, &contract),
+                    None => Ok(None),
+                })
+                .and_then(|event| {
+                    if let Some((_, event)) = &event {
+                        aq_playbook_host::model::validate_event(event, self.registry())
+                            .map_err(|_| Error::Invalid)?;
+                    }
+                    Ok(event)
+                });
+            let Some((id, event)) = event.unwrap_or_else(|_| {
+                failed = true;
+                None
+            }) else {
+                store::checked(&mut tx, d.pending.task_id, now).await?;
                 continue;
             };
             self.queue_occurrence(&mut tx, id, &event).await?;
@@ -193,6 +210,9 @@ impl Service {
             count += 1;
         }
         tx.commit().await?;
+        if failed {
+            return Err(Error::Unknown);
+        }
         Ok(count)
     }
     /// Spec 0017 §6.4: `aq.environment.base_changed` once per project whose

@@ -216,10 +216,15 @@ mod adapters {
     #[derive(Default)]
     pub(super) struct FakeGraph {
         pub nodes: Mutex<BTreeMap<Uuid, Value>>,
+        /// Tasks whose read fails (Graph unavailable for them).
+        pub unreadable: Mutex<BTreeSet<Uuid>>,
     }
     #[async_trait::async_trait]
     impl WorkGraph for FakeGraph {
         async fn node(&self, _: Uuid, id: Uuid) -> Result<Option<Value>> {
+            if self.unreadable.lock().unwrap().contains(&id) {
+                return Err(Error::Unknown);
+            }
             Ok(self.nodes.lock().unwrap().get(&id).cloned())
         }
         async fn mutate(&self, _: Uuid, _: Value) -> Result<(u16, Value)> {
@@ -2250,6 +2255,30 @@ mod delivery {
                 .await
                 .unwrap();
         }
+        /// A run requested the publication of `pending`'s result (`branch.publish`).
+        async fn publication_requested(&self, task: Uuid, pending: Pending) {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO playbook_host_operations
+                 (operation_id,namespace_id,generation,intent_id,command_name,subject_id,
+                  subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                 VALUES($1,$2,1,$3,'branch.publish',$4,0,$5,'refused',
+                        jsonb_build_object('reason','no_branch'),$6,$6)",
+            )
+            .bind(id)
+            .bind(self.service.namespace.namespace_id)
+            .bind(id.to_string())
+            .bind(task.to_string())
+            .bind(json!({"result_ready": {
+                "project_id": pending.project_id,
+                "attempt_id": pending.attempt_id,
+                "result_id": pending.result_id,
+            }}))
+            .bind(self.clock())
+            .execute(&self.pool().await)
+            .await
+            .unwrap();
+        }
         async fn decided(&self, task: Uuid, result: Uuid, decision: &str) {
             let sql = "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,$3,NULL,$4)";
             let query = sqlx::query(sql).bind(result).bind(task).bind(decision);
@@ -2390,7 +2419,7 @@ mod delivery {
     async fn queued_and_admitted_delivery_block_a_second_event_before_work_read() {
         let h = delivery(false).await;
         h.activated().await;
-        let (task, _) = h.stopped(h.scope.project_id, "success");
+        let (task, pending) = h.stopped(h.scope.project_id, "success");
         assert_eq!(h.asked().await, 1);
         h.later(120_000);
         h.main_moved(h.scope.project_id, &"c".repeat(40)).await;
@@ -2402,9 +2431,65 @@ mod delivery {
 
         let run = format!("event-sha256:{}", "a".repeat(64));
         h.acknowledge_ready(Some(&[run]), true).await;
+        // The run requested the result's publication: it holds the result for
+        // as long as it has no terminal receipt.
+        h.publication_requested(task, pending).await;
         h.later(3_820_000);
         h.pull_request(task, "failed", json!(["unit"])).await;
         assert_eq!(h.asked().await, 0, "the exact run has no terminal receipt");
+    }
+
+    // Live 2026-12-06 (aq-worker result ef88c769): the run of a result's last
+    // announcement never reached the engine's run history (the server
+    // restarted under it) and never requested the publication. It held the
+    // result back for good, and no publication was ever dispatched. It holds
+    // it back only within the bound (Settings' longest check wait and repeat).
+    #[tokio::test]
+    async fn a_run_lost_before_publishing_stops_holding_back_the_result_after_the_bound() {
+        let h = delivery(false).await;
+        h.activated().await;
+        let (task, pending) = h.stopped(h.scope.project_id, "success");
+        assert_eq!(h.asked().await, 1);
+        let run = format!("event-sha256:{}", "b".repeat(64));
+        h.acknowledge_ready(Some(&[run]), true).await;
+        // Default limits: a 3_600_000 ms check wait and a 120_000 ms repeat.
+        h.later(3_719_999);
+        assert_eq!(h.asked().await, 0, "the run may still be on its way");
+        h.later(1);
+        assert_eq!(h.asked().await, 1, "announced again, so it is published");
+        let events = h.events().await;
+        assert_eq!(events.len(), 1, "the new announcement is queued");
+        assert_eq!(events[0]["result_id"], pending.result_id.to_string());
+        // The new announcement is held back again while its own run may run.
+        let run = format!("event-sha256:{}", "c".repeat(64));
+        h.acknowledge_ready(Some(&[run]), true).await;
+        assert_eq!(h.asked().await, 0);
+        // Once a run requested the publication, the result waits for that run.
+        h.publication_requested(task, pending).await;
+        h.later(10_000_000);
+        assert_eq!(h.asked().await, 0);
+    }
+
+    // One result whose Graph task cannot be read must not roll back the
+    // announcement of every other result, pass after pass.
+    #[tokio::test]
+    async fn a_result_whose_task_cannot_be_read_does_not_hold_back_the_others() {
+        let h = delivery(false).await;
+        h.activated().await;
+        let (unreadable, _) = h.stopped(h.scope.project_id, "success");
+        let (_, pending) = h.stopped(h.scope.project_id, "success");
+        h.graph.unreadable.lock().unwrap().insert(unreadable);
+        assert!(
+            h.service.collect_result_ready(&h.runtime, 8).await.is_err(),
+            "the pass reports the failed read"
+        );
+        let events = h.events().await;
+        assert_eq!(events.len(), 1, "the other result is announced");
+        assert_eq!(events[0]["result_id"], pending.result_id.to_string());
+        // Readable again, it is announced on the next pass.
+        h.graph.unreadable.lock().unwrap().clear();
+        assert_eq!(h.asked().await, 1);
+        assert_eq!(h.events().await.len(), 2);
     }
 
     #[tokio::test]

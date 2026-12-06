@@ -257,6 +257,24 @@ pub fn result_ready_due(
     e.emitted_facts.as_deref() != Some(facts) || now_ms - e.emitted_at_ms >= repeat_ms
 }
 
+/// Whether the last `aq.work.result_ready` for a result, still outstanding on
+/// record (queued, fanning out, or a run of it not in the engine's run
+/// history), holds the result back. A run that requested the result's
+/// publication holds it for as long as it is unfinished. A run that did not
+/// holds it only within `run_bound_ms` (Settings' longest check wait and
+/// decision repeat) of the send: its end may never reach the run history (an
+/// engine restart, a rolling history), and the result would then never be
+/// published.
+pub fn announcement_held(
+    outstanding: bool,
+    emitted_at_ms: i64,
+    now_ms: i64,
+    run_bound_ms: i64,
+    publication_requested: bool,
+) -> bool {
+    outstanding && (publication_requested || now_ms.saturating_sub(emitted_at_ms) < run_bound_ms)
+}
+
 /// The ids an `aq.work.result_ready` event carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ResultReady {
@@ -452,6 +470,28 @@ mod tests {
             ..busy
         };
         assert!(result_ready_due(&ended, result, "b", 1_001, 120_000));
+    }
+
+    #[test]
+    fn an_outstanding_announcement_without_a_publication_holds_only_within_the_run_bound() {
+        let bound = 3_720_000;
+        // Nothing outstanding holds nothing.
+        assert!(!announcement_held(false, 1_000, 1_001, bound, true));
+        // Within the bound an outstanding run holds the result, published or not.
+        assert!(announcement_held(
+            true,
+            1_000,
+            1_000 + bound - 1,
+            bound,
+            false
+        ));
+        // Past it, a run that never requested the publication no longer does
+        // (its end may never be on record, e.g. after a restart)...
+        assert!(!announcement_held(true, 1_000, 1_000 + bound, bound, false));
+        assert!(!announcement_held(true, 1_000, i64::MAX, bound, false));
+        // ...while a run that requested it holds it until it ends.
+        assert!(announcement_held(true, 1_000, 1_000 + bound, bound, true));
+        assert!(announcement_held(true, 1_000, i64::MAX, bound, true));
     }
 
     #[test]

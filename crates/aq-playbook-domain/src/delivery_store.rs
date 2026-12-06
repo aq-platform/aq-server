@@ -1225,7 +1225,17 @@ async fn emission(
             None => None,
         };
         emission.run_unfinished = match exact {
-            Some(outstanding) => outstanding,
+            Some(outstanding) => {
+                let requested = outstanding
+                    && publication_requested(db, namespace, pending).await?;
+                host10::announcement_held(
+                    outstanding,
+                    emission.emitted_at_ms,
+                    now_ms,
+                    run_bound_ms,
+                    requested,
+                )
+            }
             None => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=$1 AND e.generation=$2 \
                  AND e.command_name='work.read' AND e.receipt->'subject'->>'id'=$3 \
@@ -1241,6 +1251,37 @@ async fn emission(
         };
     }
     Ok(emission)
+}
+
+/// Whether a run of this namespace requested the publication of `pending`'s
+/// result (a `branch.publish` operation names it, whatever its outcome).
+async fn publication_requested(
+    db: &mut PgConnection,
+    (namespace, generation): (Uuid, i64),
+    pending: &Pending,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations
+         WHERE namespace_id=$1 AND generation=$2 AND subject_id=$3
+           AND command_name='branch.publish' AND request#>>'{result_ready,result_id}'=$4)",
+    )
+    .bind(namespace)
+    .bind(generation)
+    .bind(pending.task_id.to_string())
+    .bind(pending.result_id.to_string())
+    .fetch_one(db)
+    .await?)
+}
+
+/// Records that the emitter looked at `task` at `now_ms` without sending, so
+/// that it goes behind the results not looked at for longer.
+pub async fn checked(db: &mut PgConnection, task: Uuid, now_ms: i64) -> Result<()> {
+    sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
+        .bind(task)
+        .bind(now_ms)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Records that `aq.work.result_ready` was sent for `due` at `now_ms`.
