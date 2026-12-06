@@ -11,6 +11,7 @@ import datetime
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -93,12 +94,42 @@ def grant_expiry(expiry):
     return timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def codex(cwd):
+def credits_unknown():
+    return dict(state="unknown", has_credits=None, unlimited=None, balance=None)
+
+
+def codex_credits(rate, fallback):
+    """Prepaid credit status as reported; read only, never bought or reloaded."""
+    block = rate.get("credits") if isinstance(rate, dict) else None
+    if not isinstance(block, dict) and isinstance(fallback, dict):
+        block = fallback.get("credits")
+    if not isinstance(block, dict):
+        return credits_unknown()
+    has_credits, unlimited, balance = block.get("hasCredits"), block.get("unlimited"), block.get("balance")
+    if not isinstance(has_credits, bool) or not isinstance(unlimited, bool):
+        return credits_unknown()
+    if balance is not None and not (isinstance(balance, str) and re.fullmatch(r"[0-9]{1,20}(\.[0-9]{1,10})?", balance)):
+        return credits_unknown()
+    return dict(state="known", has_credits=has_credits, unlimited=unlimited, balance=balance)
+
+
+def verify_codex_account(client, expected_email):
+    """Refuse a reading from any login other than the workers' account."""
+    if not expected_email:
+        return
+    account = (client.request("account/read", {"refreshToken": False}) or {}).get("account") or {}
+    email = account.get("email")
+    if account.get("type") != "chatgpt" or not isinstance(email, str) or email.casefold() != expected_email.casefold():
+        raise ValueError("installed Codex account differs")
+
+
+def codex(cwd, expected_email=None):
     with closing(catalog.Rpc(["codex", "app-server", "--stdio"], cwd)) as client:
         catalog.initialize_codex(client, "aq_provider_usage")
+        verify_codex_account(client, expected_email)
         value = client.request("account/rateLimits/read", {})
         rate = (value.get("rateLimitsByLimitId") or {}).get("codex") or value["rateLimits"]
-        return codex_windows(rate), codex_resets(value)
+        return codex_windows(rate), codex_resets(value), codex_credits(rate, value.get("rateLimits"))
 
 
 def codex_windows(rate):
@@ -188,7 +219,7 @@ def refresh(settings):
 
 def usage_sources(settings):
     return [("anthropic", settings.claude_account, lambda: claude(settings.cwd, settings.claude_sdk, settings.claude)),
-               ("openai", settings.codex_account, lambda: codex(settings.cwd))]
+               ("openai", settings.codex_account, lambda: codex(settings.cwd, getattr(settings, "codex_account_email", None)))]
 
 
 def last_readings(output):
@@ -200,12 +231,15 @@ def last_readings(output):
 
 
 def fresh_reading(provider, account, reading):
-    windows, resets = reading
+    windows, resets, *credits = reading
     if not 1 <= len(windows) <= 16:
         raise ValueError("no windows")
     observed = int(time.time()*1000)
     resets["observed_at_ms"] = observed
-    return dict(provider=provider, account_ref=account, observed_at_ms=observed, windows=windows, reset_credits=resets)
+    result = dict(provider=provider, account_ref=account, observed_at_ms=observed, windows=windows, reset_credits=resets)
+    if credits:
+        result["prepaid_credits"] = dict(credits[0], observed_at_ms=observed)
+    return result
 
 
 def newest_claude_reading(previous, account, cache, account_id):
@@ -236,6 +270,7 @@ def main():
     parser.add_argument("--claude", default="claude")
     parser.add_argument("--claude-account", default="owner-claude-subscription")
     parser.add_argument("--codex-account", default="Codex ChatGPT")
+    parser.add_argument("--codex-account-email", help="Refuse the Codex reading unless the installed login is this ChatGPT account")
     parser.add_argument("--claude-cache", type=Path, help="Optional Claude CLI quota cache; observation timestamps are retained")
     parser.add_argument("--claude-account-id", help="Explicit account identity required for the optional quota cache")
     args = parser.parse_args()
