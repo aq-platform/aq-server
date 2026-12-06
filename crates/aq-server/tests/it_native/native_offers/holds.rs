@@ -1432,7 +1432,12 @@ async fn resume_held_waits_on_the_blocker_and_the_poll_replaces_the_task_once_it
 }
 
 /// A command as a supervisor sends it, on the machine listener's command surface.
-async fn supervisor_command(c: &Case, token: &str, name: &str, request: &Value) -> Value {
+pub(super) async fn supervisor_command(
+    c: &Case,
+    token: &str,
+    name: &str,
+    request: &Value,
+) -> Value {
     let state = c.env.env.state.clone();
     #[cfg(not(feature = "supervisor_full_access"))]
     let machine = aq_server::build_worker_router(state);
