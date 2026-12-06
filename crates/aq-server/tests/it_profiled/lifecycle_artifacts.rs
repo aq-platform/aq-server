@@ -550,8 +550,12 @@ async fn checkpoint_fence(
     let predicate = api::Predicate::Single {
         member: api::Member {
             member_id: Uuid::new_v4(),
-            condition: api::Condition::Timer {
-                due_at_ms: (Utc::now().timestamp_millis() as u64) + 60_000,
+            // Registration accepts only owner-row conditions; a fresh mailbox
+            // thread stays pending without further fixtures.
+            condition: api::Condition::Message {
+                thread_id: Uuid::new_v4(),
+                exclusive_cursor: 0,
+                sender: api::SenderConstraint::AnyAuthorized,
             },
         },
     };
@@ -580,7 +584,7 @@ async fn checkpoint_fence(
     .await
     .unwrap();
     let api::ResponseBody::WaitRegistered(registered) = response.body else {
-        panic!("registration refused");
+        panic!("registration refused: {:?}", response.body);
     };
     aq_server::hibernation::issue_suspension(&h.state, wait_id)
         .await
