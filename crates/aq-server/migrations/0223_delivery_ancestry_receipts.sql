@@ -18,4 +18,4 @@ CREATE INDEX delivery_ancestry_receipts_task ON delivery_ancestry_receipts(task_
 CREATE TRIGGER delivery_ancestry_receipt_immutable BEFORE UPDATE OR DELETE ON delivery_ancestry_receipts
  FOR EACH ROW EXECUTE FUNCTION delivery_immutable();
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='221' WHERE key='state_format_version';
+UPDATE meta SET value='223' WHERE key='state_format_version';
