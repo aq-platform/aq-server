@@ -6,7 +6,6 @@
 //! retained identity, records it once, and the playbook's replayed delivery
 //! completes the task through the ordinary settlement.
 use super::*;
-use std::collections::BTreeMap;
 use aq_delivery::{
     BaseProtection, BranchDeletion, Checks, GitHubAdapter, GitHubRepository, MergeMethod,
     MergeOutcome, Mergeability, PullRequest, PullRequestState, QueueWait, TaskPullRequest,
@@ -19,6 +18,7 @@ use aq_delivery::{
     github::GitHubResult,
     retained_publication::{self as publication, Identity},
 };
+use std::collections::BTreeMap;
 
 /// aq-git: recovery never pushes, retains or deletes.
 struct NoGit;
@@ -180,7 +180,11 @@ impl Scratch {
 }
 #[async_trait::async_trait]
 impl Lineage for Scratch {
-    async fn contains(&self, a: &str, d: &str) -> std::result::Result<bool, aq_delivery::DeliveryError> {
+    async fn contains(
+        &self,
+        a: &str,
+        d: &str,
+    ) -> std::result::Result<bool, aq_delivery::DeliveryError> {
         let args = ["merge-base", "--is-ancestor", &self.real(a), &self.real(d)];
         Ok(git(self.dir.path(), &args).is_ok())
     }
@@ -307,7 +311,11 @@ impl Case {
 struct NoLineage;
 #[async_trait::async_trait]
 impl Lineage for NoLineage {
-    async fn contains(&self, _: &str, _: &str) -> std::result::Result<bool, aq_delivery::DeliveryError> {
+    async fn contains(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<bool, aq_delivery::DeliveryError> {
         panic!("an exact merge needs no central Git read")
     }
     async fn patch(&self, _: &str, _: &str) -> std::result::Result<Patch, PatchError> {
