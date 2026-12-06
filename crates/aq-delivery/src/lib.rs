@@ -4,6 +4,7 @@
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
 pub mod artifact_files;
 pub mod commands;
+pub mod delivered_ancestry;
 
 pub use commands::default_branch_checks;
 pub mod diff_patch;

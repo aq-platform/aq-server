@@ -374,6 +374,8 @@ impl AutoEnv {
 
 #[path = "auto_settlement56/default_policy.rs"]
 mod default_policy;
+#[path = "auto_settlement56/delivered_ancestry.rs"]
+mod delivered_ancestry;
 #[path = "auto_settlement56/git_peer.rs"]
 mod git_peer;
 #[path = "auto_settlement56/graph_peer.rs"]
