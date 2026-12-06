@@ -399,7 +399,11 @@ enum Choice {
 fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
     let mut missing = None;
     for path in catalog::paths(t.stage) {
-        if path.mechanism == t.mechanism || f.failed_mechanisms.contains(path.mechanism) {
+        if path.mechanism == t.mechanism
+            || (t.mechanism == "forge_publication"
+                && matches!(path.mechanism, "forge_push" | "forge_observation"))
+            || f.failed_mechanisms.contains(path.mechanism)
+        {
             continue;
         }
         if path.requires.is_some_and(|fact| !t.facts.contains(fact)) {
@@ -588,7 +592,12 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 let Some(t) = present.get(&f.id) else {
                     continue;
                 };
-                if now < t.expected_by_ms || now < f.next_check_ms {
+                if now < t.expected_by_ms
+                    || now < f.next_check_ms
+                    || f.actions
+                        .last()
+                        .is_some_and(|a| a.outcome == Outcome::Pending)
+                {
                     continue;
                 }
                 recover(f, t, obs, policy, &mut out);

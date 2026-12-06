@@ -565,6 +565,7 @@ dependencies = [
  "aq-lifecycle-api",
  "aq-notifications",
  "axum",
+ "futures-util",
  "nix",
  "reqwest",
  "serde",
@@ -572,6 +573,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 

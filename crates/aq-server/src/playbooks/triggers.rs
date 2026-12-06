@@ -215,7 +215,7 @@ impl Service {
             match self.result_event(host, &d, ns_key, now, &contract).await {
                 Ok(Some((id, event))) => {
                     self.queue_occurrence(&mut tx, id, &event).await?;
-                    store::sent(&mut tx, &d, now).await?;
+                    store::sent(&mut tx, &d, now, id).await?;
                     tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
                         result = %p.result_id, attempt = %p.attempt_id, project = %p.project_id,
                         event = %id, redispatch = ?d.redispatch,

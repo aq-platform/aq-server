@@ -26,6 +26,7 @@ mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
 pub mod observations;
+mod owner_gates;
 
 mod credential_reload;
 pub mod platform_diagnostics;
@@ -552,6 +553,7 @@ async fn run_with_listeners_and_dashboard(
         notification_dispatcher,
         rx.clone(),
     ));
+    tokio::spawn(owner_gates::discord::run(state.clone(), rx.clone()));
     let terminal_task = tokio::spawn(terminal::runtime::run(state.clone(), rx.clone()));
     tokio::spawn(aq_machine_control::connections::watch(
         state.store.control_view().pool,
@@ -604,6 +606,12 @@ async fn run_with_listeners_and_dashboard(
         }
         .open_later(state.clone(), failed, build),
     };
+    #[cfg(feature = "supervisor_full_access")]
+    let followthrough_task = tokio::spawn(stall::followthrough::run(
+        state.clone(),
+        admin_app.clone(),
+        rx.clone(),
+    ));
     let worker_app = build_worker_router_inner(state, None, Some(admin_app.clone()));
     let serving = tokio::try_join!(
         async {
@@ -641,6 +649,11 @@ async fn run_with_listeners_and_dashboard(
     let _ = login_sync_task.await;
     expiry_task.abort();
     let _ = expiry_task.await;
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        followthrough_task.abort();
+        let _ = followthrough_task.await;
+    }
     stall_task.abort();
     let _ = stall_task.await;
     internal_work_task.abort();

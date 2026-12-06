@@ -28,6 +28,11 @@ pub struct Config {
     pub notifications: Option<std::sync::Arc<crate::notifications::config::Loaded>>,
     #[serde(
         default,
+        deserialize_with = "aq_notifications::discord_inbound::deserialize"
+    )]
+    pub discord_decisions: Option<std::sync::Arc<aq_notifications::discord_inbound::Config>>,
+    #[serde(
+        default,
         deserialize_with = "crate::intelligence::config::deserialize_registry"
     )]
     pub intelligence: Option<std::sync::Arc<crate::intelligence::config::LoadedRegistry>>,
@@ -464,6 +469,7 @@ mod tests {
             playbooks: None,
             reviews: None,
             notifications: None,
+            discord_decisions: None,
             profiled_execution: None,
             templates: None,
             #[cfg(feature = "project_environments")]

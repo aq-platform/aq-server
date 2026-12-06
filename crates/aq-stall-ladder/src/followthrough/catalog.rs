@@ -65,21 +65,30 @@ const ATTEMPT: [Path; 4] = [
     ANCESTRY,
     FRESH,
 ];
-const PUBLICATION: [Path; 4] = [
+/// A Git-granted result's exact publication was definitively refused.
+pub const TERMINAL_PUBLICATION_REFUSAL: &str = "terminal_publication_refusal";
+
+const PUBLICATION: [Path; 5] = [
     path(
         "result.publication.reconcile",
-        "forge_publication",
+        "forge_observation",
         None,
         "reconcile the publication against the forge branch",
     ),
     path(
         "result.publication.redispatch",
-        "forge_publication",
+        "forge_push",
         None,
         "push the same commit once more under the recorded lease",
     ),
     ANCESTRY,
     FRESH,
+    path(
+        "task.retry",
+        "replacement",
+        Some(TERMINAL_PUBLICATION_REFUSAL),
+        "reconcile the terminal publication refusal and release the stopped attempt for replacement",
+    ),
 ];
 const CI: [Path; 2] = [
     path(

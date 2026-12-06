@@ -50,5 +50,5 @@ fn default_policy_offers_name_the_policy_actor() {
     assert_eq!(review_requirement(other), HumanOwner);
 }
 
-#[cfg(feature = "project_environments")]
+#[cfg(any(feature = "project_environments", feature = "supervisor_full_access"))]
 pub(crate) use automatic::publication_retry::terminal_refusal;
