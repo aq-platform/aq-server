@@ -4,6 +4,7 @@
 pub mod config;
 mod delivery;
 pub mod discord;
+pub mod escalation;
 pub mod policy;
 use aq_lifecycle_api::{Digest, Scope, Validate};
 pub use delivery::{AttemptOutcome, Schedule};
