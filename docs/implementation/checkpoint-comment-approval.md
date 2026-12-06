@@ -3,7 +3,7 @@
 Task 562a70cc. Marketplace CP3 stayed held after the owner wrote "Looks good
 to me!" on the exact Results revision the checkpoint asked about. Nothing
 connected that comment to the question, so the comment answered nothing.
-This change connects them. Migration 0223 holds the new tables.
+This change connects them. Migration 0224 holds the new tables.
 
 ## Binding a checkpoint when it is asked
 
@@ -74,7 +74,7 @@ Each comment revision now records its origin (`result_comment_origins`):
   fetch (`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: cors|same-origin`).
   Browsers set these headers themselves and page script cannot set them. The
   `aq` client and the command surface do not send them.
-- `unattested`: anything else. Comments written before migration 0223 have no
+- `unattested`: anything else. Comments written before migration 0224 have no
   origin row, so they are not human-attested either.
 
 ## Delivery to the supervisor

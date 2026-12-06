@@ -75,4 +75,4 @@ CREATE TRIGGER immutable_row BEFORE UPDATE ON checkpoint_comment_outcomes
  FOR EACH ROW EXECUTE FUNCTION result_feedback_immutable();
 CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON result_comment_origins
  FOR EACH ROW EXECUTE FUNCTION result_feedback_immutable();
-UPDATE meta SET value='223' WHERE key='state_format_version';
+UPDATE meta SET value='224' WHERE key='state_format_version';
