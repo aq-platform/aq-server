@@ -612,6 +612,29 @@ async fn a_bounded_drive_hands_the_command_it_created_to_the_host_before_it_retu
 }
 
 #[tokio::test]
+async fn bounded_drive_does_not_commit_empty_dispatches_after_a_pure_step() {
+    let store = MemoryStorage::default();
+    let counts = Counts::default();
+    let (owner, _) = registered(&counts, store.clone(), &contract()).await;
+    common::install(&owner).await;
+    let before = store.load("registered").unwrap().revision;
+    let done = owner
+        .call(
+            Request::Drive {
+                now_ms: 1,
+                transitions: 1,
+                budget_ms: 60_000,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["transitions"], 1);
+    assert_eq!(done["dispatched"], 0);
+    assert_eq!(store.load("registered").unwrap().revision, before + 1);
+}
+
+#[tokio::test]
 async fn seventy_runs_are_driven_to_the_end_with_every_command_inside_its_deadline() {
     let f = paced("drive-wave", 70).await;
     // Two commands per run, 200 ms of host time each: 28 s of host time
