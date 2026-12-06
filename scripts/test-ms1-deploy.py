@@ -1,7 +1,11 @@
-"""ms1-deploy.py's deploy, rollback and recovery decisions, against a fake host (no Docker, no clock)."""
+"""Deployment decisions against a fake host, plus a disposable local HTTP probe fixture."""
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 from pathlib import Path
+import socket
+import threading
 
 import pytest
 
@@ -19,6 +23,10 @@ def info(ident, revision, state_format, digest=None):
             "Config": {"Labels": {deploy.REVISION: revision, deploy.STATE_FORMAT: str(state_format)}}}
 
 
+def stamp(seconds):
+    return (datetime(2026, 11, 26, 10, tzinfo=timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
 class FakeHost:
     def __init__(self, cfg, new_format=185):
         self.cfg = cfg
@@ -32,7 +40,13 @@ class FakeHost:
         self.availability = ["on", 7]
         self.busy_polls = 0           # supervisor polls that report a working supervisor
         self.reconnecting = {"n1", "n2"}
-        self.seen = {"n1": "2026-11-26T10:00:00.000Z", "n2": "2026-11-26T10:00:00.000Z"}
+        self.seen = {"n1": stamp(0), "n2": stamp(0)}
+        self.backup_heartbeat = False
+        self.boots = 0
+        self.started = stamp(0)
+        self.listener_states = [True]
+        self.ports = [{"target": 8081, "published": "28081", "host_ip": "127.0.0.1", "protocol": "tcp"}]
+        self.reconnecting_by_boot = None
         self.now = 0.0
         self.calls = []
         self.fail_start_of = set()
@@ -47,7 +61,7 @@ class FakeHost:
         return self.running
 
     def rendered(self, image):
-        return {"name": "aq-ms1", "services": {"server": {"image": image, "user": "10001"},
+        return {"name": "aq-ms1", "services": {"server": {"image": image, "user": "10001", "ports": self.ports},
                                                 "dev-state-init": {"image": image}, "postgres": {"image": "pg"}}}
 
     def start(self, image):
@@ -55,11 +69,26 @@ class FakeHost:
         ident = self.images[image]["Id"]
         if ident in self.fail_start_of:
             raise deploy.Failure("compose up failed")
+        self.boots += 1
+        self.started = stamp(60 * self.boots)
         self.running = ident
         if self.migrates:
             self.db_format = int(self.images[image]["Config"]["Labels"][deploy.STATE_FORMAT])
-        for node in self.reconnecting:
-            self.seen[node] = "2026-11-26T10:05:00.000Z"
+        reconnecting = self.reconnecting
+        if self.reconnecting_by_boot is not None:
+            reconnecting = self.reconnecting_by_boot[min(self.boots - 1, len(self.reconnecting_by_boot) - 1)]
+        for node in reconnecting:
+            self.seen[node] = stamp(60 * self.boots + 1)
+
+    def started_at(self):
+        return self.started
+
+    def worker_listener_ready(self, rendered):
+        if not rendered["services"]["server"]["ports"]:
+            return True
+        if not self.listener_states[min(self.boots - 1, len(self.listener_states) - 1)]:
+            raise deploy.Failure("worker port not published")
+        return True
 
     def write_release(self, image):
         self.calls.append(("release", image))
@@ -81,6 +110,8 @@ class FakeHost:
     def backup(self, dest):
         self.calls.append(("backup",))
         Path(dest).write_bytes(b"dump")
+        if self.backup_heartbeat:
+            self.seen = {n: stamp(30) for n in self.seen}
 
     def restore(self, src):
         self.calls.append(("restore", src))
@@ -181,6 +212,7 @@ def test_never_ready_without_migration_swaps_back_without_restore(cfg):
     with pytest.raises(deploy.Failure, match="rolled back"):
         d.apply()
     assert not any(c[0] == "restore" for c in host.calls)
+    assert [c for c in host.calls if c == ("start", NEW_REF)] == [("start", NEW_REF)]
     assert host.running == "sha256:old" and host.calls[-2:][0] == ("start", OLD_REF)
     s = state(cfg)
     assert s["current"]["image"] == OLD_REF and NEW_REF in s["failed"] and s["in_flight"] is None
@@ -243,6 +275,109 @@ def test_no_worker_reconnecting_rolls_back(cfg):
     with pytest.raises(deploy.Failure, match="none of the 2 online workers reconnected"):
         d.apply()
     assert host.running == "sha256:old" and state(cfg)["current"]["image"] == OLD_REF
+
+
+def test_heartbeat_during_backup_does_not_count_as_reconnection(cfg):
+    d, host = deployer(cfg)
+    host.backup_heartbeat = True
+    host.reconnecting = set()
+    with pytest.raises(deploy.Failure, match="none of the 2 online workers reconnected"):
+        d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF), ("start", OLD_REF)]
+
+
+def test_stale_online_observations_after_restart_do_not_count(cfg, monkeypatch):
+    d, host = deployer(cfg)
+    start = host.start
+
+    def stale_start(image):
+        start(image)
+        host.seen = {n: stamp(59) for n in host.seen}
+
+    monkeypatch.setattr(host, "start", stale_start)
+    with pytest.raises(deploy.Failure, match="none of the 2 online workers reconnected"):
+        d.apply()
+    assert state(cfg)["current"]["image"] == OLD_REF
+
+
+def test_missing_publication_recreates_same_image_once_and_accepts_final_boot_heartbeats(cfg, capsys):
+    d, host = deployer(cfg)
+    host.listener_states = [False, True]
+    d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF), ("start", NEW_REF)]
+    assert not any(c[0] in ("stop", "restore") for c in host.calls)
+    assert all(deploy.timestamp(t) > deploy.timestamp(host.started) for t in host.seen.values())
+    assert state(cfg)["current"]["image"] == NEW_REF and host.availability[0] == "on"
+    assert capsys.readouterr().out.count("retry 1/1") == 1
+
+
+def test_heartbeats_from_first_boot_do_not_satisfy_recreation(cfg):
+    d, host = deployer(cfg)
+    host.listener_states = [False, True]
+    host.reconnecting_by_boot = [{"n1", "n2"}, set()]
+    with pytest.raises(deploy.Failure, match="none of the 2 online workers reconnected"):
+        d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF), ("start", NEW_REF), ("start", OLD_REF)]
+    assert state(cfg)["current"]["image"] == OLD_REF
+
+
+def test_unrecovered_publication_rolls_back_after_one_retry(cfg, capsys):
+    d, host = deployer(cfg)
+    host.listener_states = [False]
+    with pytest.raises(deploy.Failure, match="host-published worker listener"):
+        d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF), ("start", NEW_REF), ("start", OLD_REF)]
+    assert len([c for c in host.calls if c[0] == "restore"]) == 1
+    assert NEW_REF in state(cfg)["failed"] and host.availability[0] == "on"
+    assert capsys.readouterr().out.count("retry 1/1") == 1
+
+
+def test_no_published_worker_port_still_deploys_without_a_retry(cfg):
+    d, host = deployer(cfg)
+    host.ports = []
+    host.listener_states = [False]
+    d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF)]
+    assert state(cfg)["current"]["image"] == NEW_REF
+
+
+def test_recovery_keeps_the_retry_count_and_workers(cfg, monkeypatch):
+    d, host = deployer(cfg)
+    host.listener_states = [False]
+    start = host.start
+
+    def interrupted_start(image):
+        if host.boots == 1:
+            raise KeyboardInterrupt
+        start(image)
+
+    monkeypatch.setattr(host, "start", interrupted_start)
+    with pytest.raises(KeyboardInterrupt):
+        d.apply()
+    flight = state(cfg)["in_flight"]
+    assert flight["listener_retries"] == 1 and set(flight["workers"]) == {"n1", "n2"}
+    monkeypatch.setattr(host, "start", start)
+    d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF), ("start", OLD_REF)]
+    assert state(cfg)["current"]["image"] == OLD_REF
+
+
+def test_interrupted_deploy_still_requires_post_restart_heartbeats(cfg, monkeypatch):
+    d, host = deployer(cfg)
+    host.backup_heartbeat = True
+    host.reconnecting = set()
+    verify = d.verify
+
+    def interrupted_verify(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(d, "verify", interrupted_verify)
+    with pytest.raises(KeyboardInterrupt):
+        d.apply()
+    monkeypatch.setattr(d, "verify", verify)
+    d.apply()
+    assert state(cfg)["current"]["image"] == OLD_REF
+    assert "none of the 2 online workers reconnected" in state(cfg)["failed"][NEW_REF]
 
 
 def test_refuses_a_state_format_downgrade(cfg):
@@ -331,3 +466,139 @@ def test_a_run_that_died_with_availability_off_is_followed_by_one_that_restores_
     d.save(s)
     d.apply()
     assert host.availability[0] == "on" and state(cfg)["paused"] is None
+
+
+@pytest.fixture
+def health_service():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.paths.append(self.path)
+            self.send_response(self.server.status)
+            self.end_headers()
+            self.wfile.write(json.dumps(self.server.health).encode())
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.status, server.health, server.paths = 200, {"status": "ok"}, []
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01))
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def published_config(port, host_ip="127.0.0.1"):
+    return {"services": {"server": {"ports": [
+        {"target": 8080, "published": "28080", "protocol": "tcp", "host_ip": host_ip},
+        {"target": 8081, "published": str(port), "protocol": "tcp", "host_ip": host_ip},
+    ]}}}
+
+
+def probe_host(cfg, monkeypatch, ports):
+    """Only Docker inspection is faked; the production probe runs real host-side curl."""
+    host = deploy.Host(cfg)
+    run = host.run
+
+    def inspected(argv, **kwargs):
+        if argv[0] == "docker":
+            assert argv == ["docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", cfg.container]
+            return json.dumps(ports)
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(host, "run", inspected)
+    return host
+
+
+@pytest.mark.parametrize("host_ip", ["127.0.0.1", "0.0.0.0", ""])
+def test_host_probe_checks_published_worker_health(cfg, monkeypatch, health_service, host_ip):
+    port = health_service.server_port
+    ports = {"8081/tcp": [{"HostIp": host_ip, "HostPort": str(port)}]}
+    host = probe_host(cfg, monkeypatch, ports)
+    assert host.worker_listener_ready(published_config(port, host_ip))
+    assert health_service.paths == ["/healthz"]
+
+
+@pytest.mark.parametrize("ports", [None, {}, {"8081/tcp": None}, {"8081/tcp": []},
+                                   {"8081/tcp": [{"HostIp": "127.0.0.1", "HostPort": "28082"}]},
+                                   {"8081/tcp": [{"HostIp": "127.0.0.2", "HostPort": "28081"}]}])
+def test_host_probe_rejects_missing_or_wrong_actual_publication(cfg, monkeypatch, ports):
+    host = probe_host(cfg, monkeypatch, ports)
+    with pytest.raises(deploy.Failure, match="no published binding"):
+        host.worker_listener_ready(published_config(28081))
+
+
+def test_host_probe_rejects_inaccessible_published_listener(cfg, monkeypatch):
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))  # Reserved but not listening: connections are refused.
+        port = reserved.getsockname()[1]
+        host = probe_host(cfg, monkeypatch, {"8081/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]})
+        with pytest.raises(deploy.Failure, match="curl"):
+            host.worker_listener_ready(published_config(port))
+
+
+@pytest.mark.parametrize("status,health", [(503, {"status": "ok"}), (200, {"status": "failed"})])
+def test_host_probe_rejects_unhealthy_worker_endpoint(cfg, monkeypatch, health_service, status, health):
+    health_service.status, health_service.health = status, health
+    port = health_service.server_port
+    host = probe_host(cfg, monkeypatch, {"8081/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]})
+    with pytest.raises(deploy.Failure):
+        host.worker_listener_ready(published_config(port))
+
+
+@pytest.mark.parametrize("fault", ["missing publication", "unhealthy endpoint"])
+def test_rollout_recovers_the_real_host_probe_once(cfg, monkeypatch, health_service, fault, capsys):
+    d, host = deployer(cfg)
+    port = health_service.server_port
+    host.ports = published_config(port)["services"]["server"]["ports"]
+    ports = {}
+    probe = probe_host(cfg, monkeypatch, ports)
+    monkeypatch.setattr(host, "worker_listener_ready", probe.worker_listener_ready)
+    start = host.start
+
+    def start_with_publication(image):
+        start(image)
+        ports["8081/tcp"] = [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+        health_service.status = 200
+        if host.boots == 1:
+            if fault == "missing publication":
+                ports.clear()
+            else:
+                health_service.status = 503
+
+    monkeypatch.setattr(host, "start", start_with_publication)
+    d.apply()
+    assert [c for c in host.calls if c[0] == "start"] == [("start", NEW_REF), ("start", NEW_REF)]
+    assert state(cfg)["current"]["image"] == NEW_REF
+    assert health_service.paths and set(health_service.paths) == {"/healthz"}
+    assert capsys.readouterr().out.count("retry 1/1") == 1
+
+
+@pytest.mark.parametrize("published", [None, "0", "1-65535"])
+def test_host_probe_supports_dynamic_publication(cfg, monkeypatch, health_service, published):
+    config = published_config(published)
+    config["services"]["server"]["ports"][-1]["published"] = published
+    port = health_service.server_port
+    host = probe_host(cfg, monkeypatch, {"8081/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]})
+    assert host.worker_listener_ready(config)
+
+
+@pytest.mark.parametrize("ports", [[], [{"target": 8080, "published": "28080"}],
+                                   [{"target": 8081, "published": "28081", "protocol": "udp"}]])
+def test_host_probe_supports_no_published_worker_port(cfg, monkeypatch, ports):
+    host = deploy.Host(cfg)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("no host worker port is configured; no probe should run")
+
+    monkeypatch.setattr(host, "run", unexpected)
+    assert host.worker_listener_ready({"services": {"server": {"ports": ports}}})
+
+
+def test_heartbeat_timestamp_comparison_handles_docker_precision_and_offsets():
+    started = deploy.timestamp("2026-11-26T10:01:00.123456789Z")
+    assert deploy.timestamp("2026-11-26T11:01:00.12+01:00") < started
+    assert deploy.timestamp("2026-11-26T10:01:00.124Z") > started
