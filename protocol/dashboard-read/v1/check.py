@@ -38,7 +38,21 @@ for field, value in (("state", "surprising"), ("available_count", -1), ("extra",
     invalid = deepcopy(valid)
     invalid["data"][0]["reset_credits"][field] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
-print("5 quota examples, reset metadata and invalid quota fields checked")
+# Prepaid credits and the owner's credit preference are additive and separate
+# from banked resets: a known zero balance is distinct from an unknown one.
+observation = valid["data"][0]["reset_credits"]["observation"]
+for credits, reason in (({"state": "known", "has_credits": True, "unlimited": False, "balance": "12.50"}, "active"),
+                        ({"state": "known", "has_credits": False, "unlimited": False, "balance": "0"}, "balance_exhausted"),
+                        ({"state": "unknown", "has_credits": None, "unlimited": None, "balance": None}, "balance_missing")):
+    example = deepcopy(valid)
+    example["data"][0]["prepaid_credits"] = dict(credits, observation=observation)
+    example["data"][0]["credit_preference"] = {"ends_at": "2026-12-31T00:00:00.000Z", "selection_reason": reason}
+    jsonschema.validate(example, schema)
+for field, value in (("selection_reason", "surprising"), ("extra", True)):
+    invalid = deepcopy(example)
+    invalid["data"][0]["credit_preference"][field] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
+print("5 quota examples, reset metadata, prepaid credits and invalid quota fields checked")
 
 # Owner-backed overview with a null decision transition time and exact digest pins.
 overview = json.loads((root / "fixtures" / "overview-nonempty.json").read_text())
