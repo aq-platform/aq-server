@@ -1952,6 +1952,8 @@ pub(crate) mod auto_settlement56;
 mod operations;
 #[path = "profiled_results/pushed_ref.rs"]
 mod pushed_ref;
+#[path = "profiled_results/question_choices.rs"]
+mod question_choices;
 #[path = "profiled_results/question_inbox.rs"]
 mod question_inbox;
 #[path = "profiled_results/questions.rs"]

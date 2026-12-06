@@ -73,13 +73,13 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "question.ask",
             op::QUESTION_ASK,
             TargetRule::Own,
-            "Ask the owner a question; wait on it with question.show",
+            "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
         ),
         Route::post(
             "/v1/agent/questions",
             Body::Versioned,
             Params::Inline(
-                r#"{"type":"object","additionalProperties":false,"required":["operation_id","question"],"properties":{"operation_id":{"type":"string","format":"uuid"},"question":{"type":"string","minLength":1,"maxLength":4096}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","question"],"properties":{"operation_id":{"type":"string","format":"uuid"},"question":{"type":"string","minLength":1,"maxLength":4096},"options":{"type":"array","minItems":2,"maxItems":10,"description":"Choices the owner picks from, in display order; omit for a free-text question. IDs are unique; labels are unique ignoring case and surrounding space","items":{"type":"object","additionalProperties":false,"required":["option_id","label"],"properties":{"option_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"},"label":{"type":"string","minLength":1,"maxLength":200,"description":"Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen"}}}},"result":{"type":"object","additionalProperties":false,"required":["result_id","revision"],"description":"Link the question to one exact result revision of your project","properties":{"result_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}}"#,
             ),
         ),
     ),

@@ -1347,11 +1347,28 @@
               "$id": "urn:aq:dashboard-actions:1:question.answer:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
+              "description": "Exactly one of `answer` (free-text question) or `option_id` (choice question).",
+              "oneOf": [
+                {
+                  "required": [
+                    "answer"
+                  ]
+                },
+                {
+                  "required": [
+                    "option_id"
+                  ]
+                }
+              ],
               "properties": {
                 "answer": {
+                  "description": "The answer text of a free-text question.",
                   "maxLength": 16000,
                   "minLength": 1,
-                  "type": "string"
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "expected_revision": {
                   "description": "The decision revision being answered, as returned when it was asked.",
@@ -1361,12 +1378,19 @@
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "option_id": {
+                  "description": "One of a choice question's `options[].option_id`.",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
                 "operation_id",
-                "expected_revision",
-                "answer"
+                "expected_revision"
               ],
               "title": "QuestionAnswer",
               "type": "object"

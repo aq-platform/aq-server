@@ -227,6 +227,14 @@ const QUESTIONS: &[QueryParam] = &[
     ),
     PROJECT,
     opt("cursor", CURSOR),
+    opt(
+        "result_id",
+        r#"{"type":"string","format":"uuid","description":"With result_revision: only questions linked to exactly this result revision"}"#,
+    ),
+    opt(
+        "result_revision",
+        r#"{"type":"string","pattern":"^[0-9a-f]{64}$","description":"With result_id"}"#,
+    ),
 ];
 
 const REVIEW_DECISIONS: &[QueryParam] = &[
