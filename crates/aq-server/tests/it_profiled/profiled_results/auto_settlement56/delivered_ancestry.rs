@@ -2,7 +2,8 @@
 //! while its exact original head is already an ancestor of the published main.
 //! The owner receipt (`delivery/ancestry`) carries CI on that exact main SHA;
 //! the server checks ancestry and reverts through aq-git reads (a scripted
-//! peer here), records delivery once and lets the policy decide.
+//! peer here, serving real `git diff` output), records delivery once and lets
+//! the policy decide.
 use super::*;
 use aq_delivery::main_sync::{self, MainSync};
 use aq_server::profiled_execution::{
@@ -12,12 +13,81 @@ use std::collections::HashMap;
 use tower::ServiceExt;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
-const PRE: &str = "1111111111111111111111111111111111111111";
-const POST: &str = "2222222222222222222222222222222222222222";
-const OTHER: &str = "3333333333333333333333333333333333333333";
 
-fn patch(path: &str, pre: &str, post: &str) -> Vec<u8> {
-    format!("diff --git a/{path} b/{path}\nindex {pre}..{post} 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n").into_bytes()
+/// A scratch Git repository: the patches served below are real `git diff
+/// --binary --full-index` output between its commits.
+struct Repo(tempfile::TempDir);
+impl Repo {
+    fn new() -> Self {
+        let repo = Self(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--initial-branch=main"]);
+        repo
+    }
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .current_dir(self.0.path())
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    }
+    fn write(&self, name: &str, content: &str) -> &Self {
+        std::fs::write(self.0.path().join(name), content).unwrap();
+        self
+    }
+    fn mode(&self, name: &str, mode: u32) -> &Self {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(self.0.path().join(name), permissions).unwrap();
+        self
+    }
+    fn commit(&self) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "fixture"]);
+        String::from_utf8(self.git(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .into()
+    }
+    /// (the original change `base..head`, the later history `head..main`).
+    fn history(&self, base: &str, head: &str, main: &str) -> (Vec<u8>, Vec<u8>) {
+        let diff = |a: &str, b: &str| self.git(&["diff", "--binary", "--full-index", a, b]);
+        (diff(base, head), diff(head, main))
+    }
+}
+
+/// Review case 1: the original changes `f`; main later moves the unrelated
+/// `g` onto `f`'s pre-change blob. The change is intact.
+fn intact() -> (Vec<u8>, Vec<u8>) {
+    let repo = Repo::new();
+    let base = repo.write("f", "old\n").write("g", "new\n").commit();
+    let head = repo.write("f", "new\n").commit();
+    let main = repo.write("g", "old\n").commit();
+    repo.history(&base, &head, &main)
+}
+/// Review case 2: the original makes `f` executable; main restores 0644.
+fn mode_reverted() -> (Vec<u8>, Vec<u8>) {
+    let repo = Repo::new();
+    let base = repo.write("f", "x\n").mode("f", 0o644).commit();
+    let head = repo.mode("f", 0o755).commit();
+    let main = repo.mode("f", 0o644).commit();
+    repo.history(&base, &head, &main)
+}
+/// The original's edit of `f` is reverted, then `f` is edited differently.
+fn reverted_then_edited() -> (Vec<u8>, Vec<u8>) {
+    let repo = Repo::new();
+    let base = repo.write("f", "a\n").commit();
+    let head = repo.write("f", "b\n").commit();
+    repo.write("f", "a\n").commit();
+    let main = repo.write("f", "c\n").commit();
+    repo.history(&base, &head, &main)
 }
 
 /// Patch bytes by (base, target) commit.
@@ -176,12 +246,6 @@ async fn held(human: bool) -> Held {
         .unwrap(),
     ));
     let base = admitted.resolved_object.hex;
-    // The original change: one file from PRE to POST.
-    let original = patch("f", PRE, POST);
-    git.patches
-        .lock()
-        .unwrap()
-        .insert((base.clone(), env.checkpoint.clone()), original);
     Held {
         env,
         git,
@@ -225,9 +289,13 @@ async fn human_gated() -> AutoEnv {
 }
 
 impl Held {
-    fn later(&self, bytes: Vec<u8>) {
-        let key = (self.env.checkpoint.clone(), MAIN.to_owned());
-        self.git.patches.lock().unwrap().insert(key, bytes);
+    /// Serves a real Git history for the result's base, original head and
+    /// [`MAIN`].
+    fn history(&self, (original, later): (Vec<u8>, Vec<u8>)) {
+        let head = self.env.checkpoint.clone();
+        let mut patches = self.git.patches.lock().unwrap();
+        patches.insert((self.base.clone(), head.clone()), original);
+        patches.insert((head, MAIN.to_owned()), later);
     }
     fn receipt(&self, operation: Uuid, exit: i32) -> Value {
         let b = &self.env.report.binding;
@@ -278,8 +346,9 @@ impl Held {
 #[tokio::test]
 async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
     let held = Box::pin(held(false)).await;
-    // Main moved on with an unrelated change after the original head.
-    held.later(patch("g", OTHER, PRE));
+    // Main moved on with an unrelated change after the original head, one
+    // that a blob-only match took for a revert.
+    held.history(intact());
     let env = &held.env;
     // The existing recovery paths leave it held: no replacement (fresh or
     // ordinary) is admitted, and a D1 replay neither publishes nor settles.
@@ -381,24 +450,37 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
 #[tokio::test]
 async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
     let held = Box::pin(held(false)).await;
-    // A later commit on main restored the original file content.
-    held.later(patch("f", POST, PRE));
     let env = &held.env;
-    for attempt in 0..2 {
-        let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{attempt}: {body}");
-        assert_eq!(body["verdict"], "held");
-        assert_eq!(body["reason"], observed::REVERTED);
-        assert_eq!(body["settlement"]["disposition"], "held");
-        assert_eq!(body["settlement"]["reason"], "delivery_indeterminate");
+    // A later commit on main restored the original file mode (no content
+    // changed, so Git prints no index line); then a revert followed by a
+    // different edit of the same file, which cannot be proven delivered.
+    let cases = [
+        (mode_reverted(), observed::REVERTED, json!({"path":"f"})),
+        (
+            reverted_then_edited(),
+            observed::UNVERIFIABLE,
+            json!({"path":"f","why":"the same file changed again later"}),
+        ),
+    ];
+    for (history, reason, detail) in cases {
+        held.history(history);
+        for attempt in 0..2 {
+            let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{attempt}: {body}");
+            assert_eq!(body["verdict"], "held");
+            assert_eq!(body["reason"], reason);
+            assert_eq!(body["settlement"]["disposition"], "held");
+            assert_eq!(body["settlement"]["reason"], "delivery_indeterminate");
+        }
+        let (state, evidence) = held.delivery_row().await;
+        assert_eq!(state, "indeterminate");
+        assert_eq!(evidence["publisher"], "synthetic-delivery-owner");
+        let observation = &evidence["ancestry_observation"];
+        assert_eq!(observation["reason"], reason);
+        assert_eq!(observation["detail"], detail);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+        assert!(env.holds_task().await);
     }
-    let (state, evidence) = held.delivery_row().await;
-    assert_eq!(state, "indeterminate");
-    assert_eq!(evidence["publisher"], "synthetic-delivery-owner");
-    assert_eq!(
-        evidence["ancestry_observation"]["reason"],
-        observed::REVERTED
-    );
     env.assert_not_completed(
         &env.settle().await,
         AutoDisposition::Held,
@@ -409,7 +491,7 @@ async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
     // Neither red CI on main nor a head outside main's ancestry delivers.
     let (_, body) = held.observe(held.receipt(Uuid::new_v4(), 1)).await;
     assert_eq!(body["reason"], observed::CI_FAILED, "{body}");
-    held.later(patch("g", OTHER, PRE));
+    held.history(intact());
     held.git.contains.store(false, Ordering::SeqCst);
     let (_, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
     assert_eq!(body["reason"], observed::NOT_IN_MAIN, "{body}");
@@ -421,7 +503,7 @@ async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
 #[tokio::test]
 async fn an_owner_checkpoint_gate_is_never_auto_approved() {
     let held = Box::pin(held(true)).await;
-    held.later(patch("g", OTHER, PRE));
+    held.history(intact());
     let env = &held.env;
     for _ in 0..2 {
         let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;

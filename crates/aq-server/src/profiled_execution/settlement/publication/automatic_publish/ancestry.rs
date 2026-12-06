@@ -2,14 +2,16 @@
 //! whose publication stayed indeterminate can already be on the published main:
 //! its exact original head is an ancestor of the latest synced main. The owner
 //! or project supervisor attests CI on that exact published main SHA. The
-//! server checks ancestry and that the change was not reverted, then records
-//! published delivery evidence once and lets D3's policy re-evaluate. Nothing is
-//! pushed, and a human-owned review gate stays with its decision owner.
+//! server checks ancestry and that the change survives on that main (matched
+//! by path, mode and blob; a revert, or an ambiguous later change of the same
+//! file, stays held), then records published delivery evidence once and lets
+//! D3's policy re-evaluate. Nothing is pushed, and a human-owned review gate
+//! stays with its decision owner.
 use super::*;
 use crate::{error::AppError, profiled_execution::settlement::actor::ActorPin};
 use aq_delivery::{
     commands::GitTarget,
-    delivered_ancestry::{KIND, reverted},
+    delivered_ancestry::{KIND, Survival, survival},
     diff_patch::{self, CommitRange, MAX_PATCH_BYTES, PatchError},
     local_integration::{self as ci, CiCommand},
     main_sync::{self, MainSync, Scope},
@@ -244,8 +246,15 @@ async fn verify(state: &AppState, f: &Frozen, o: &Observation) -> Result<Verdict
         }
     };
     let later_bytes = later.as_ref().map_or(&[][..], |p| p.bytes.as_slice());
-    if reverted(&original.bytes, later_bytes) {
-        return Ok(Verdict::Held(REVERTED, Value::Null));
+    // Judged per path, mode and blob; anything not exact stays held.
+    match survival(&original.bytes, later_bytes) {
+        Survival::Intact => {}
+        Survival::Reverted { path } => {
+            return Ok(Verdict::Held(REVERTED, json!({"path":path})));
+        }
+        Survival::Unverifiable { path, why } => {
+            return Ok(Verdict::Held(UNVERIFIABLE, json!({"path":path,"why":why})));
+        }
     }
     Ok(Verdict::Delivered {
         original: original.sha256,
