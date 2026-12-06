@@ -90,7 +90,7 @@ mod dispatch;
 mod evidence;
 use crate::delivery::{
     publication_evidence::{
-        Candidate, PublicationStatus, PublicationTarget, Recorded, SavedCheckpoint,
+        Candidate, PublicationStatus, PublicationTarget, Recorded, SavedCheckpoint, moved_target,
     },
     source_checks::Repository,
 };
