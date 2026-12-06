@@ -502,6 +502,41 @@ pub struct ProviderUsage {
     pub availability_ref: Option<EntityRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<ResetCredits>,
+    /// Prepaid credit balance, independent of banked resets and of the
+    /// included windows. Read only; never purchased or reloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepaid_credits: Option<PrepaidCredits>,
+    /// The owner's credit preference for this account, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_preference: Option<CreditPreferenceStatus>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrepaidCredits {
+    /// `known` only with an explicit `has_credits` and `unlimited` report.
+    pub state: ResetCreditState,
+    pub has_credits: Option<bool>,
+    pub unlimited: Option<bool>,
+    /// Decimal balance exactly as reported, when stated.
+    pub balance: Option<String>,
+    pub observation: Observation,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditPreferenceReason {
+    /// Fresh positive balance: the account stays preferred past its included limit.
+    Active,
+    PolicyExpired,
+    BalanceMissing,
+    BalanceStale,
+    BalanceExhausted,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreditPreferenceStatus {
+    pub ends_at: Timestamp,
+    /// Why selection does or does not prefer the account now.
+    pub selection_reason: CreditPreferenceReason,
 }
 /// X1/X2 installation capacity: slot load, per-node placement eligibility and
 /// per-account provider availability. Owner-only and installation-wide.
