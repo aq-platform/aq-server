@@ -369,3 +369,51 @@ A deployed recovery
 qualification must retain the manager journal with the canary's actual receipt,
 command audit and cursor evidence, followed by fleet promotion evidence. A unit
 test's simulated snapshots do not substitute for that record.
+
+## Stall follow-through across projects
+
+`aq_stall_ladder::followthrough` is the deterministic engine that supervisors'
+stall follow-through runs on (task 8d3cdc30). It was written after aq-worker
+tasks waited on server fixes 75438711 and a55be1ae: both upstream attempts had
+stopped with `result_ready` while their task rows still said active. The
+digest did not show it, because a stopped attempt with a result and no
+delivery decision is neither an active attempt nor a `supervisor_hold_waits`
+row.
+
+- **Detection.** Each attempt, publication, CI or deployment transition still
+  in flight carries the deadline by which it should move on. `step` is
+  level-triggered over one observation (transitions, Graph `blocks` edges,
+  downstream task states, enabled supervisors, grants), so a missed event or a
+  restart delays a finding by at most one reconciliation. `next_wake_ms`
+  returns the earlier of the next check and the next deadline.
+- **Grouping.** An overdue transition whose task waits on another overdue
+  transition's task joins that finding as a symptom. Each waiting task belongs
+  to one finding, the earliest-due cause upstream of it. A finding records its
+  owner (the cause project's supervisor, else the global supervisor), its
+  evidence, next action and next check. Supervisors of other projects whose
+  tasks wait on it, and the global supervisor, are told once.
+- **Recovery.** Paths per stage are in `followthrough::catalog`. A path whose
+  mechanism is the stalled one, or already failed for the finding, is skipped:
+  a stalled publication repair (`forge_publication`) recovers through
+  `result.delivery.ancestry` when the head is on main, else `task.retry` with
+  `fresh=true`. A project supervisor acts only in its own project; when it
+  lacks a grant, the global supervisor acts if it has one. Each path runs at
+  most `attempts_per_path` times with backoff from `backoff_base_ms` doubling
+  up to `backoff_max_ms`. Action IDs derive from the finding, command and
+  ordinal and are the operation IDs, so a retry after a restart is
+  deduplicated by the server.
+- **Escalation.** The owner is asked only when no actor in scope holds a
+  required grant (`Missing::Permission`) or every applicable path failed
+  (`Missing::Decision`), once per missing item. A later grant resumes recovery
+  by itself.
+- **Durability.** `drive` saves the ledger (findings and the effect outbox)
+  before it performs any effect and replays unconfirmed effects with the same
+  IDs. A ledger it cannot read is refused and left as it is.
+- **Follow-through.** When the cause clears, the finding verifies that every
+  waiting task becomes ready and is picked up. Late tasks are reported to
+  their own project's supervisor; the finding resolves at pickup.
+
+The incident replay is
+`followthrough::tests::incident_replay_detects_recovers_and_verifies_pickup_without_prompting`
+(`cargo test -p aq-stall-ladder followthrough`). The server-side `Port` (the
+PostgreSQL ledger, the Graph edge read and command dispatch) is not wired yet.
