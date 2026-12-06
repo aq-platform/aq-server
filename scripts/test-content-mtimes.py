@@ -14,6 +14,9 @@ SCRIPT = Path(__file__).resolve().parent / "content-mtimes.py"
 # The fixture lives outside the repository: use its pinned toolchain explicitly.
 TOOLCHAIN = re.search(r'^channel = "(.*)"$', (SCRIPT.parents[1] / "rust-toolchain.toml").read_text(), re.M)[1]
 OLD = 946684800  # 2000-01-01: older than every build in the test.
+# Runs content-mtimes with its wall clock pinned: python3 -I -c FIXED_CLOCK NOW SCRIPT ARGS...
+FIXED_CLOCK = ("import runpy, sys, time; now = int(sys.argv.pop(1)); time.time_ns = lambda: now; "
+               "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')")
 
 WORKSPACE = {
     "Cargo.toml": '[workspace]\nmembers = ["crates/app", "crates/lib", "crates/other", "crates/scan"]\nresolver = "2"\n',
@@ -89,9 +92,13 @@ class ContentMtimesTests(unittest.TestCase):
             for path in [*self.build.rglob("*"), self.build]:
                 os.utime(path, (mtime, mtime))
 
-    def run_build(self, features=()):
-        """The Dockerfile step: content-mtimes, then cargo. Returns (rebuilt packages, outputs)."""
-        subprocess.run(["python3", "-I", str(SCRIPT), str(self.cache / ".aq-content-mtimes.json"),
+    def run_build(self, features=(), clock=None):
+        """The Dockerfile step: content-mtimes, then cargo. Returns (rebuilt packages, outputs).
+
+        clock pins the wall clock content-mtimes reads (nanoseconds), as a host clock step would.
+        """
+        python = ["python3", "-I", *(["-c", FIXED_CLOCK, str(clock)] if clock is not None else [])]
+        subprocess.run([*python, str(SCRIPT), str(self.cache / ".aq-content-mtimes.json"),
                         "Cargo.toml", "crates", "vendor"], cwd=self.build, env=self.env, check=True,
                        capture_output=True)
         rebuilt = set()
@@ -175,6 +182,25 @@ class ContentMtimesTests(unittest.TestCase):
         state.write_text(json.dumps(data))
         self.checkout(mtime=OLD)
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= self.run_build()[0])
+
+
+    def test_clock_stepped_back_never_reuses_units_from_older_content(self):
+        # A host wall clock can step back by seconds (a WSL2 host was seen stepping back
+        # 4.3 s every 30 s). Here the next run reads a time just after the previous run's:
+        # later than every stored mtime, so no reset, but earlier than the units cargo compiled.
+        self.checkout()
+        self.run_build()
+        state = json.loads((self.cache / ".aq-content-mtimes.json").read_text())
+        previous = max(m for _, m in state["entries"].values())
+        lib_b = {"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}
+        self.checkout(lib_b, mtime=OLD)
+        self.assertEqual(self.run_build(clock=previous + 1), ({"lib", "app"}, ("lib-b other 2 2", "tool-a")))
+        # Back to lib-a with the clock still there: now behind the stamp lib-b got, so the
+        # existing safeguard makes every path new.
+        self.checkout(mtime=OLD)
+        rebuilt, outputs = self.run_build(clock=previous + 2)
+        self.assertEqual(outputs, ("lib-a other 2 2", "tool-a"))
+        self.assertTrue({"app", "lib", "other", "scan", "tool"} <= rebuilt)
 
 
 if __name__ == "__main__":
