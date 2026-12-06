@@ -867,6 +867,55 @@ pub struct QuestionItem {
     pub answer: Option<String>,
     pub answered_at_ms: Option<u64>,
     pub delivery: Option<QuestionDelivery>,
+    /// Set for a checkpoint question: the result revision it was bound to when
+    /// it was asked, and the Results comment that answered it, if one did.
+    /// Null for an ordinary question.
+    #[serde(default)]
+    pub checkpoint: Option<QuestionCheckpoint>,
+}
+/// Who may approve a checkpoint question: the supervisor from the owner's
+/// unambiguous Results comment, or only the owner's own answer.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointSignoff {
+    Comment,
+    Explicit,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointCommentOutcome {
+    Approved,
+    ChangesRequested,
+}
+/// The result revision a checkpoint question asks the owner to review.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionCheckpoint {
+    /// The Results aggregate (`/api/v1/results/{result_id}`).
+    pub result_id: Uuid,
+    /// The exact report of the reviewed revision.
+    pub report_id: Uuid,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub revision: String,
+    pub signoff: CheckpointSignoff,
+    /// The answer a supervisor recorded from a Results comment; null when the
+    /// question is pending or the owner answered it directly.
+    pub comment_answer: Option<CheckpointCommentAnswer>,
+}
+/// Who said what: the immutable comment revision, its human author, the
+/// acting supervisor (null when the owner acted directly) and the outcome.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointCommentAnswer {
+    pub operation_id: Uuid,
+    pub outcome: CheckpointCommentOutcome,
+    pub comment_id: Uuid,
+    #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
+    pub comment_revision: String,
+    pub author_id: Uuid,
+    pub acting_user_id: Uuid,
+    pub supervisor_actor_id: Option<Uuid>,
+    pub recorded_at_ms: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

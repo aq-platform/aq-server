@@ -57,7 +57,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/v1/agent/questions",
             Body::Versioned,
             Params::Inline(
-                r#"{"type":"object","additionalProperties":false,"required":["operation_id","question"],"properties":{"operation_id":{"type":"string","format":"uuid"},"question":{"type":"string","minLength":1,"maxLength":4096}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","question"],"properties":{"operation_id":{"type":"string","format":"uuid"},"question":{"type":"string","minLength":1,"maxLength":4096},"checkpoint":{"type":"object","additionalProperties":false,"required":["result_id","revision"],"description":"Bind the question to the result revision it asks the owner to review","properties":{"result_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"signoff":{"enum":["comment","explicit"],"description":"comment (default): the supervisor may record approval from the owner's unambiguous Results comment; explicit: only the owner's answer approves"}}}}}"#,
             ),
         ),
     ),

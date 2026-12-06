@@ -472,6 +472,19 @@ async fn correct_comment(
         .bind(e.now)
         .execute(&mut **tx)
         .await?;
+    // The corrected text is new feedback on the comment's own thread revision.
+    let (report, revision): (Uuid, String) = sqlx::query_as("SELECT t.report_id,t.report_revision FROM result_comments c JOIN result_threads t ON t.id=c.thread_id WHERE c.id=$1")
+        .bind(e.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    crate::checkpoint_feedback::record_comment(
+        tx,
+        e.id,
+        e.expected + 1,
+        (report, &revision),
+        e.now,
+    )
+    .await?;
     Ok(vec![existing::entity(
         "comment",
         e.id,
@@ -573,6 +586,14 @@ async fn add_comment(
         .bind(&v.body)
         .bind(now)
         .execute(&mut **tx)
+        .await?;
+    // A reply lands on its thread's revision, which add_comment just checked.
+    let (report, revision): (Uuid, String) =
+        sqlx::query_as("SELECT report_id,report_revision FROM result_threads WHERE id=$1")
+            .bind(thread)
+            .fetch_one(&mut **tx)
+            .await?;
+    crate::checkpoint_feedback::record_comment(tx, v.operation_id, 1, (report, &revision), now)
         .await?;
     sqlx::query("INSERT INTO result_thread_follows VALUES($1,$2,$3) ON CONFLICT(thread_id,actor_id) DO UPDATE SET following=result_thread_follows.following OR excluded.following").bind(thread).bind(user.id).bind(v.follow).execute(&mut **tx).await?;
     Ok(thread)
