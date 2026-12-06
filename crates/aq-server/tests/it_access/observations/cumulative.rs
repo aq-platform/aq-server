@@ -132,6 +132,19 @@ async fn verified_fresh_and_resumed_codex_totals_replace_previous_contributions(
     }
 }
 
+fn assert_unresolved(rows: &[Decision], expected: &[UnresolvedReason]) {
+    assert_eq!(rows.len(), expected.len());
+    for (row, expected) in rows.iter().zip(expected) {
+        let Decision::Unresolved { reason } = row else {
+            panic!("unresolved evidence");
+        };
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+}
+
 #[tokio::test]
 async fn cumulative_baseline_is_scoped_and_resets_and_changed_models_stay_unresolved() {
     let (f, s) = setup().await;
@@ -155,13 +168,10 @@ async fn cumulative_baseline_is_scoped_and_resets_and_changed_models_stay_unreso
             counter_generation: 1,
         };
     }
-    let mut other_source = s.clone();
-    other_source.source_id = Uuid::new_v4();
-    other_source.generation = 2;
-    observations::register_source(&f.state, &other_source)
-        .await
-        .unwrap();
-    let p = packet(
+    // While the first source is current: a reset, a changed model and other
+    // counter keys stay unresolved, and a healthy follow-up replaces the
+    // earlier contribution of the same verified counter.
+    let current = packet(
         &f,
         vec![
             first,
@@ -169,32 +179,67 @@ async fn cumulative_baseline_is_scoped_and_resets_and_changed_models_stay_unreso
             ObservationRecord::seal(Uuid::new_v4(), changed).unwrap(),
             ObservationRecord::seal(Uuid::new_v4(), generation).unwrap(),
             ObservationRecord::seal(Uuid::new_v4(), other_counter).unwrap(),
-            sample(&other_source, 6, 300),
-            sample(&s, 7, 200),
+            sample(&s, 6, 200),
         ],
     );
-    observations::ingest(&f.state, f.node.node_id, &p)
+    observations::ingest(&f.state, f.node.node_id, &current)
         .await
         .unwrap();
     let rows = decisions(&f).await;
-    for (row, expected) in rows[1..6].iter().zip([
-        UnresolvedReason::CounterReset,
-        UnresolvedReason::AttributionChanged,
-        UnresolvedReason::MissingBaseline,
-        UnresolvedReason::MissingBaseline,
-        UnresolvedReason::MissingBaseline,
-    ]) {
-        let Decision::Unresolved { reason } = row else {
-            panic!("unresolved evidence");
-        };
-        assert_eq!(
-            serde_json::to_value(reason).unwrap(),
-            serde_json::to_value(expected).unwrap()
-        );
-    }
+    assert_eq!(rows.len(), 6);
+    assert!(matches!(rows[0], Decision::Append { .. }));
+    assert_unresolved(
+        &rows[1..5],
+        &[
+            UnresolvedReason::CounterReset,
+            UnresolvedReason::AttributionChanged,
+            UnresolvedReason::MissingBaseline,
+            UnresolvedReason::MissingBaseline,
+        ],
+    );
+    let Decision::Append {
+        fact,
+        supersedes,
+        previous_contribution,
+    } = &rows[5]
+    else {
+        panic!("healthy same-source sample");
+    };
+    let Decision::Append { fact: head, .. } = &rows[0] else {
+        unreachable!()
+    };
+    assert_eq!(supersedes.as_ref(), Some(&head.event));
+    assert_eq!(previous_contribution.as_ref(), Some(&head.contribution));
+    assert_eq!(fact.usage.call.model.as_str(), "gpt-5-codex");
     let p = projection(&f, &s).await;
     assert_eq!(p.known_subtotals, [200, 100, 0, 0, 0]);
-    assert_eq!(p.unresolved_events, 5);
+    assert_eq!(p.canonical_calls, 1);
+    assert_eq!(p.unresolved_events, 4);
+    // A later generation supersedes the first source. Its own counter has no
+    // verified baseline, and late usage from the revoked source is evidence only.
+    let mut other_source = s.clone();
+    other_source.source_id = Uuid::new_v4();
+    other_source.generation = 2;
+    observations::register_source(&f.state, &other_source)
+        .await
+        .unwrap();
+    let superseded = packet(&f, vec![sample(&other_source, 7, 300), sample(&s, 8, 400)]);
+    observations::ingest(&f.state, f.node.node_id, &superseded)
+        .await
+        .unwrap();
+    let rows = decisions(&f).await;
+    assert_unresolved(
+        &rows[6..],
+        &[
+            UnresolvedReason::MissingBaseline,
+            UnresolvedReason::AttributionChanged,
+        ],
+    );
+    let p = projection(&f, &s).await;
+    assert_eq!(p.known_subtotals, [200, 100, 0, 0, 0]);
+    assert_eq!(p.canonical_calls, 1);
+    assert_eq!(p.unresolved_events, 6);
+    assert_eq!(counts(&f).await, (8, 8));
 }
 
 #[tokio::test]

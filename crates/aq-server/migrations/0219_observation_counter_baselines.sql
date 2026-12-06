@@ -8,4 +8,4 @@ CREATE TRIGGER observation_counter_baseline_immutable
  BEFORE UPDATE OR DELETE ON observation_counter_baselines
  FOR EACH ROW EXECUTE FUNCTION refuse_observation_history_mutation();
 
-UPDATE meta SET value='215' WHERE key='state_format_version';
+UPDATE meta SET value='219' WHERE key='state_format_version';

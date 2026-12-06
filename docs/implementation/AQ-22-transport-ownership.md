@@ -67,7 +67,7 @@ cumulative counters stay unknown unless their owner proves a fresh-zero or
 retained-history baseline.
 
 The observation ledger retains that owner evidence in
-`observation_counter_baselines` (migration 0215), keyed by the accounting
+`observation_counter_baselines` (migration 0219), keyed by the accounting
 counter digest. That digest binds account scope, call namespace, source
 ID/generation and counter ID/generation. Trusted owner code may call
 `aq_observation_ledger::register_verified_baseline` only after verifying the
