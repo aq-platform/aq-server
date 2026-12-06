@@ -68,4 +68,4 @@ CREATE TABLE research_tasks (
 );
 CREATE UNIQUE INDEX research_tasks_one_score_per_run ON research_tasks (pair_run) WHERE pair_run IS NOT NULL;
 
-UPDATE meta SET value='223' WHERE key='state_format_version';
+UPDATE meta SET value='224' WHERE key='state_format_version';
