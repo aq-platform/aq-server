@@ -28,9 +28,12 @@ pub enum Kind {
     SessionStalled,
     /// P11: the enabled global supervisor has stopped reporting or crashloops.
     GlobalSupervisorUnavailable,
+    /// An owner-required supervisor escalation; subject = `<decision>@<revision>`.
+    /// Never collapsed into a flood summary: the decision text is the message.
+    OwnerEscalation,
 }
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 11] = [
         Kind::TaskFailedOrBlocked,
         Kind::DecisionNeeded,
         Kind::QuestionAsked,
@@ -41,6 +44,7 @@ impl Kind {
         Kind::SandboxPreserved,
         Kind::SessionStalled,
         Kind::GlobalSupervisorUnavailable,
+        Kind::OwnerEscalation,
     ];
     fn description(self) -> (&'static str, &'static str) {
         match self {
@@ -58,6 +62,7 @@ impl Kind {
                 "supervisor.global_unavailable",
                 "Global supervisor unavailable",
             ),
+            Self::OwnerEscalation => ("supervisor.owner_escalation", "Owner decision needed"),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -88,6 +93,10 @@ pub struct Event {
     pub scope: Scope,
     pub transition: Transition,
     pub title: String,
+    /// The complete owner-facing summary, when the producer renders one
+    /// (owner escalations). Absent from the wire and digest otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl Event {
@@ -146,6 +155,7 @@ impl Origin {
                 Transition::Resolved
             },
             title: "Open AQ to review".into(),
+            detail: None,
         }
     }
     pub fn identified(self, kind: Kind, subject: Uuid, open: bool) -> crate::Result<Event> {
@@ -205,12 +215,14 @@ impl Episode<'_> {
         let key = &self.key();
         let event = self.event;
         let subject = self.subject;
-        let summary = format!(
-            "AQ attention: {} - {} ({})",
-            event.kind.label(),
-            event.display_title(),
-            subject
-        );
+        let summary = event.detail.clone().unwrap_or_else(|| {
+            format!(
+                "AQ attention: {} - {} ({})",
+                event.kind.label(),
+                event.display_title(),
+                subject
+            )
+        });
         crate::SendRequest {
             operation_id: derived_id(&[
                 "aq-notify-op/2",

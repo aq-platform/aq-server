@@ -158,8 +158,8 @@ when either holds for the result's current dispatch:
   equals the lease (absent when the lease is none). The host records a
   `not_landed` re-dispatch before calling Git. A dispatch that did land still
   recovers its receipt by observation, without a second push.
-- **Authorized.** An owner or the global supervisor ran
-  `result.publication.redispatch` (project supervisors are refused):
+- **Authorized.** An owner, global supervisor or the result's project
+  supervisor ran `result.publication.redispatch`:
 
   ```sh
   aq run result.publication.redispatch \
@@ -173,6 +173,14 @@ when either holds for the result's current dispatch:
   `branch.publish` of the result consumes it (an `operator` re-dispatch).
   Repeating the operation ID returns the same receipt; another ID for the same
   dispatch conflicts.
+
+When `result.publication.show` returns `operations: []`, use the same command
+to queue first publication of a current eligible result. The receipt has
+`state: "queued"` and `publication_operation_id: null`. The active delivery
+playbook receives a fresh `aq.work.result_ready` event and uses the ordinary
+publication preflight and lease. Reuse the request and its operation ID on
+uncertain transport. AQ records one first-publication request per result and
+uses the existing dispatch fence to prevent duplicate pushes.
 
 Each re-dispatch replaces exactly one dispatch (`retained_publication_redispatches`
 is an immutable chain from `retained_publication_dispatches`); aq-git's lease
