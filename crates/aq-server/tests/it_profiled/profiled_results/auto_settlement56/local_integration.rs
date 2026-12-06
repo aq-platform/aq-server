@@ -6,7 +6,12 @@ use aq_server::profiled_execution::{human_results, replacement};
 use base64::Engine;
 use tower::ServiceExt;
 
-async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
+async fn unpublished() -> (
+    AutoEnv,
+    Value,
+    replacement::Replacement,
+    aq_machine_control::fresh::FreshStart,
+) {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
     ))
@@ -49,6 +54,56 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
         recorded_at_ms: NOW as i64,
         project_revision: 1,
     };
+    (original, profile, *release, fresh)
+}
+
+#[tokio::test]
+async fn fresh_retry_preserves_a_recorded_result_with_a_missing_head() {
+    let (original, _, release, fresh) = Box::pin(unpublished()).await;
+    let pool = original.f.db.pool().await;
+    // Simulate an inconsistent head index while retaining the immutable report.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM profiled_result_heads WHERE attempt_id=$1")
+            .bind(release.predecessor)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    tx.commit().await.unwrap();
+
+    let result = replacement::release_as(
+        &original.f.state,
+        original.f.selection.lineage.task_id,
+        &release,
+        Some(&fresh),
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(aq_server::error::AppError::Conflict(ref reason))
+            if reason == "retained local integration input changed or unavailable"
+    ));
+    let held: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(release.predecessor)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(held);
+}
+
+async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
+    let (original, profile, release, fresh) = Box::pin(unpublished()).await;
+    let state = &original.f.state;
+    let task = original.f.selection.lineage.task_id;
     // The original fixture uses immutable source; inject only the newly
     // introduced retained-input seam, after the real fresh-release owner.
     replacement::release_as(state, task, &release, Some(&fresh), None)
