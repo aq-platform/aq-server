@@ -34,7 +34,7 @@ async fn read(
 }
 /// Initial source mode requires an exact retained SHA1 commit. Annotated tags,
 /// SHA256 and retention of an ancestor through a descendant handle refuse here.
-/// An enrolled named-ref offer refreshes its retained remote head as needed.
+/// Enrolled named refs refresh as needed; local fast-forward admission refreshes now.
 pub async fn observe(
     state: &AppState,
     project: &FrozenProjectBinding,
