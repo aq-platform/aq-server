@@ -60,7 +60,9 @@ jobs:
           python3 scripts/check-dashboard-candidate.py
           python3 scripts/test-dashboard-candidate.py
       - name: Verify the supervisor image's content-addressed cargo cache
-        run: python3 scripts/test-content-mtimes.py
+        run: |
+          python3 scripts/test-content-mtimes.py
+          python3 scripts/test-supervisor-release-cache.py
       - name: Verify the pinned playbook source closure
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract
