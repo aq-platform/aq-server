@@ -54,7 +54,7 @@ again. Follow them in interactive sessions and in AQ task sessions.
 
   | Binary | Modules |
   | --- | --- |
-  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `lifecycle_artifacts` |
+  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `terminal_retention`, `lifecycle_artifacts` |
   | `it_native` | `native_*`, `never_granted`, `granted_closure`, `delegated_permit*`, `permit_fixture_conformance`, `scoped_presence_inventory`, `subscription_refresh` |
   | `it_phase` | `phase_*`, `terminal_tail` |
   | `it_schema` | `schema*`, `store`, `migration_catalog`, `*_migration`, `row_retention` |
