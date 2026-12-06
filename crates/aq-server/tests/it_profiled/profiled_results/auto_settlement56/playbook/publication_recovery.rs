@@ -951,3 +951,7 @@ async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once
     assert!(c.decision().await.is_some());
     assert!(c.env.holds_task().await);
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[path = "publication_recovery/followthrough.rs"]
+mod followthrough;
