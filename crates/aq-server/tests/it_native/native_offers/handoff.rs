@@ -43,7 +43,7 @@ async fn granted(c: &mut Case, offer: &NativeOffer) -> InitialGrantDelivery {
         .await
         .unwrap()
 }
-fn sole_offer(body: &Value) -> NativeOffer {
+pub(super) fn sole_offer(body: &Value) -> NativeOffer {
     let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(body).unwrap()).unwrap()
     else {
         panic!("{body}")
@@ -219,7 +219,7 @@ async fn run_and_hand_off(
     replacement::release(state, task, &r).await.unwrap();
 }
 
-async fn retain_checkpoint(
+pub(super) async fn retain_checkpoint(
     c: &Case,
     binding: &aq_admission::LaunchBinding,
     checkpoint: &str,
