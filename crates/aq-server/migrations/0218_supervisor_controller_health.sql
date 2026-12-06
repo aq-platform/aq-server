@@ -5,4 +5,4 @@ ALTER TABLE supervisor_sessions
  ADD COLUMN last_controller_step_at_ms BIGINT,
  ADD COLUMN controller_error_since_ms BIGINT,
  ADD COLUMN controller_errors BIGINT NOT NULL DEFAULT 0;
-UPDATE meta SET value='217' WHERE key='state_format_version';
+UPDATE meta SET value='218' WHERE key='state_format_version';
