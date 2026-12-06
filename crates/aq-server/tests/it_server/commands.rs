@@ -249,13 +249,14 @@ fn parse_source_routes(
             continue;
         }
         // Registry lookups also use .route(principal), with no handler argument.
-        let Some(separator) = rest.find(',') else {
-            continue;
-        };
-        let arg = rest[..separator].trim();
-        if !arg.starts_with('"') && arg.contains(')') {
+        if !rest.trim_start().starts_with('"')
+            && rest
+                .find(['(', ')', ','])
+                .is_some_and(|i| rest.as_bytes()[i] == b')')
+        {
             continue;
         }
+        let arg = rest[..rest.find(',').unwrap()].trim();
         let route = if let Some(lit) = arg.strip_prefix('"') {
             lit.trim_end_matches('"').to_string()
         } else {
