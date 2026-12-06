@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn retained_publication_inspection_and_recovery_stay_in_the_supervisors_project() {
         let result = Uuid::from_u128(3);
-        for suffix in ["publication", "publication/reconcile"] {
+        for suffix in ["publication", "publication/reconcile", "integration/check"] {
             let path = |project| {
                 format!(
                     "/api/projects/{project}/results/{result}/revisions/{}/{suffix}",

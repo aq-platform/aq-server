@@ -40,6 +40,15 @@ pub async fn assess_task_in(
     now: u64,
 ) -> Result<Assessment, AppError> {
     let assessment = assess_on(conn, task, now, assess, false).await?;
+    if matches!(
+        assessment,
+        Assessment::Replace(_) | Assessment::Blocked(aq_machine_control::fresh::UNPUBLISHED_HOLD)
+    ) && super::local_integration::exhausted(conn, task).await?
+    {
+        return Ok(Assessment::Blocked(
+            "retained_integration_attempt_exhausted",
+        ));
+    }
     if let Assessment::Replace(_) = assessment
         && let Some(held) =
             (aq_delivery::git_grant::held_gate(conn, task).await).map_err(internal)?
@@ -235,6 +244,14 @@ pub async fn release_as(
     if !replacement.needs_release && fresh.is_none() && owner_operation.is_none() {
         return Ok(());
     }
+    let integration =
+        match fresh.filter(|f| f.hold_code == aq_machine_control::fresh::UNPUBLISHED_HOLD) {
+            Some(f) => {
+                super::local_integration::prepare(state, replacement.predecessor, f.operation_id)
+                    .await?
+            }
+            None => None,
+        };
     let db = |_: sqlx::Error| AppError::Internal;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sql::lock_release(&mut tx, task, replacement.predecessor)
@@ -289,6 +306,9 @@ pub async fn release_as(
     }
     if locked.predecessor != replacement.predecessor {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
+    }
+    if let Some(plan) = &integration {
+        super::local_integration::record(&mut tx, plan).await?;
     }
     if locked.needs_release {
         sql::record_release(&mut tx, task, &locked, now)

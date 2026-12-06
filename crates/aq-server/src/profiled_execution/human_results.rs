@@ -10,6 +10,7 @@ use axum::{
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+mod integration;
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -160,6 +161,7 @@ async fn read_inner(
 pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(publication::routes())
+        .merge(integration::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))

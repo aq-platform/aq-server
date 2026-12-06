@@ -89,6 +89,28 @@ async fn prepare_with_policy_checks(
 }
 
 async fn prepare_on(
+    f: Fixture,
+    pin: bool,
+    stop_now: bool,
+    graph_profile: Option<serde_json::Value>,
+    pilot: bool,
+    policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
+    keep_checks: bool,
+) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    Box::pin(prepare_on_checks(
+        f,
+        pin,
+        stop_now,
+        graph_profile,
+        pilot,
+        policy_actor,
+        keep_checks,
+        None,
+    ))
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn prepare_on_checks(
     mut f: Fixture,
     pin: bool,
     stop_now: bool,
@@ -96,6 +118,7 @@ async fn prepare_on(
     pilot: bool,
     policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
     keep_checks: bool,
+    checks: Option<(Vec<aq_admission::outcome::RequiredCheck>, bool)>,
 ) -> (Fixture, aq_admission::started::Request, ResultReport) {
     // Optional synthetic ledger-fixture profile is pinned BEFORE the launch is
     // sealed. The original prepare wrapper preserves every prior fixture byte.
@@ -217,6 +240,12 @@ async fn prepare_on(
         outcome.validation_policy = definition.artifact().clone();
         if !keep_checks {
             outcome.required_checks.clear();
+        }
+    }
+    if let Some((checks, human)) = checks {
+        outcome.required_checks = checks;
+        if human {
+            outcome.review = outcome::ReviewRequirement::HumanOwner;
         }
     }
     spec.outcome_artifact = outcome.artifact().unwrap();

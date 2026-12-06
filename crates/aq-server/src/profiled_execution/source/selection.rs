@@ -53,8 +53,17 @@ impl Selected {
         };
         // Spec 0016 §4: a named ref follows the head central aq-git last synced
         // from the remote and retained, synced now when older than Settings allow.
-        if enrolled {
-            let synced = sync_current(reader, &reference, _offer).await?;
+        let local = reader
+            .project
+            .project
+            .binding
+            .publication
+            .as_ref()
+            .is_some_and(|p| {
+                p.mode == aq_delivery::PublicationMode::FastForward && p.target == reference
+            });
+        if enrolled || local {
+            let synced = sync_current(reader, &reference, _offer, local && !enrolled).await?;
             return self.apply_sync(reader, synced);
         }
         // D1: use the published source head and candidate handle if AQ published
@@ -295,6 +304,7 @@ async fn sync_current(
     reader: Observer<'_>,
     reference: &str,
     offer: Option<&TaskContext>,
+    refresh: bool,
 ) -> Result<aq_delivery::main_sync::MainSync, AppError> {
     let state = reader.state;
     let binding = &reader.project.project.binding;
@@ -308,6 +318,21 @@ async fn sync_current(
     let clock = || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
     let (pool, socket) = (&state.store.pool, &runtime.config.git_socket);
     let follower = aq_delivery::main_sync::MainFollower::new(pool, socket, clock);
+    // A supervisor's repo.sync can advance central Git without changing the
+    // follower's cache. Local worker admission must retain the remote now.
+    let refreshed = if refresh {
+        let limits = aq_delivery::main_sync::limits(pool)
+            .await
+            .map_err(|_| refused())?;
+        Some(
+            follower
+                .refresh(&scope, &limits)
+                .await
+                .map_err(|_| refused())?,
+        )
+    } else {
+        None
+    };
     if let Some(offer) = offer {
         let task = offer.revision.task_id;
         let required = offer_ancestry(state, (&scope).into(), offer).await;
@@ -320,6 +345,9 @@ async fn sync_current(
             Err(wait) => Err(ancestry_wait(state, binding.project_id, task, wait).await),
         }
     } else {
-        follower.current(&scope).await.map_err(|_| refused())
+        match refreshed {
+            Some(synced) => Ok(synced),
+            None => follower.current(&scope).await.map_err(|_| refused()),
+        }
     }
 }

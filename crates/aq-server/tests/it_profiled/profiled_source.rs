@@ -98,7 +98,12 @@ async fn named_main_follows_remote_pushes_through_synced_retained_heads() {
     insert(&f).await;
     let pool = f.db.pool().await;
     let project_id = f.selection.lineage.project_id;
-    let frozen = frozen_binding(&pool, &f).await;
+    let mut frozen = frozen_binding(&pool, &f).await;
+    frozen.project.binding.publication = Some(aq_server::delivery::PublicationPolicy {
+        mode: aq_server::delivery::PublicationMode::FastForward,
+        target: "refs/heads/main".into(),
+        wait_for_checks: None,
+    });
     // The configured handle is never what a followed `main` starts from.
     let configured = Uuid::new_v4();
     let policy = configure_main(&mut f, configured);
@@ -157,6 +162,24 @@ async fn named_main_follows_remote_pushes_through_synced_retained_heads() {
     assert_synced_head(&latest, &c, NOW + 1500);
     assert_eq!(latest.retention_handle, moved.retention_handle);
 
+    // Local projects without delivery enrollment must prefer the refreshed
+    // retained remote head over AQ's earlier published source head.
+    let old_handle = Uuid::new_v4();
+    let old_head = json!({"schema_version":1,"project_id":project_id,"repository_id":repository,
+        "binding_generation":1,"target":"refs/heads/main","sequence":1,"oid":a,
+        "retention_handle":old_handle,"candidate_operation_id":old_handle,
+        "publication_operation_id":Uuid::new_v4(),"previous":"b".repeat(40)});
+    sqlx::query("INSERT INTO profiled_delivery_evidence(attempt_id,source_operation_id,state,evidence,recorded_at_ms) VALUES($1,$2,'published',$3,$4)")
+        .bind(f.profiled.offer.binding.attempt_id).bind(Uuid::new_v4())
+        .bind(json!({"source_head":old_head})).bind(NOW as i64)
+        .execute(&pool).await.unwrap();
+    let local = source::observe(&f.state, &frozen, &policy, false)
+        .await
+        .unwrap();
+    assert_eq!(local.admission.resolved_object.hex, c);
+    assert_eq!(local.retention_handle, latest.retention_handle);
+    source::validate_body(&local.bytes, project_id, NOW + 1500).unwrap();
+
     check_handles(&pool, &scope, configured, [&first, &latest]).await;
     let mut forged: Value = serde_json::from_slice(&moved.bytes).unwrap();
     forged["evidence"]["main_sync"]["retention_handle"] = json!(first.retention_handle);
@@ -167,7 +190,11 @@ async fn named_main_follows_remote_pushes_through_synced_retained_heads() {
     let again = source::observe(&f.state, &frozen, &policy, true)
         .await
         .unwrap();
-    assert_eq!(peer.syncs(), 2);
+    assert_eq!(
+        peer.syncs(),
+        3,
+        "local admission refreshes even a warm cache"
+    );
     assert_eq!(again.retention_handle, moved.retention_handle);
     peer.task.abort();
 }
