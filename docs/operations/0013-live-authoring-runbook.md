@@ -539,8 +539,25 @@ unrouted, is asked about again at once, up to `route_error_retries` times for
 the task's current version. After that the task waits as before and is raised
 to the owner after ten minutes. Only a delivery profile (host_v10 and later)
 runs this recovery. The host's refusal reason is logged as
-`playbook host rejected a command`; the engine's `operation_rejected` receipt
-carries no reason.
+`playbook host rejected a command`, and an answer it could not settle (storage
+or the graph gateway did not answer) as `playbook host could not settle a
+command`. Both carry the class (`timeout`, `stale_authority`, `unavailable` or
+`permanent`), a stable `code` and the `required_action`. The engine's
+`operation_rejected` receipt carries no reason.
+
+When a delivery command never settled before its deadline (an unknown answer,
+a refusal, or a dispatch the previous server boot never answered), delivery
+recovery closes it as `delivery_request_expired_before_admission`. The engine
+records that as a rejection. The server logs `playbook host closed a command
+that never settled before its deadline` with the original cause. It keeps the
+cause in the effect row, and run inspection shows it as the rejected effect's
+`rejection` (`class`, `code`, `required_action`). For a `timeout` or an
+`unavailable` cause, nothing is needed: the run is retired and delivery
+announces the result again after `decision_repeat_ms`. For `stale_authority`
+or `permanent`, a supervisor is told once per command and code for the task.
+Run inspection does not wait for the namespace lock that host commands hold.
+When the owner is busy with a quantum, inspection answers 429
+`playbook_capacity_exhausted` (retryable), not 503.
 
 ## 8. Rolling records
 

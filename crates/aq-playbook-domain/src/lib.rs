@@ -31,6 +31,7 @@ pub mod hold_notice;
 pub mod host10;
 pub mod host9;
 pub mod host_operations;
+pub mod host_rejection;
 pub mod host_requests;
 pub mod host_values;
 pub mod inspection;

@@ -211,34 +211,50 @@ impl MailHost {
         }
         match result {
             Ok(result) => host_result(result, intent),
-            Err(Error::Unknown) => DispatchResult::Unknown {
-                reason: "host effect outcome unknown; retained lookup required".into(),
-            },
+            Err(Error::Unknown) => {
+                // Not a rejection yet, but recovery closes it if its
+                // deadline passes unsettled: the first sign of an
+                // unavailable store or service (task c7a1e3f0) is logged.
+                self.log_unsettled(intent, received_ms, &Error::Unknown, "unknown");
+                DispatchResult::Unknown {
+                    reason: aq_playbook_domain::host_rejection::HOST_OUTCOME_UNKNOWN.into(),
+                }
+            }
             Err(error) => {
-                // The engine's receipt of this answer (`operation_rejected`)
-                // carries no reason, so the host's own reason is recorded
-                // here with the command and run it belongs to, its class
-                // and both clocks: the deadline the engine set and the
-                // host's time when it took and answered the command. No
-                // input, output or session data.
-                let reason = error.to_string();
-                let now_ms = self.service.current_time();
-                tracing::warn!(
-                    command = %intent.command.name,
-                    intent = %intent.id,
-                    run = %intent.run,
-                    class = error.class().as_str(),
-                    deadline_at_ms = intent.deadline_at_ms,
-                    received_ms,
-                    remaining_at_receipt_ms = intent.deadline_at_ms.saturating_sub(received_ms),
-                    now_ms,
-                    host_ms = now_ms.saturating_sub(received_ms),
-                    %reason,
-                    "playbook host rejected a command"
-                );
-                DispatchResult::Rejected { reason }
+                self.log_unsettled(intent, received_ms, &error, "rejected");
+                DispatchResult::Rejected {
+                    reason: error.to_string(),
+                }
             }
         }
+    }
+    /// The engine's receipt of this answer (`operation_rejected` or
+    /// `operation_unknown`) carries no reason, so the host's own reason is
+    /// logged here with the command and run it belongs to, its class, code
+    /// and required action, and both clocks: the deadline the engine set and
+    /// the host's time when it took and answered the command. No input,
+    /// output or session data.
+    fn log_unsettled(&self, intent: &Intent, received_ms: i64, error: &Error, answer: &str) {
+        let reason = error.to_string();
+        let cause = aq_playbook_domain::host_rejection::classify(Some(&reason));
+        let now_ms = self.service.current_time();
+        tracing::warn!(
+            command = %intent.command.name,
+            intent = %intent.id,
+            run = %intent.run,
+            answer,
+            class = cause.class.as_str(),
+            code = cause.code,
+            required_action = cause.required_action,
+            deadline_at_ms = intent.deadline_at_ms,
+            received_ms,
+            remaining_at_receipt_ms = intent.deadline_at_ms.saturating_sub(received_ms),
+            now_ms,
+            host_ms = now_ms.saturating_sub(received_ms),
+            %reason,
+            "playbook host {} a command",
+            if answer == "rejected" { "rejected" } else { "could not settle" }
+        );
     }
     #[cfg(feature = "test-support")]
     fn take_host_reply_fault(&self, intent: &Intent) -> bool {
