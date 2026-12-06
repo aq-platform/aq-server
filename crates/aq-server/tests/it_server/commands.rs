@@ -248,7 +248,14 @@ fn parse_source_routes(
         if !chained && !head.ends_with("routes") && !head.ends_with("router") {
             continue;
         }
-        let arg = rest[..rest.find(',').unwrap()].trim();
+        // Registry lookups also use .route(principal), with no handler argument.
+        let Some(separator) = rest.find(',') else {
+            continue;
+        };
+        let arg = rest[..separator].trim();
+        if !arg.starts_with('"') && arg.contains(')') {
+            continue;
+        }
         let route = if let Some(lit) = arg.strip_prefix('"') {
             lit.trim_end_matches('"').to_string()
         } else {
@@ -277,6 +284,9 @@ fn source_scan_keeps_router_routes_constants_and_nests_outside_test_modules() {
 Router::new()
     .route("/chained", get(handler))
     .nest("/nested", nested);
+spec
+    .route(Principal::Owner)
+    .and_then(check);
 routes.route(PATH, get(handler));
 router.route("/variable", get(handler));
 registry.route("/not-a-router", get(handler));
