@@ -26,6 +26,7 @@ mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
 pub mod observations;
+mod owner_gates;
 
 mod credential_reload;
 pub mod platform_diagnostics;
@@ -552,6 +553,7 @@ async fn run_with_listeners_and_dashboard(
         notification_dispatcher,
         rx.clone(),
     ));
+    tokio::spawn(owner_gates::discord::run(state.clone(), rx.clone()));
     let terminal_task = tokio::spawn(terminal::runtime::run(state.clone(), rx.clone()));
     tokio::spawn(aq_machine_control::connections::watch(
         state.store.control_view().pool,

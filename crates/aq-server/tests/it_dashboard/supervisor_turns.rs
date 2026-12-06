@@ -23,6 +23,7 @@ mod global_tools;
 mod inbox;
 mod login;
 mod owner;
+mod owner_gates;
 mod stream;
 struct Fixture {
     db: TestDb,
