@@ -193,6 +193,67 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Record a pull request merged outside delivery
+
+Migration 0223 (task d5ea8d9f). A supervisor or operator sometimes restores
+the exact retained commit to its task branch `aq/<task>` and opens the pull
+request after the original dispatch was lost. GitHub merges it, but AQ holds
+no publication, pull request or merge for the result: the task waits as
+`result_ready` with no linked pull request and its dependents wait with it.
+Observed on protected `main`: aq-git PR 32 (merge `42c80caf`, task
+`95e78df1`) and aq-playbooks PR 22 (merge `20d1d2b7`, task `2772df03`).
+
+An owner or the result's project supervisor records the merge:
+
+```sh
+aq run result.delivery.merged \
+  --param project_id=PROJECT --param repository_id=REPOSITORY \
+  --param report_id=RESULT --param revision=REVISION \
+  --param attempt_id=ATTEMPT --param assignment_generation=GENERATION \
+  --param pull_request=32 --param operation_id=$(uuidgen) --json
+```
+
+`pull_request` is optional. AQ itself reads the forge (no write): the one
+merged pull request from `aq/<task>` into the onboarded default branch, and
+that branch's protection. It refuses unless all of these hold:
+
+- the exact current result of a stopped Git-granted attempt that still holds
+  its task, at the named attempt and assignment generation, with no
+  completion or return decided on it, under the actor and settlement fences;
+- the project's current delivery target is the result's repository and
+  binding generation;
+- the base is protected (classic protection or an active ruleset)
+  (`base_not_protected`), the pull request merged from the task branch into it
+  (`wrong_target`, `no_merged_pull_request`, `pull_request_differs`) and
+  GitHub reports its merge commit (`no_merge_commit`);
+- the merged head is the exact retained commit, or, for a branch updated
+  with main, central aq-git proves that the merge is on the synced main
+  (`merge_not_in_synced_main`), that the merged head contains the retained
+  commit (`retained_head_not_merged`) and that every change of the retained
+  result survived the update, judged as `result.delivery.ancestry` judges
+  it (`delivered_change_reverted`, `delivery_unverifiable`).
+
+A verified merge is recorded once per result: the same
+`delivery_merge_evidence` the playbook's own merge records (with the retained
+head as its expected head), the task's merged pull request for `work.read`,
+and an immutable receipt in `delivery_external_merges`. Repeating the request
+returns that receipt; a fresh operation ID for the same result (for example
+after a supervisor restart) also returns the first receipt and records
+nothing. A `publication_stuck` hold on the result ends, as a redispatch ends
+it. Other holds stay with their owners.
+
+The command pushes, merges, settles and approves nothing. The result's new
+pull request facts announce it again to the delivery playbook. Its
+`branch.publish`, `pull_request.open`, `pull_request.await_checks` and
+`pull_request.merge` then answer from the recorded merge (`published` at the
+retained head, `opened` with the merged pull request, `passed`, `merged`)
+without any forge write, at the project's current target only. The playbook
+still makes its own decisions, and `work.complete` settles the task through
+the ordinary settlement, which completes it in Graph and readies its
+dependents. If no run picks the result up, re-send `aq.work.result_ready`
+with `playbook.event.retry`. A squash or rebase merge of an updated branch
+cannot be judged (`delivery_unverifiable`) and needs an owner decision.
+
 ## Evidence and release prerequisites
 
 The source-only sandbox authenticated the exact result/retained commit above;

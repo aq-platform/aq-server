@@ -334,6 +334,7 @@ mod tests {
             "publication/redispatch",
             "integration/check",
             "delivery/ancestry",
+            "delivery/merged",
         ] {
             let path = |project| {
                 format!(

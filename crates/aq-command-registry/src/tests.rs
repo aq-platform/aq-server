@@ -871,6 +871,7 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.publication.redispatch",
         "result.integration.check",
         "result.delivery.ancestry",
+        "result.delivery.merged",
     ] {
         let c = r.get(name).unwrap();
         assert!(c.agent.is_none(), "no agent mutation capability is added");

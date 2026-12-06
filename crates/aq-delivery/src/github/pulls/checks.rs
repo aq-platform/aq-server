@@ -23,6 +23,24 @@ impl Session<'_> {
         Ok((required, merge_queue))
     }
 
+    /// Whether `base` is protected by classic branch protection or an active
+    /// ruleset rule, and the check names they require.
+    pub(super) async fn protection(&self, base: &str) -> GitHubResult<BaseProtection> {
+        let mut required = RequiredChecks::new();
+        let rules = self
+            .pages(&format!("/rules/branches/{base}"), |v| array(v, None))
+            .await?;
+        apply_rules(&mut required, &rules);
+        let branch: Value = self
+            .call(ApiRequest::new(Method::GET, &format!("/branches/{base}")))
+            .await?;
+        apply_branch_protection(&mut required, &branch);
+        Ok(BaseProtection {
+            protected: branch["protected"] == true || !rules.is_empty(),
+            required_checks: required.into_keys().collect(),
+        })
+    }
+
     /// The ids and pages (`html_url`) of the failed check runs on `sha` named
     /// in `names`, by name. A GitHub Actions check run's id is its job's id.
     pub(super) async fn failed_runs(
