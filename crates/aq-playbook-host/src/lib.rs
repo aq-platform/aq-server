@@ -668,6 +668,12 @@ pub const DELIVERY_ADMISSION_EXPIRED: &str = "delivery_request_expired_before_ad
 /// routing run blocked by this answer is retired like one the engine expired.
 pub const HOST_DEADLINE_EXPIRED: &str = "command deadline expired before host dispatch";
 
+/// The reason a host gives when a mutation's deadline passed while the host
+/// was carrying it out, before its final row committed. Unlike
+/// [`HOST_DEADLINE_EXPIRED`] the host had started: a change outside its own
+/// transaction may have been made, so nothing may be retired on this reason.
+pub const HOST_DEADLINE_ELAPSED: &str = "command deadline elapsed during host dispatch";
+
 fn delivery_recovery_page(
     state: &runner::State,
     ids: &[String],

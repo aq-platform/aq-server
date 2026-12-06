@@ -137,7 +137,7 @@ mod findings;
 mod plugins;
 
 use aq_playbook_domain::effect_store::{
-    EffectIdentity, EffectRecord, Effects, Receipt as EffectReceipt, Retained,
+    EffectIdentity, EffectRecord, Effects, Receipt as EffectReceipt, Retained, observation,
 };
 use aq_playbook_domain::host_operations::{OperationKey, OperationRequest};
 use effects::{Effect, PreparedEffect};
@@ -394,7 +394,14 @@ impl Service {
             .await
     }
 
-    /// Fresh-stage commit: recheck expiry and deadline after lock waits.
+    /// Fresh-stage commit: recheck the grant's expiry and the deadline after
+    /// lock waits. The grant is always rechecked. The deadline bounds when
+    /// an effect may start (`begin` refuses a fresh intent past it), so
+    /// a pure observation that started in time still settles when its reads
+    /// outlast the deadline: it changed nothing, and its final row is the
+    /// answer a replay returns. A mutation whose deadline passed while the
+    /// host was carrying it out is refused as [`Error::DeadlineElapsed`],
+    /// not as stale authority.
     async fn commit_fresh(
         &self,
         mut tx: Transaction<'_, Postgres>,
@@ -402,8 +409,8 @@ impl Service {
         intent: &Intent,
     ) -> Result<()> {
         self.check_expiry(&mut tx, id).await?;
-        if intent.deadline_at_ms <= self.now()? {
-            return Err(Error::Forbidden);
+        if intent.deadline_at_ms <= self.now()? && !observation(&intent.command) {
+            return Err(Error::DeadlineElapsed);
         }
         tx.commit().await?;
         Ok(())

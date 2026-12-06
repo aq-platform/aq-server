@@ -209,7 +209,10 @@ mod adapters {
     use std::{
         collections::{BTreeMap, BTreeSet},
         os::unix::fs::PermissionsExt,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicI64, Ordering},
+        },
     };
     use uuid::Uuid;
 
@@ -255,6 +258,15 @@ mod adapters {
         pub writes: Mutex<Vec<(Uuid, Option<Route>)>>,
         #[cfg(feature = "project_environments")]
         pub environments: Mutex<aq_server::playbooks::domain::host10::Environments>,
+        /// Storage latency inside a command: each attempt-count read moves
+        /// this clock by that many ms.
+        pub read_cost: Mutex<Option<(Arc<AtomicI64>, i64)>>,
+    }
+    impl FakeRouting {
+        /// The host's reads take `ms` of its clock from now on.
+        pub fn slow_reads(&self, clock: &Arc<AtomicI64>, ms: i64) {
+            *self.read_cost.lock().unwrap() = Some((clock.clone(), ms));
+        }
     }
     #[async_trait::async_trait]
     impl RoutingPort for FakeRouting {
@@ -265,6 +277,9 @@ mod adapters {
             Ok(self.on_router.lock().unwrap().contains(&project))
         }
         async fn attempts(&self, _: Uuid) -> Result<(u32, u32)> {
+            if let Some((clock, ms)) = self.read_cost.lock().unwrap().as_ref() {
+                clock.fetch_add(*ms, Ordering::SeqCst);
+            }
             Ok(*self.attempts.lock().unwrap())
         }
         async fn options(&self) -> Result<Options> {
@@ -380,6 +395,7 @@ mod adapters {
             writes: Mutex::default(),
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
+            read_cost: Mutex::default(),
         });
         let service = Service::new_host2(
             &f.state,
@@ -551,6 +567,64 @@ mod adapters {
             (odd.outcome.as_str(), &odd.output["reason"]),
             ("refused", &json!("unknown_task"))
         );
+    }
+
+    /// The effect rows the namespace retained for `intent`.
+    pub(super) async fn effect_rows(
+        pool: &sqlx::PgPool,
+        namespace: &Namespace,
+        intent: &str,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM playbook_effects WHERE namespace_id=$1 AND generation=$2 AND intent_id=$3",
+        )
+        .bind(namespace.namespace_id)
+        .bind(namespace.generation)
+        .bind(intent)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The host took a `work.read` in time, but its storage
+    /// reads outlast the command's 5 s deadline. The host used to refuse it
+    /// at commit as `playbook_scope_refused` (the stale-authority class)
+    /// and the run that asked failed. A read changes nothing: it settles
+    /// once and a retry or restart gets its row back. A mutation is still
+    /// held to its deadline at commit, refused as a timeout.
+    #[tokio::test]
+    async fn a_read_outlasting_its_deadline_settles_once_and_a_slow_route_is_a_timeout() {
+        let h = host(true, None).await;
+        let pool = h.f.db.pool().await;
+        let clock = || (h.f.state.clock)().timestamp_millis();
+        let task = h.graph.task("Slow storage", json!({}));
+        h.routing.slow_reads(&h.f.time, 6_000);
+        let input = json!({"subject": {"id": task.to_string(), "revision": 3}});
+        let intent = h.intent("slow-read", "work.read", input);
+        let read = (h.service).host_dispatch(&h.runtime, h.grant, 1, &intent);
+        let read = read.await.unwrap();
+        assert_eq!(read.outcome, "observed");
+        assert!(clock() > intent.deadline_at_ms);
+        let before = clock();
+        let replay = (h.service).host_dispatch(&h.runtime, h.grant, 1, &intent);
+        assert_eq!(replay.await.unwrap(), read);
+        assert_eq!(clock(), before, "the replay read nothing again");
+        let namespace = &h.service.namespace;
+        assert_eq!(effect_rows(&pool, namespace, "slow-read").await, 1);
+        // A route whose host work outlasts its deadline: a timeout, never
+        // stale authority. Its row is not recorded; the route write it made
+        // before the commit stays (a mutation's reason retires nothing).
+        let route = json!({"subject": {"id": task.to_string(), "revision": 3},
+            "level": "standard-high", "harnesses": [], "providers": [], "prefer": [],
+            "hold": false, "reasons": [{"code": "level_from_kind", "detail": "Bug fixes are Standard, high."}],
+            "classification": null});
+        let intent = h.intent("slow-route", "work.route", route);
+        let refused = (h.service).host_dispatch(&h.runtime, h.grant, 1, &intent);
+        let refused = refused.await.unwrap_err();
+        assert_eq!(refused, Error::DeadlineElapsed);
+        assert_eq!(refused.class(), FailureClass::Timeout);
+        assert_eq!(refused.to_string(), aq_playbook_host::HOST_DEADLINE_ELAPSED);
+        assert_eq!(effect_rows(&pool, namespace, "slow-route").await, 0);
     }
 
     #[tokio::test]
@@ -1993,6 +2067,7 @@ mod delivery {
             writes: Mutex::default(),
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
+            read_cost: Mutex::default(),
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2262,6 +2337,55 @@ mod delivery {
     }
 
     // `work.complete`, `work.return`, `work.hold` and `supervisor.notify`.
+    /// A delivery read whose storage reads outlast its deadline settles once
+    /// and replays. Authority is unchanged: a read taken after its deadline
+    /// (a delayed driver) is refused as a timeout before it reads, and a
+    /// grant that expires while it reads refuses it as stale authority.
+    /// Neither retains a row.
+    #[tokio::test]
+    async fn a_slow_result_read_settles_once_and_gains_no_authority() {
+        use aq_server::playbooks::domain::{Error, FailureClass};
+        let h = delivery(false).await;
+        let pool = h.pool().await;
+        let namespace = &h.service.namespace;
+        let (task, _) = h.stopped(h.scope.project_id, "success");
+        let input = json!({"subject": {"id": task.to_string(), "revision": 1}});
+        h.routing.slow_reads(&h.f.time, 6_000);
+        let slow = h.intent("slow-result-read", "work.read", input.clone());
+        let read = h.try_run(&slow).await.unwrap();
+        assert_eq!(read.outcome, "observed");
+        assert!(h.clock() > slow.deadline_at_ms);
+        // The pinned result as it is: its head and outcome, no pull request.
+        let facts = &read.output["facts"];
+        assert_eq!(
+            (&facts["head"], &facts["outcome"]),
+            (&json!("a".repeat(40)), &json!("success"))
+        );
+        assert_eq!(facts["pull_request"], Value::Null);
+        let before = h.clock();
+        assert_eq!(h.try_run(&slow).await.unwrap(), read);
+        assert_eq!(h.clock(), before, "the replay read nothing again");
+        let rows = super::adapters::effect_rows(&pool, namespace, "slow-result-read");
+        assert_eq!(rows.await, 1);
+        // Taken after its deadline: refused before it reads, as a timeout.
+        h.routing.slow_reads(&h.f.time, 0);
+        let late = h.intent("late-result-read", "work.read", input.clone());
+        h.later(5_000);
+        let refused = h.try_run(&late).await.unwrap_err();
+        assert_eq!(refused, Error::DeadlineExpired);
+        assert_eq!(refused.class(), FailureClass::Timeout);
+        let rows = super::adapters::effect_rows(&pool, namespace, "late-result-read");
+        assert_eq!(rows.await, 0);
+        // The 24 h grant expires while the read runs.
+        h.routing.slow_reads(&h.f.time, 86_400_000);
+        let expiring = h.intent("expiring-result-read", "work.read", input);
+        let refused = h.try_run(&expiring).await.unwrap_err();
+        assert_eq!(refused, Error::Forbidden);
+        assert_eq!(refused.class(), FailureClass::StaleAuthority);
+        let rows = super::adapters::effect_rows(&pool, namespace, "expiring-result-read");
+        assert_eq!(rows.await, 0);
+    }
+
     mod decisions;
     mod publication_fixture;
 
