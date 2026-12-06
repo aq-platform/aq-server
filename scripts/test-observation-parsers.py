@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Parser/catalog drift check against the pinned worker release and the
+production example catalog: the real Codex mismatch, the matching Claude pin,
+the happy path after a qualified change, and incompatible inputs."""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location("observation_parsers", Path(__file__).with_name("check-observation-parsers.py"))
+CHECK = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(CHECK)
+
+# Observed on 2026-12-06: the live catalog authorizes the first, the worker computes the second.
+LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
+RELEASE_CODEX = "cc88934723d19e09123b50bb5325f2b2cdb5bfbdd2cb8c306273e0292d066de3"
+CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
+SELECTED_CLI = "0.166.0"
+UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
+
+
+def example_catalog():
+    """The operator's accounting block of vault.production.example, uncommented."""
+    text = (CHECK.ROOT / "vault.production.example/config.toml").read_text()
+    block = text[text.index("# [[intelligence.accounting.sources]]"):]
+    return "".join(line.lstrip("#").lstrip() + "\n" for line in block.splitlines())
+
+
+def parser_line(*digests):
+    entries = ", ".join(
+        f'{{ parser = {{ id = "{CODEX_ID}", version = "{VERSION}", digest = "{d}" }}, '
+        f'category_claim = {{ id = "{CODEX_ID}", version = "{VERSION}", digest = "{d}" }}, priority = 1 }}'
+        for d in digests)
+    return f"parsers = [{entries}]"
+
+
+class ParserDriftTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+
+    def config(self, catalog=None, cli=SELECTED_CLI):
+        path = self.dir / "config.toml"
+        harnesses = "".join(f'[[intelligence.qualified_harnesses]]\nharness = "{h}"\ncli_version = "{v}"\n'
+                            for h, v in (("claude", "2.1.318"), ("codex", cli)))
+        path.write_text(f"[intelligence]\nrevision = 1\n{harnesses}\n{catalog or example_catalog()}")
+        return path
+
+    def codex_catalog(self, *digests):
+        catalog = example_catalog()
+        legacy = parser_line(LEGACY_CODEX)
+        self.assertIn(legacy, catalog)
+        return catalog.replace(legacy, parser_line(*digests))
+
+    def run_check(self, *argv, manifest=None):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["--manifest", str(manifest or CHECK.DEFAULT_MANIFEST), *argv]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = CHECK.main(args)
+        return code, (json.loads(out.getvalue()) if out.getvalue() else None), err.getvalue()
+
+    # ------------------------------------------------------------ check
+
+    def test_real_release_against_the_live_catalog_detects_codex_drift_and_the_claude_pin(self):
+        code, report, err = self.run_check("--config", str(self.config()), "check")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(report["worker_release"]["source_revision"], "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c")
+        claude, codex = report["harnesses"]["claude"], report["harnesses"]["codex"]
+        self.assertEqual(claude["status"], "authorized")
+        self.assertEqual(claude["worker_parser"]["digest"], CLAUDE)
+        self.assertEqual(codex["status"], "parser_drift")
+        self.assertEqual(codex["worker_parser"], {"id": CODEX_ID, "version": VERSION, "digest": RELEASE_CODEX})
+        self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX])
+        self.assertIn("cc88934723d19e09 vs feadbbde6a051b5f", codex["drift"])
+        self.assertIn("reason parser", codex["consequence"])
+        # The release's own capability artifact says it is not CLI-qualified.
+        self.assertIn("synthetic", report["fixture_provenance"])
+
+    def test_the_release_digest_is_computed_from_its_source_files(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        self.assertEqual(release["parsers"]["codex"]["parser"], (CODEX_ID, VERSION, RELEASE_CODEX))
+        self.assertEqual(release["parsers"]["claude"]["parser"][2], CLAUDE)
+        self.assertEqual(release["parsers"]["codex"]["counter_basis"], "native_cumulative")
+
+    def test_a_catalog_listing_the_release_parser_beside_the_legacy_one_passes(self):
+        config = self.config(self.codex_catalog(LEGACY_CODEX, RELEASE_CODEX))
+        code, report, err = self.run_check("--config", str(config), "check")
+        self.assertEqual(code, 0, err)
+        self.assertEqual({h["status"] for h in report["harnesses"].values()}, {"authorized"})
+        self.assertEqual([p["digest"] for p in report["harnesses"]["codex"]["catalog_parsers"]],
+                         [LEGACY_CODEX, RELEASE_CODEX])
+
+    def test_unrelated_digests_wrong_claims_and_missing_sources_are_incompatible(self):
+        code, report, _ = self.run_check("--config", str(self.config(self.codex_catalog(UNRELATED))), "check",
+                                         "--harness", "codex")
+        self.assertEqual((code, report["harnesses"]["codex"]["status"]), (1, "parser_drift"))
+        claim = self.codex_catalog(RELEASE_CODEX).replace(
+            f'category_claim = {{ id = "{CODEX_ID}", version = "{VERSION}", digest = "{RELEASE_CODEX}" }}',
+            f'category_claim = {{ id = "{CODEX_ID}", version = "{VERSION}", digest = "{UNRELATED}" }}')
+        code, report, _ = self.run_check("--config", str(self.config(claim)), "check", "--harness", "codex")
+        self.assertEqual((code, report["harnesses"]["codex"]["status"]), (1, "category_claim"))
+        claude_only = example_catalog()
+        claude_only = claude_only[:claude_only.index('provider = "openai"')]
+        code, report, _ = self.run_check("--config", str(self.config(claude_only)), "check")
+        self.assertEqual((code, report["harnesses"]["codex"]["status"]), (1, "no_source"))
+
+    def release_copy(self, edit=None, digest=None):
+        """A copy of the pinned release, optionally with one engine file changed."""
+        manifest = json.loads(CHECK.DEFAULT_MANIFEST.read_text())
+        archive = self.dir / manifest["archive"]
+        if edit is None:
+            shutil.copyfile(CHECK.DEFAULT_MANIFEST.parent / manifest["archive"], archive)
+        else:
+            with tarfile.open(CHECK.DEFAULT_MANIFEST.parent / manifest["archive"]) as src, \
+                    tarfile.open(archive, "w:gz") as dst:
+                for name in ("normalize.rs", "framing.rs", "json.rs", "rows.rs", "formats/codex.rs",
+                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs"):
+                    self.add(dst, f"{CHECK.ENGINE}src/{name}", src.extractfile(f"{CHECK.ENGINE}src/{name}").read())
+                caps = src.extractfile(CHECK.ENGINE + "artifacts/capabilities.json").read()
+                self.add(dst, CHECK.ENGINE + "artifacts/capabilities.json", caps)
+                self.add(dst, *edit)
+        manifest["archive_sha256"] = digest or hashlib.sha256(archive.read_bytes()).hexdigest()
+        path = self.dir / "worker-candidate.json"
+        path.write_text(json.dumps(manifest))
+        return path
+
+    @staticmethod
+    def add(tar, name, data):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    def test_a_release_that_is_not_the_pinned_bytes_or_disagrees_with_itself_is_refused(self):
+        tampered = self.release_copy(digest="0" * 64)
+        code, _, err = self.run_check("--config", str(self.config()), "check", manifest=tampered)
+        self.assertEqual(code, 2)
+        self.assertIn("not the selected release", err)
+        drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/codex.rs", b"// a later parser\n"))
+        code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
+        self.assertEqual(code, 2)
+        self.assertIn("inconsistent", err)
+        reshaped = self.release_copy(edit=(f"{CHECK.ENGINE}src/normalize.rs", b"pub fn parser(&self) -> ArtifactRef {}\n"))
+        code, _, err = self.run_check("--config", str(self.config()), "check", manifest=reshaped)
+        self.assertEqual(code, 2)
+        self.assertIn("derivation", err)
+
+    # ------------------------------------------------------- authorization
+
+    def transcript(self, cli=SELECTED_CLI, model="gpt-5.1-codex"):
+        rows = [
+            {"type": "session_meta", "payload": {"id": "session", "cli_version": cli}},
+            {"type": "turn_context", "payload": {"model": model}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3,
+                                      "reasoning_output_tokens": 1, "total_tokens": 13},
+                "last_token_usage": None}}},
+        ]
+        path = self.dir / "rollout.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return path
+
+    def record(self, digest=RELEASE_CODEX, models=("gpt-5.1-codex",), **transcript):
+        path = self.transcript(**transcript)
+        record = {
+            "schema_version": 1,
+            "harness": "codex",
+            "parser": {"id": CODEX_ID, "version": VERSION, "digest": digest},
+            "worker_source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
+            "cli": {"name": "codex", "version": SELECTED_CLI},
+            "transcript": {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+            "model_attribution": {"models": list(models), "verified": True},
+            "counter_semantics": {"counter_basis": "native_cumulative", "verified": True},
+            "missing_values": {"absent_fields": "unknown_never_zero", "verified": True},
+            "qualified_by": "operator",
+            "qualified_at": "2026-12-06",
+        }
+        out = self.dir / "qualification.json"
+        out.write_text(json.dumps(record))
+        return out
+
+    def test_a_qualified_release_parser_is_added_beside_the_legacy_entry_with_a_rollback(self):
+        code, change, err = self.run_check("--config", str(self.config()), "authorize",
+                                           "--qualification", str(self.record()))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(change["added_parser"]["digest"], RELEASE_CODEX)
+        self.assertEqual([p["digest"] for p in change["kept_parsers"]], [LEGACY_CODEX])
+        self.assertEqual(change["before"], parser_line(LEGACY_CODEX))
+        self.assertEqual(change["after"], parser_line(LEGACY_CODEX, RELEASE_CODEX))
+        self.assertEqual(change["rollback"], change["before"])
+        self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
+        # The printed change is what makes `check` pass.
+        config = self.config(example_catalog().replace(change["before"], change["after"]))
+        self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
+
+    def test_authorization_is_refused_without_proof_against_the_selected_cli(self):
+        cases = {
+            "unrelated digest": (dict(digest=UNRELATED), SELECTED_CLI, "never authorized"),
+            "legacy digest": (dict(digest=LEGACY_CODEX), SELECTED_CLI, "never authorized"),
+            "other CLI wrote the transcript": (dict(cli="0.165.0"), SELECTED_CLI, "not the selected"),
+            "other selected CLI": ({}, "0.167.0", "selected CLI version"),
+            "unattributed model": (dict(models=("another-model",)), SELECTED_CLI, "model attribution"),
+        }
+        for name, (record, selected, message) in cases.items():
+            with self.subTest(name):
+                code, change, err = self.run_check("--config", str(self.config(cli=selected)), "authorize",
+                                                   "--qualification", str(self.record(**record)))
+                self.assertEqual((code, change), (1, None), err)
+                self.assertIn(message, err)
+        record = self.record()
+        (self.dir / "rollout.jsonl").write_text("{}\n")
+        code, _, err = self.run_check("--config", str(self.config()), "authorize", "--qualification", str(record))
+        self.assertEqual(code, 1)
+        self.assertIn("digest", err)
+
+    # ------------------------------------------------------------ fresh run
+
+    def page(self, *events):
+        path = self.dir / f"events-{len(list(self.dir.glob('events-*')))}.json"
+        path.write_text(json.dumps({"schema_version": 1, "events": list(events)}))
+        return path
+
+    @staticmethod
+    def event(digest=RELEASE_CODEX, at=2_000, basis="cumulative", mark="contribution_recorded", model="gpt-5.1-codex"):
+        unknown = {"kind": "unknown", "reason": "not_reported"}
+        usage = {"call": {"provider": "openai", "account_reference": "acct", "model": model, "native_call_id": "c"},
+                 "basis": {"kind": basis, "counter_id": "total", "counter_generation": 1},
+                 "counters": {"input": {"kind": "known", "value": 10}, "output": {"kind": "known", "value": 3},
+                              "cache_read": {"kind": "known", "value": 2}, "cache_write": unknown,
+                              "reasoning": {"kind": "known", "value": 1}}}
+        return {"record": {"event_id": "e", "body": {
+                    "provenance": {"parser": {"id": CODEX_ID, "version": VERSION, "digest": digest}},
+                    "kind": {"kind": "usage", "usage": usage}}},
+                "recorded_at_ms": at, "accounting": {"kind": mark}}
+
+    def verify(self, *pages, catalog=None):
+        config = self.config(catalog or self.codex_catalog(LEGACY_CODEX, RELEASE_CODEX))
+        args = ["--config", str(config), "verify-fresh", "--harness", "codex", "--after-ms", "1000"]
+        for page in pages:
+            args += ["--events", str(page)]
+        return self.run_check(*args)
+
+    def test_fresh_accepted_observations_under_the_release_parser_verify_the_change(self):
+        code, report, err = self.verify(self.page(self.event()))
+        self.assertEqual(code, 0, err)
+        self.assertEqual((report["fresh_events"], report["usage_events"], report["models"]), (1, 1, ["gpt-5.1-codex"]))
+
+    def test_stale_legacy_or_misattributed_observations_do_not_verify(self):
+        cases = {
+            "before the change": self.event(at=999),
+            "legacy parser": self.event(digest=LEGACY_CODEX),
+            "per-call basis": self.event(basis="per_call"),
+            "unresolved accounting": self.event(mark="unresolved"),
+            "no model": self.event(model=""),
+        }
+        for name, event in cases.items():
+            with self.subTest(name):
+                code, report, _ = self.verify(self.page(event))
+                self.assertEqual(code, 1)
+                self.assertTrue(report["problems"])
+        code, report, err = self.verify(self.page(self.event()), catalog=example_catalog())
+        self.assertEqual((code, report), (1, None))
+        self.assertIn("apply the change first", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

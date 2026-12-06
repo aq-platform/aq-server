@@ -66,7 +66,11 @@ readiness, restore availability. If that fails, availability stays off,
 `state.json` holds `needs_operator`, and every later run refuses until `ack`.
 
 **Workers** (`ms1-worker-deploy.py apply`), one machine at a time, for every
-machine with a hosted receiver seen in the last `receiver_fresh_secs`:
+machine with a hosted receiver seen in the last `receiver_fresh_secs`. Before a
+new worker revision rolls out, run `scripts/check-observation-parsers.py check`
+against that revision and the server's `config.toml`: a parser digest the
+accounting catalog does not list makes the server refuse every session's
+observations ([observation-parser-drift.md](observation-parser-drift.md)).
 
 1. Publish once per revision: copy `/usr/local/bin/aq-worker` out of the image,
    require `--version` to end in `+<revision>`, and run that revision's

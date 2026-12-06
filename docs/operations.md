@@ -14,6 +14,10 @@ To give a reviewer an exact retained patch when result reads are not
 routable for them, see
 [Recover an exact retained patch for review](operations/retained-result-recovery.md).
 
+Before deploying a worker release or changing the accounting catalog, check
+that the catalog authorizes the worker's observation parsers; see
+[Worker parser drift and refused observations](operations/observation-parser-drift.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:

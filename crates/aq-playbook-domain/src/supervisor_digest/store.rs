@@ -21,18 +21,27 @@ const FAILED: [&str; 6] = [
 
 /// Attempts that hold their task, started, and have neither stopped nor a
 /// hold, with their newest progress: a semantic progress event, a command or
-/// the start. `{progress}` is the stall ladder's own predicate.
+/// the start. `{progress}` is the stall ladder's own predicate. The refusal
+/// columns are the newest refusal of the attempt's newest source generation
+/// (a later generation enrolled after a catalog change starts clean).
 const ACTIVE: &str = "
 SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,
  GREATEST(
   (SELECT max(e.recorded_at_ms) FROM observation_events e WHERE e.attempt_id=a.attempt_id AND {progress}),
   (SELECT max(c.recorded_at_ms) FROM command_audit c WHERE c.attempt_id=a.attempt_id),
   performance_started_at(s.receipt_bytes)) AS active_at_ms,
- se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled
+ se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled,
+ rf.reason AS refusal_reason,rf.sequence AS refusal_sequence,rf.refused_at_ms
 FROM execution_attempts a
 JOIN profiled_launches l ON l.attempt_id=a.attempt_id
 JOIN profiled_started_receipts s ON s.attempt_id=a.attempt_id
 LEFT JOIN stall_episodes se ON se.attempt_id=a.attempt_id
+LEFT JOIN LATERAL (
+ SELECT x.reason,x.sequence,x.refused_at_ms
+ FROM observation_source_refusals x JOIN observation_sources rs USING(node_id,source_id,generation)
+ WHERE rs.attempt_id=a.attempt_id
+  AND rs.generation=(SELECT max(g.generation) FROM observation_sources g WHERE g.attempt_id=a.attempt_id)
+ ORDER BY x.refused_at_ms DESC,x.sequence DESC LIMIT 1) rf ON true
 WHERE a.holds_task AND a.kind='profiled_v1' AND l.execution_spec#>>'{lifecycle,project_id}' IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM profiled_stopped_receipts x WHERE x.attempt_id=a.attempt_id)
  AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=a.task_id)
@@ -204,6 +213,14 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
                 active_at_ms: row.try_get::<Option<i64>, _>("active_at_ms")?.unwrap_or(0),
                 stall_rung: row.try_get("rung")?,
                 observation_enrolled: row.try_get("observation_enrolled")?,
+                observation_refusal: match row.try_get::<Option<String>, _>("refusal_reason")? {
+                    Some(reason) => Some(ObservationRefusal {
+                        reason,
+                        sequence: row.try_get("refusal_sequence")?,
+                        refused_at_ms: row.try_get("refused_at_ms")?,
+                    }),
+                    None => None,
+                },
             })
         })
         .fetch_all(&mut *db)
