@@ -618,6 +618,17 @@ pub async fn authorize_redispatch(
     operation: Uuid,
     actor: Uuid,
 ) -> Result<Value> {
+    authorize_redispatch_for(pool, identity, operation, actor, None).await
+}
+
+/// Also fence the dispatch that was observed by an automated recovery action.
+pub async fn authorize_redispatch_for(
+    pool: &PgPool,
+    identity: &Identity,
+    operation: Uuid,
+    actor: Uuid,
+    expected_dispatch: Option<Uuid>,
+) -> Result<Value> {
     let recorded = self::identity(
         pool,
         identity.project_id,
@@ -658,7 +669,11 @@ pub async fn authorize_redispatch(
     .fetch_optional(&mut *tx)
     .await?
     {
-        if stored["identity"] != json!(identity) || stored["actor_id"] != json!(actor) {
+        if stored["identity"] != json!(identity)
+            || stored["actor_id"] != json!(actor)
+            || expected_dispatch
+                .is_some_and(|dispatch| stored["publication_operation_id"] != json!(dispatch))
+        {
             return Err(DeliveryError::IdempotencyConflict);
         }
         return Ok(stored);
@@ -673,6 +688,9 @@ pub async fn authorize_redispatch(
         return Err(DeliveryError::InvalidInput(
             "prior publication has no redispatchable fence",
         ));
+    }
+    if expected_dispatch.is_some_and(|expected| Some(expected) != dispatch) {
+        return Err(DeliveryError::IdempotencyConflict);
     }
     let published: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
