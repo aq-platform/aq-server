@@ -34,6 +34,15 @@ impl Service {
             .lock(tx)
             .await
     }
+    /// [`Self::namespace_locked`]'s checks without its row lock (inspection).
+    pub(in crate::playbooks) async fn namespace_read(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<sqlx::postgres::PgRow> {
+        NamespaceRecord::new(&self.namespace, self.profile, SOURCE)
+            .read(tx)
+            .await
+    }
     /// Rolling deletion (architecture 0006): one bridge table's finished rows
     /// beyond the newest `keep_finished`, at most `delete_batch` of them.
     pub async fn prune(

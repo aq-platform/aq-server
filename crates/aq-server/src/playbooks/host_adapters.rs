@@ -264,10 +264,10 @@ impl Service {
     ) -> Result<Option<HostResult>> {
         let command = HostIntent::new(id, revision, intent);
         let (mut tx, stage, identity) = self.begin(None, command).await?;
-        let reply = match stage {
-            Some(Stage::Retained(result)) => Some(result),
+        let (reply, closed) = match stage {
+            Some(Stage::Retained(result)) => (Some(result), false),
             None if self.profile.is_delivery() => {
-                aq_playbook_domain::host_operations::close_unadmitted_delivery(
+                let closed = aq_playbook_domain::host_operations::close_unadmitted_delivery(
                     &mut tx,
                     &self.namespace,
                     (id, revision),
@@ -275,13 +275,56 @@ impl Service {
                     &identity,
                     self.operation(intent)?,
                     self.now()?,
-                )
-                .await?
+                );
+                let closed = closed.await?;
+                let fresh = closed.is_some();
+                (closed, fresh)
             }
-            _ => None,
+            _ => (None, false),
         };
         tx.commit().await?;
+        if closed {
+            self.closed_unsettled(intent).await;
+        }
         Ok(reply)
+    }
+
+    /// A command recovery just closed because it never settled before its
+    /// deadline: the server says why (the engine's receipt carries no
+    /// reason) and, when waiting cannot help, tells a supervisor once per
+    /// cause. The delivery workflow announces the result again either way.
+    async fn closed_unsettled(&self, intent: &Intent) {
+        let cause = aq_playbook_domain::host_rejection::classify(intent.reason.as_deref());
+        tracing::warn!(
+            command = %intent.command.name,
+            intent = %intent.id,
+            run = %intent.run,
+            class = cause.class.as_str(),
+            code = cause.code,
+            required_action = cause.required_action,
+            deadline_at_ms = intent.deadline_at_ms,
+            now_ms = self.current_time(),
+            "playbook host closed a command that never settled before its deadline"
+        );
+        if cause.recoverable() {
+            return;
+        }
+        let task = intent.input["subject"]["id"].as_str();
+        let task = task.and_then(|task| Uuid::parse_str(task).ok());
+        let located = match (task, self.ports()) {
+            (Some(task), Ok(ports)) => ports.routing.located(task).await.ok().flatten(),
+            _ => None,
+        };
+        let project = located.map_or(self.namespace.project_id, |(_, project)| project);
+        let raised = aq_playbook_domain::host_rejection::notify_supervisor(
+            &self.pool,
+            self.current_time(),
+            (intent, task, project),
+            &cause,
+        );
+        if let Err(error) = raised.await {
+            tracing::warn!(intent = %intent.id, %error, "could not raise a refused playbook command");
+        }
     }
 
     /// Validates the intent, locks the namespace, and resolves the retained
