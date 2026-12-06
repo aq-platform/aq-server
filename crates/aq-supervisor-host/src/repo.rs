@@ -184,8 +184,14 @@ pub(crate) struct ReadArguments {
 }
 
 pub(crate) const SESSION_REPOS_DIR: &str = ".aq-mcp-repos";
-const MAX_REPO_FILE_BYTES: libc::rlim_t = 128 * 1024 * 1024;
-const MAX_TURN_REPO_BYTES: u64 = 256 * 1024 * 1024;
+// A shallow fetch stores the whole pack as one file. aq-server's depth-1 pack is
+// about 150 MiB (vendored archives that do not compress), so the old 128 MiB
+// cap killed index-pack with SIGXFSZ and git only said "fetch-pack: invalid
+// index-pack output".
+const MAX_REPO_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_TURN_REPO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(crate) struct SessionRepositories {
@@ -242,7 +248,7 @@ impl SessionRepositories {
             "repository session limit"
         );
         self.synced.remove(&project_id);
-        let result = fetch_project(&dir, token, remote.as_str())
+        let result = fetch_project(&dir, token, remote.as_str(), MAX_REPO_FILE_BYTES)
             .await
             .context("fetching the project repository from AQ")
             .and_then(|head| {
@@ -315,7 +321,7 @@ impl SessionRepositories {
     }
 }
 
-async fn fetch_project(dir: &Path, token: &str, remote: &str) -> Result<String> {
+async fn fetch_project(dir: &Path, token: &str, remote: &str, file_limit: u64) -> Result<String> {
     if !dir.exists() {
         std::fs::DirBuilder::new().mode(0o700).create(dir)?;
         session_git(dir, None, &["init", "--bare", "--template="]).await?;
@@ -331,8 +337,50 @@ async fn fetch_project(dir: &Path, token: &str, remote: &str) -> Result<String> 
         remote,
     ];
     fetch.extend(REFSPECS);
-    session_git(dir, Some(token), &fetch).await?;
+    if let Err(error) = git_command(dir, Some((token, file_limit)), FETCH_TIMEOUT, &fetch).await {
+        return Err(explain_fetch_failure(dir, file_limit, error));
+    }
     session_git(dir, None, &["rev-parse", "refs/remotes/origin/main"]).await
+}
+
+/// Turns git's bare "fetch-pack: invalid index-pack output" (index-pack died
+/// before it named the pack) into a cause the supervisor can act on.
+fn explain_fetch_failure(dir: &Path, file_limit: u64, error: anyhow::Error) -> anyhow::Error {
+    if error
+        .downcast_ref::<tokio::time::error::Elapsed>()
+        .is_some()
+    {
+        return anyhow::anyhow!(
+            "git fetch did not finish within {} s; the repository transfer from AQ is too slow \
+             or stalled, retry repo_sync",
+            FETCH_TIMEOUT.as_secs()
+        );
+    }
+    if !format!("{error:#}").contains("index-pack") {
+        return error;
+    }
+    let mib = file_limit / (1024 * 1024);
+    // A killed index-pack leaves its partial tmp_pack_* file behind.
+    let largest = std::fs::read_dir(dir.join("objects/pack"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .map(|metadata| metadata.len())
+        .max()
+        .unwrap_or(0);
+    if largest >= file_limit {
+        anyhow::anyhow!(
+            "git fetch failed: the repository pack from AQ is larger than the {mib} MiB \
+             per-file limit for repo_sync, so git could not store it; the repository needs a \
+             higher limit in aq-supervisor-host"
+        )
+    } else {
+        anyhow::anyhow!(
+            "git fetch failed: git could not index the pack AQ sent (it was cut off or corrupt; \
+             the per-file limit is {mib} MiB); retry repo_sync, and if it fails again check \
+             AQ's repository mirror and the git route"
+        )
+    }
 }
 
 fn repo_bytes(dir: &Path) -> Result<u64> {
@@ -351,7 +399,7 @@ fn repo_bytes(dir: &Path) -> Result<u64> {
 }
 
 // Cap the largest pack Git can receive before the aggregate size check.
-fn limit_git_file_size() -> std::io::Result<()> {
+fn limit_git_file_size(max: libc::rlim_t) -> std::io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -359,7 +407,7 @@ fn limit_git_file_size() -> std::io::Result<()> {
     if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    limit.rlim_cur = limit.rlim_cur.min(MAX_REPO_FILE_BYTES);
+    limit.rlim_cur = limit.rlim_cur.min(max);
     if unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -367,9 +415,21 @@ fn limit_git_file_size() -> std::io::Result<()> {
 }
 
 async fn session_git(dir: &Path, token: Option<&str>, args: &[&str]) -> Result<String> {
+    let token = token.map(|token| (token, MAX_REPO_FILE_BYTES));
+    git_command(dir, token, GIT_TIMEOUT, args).await
+}
+
+/// Runs git in `dir`; with a token, under the given per-file size limit.
+async fn git_command(
+    dir: &Path,
+    token: Option<(&str, u64)>,
+    timeout: Duration,
+    args: &[&str],
+) -> Result<String> {
     use tokio::process::Command;
 
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let (token, file_limit) = token.unzip();
+    tokio::time::timeout(timeout, async {
         let mut command = Command::new("git");
         command
             .env_clear()
@@ -389,9 +449,10 @@ async fn session_git(dir: &Path, token: Option<&str>, args: &[&str]) -> Result<S
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(token) = token {
+        if let (Some(token), Some(limit)) = (token, file_limit) {
             command.envs(git_env(token));
-            unsafe { command.pre_exec(limit_git_file_size) };
+            let limit = libc::rlim_t::try_from(limit).unwrap_or(libc::rlim_t::MAX);
+            unsafe { command.pre_exec(move || limit_git_file_size(limit)) };
         }
         let mut child = command.spawn()?;
         let mut output = Vec::new();
@@ -614,6 +675,97 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("SECRETTOKEN"), "{err}");
+    }
+
+    /// A source repository whose depth-1 pack holds `bytes` of incompressible data
+    /// on main and on one aq/* branch.
+    fn large_pack_source(root: &Path, bytes: usize) -> (String, String) {
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        run(&src, &["init", "-q", "-b", "main"]);
+        // xorshift: deterministic bytes that zlib cannot shrink.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let data: Vec<u8> = (0..bytes)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        std::fs::write(src.join("vendor.tar.gz"), data).unwrap();
+        run(&src, &["add", "vendor.tar.gz"]);
+        run(
+            &src,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "vendor",
+            ],
+        );
+        run(&src, &["branch", "aq/00000000-0000-0000-0000-000000000001"]);
+        let head = run(&src, &["rev-parse", "HEAD"]);
+        (format!("file://{}", src.display()), head)
+    }
+
+    #[tokio::test]
+    async fn pack_larger_than_the_file_limit_reports_the_limit_not_index_pack_output() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, _) = large_pack_source(root.path(), 3 * 1024 * 1024);
+        let dir = root.path().join("session");
+        let err = fetch_project(&dir, "SECRETTOKEN", &remote, 1024 * 1024)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(!err.contains("invalid index-pack output"), "{err}");
+        assert!(!err.contains("SECRETTOKEN"), "{err}");
+        assert!(
+            err.contains("larger than the 1 MiB per-file limit for repo_sync"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pack_within_the_file_limit_syncs_main_and_task_branches() {
+        let root = tempfile::tempdir().unwrap();
+        let (remote, head) = large_pack_source(root.path(), 3 * 1024 * 1024);
+        let dir = root.path().join("session");
+        let fetched = fetch_project(&dir, "unused", &remote, MAX_REPO_FILE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(fetched.trim(), head);
+        let task = run(
+            &dir,
+            &[
+                "rev-parse",
+                "refs/remotes/origin/aq/00000000-0000-0000-0000-000000000001",
+            ],
+        );
+        assert_eq!(task, head);
+        // aq-server's own depth-1 pack is about 150 MiB of vendored archives.
+        const { assert!(MAX_REPO_FILE_BYTES >= 512 * 1024 * 1024) };
+        const { assert!(MAX_TURN_REPO_BYTES >= 2 * MAX_REPO_FILE_BYTES) };
+    }
+
+    #[test]
+    fn index_pack_failure_without_an_oversized_pack_is_reported_as_cut_off() {
+        let root = tempfile::tempdir().unwrap();
+        let raw = anyhow::anyhow!(
+            "git fetch failed (exit status: 128): fatal: fetch-pack: invalid index-pack output"
+        );
+        let err = explain_fetch_failure(root.path(), MAX_REPO_FILE_BYTES, raw).to_string();
+        assert!(!err.contains("invalid index-pack output"), "{err}");
+        assert!(err.contains("cut off or corrupt"), "{err}");
+        assert!(err.contains("retry repo_sync"), "{err}");
+        let other = anyhow::anyhow!("git fetch failed (exit status: 128): fatal: not found");
+        assert_eq!(
+            explain_fetch_failure(root.path(), MAX_REPO_FILE_BYTES, other).to_string(),
+            "git fetch failed (exit status: 128): fatal: not found"
+        );
     }
 
     #[test]

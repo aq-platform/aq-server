@@ -15,9 +15,15 @@ macro_rules! limits {
     ($($(#[$doc:meta])* $name:ident: $default:expr, $least:expr, $most:expr;)*) => {
         /// What the supervisors wait for, repeat and carry. Fields are in
         /// milliseconds unless the name says otherwise. Fields a stored value
-        /// lacks read as their default.
+        /// lacks read as their default, which is off for every permission.
+        ///
+        /// Reading a stored value ignores fields this build does not know: a
+        /// newer server may add fields while older controllers still read the
+        /// shared value (version skew). Owner writes stay strict
+        /// ([`SupervisorLimitsChange::from_request`] refuses unknown fields),
+        /// and a known field with a value of the wrong type still fails.
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields, default)]
+        #[serde(default)]
         pub struct SupervisorLimits {
             $($(#[$doc])* pub $name: u64,)*
             /// Owner-installed GitHub credential profile; absent means disabled.
@@ -129,11 +135,17 @@ impl SupervisorLimitsChange {
     /// Refuses a request that is not an object, names an unknown field or
     /// gives a field a value of the wrong type.
     pub(crate) fn from_request(value: Value) -> serde_json::Result<Self> {
-        serde_json::from_value::<SupervisorLimits>(value.clone())?;
-        match value {
-            Value::Object(stated) => Ok(Self { stated }),
-            _ => Err(serde::de::Error::custom("the limits must be an object")),
+        let Value::Object(stated) = value else {
+            return Err(serde::de::Error::custom("the limits must be an object"));
+        };
+        let known = Self::replace(SupervisorLimits::default()).stated;
+        if let Some(unknown) = stated.keys().find(|field| !known.contains_key(*field)) {
+            return Err(serde::de::Error::custom(format!(
+                "unknown field `{unknown}`"
+            )));
         }
+        serde_json::from_value::<SupervisorLimits>(Value::Object(stated.clone()))?;
+        Ok(Self { stated })
     }
 
     pub(crate) fn resolve(&self, stored: SupervisorLimits) -> serde_json::Result<SupervisorLimits> {
@@ -268,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_fields_read_as_defaults_and_unknown_fields_are_refused() {
+    fn absent_fields_read_as_defaults_and_unknown_owner_fields_are_refused() {
         let read: SupervisorLimits = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(read, SupervisorLimits::default());
         let some: SupervisorLimits =
@@ -277,9 +289,62 @@ mod tests {
         assert_eq!(some.digest_interval_ms, 600_000);
         let mut extra = serde_json::to_value(SupervisorLimits::default()).unwrap();
         extra["surprise"] = 1.into();
-        assert!(serde_json::from_value::<SupervisorLimits>(extra.clone()).is_err());
-        assert!(SupervisorLimitsChange::from_request(extra).is_err());
+        let error = SupervisorLimitsChange::from_request(extra).unwrap_err();
+        assert!(error.to_string().contains("surprise"), "{error}");
+        assert!(
+            SupervisorLimitsChange::from_request(serde_json::json!({"inputs_per_hour": 7, "x": 1}))
+                .is_err()
+        );
         assert!(SupervisorLimitsChange::from_request(Value::Null).is_err());
+        assert!(SupervisorLimitsChange::from_request(serde_json::json!([1])).is_err());
+    }
+
+    /// A stored value written before `github_*` and `server_deploy_enabled`
+    /// existed (non-sensitive fixture).
+    const OLD_FORMAT: &str = include_str!("../fixtures/supervisor-limits-old.json");
+    /// A stored value written by a newer server that added fields this build
+    /// does not know (non-sensitive fixture).
+    const ADDITIVE: &str = include_str!("../fixtures/supervisor-limits-additive.json");
+
+    #[test]
+    fn an_old_format_stored_value_reads_with_permissions_off() {
+        let read: SupervisorLimits = serde_json::from_str(OLD_FORMAT).unwrap();
+        assert_eq!(read.inputs_per_hour, 12);
+        assert_eq!(read.heartbeat_stale_ms, 90_000);
+        assert_eq!(
+            (
+                read.server_restart_enabled,
+                read.server_deploy_enabled,
+                read.github_profile.as_deref(),
+                read.github_projects_enabled
+            ),
+            (0, 0, None, false)
+        );
+        assert_eq!(read.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_stored_value_with_additive_fields_reads_its_known_fields() {
+        let stored: Value = serde_json::from_str(ADDITIVE).unwrap();
+        assert!(stored.get("future_supervisor_toggle").is_some());
+        let read: SupervisorLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(read.inputs_per_hour, 9);
+        assert_eq!(read.server_deploy_enabled, 1);
+        assert_eq!(read.github_profile.as_deref(), Some("owner-github"));
+        assert_eq!(read.validate(), Ok(()));
+        // The same value is not an acceptable owner write.
+        assert!(SupervisorLimitsChange::from_request(stored).is_err());
+    }
+
+    #[test]
+    fn a_malformed_known_field_still_fails_to_read() {
+        let mut stored: Value = serde_json::from_str(ADDITIVE).unwrap();
+        stored["inputs_per_hour"] = "many".into();
+        assert!(serde_json::from_value::<SupervisorLimits>(stored).is_err());
+        let mut stored: Value = serde_json::from_str(ADDITIVE).unwrap();
+        stored["github_projects_enabled"] = 1.into();
+        assert!(serde_json::from_value::<SupervisorLimits>(stored).is_err());
+        assert!(serde_json::from_value::<SupervisorLimits>(Value::Null).is_err());
     }
 
     #[test]

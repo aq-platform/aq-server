@@ -1,0 +1,23 @@
+{
+  "digest_interval_ms": 600000,
+  "digest_no_progress_ms": 1800000,
+  "digest_repeat_failures": 5,
+  "digest_operation_running_ms": 900000,
+  "digest_throughput_window_ms": 21600000,
+  "digest_throughput_drop_pct": 50,
+  "digest_stale_finding_ms": 3600000,
+  "digest_repeat_overrides": 3,
+  "inputs_per_hour": 12,
+  "redeliver_after_idle_count": 2,
+  "crashloop_restarts": 3,
+  "context_renew_tokens": 150000,
+  "credential_ttl_ms": 3600000,
+  "heartbeat_stale_ms": 90000,
+  "notes_max_bytes": 65536,
+  "inspect_actions": 50,
+  "inspect_terminal_lines": 100,
+  "inspect_terminal_max_bytes": 16384,
+  "diagnostics_log_lines": 200,
+  "diagnostics_query_chars": 200,
+  "mail_retained_messages": 5000
+}
