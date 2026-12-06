@@ -50,6 +50,30 @@ impl Catalog for OwnerCatalog<'_> {
             Err(_) => Err(Error::Unknown),
         }
     }
+    async fn artifact(&self, digest: &str) -> Result<Option<Artifact>> {
+        let request = Request::InstalledArtifact {
+            digest: digest.into(),
+        };
+        let value = self.0.call(request, DEADLINE).await;
+        Ok(serde_json::from_value(value.map_err(|_| Error::Unknown)?)?)
+    }
+    async fn installed(&self, digest: &str) -> Result<bool> {
+        Ok(self.artifact(digest).await?.is_some())
+    }
+    async fn restore(&self, binding: &str, digest: &str, artifacts: Vec<Artifact>) -> Result<()> {
+        let request = Request::RestoreActivate {
+            artifacts,
+            binding: binding.into(),
+            artifact: digest.into(),
+            authority: authority(),
+            now_ms: None,
+        };
+        self.0
+            .call(request, DEADLINE)
+            .await
+            .map(|_| ())
+            .map_err(|_| Error::Invalid)
+    }
 }
 
 async fn install_all(c: &OwnerCatalog<'_>, l: &MemoryLedger, tag: &str, a: &CodingArtifacts) {
@@ -150,6 +174,84 @@ async fn activation_switches_future_runs_only() {
             (a.root.digest.as_str(), Some("published")),
         ]
     );
+}
+
+/// Six activations of one source on the real engine: its rollback window
+/// keeps the newest four activated roots and disposes of the two oldest.
+/// Four consecutive rollbacks reach one of those; it comes back from the
+/// ledger's kept bytes with its dependencies and runs. A target whose bytes
+/// are gone is refused with nothing changed until it is installed again.
+#[tokio::test]
+async fn deep_rollback_reinstalls_targets_the_engine_disposed_of() {
+    let policies: Vec<CodingPolicy> = (0..6)
+        .map(|i| CodingPolicy {
+            max_repairs: i,
+            ..CodingPolicy::project_default(checks())
+        })
+        .collect();
+    let built: Vec<CodingArtifacts> = policies.iter().map(|p| p.build().unwrap()).collect();
+    let roots: Vec<String> = built.iter().map(|a| a.root.digest.clone()).collect();
+    let distinct: std::collections::BTreeSet<_> = roots.iter().collect();
+    assert_eq!(distinct.len(), 6);
+
+    let store = MemoryStorage::default();
+    let log: Log = Arc::default();
+    let o = owner("deep-rollback", store.clone(), log, vec![]).await;
+    let c = OwnerCatalog(&o);
+    let l = MemoryLedger::default();
+    for (i, artifacts) in built.iter().enumerate() {
+        install_all(&c, &l, &format!("install-{i}"), artifacts).await;
+        activate(&c, &l, &format!("act-{i}"), ROOT, &artifacts.root.digest)
+            .await
+            .unwrap();
+    }
+    let installed = |i: usize| c.installed(&roots[i]);
+    assert!(!installed(0).await.unwrap() && !installed(1).await.unwrap());
+    for i in 2..6 {
+        assert!(installed(i).await.unwrap(), "window keeps root {i}");
+    }
+    // Every recorded target is kept, the disposed ones included.
+    let kept = l.retained().await.unwrap();
+    assert!(roots.iter().all(|r| kept.contains_key(r)));
+
+    for (n, target) in [4, 3, 2, 1].into_iter().enumerate() {
+        let back = rollback(&c, &l, &format!("rollback-{n}"), ROOT)
+            .await
+            .unwrap();
+        assert_eq!(back["artifact"], roots[target].as_str(), "rollback {n}");
+        assert_eq!(back["previous"], roots[target + 1].as_str());
+    }
+    assert_eq!(c.current(ROOT).await.unwrap(), Some(roots[1].clone()));
+    let replay = rollback(&c, &l, "rollback-3", ROOT).await.unwrap();
+    assert_eq!(
+        (&replay["artifact"], &replay["duplicate"]),
+        (&json!(roots[1]), &json!(true))
+    );
+    assert_eq!(c.current(ROOT).await.unwrap(), Some(roots[1].clone()));
+    // Popped entries no stack needs any more are forgotten.
+    let kept = l.retained().await.unwrap();
+    assert!(kept.contains_key(&roots[0]) && kept.contains_key(&roots[1]));
+    assert!(!kept.contains_key(&roots[5]));
+    // The restored root resolves its dependencies: a new run completes.
+    admit(&o, &policies[1], "after-restore").await;
+    let outcomes = settle(&o, &store, "deep-rollback").await;
+    assert!(outcomes.contains(&(roots[1].clone(), Some("published".into()))));
+
+    // History recorded without bytes (an older server) and since disposed
+    // of: refused, nothing changed, and the reason names the artifact.
+    l.forget(std::slice::from_ref(&roots[0])).await.unwrap();
+    let before = l.history(ROOT).await.unwrap();
+    assert_eq!(
+        rollback(&c, &l, "rollback-4", ROOT).await,
+        Err(Error::RollbackUnavailable(roots[0].clone()))
+    );
+    assert_eq!(l.history(ROOT).await.unwrap(), before);
+    assert_eq!(c.current(ROOT).await.unwrap(), Some(roots[1].clone()));
+    // Recovery: install it again, then the same rollback succeeds.
+    install_all(&c, &l, "reinstall-0", &built[0]).await;
+    let back = rollback(&c, &l, "rollback-4", ROOT).await.unwrap();
+    assert_eq!(back["artifact"], roots[0].as_str());
+    assert_eq!(c.current(ROOT).await.unwrap(), Some(roots[0].clone()));
 }
 
 #[test]

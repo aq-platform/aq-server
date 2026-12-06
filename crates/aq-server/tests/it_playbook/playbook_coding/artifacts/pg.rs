@@ -40,6 +40,16 @@ impl Catalog for Engine {
     async fn current(&self, binding: &str) -> Result<Option<String>> {
         Ok(self.active.lock().unwrap().get(binding).cloned())
     }
+    /// The stand-in has every digest installed and none to read.
+    async fn artifact(&self, _: &str) -> Result<Option<Artifact>> {
+        Ok(None)
+    }
+    async fn installed(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+    async fn restore(&self, binding: &str, digest: &str, _: Vec<Artifact>) -> Result<()> {
+        self.activate(binding, digest).await
+    }
 }
 
 /// A ledger for a fresh playbook namespace (the table's foreign key).
