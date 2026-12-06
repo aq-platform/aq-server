@@ -28,7 +28,11 @@ For a decision that requires the owner, give the blocker, viable choices,
 your recommendation and what work can continue. In a sandbox run
 `aq question ask "$question"`, then use `aq question show "$id"` or
 `aq question wait "$id" --timeout 300`. A timed-out wait leaves the question
-open. A task comment records context without sending a question.
+open. A task comment records context without sending a question. When the
+question asks the owner to review a result revision, make it a checkpoint with
+`--checkpoint-result "$result_id" --checkpoint-revision "$revision"` (add
+`--explicit-signoff` when only the owner's own answer may approve it), so the
+owner's Results comments on that revision reach your project supervisor.
 
 On a host, use the connection flags in `aq-cli`. The owner can use
 `aq messages inbox` for the supervisor inbox and `aq chat` for a supervisor
@@ -51,4 +55,8 @@ the conversation holds. A conversation with a
 high revision can have no messages. Judge whether one has messages only from
 `aq conversation messages`. To answer a question, inspect it and use
 `aq question answer --help` with the exact decision ID and revision. Owner
-answers and review decisions have different commands.
+answers and review decisions have different commands. A supervisor told of an
+owner's Results comment on a checkpoint uses `aq question comment-decide`
+with the decision and the exact comment revision: `approve` only when the
+comment unambiguously approves, `changes_requested` when it asks for changes,
+and `clarify --message` with one focused question otherwise.

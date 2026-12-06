@@ -24,6 +24,7 @@ impl GraphPeer {
             active: Mutex::new(graph["node"].clone()),
             context: Mutex::new(graph.clone()),
             cas: AtomicBool::new(false),
+            downstream: Mutex::default(),
         });
         let mut node = graph["node"].clone();
         node["task_state"] = json!("completed");
@@ -40,11 +41,15 @@ impl GraphPeer {
         let reader = recovery.clone();
         let active = recovery.clone();
         let served = recovery.clone();
+        let relationships = recovery.clone();
+        let readiness = recovery.clone();
         let app = Router::new()
             .route(
                 "/v1/workspaces/{workspace}/nodes/{id}",
-                axum::routing::get(move || {
-                    let node = active.active.lock().unwrap().clone();
+                axum::routing::get(move |axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let node = active.downstream.lock().unwrap().iter()
+                        .find(|node| node["id"] == json!(id)).cloned()
+                        .unwrap_or_else(|| active.active.lock().unwrap().clone());
                     std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(node)))
                 }),
             )
@@ -53,6 +58,34 @@ impl GraphPeer {
                 axum::routing::get(move || {
                     let context = served.context.lock().unwrap().clone();
                     std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(context)))
+                }),
+            )
+            .route(
+                "/v1/workspaces/{workspace}/nodes/{id}/relationships",
+                axum::routing::get(move |axum::extract::Path((workspace, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let root = relationships.active.lock().unwrap()["id"].clone();
+                    let nodes = relationships.downstream.lock().unwrap();
+                    let edges: Vec<_> = nodes.iter().filter(|_| root == json!(id))
+                        .map(|node| json!({"id":node["id"],"workspace_id":workspace,"source":root,"target":node["id"],
+                            "edge_type":"blocks","source_revision":null,"target_revision":null,"version":1,
+                            "deleted":false,"created_at":"2026-11-01T00:00:00Z"}))
+                        .collect();
+                    std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(json!({
+                        "items":edges,"total":edges.len(),"next_cursor":null
+                    }))))
+                }),
+            )
+            .route(
+                "/v1/workspaces/{workspace}/nodes/{id}/readiness",
+                axum::routing::get(move |axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let root = readiness.active.lock().unwrap()["id"].clone();
+                    let blocked = root != json!(id) && !readiness.has_receipt.load(Ordering::SeqCst);
+                    let unsatisfied = if blocked { vec![root.clone()] } else { vec![] };
+                    std::future::ready(([("X-AQ-Graph-API-Version", "1")], Json(json!({
+                        "ready":!blocked,"total_blockers":u64::from(root != json!(id)),
+                        "satisfied_blockers":u64::from(!blocked && root != json!(id)),
+                        "unsatisfied_blocker_ids":unsatisfied,"unsatisfied_blockers_truncated":false
+                    }))))
                 }),
             )
             .route(

@@ -33,7 +33,7 @@ fn supported(state: &AppState) -> bool {
         state
             .store
             .fixture_profile
-            .is_none_or(|profile| profile >= 223)
+            .is_none_or(|profile| profile >= 227)
     }
     #[cfg(not(feature = "test-support"))]
     {

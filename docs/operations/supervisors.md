@@ -443,10 +443,19 @@ row.
   tasks wait on it, and the global supervisor, are told once.
 - **Recovery.** Paths per stage are in `followthrough::catalog`. A path whose
   mechanism is the stalled one, or already failed for the finding, is skipped:
-  a stalled publication repair (`forge_publication`) recovers through
-  `result.delivery.ancestry` when the head is on main, else `task.retry` with
-  `fresh=true`. A project supervisor acts only in its own project; when it
-  lacks a grant, the global supervisor acts if it has one. Each path runs at
+  a stalled push can be reconciled by observing its recorded dispatch. A
+  retained publication held after repeated observation failures can take one
+  exact-lease redispatch under the global supervisor's approval. Indeterminate
+  automatic delivery can use `result.delivery.ancestry` with existing passing
+  CI evidence for the exact synced main commit. A definitively unpublished
+  result can use `task.retry` with `fresh=true`. An exact terminal rejection
+  of a Git-granted publication can use ordinary `task.retry`. When a Git-granted result was merged outside AQ,
+  the supervisor can attest the exact synced main and its passing CI. AQ
+  verifies the retained head and settles through the delivery playbook once.
+  A running or queued publication returns `publication_in_flight`.
+  See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
+  supervisor acts only in its own project. The global supervisor can act when
+  the project supervisor lacks the grant. Each path runs at
   most `attempts_per_path` times with backoff from `backoff_base_ms` doubling
   up to `backoff_max_ms`. Action IDs derive from the finding, command and
   ordinal and are the operation IDs, so a retry after a restart is
@@ -455,14 +464,22 @@ row.
   required grant (`Missing::Permission`) or every applicable path failed
   (`Missing::Decision`), once per missing item. A later grant resumes recovery
   by itself.
-- **Durability.** `drive` saves the ledger (findings and the effect outbox)
-  before it performs any effect and replays unconfirmed effects with the same
-  IDs. A ledger it cannot read is refused and left as it is.
+- **Durability.** The server saves the findings, next checks and effect outbox
+  in PostgreSQL before dispatch. Command replays reuse the frozen request and
+  operation ID. Inbox messages commit with their outbox receipt. PostgreSQL
+  changes to results, delivery, and worker starts wake the supervisor sweep.
+  The periodic sweep also reads Graph changes and covers missed wakeups.
 - **Follow-through.** When the cause clears, the finding verifies that every
   waiting task becomes ready and is picked up. Late tasks are reported to
   their own project's supervisor; the finding resolves at pickup.
 
 The incident replay is
 `followthrough::tests::incident_replay_detects_recovers_and_verifies_pickup_without_prompting`
-(`cargo test -p aq-stall-ladder followthrough`). The server-side `Port` (the
-PostgreSQL ledger, the Graph edge read and command dispatch) is not wired yet.
+(`cargo test -p aq-stall-ladder followthrough`). The server integration regression
+runs with PostgreSQL in the existing `it_profiled` test binary. It uses the Graph
+adapter over HTTP, the real redispatch and settlement entry points, and three
+server-recorded worker starts.
+
+```sh
+cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
+```

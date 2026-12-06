@@ -33,6 +33,7 @@ struct GraphRecovery {
     /// Whether a write applies only at the served task's current version
     /// (Graph's compare-and-set), answering 409 otherwise.
     cas: AtomicBool,
+    downstream: Mutex<Vec<Value>>,
 }
 
 pub(crate) struct AutoEnv {

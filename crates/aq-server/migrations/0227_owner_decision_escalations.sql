@@ -55,4 +55,4 @@ DROP INDEX owner_gate_one_answer;
 CREATE UNIQUE INDEX owner_gate_one_answer ON owner_gate_replies (decision_id)
     WHERE disposition IN ('released', 'kept', 'answered');
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='223' WHERE key='state_format_version';
+UPDATE meta SET value='227' WHERE key='state_format_version';

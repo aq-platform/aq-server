@@ -72,6 +72,7 @@ pub async fn answer_in(
         delivery,
     };
     let row = answer.write(tx, recorded).await?;
+    crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
     Ok((
         receipt(&row),
         Some(Recorded {

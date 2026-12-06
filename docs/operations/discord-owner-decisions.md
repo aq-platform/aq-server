@@ -62,7 +62,7 @@ escalation is refused with `409 notification_conflict`. A retry of a recorded
 escalation replays, even after the owner answered. An ID that is not an AQ
 decision stays a notification only, as before.
 
-AQ records the escalation once per decision revision (migration 0223). The
+AQ records the escalation once per decision revision (migration 0227). The
 answer adds `decision` (`kind`, `task_id`, the `choices` its prompt offers and
 `link`, the owner's view at `GET /api/human/owner-decisions/{decision}`), and
 the escalation's notification links to that view. The prompt's buttons are
