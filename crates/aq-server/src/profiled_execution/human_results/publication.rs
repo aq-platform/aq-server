@@ -1,6 +1,6 @@
 //! Owner/project-supervisor publication recovery. The only remote operation is a read.
-//! `redispatch` (owner or global supervisor) authorizes the host to push the same
-//! exact commit once more under its lease; it calls no remote itself.
+//! `redispatch` queues first publication or authorizes another push of the same
+//! exact commit under its lease.
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use aq_delivery::retained_publication::{self as publication, Identity};

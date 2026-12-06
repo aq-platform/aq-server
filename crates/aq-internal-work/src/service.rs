@@ -223,7 +223,7 @@ impl Service {
         let notify = self.notify.as_ref().ok_or_else(unavailable)?;
         let task = task.map_or(String::new(), |task| format!(", task {task}"));
         let body = format!(
-            "Escalation from the project supervisor of project {project}{task}. The decision it needs, in its words:\n{decision}\n\nDecide what you can and act on it. When the decision is the owner's, say so in your reply with the project, the task and the decision needed."
+            "Escalation from the project supervisor of project {project}{task}. The decision it needs, in its words:\n{decision}\n\nDecide what you can and act on it. When the decision is the owner's, escalate it with supervisor.owner_escalate (the project, the task, the exact decision and revision, your choices and recommendation) and tell the project supervisor."
         );
         notify(None, body).await.map_err(|_| unavailable())
     }

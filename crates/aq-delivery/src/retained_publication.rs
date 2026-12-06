@@ -1,7 +1,7 @@
 //! Inspection and recovery of an exact retained result's publication. Observation
 //! recovers a receipt without pushing. The same exact commit is sent again, under
-//! the same lease, only when its dispatch is proven not to have landed or an owner
-//! authorized it (`result.publication.redispatch`). Never releases source, accepts
+//! the same lease, only when its dispatch is proven not to have landed or an
+//! operator authorized it (`result.publication.redispatch`). Never releases source, accepts
 //! a result or changes a review gate.
 use crate::{
     DeliveryError,
@@ -152,7 +152,7 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     }
     Ok(
         json!({"identity":identity,"operations":operations,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation; it never pushes. The host sends the same exact commit again under the same lease only when the dispatch's journal is terminal and the forge branch still equals the lease. Otherwise, after the Settings-bounded number of identical refusals, the result is held for its supervisor, and result.publication.redispatch (owner or global supervisor) authorizes one more push of the same commit under the same lease. No force, worker replacement or claim release is authorized."}),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation; it never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -608,12 +608,10 @@ async fn observe_dispatch(
     }
 }
 
-/// `result.publication.redispatch`: an owner's (or the global supervisor's)
-/// authorization to send the current dispatch's exact commit once more under its
-/// lease, and the end of the result's publication hold, so that delivery
-/// announces it again. The host's next `branch.publish` of the result pushes.
-/// Repeating the operation ID returns the same receipt; another ID for the same
-/// dispatch conflicts.
+/// `result.publication.redispatch`: queue first publication or authorize sending
+/// the current dispatch's exact commit again under its lease. The delivery host
+/// does the push. Repeating the operation ID returns the same receipt; another
+/// ID for the same first publication or dispatch conflicts.
 pub async fn authorize_redispatch(
     pool: &PgPool,
     identity: &Identity,
@@ -685,12 +683,13 @@ pub async fn authorize_redispatch_for(
             "result is no longer held and eligible",
         ));
     }
-    let Some(dispatch) = current_dispatch(&mut tx, identity.report_id).await? else {
+    let dispatch = current_dispatch(&mut tx, identity.report_id).await?;
+    if dispatch.is_none() && dispatched(&mut *tx, Uuid::nil(), identity.report_id).await? {
         return Err(DeliveryError::InvalidInput(
-            "no dispatched publication to redispatch",
+            "prior publication has no redispatchable fence",
         ));
-    };
-    if expected_dispatch.is_some_and(|expected| expected != dispatch) {
+    }
+    if expected_dispatch.is_some_and(|expected| Some(expected) != dispatch) {
         return Err(DeliveryError::IdempotencyConflict);
     }
     let published: bool = sqlx::query_scalar(
@@ -718,14 +717,32 @@ pub async fn authorize_redispatch_for(
     .await?
     .rows_affected()
         > 0;
-    let receipt = json!({"operation_id":operation,"state":"authorized","identity":identity,
+    if dispatch.is_none() {
+        let decided: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$1)",
+        )
+        .bind(identity.report_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if decided {
+            return Err(DeliveryError::InvalidInput(
+                "result already has a delivery decision",
+            ));
+        }
+    }
+    let state = if dispatch.is_some() {
+        "authorized"
+    } else {
+        "queued"
+    };
+    let receipt = json!({"operation_id":operation,"state":state,"identity":identity,
         "actor_id":actor,"publication_operation_id":dispatch,"target_ref":task_branch(identity.task_id),
         "hold_cleared":cleared});
     let inserted = sqlx::query("INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,publication_operation_id,actor_id,request) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
         .bind(operation).bind(identity.report_id).bind(dispatch).bind(actor).bind(&receipt)
         .execute(&mut *tx).await?.rows_affected() == 1;
     if !inserted {
-        // Another operation already authorized a redispatch of this dispatch.
+        // This operation ID or publication slot already has a request.
         return Err(DeliveryError::IdempotencyConflict);
     }
     tx.commit().await?;

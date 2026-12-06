@@ -1302,3 +1302,47 @@ fn published_settings_commands_match_the_registry() {
     };
     assert_eq!(settings(&generated), settings(&published));
 }
+
+#[test]
+fn owner_escalation_commands_reach_the_owner_and_the_global_supervisor_bridge() {
+    let registry = Registry::new(&actions()).unwrap();
+    let escalate = registry.get("supervisor.owner_escalate").unwrap();
+    assert_eq!(escalate.kind, Kind::Mutation);
+    let route = escalate.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/owner-escalations")
+    );
+    assert_eq!(
+        escalate.supervisor.unwrap().path,
+        format!("{OWNER_PREFIX}/api/owner-escalations")
+    );
+    assert!(available(escalate, Some(Principal::Agent), None).is_err());
+    let params = json!({"project_id": Uuid::new_v4(), "decision_id": Uuid::new_v4(), "revision": 1,
+        "decision": "Ship?", "choices": ["yes", "no"], "recommended_choice": "no"});
+    let forwarded = escalate
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.body, Some(params));
+
+    let show = registry.get("supervisor.owner_escalation.show").unwrap();
+    assert_eq!(show.kind, Kind::Read);
+    let decision = Uuid::new_v4();
+    let path = "/api/owner-escalations/{decision_id}/revisions/{revision}";
+    assert_eq!(show.owner.unwrap().path, path);
+    assert_eq!(
+        show.supervisor.unwrap().path,
+        format!("{OWNER_PREFIX}{path}")
+    );
+    let forwarded = show
+        .forward(
+            &show.owner.unwrap(),
+            &request(json!({"decision_id": decision, "revision": "2"})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        forwarded.uri,
+        format!("/api/owner-escalations/{decision}/revisions/2")
+    );
+}

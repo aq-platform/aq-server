@@ -15,6 +15,50 @@ to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
 
+## Owner escalations to Discord
+
+When a decision is the owner's, the global supervisor calls
+`supervisor.owner_escalate` (owner route `POST /api/owner-escalations`). The
+path names no project, so the owner bridge refuses a project supervisor; a
+project supervisor escalates to the global supervisor with
+`supervisor.escalate` instead. The request names the project, an optional task
+(and its title), a `decision_id` with its `revision`, the exact decision, two
+to six choices of the supervisor's own, the `recommended_choice` (one of them)
+and an optional rationale. AQ records one notification episode
+(`supervisor.owner_escalation`, migration 0221) per decision revision and sends
+it to the owner's notification routes of that project, so it reaches Discord
+through the same durable queue, rate-limit handling, retry budget and restart
+recovery as every other notification. The Discord text names the project, the
+task, the decision and revision, the numbered choices, the recommendation and
+the AQ link, and says that delivery is not an approval.
+
+- A retry with the same `decision_id` and `revision` replays the first answer
+  and sends nothing new. Different content under the same revision is refused
+  (`409 notification_conflict`); raise the revision instead. Escalations are
+  never collapsed into the one-minute flood summary.
+- Free text is scrubbed of credentials (`platform.diagnostics` scrubbing) and
+  of Discord webhook tokens before it is stored. Mentions never ping
+  (`allowed_mentions` is empty).
+- The answer, and `supervisor.owner_escalation.show`
+  (`GET /api/owner-escalations/{decision_id}/revisions/{revision}`), report
+  `route` (`configured`, `destination_unavailable` or `missing`), `delivery`
+  (`accepted`, `failed`, `unknown`, `pending` or `not_routed`), each delivery
+  with its status and, once Discord accepted it, its `transport_message_id`
+  (the Discord message a reply refers to), and `attention` when the owner may
+  not have been reached. `approval` is always `none`: only the owner's answer
+  in AQ decides.
+- `resolved: true` with the same decision and revision closes the episode
+  after the owner answered.
+
+Deployment: the webhook URL is a protected secret, never configuration. Put
+it in an owner-only regular file (mode 0600, owned by the server UID 10001,
+one link) in the vault directory and name it in the vault's `[notifications]`
+section (see `vault.production.example/config.toml`). A missing file leaves
+the destination unavailable and escalations report it. Then add a route per
+project with `POST /api/notifications/routes` (owner recipient,
+`endpoint_key` of the vault entry). Confirm the route with a controlled
+escalation and check its `transport_message_id` against the Discord channel.
+
 ## Local fleet manager
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator

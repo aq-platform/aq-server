@@ -1130,8 +1130,27 @@ async fn due(
     {
         let emission = emission(db, namespace, &p, (now_ms, timing.run_bound_ms)).await?;
         let moving = result_facts(db, p.task_id, p.project_id, None).await?;
-        let facts = facts_digest(&moving.main_head, moving.pull_request.as_ref());
-        let due = result_ready_due(&emission, p.result_id, &facts, now_ms, timing.repeat_ms);
+        let mut facts = facts_digest(&moving.main_head, moving.pull_request.as_ref());
+        let first_request: Option<Uuid> = sqlx::query_scalar(
+            "SELECT operation_id FROM retained_publication_redispatch_requests
+             WHERE report_id=$1 AND publication_operation_id IS NULL",
+        )
+        .bind(p.result_id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let mut requeued = false;
+        if let Some(operation) = first_request {
+            // One fresh event even if the old run stalled before creating a
+            // publication operation. The normal dispatch fence still owns the push.
+            let suffix = format!("/{operation}");
+            requeued = !emission
+                .emitted_facts
+                .as_deref()
+                .is_some_and(|f| f.ends_with(&suffix));
+            facts.push_str(&suffix);
+        }
+        let due =
+            requeued || result_ready_due(&emission, p.result_id, &facts, now_ms, timing.repeat_ms);
         let timer_repeat = emission.emitted_result == Some(p.result_id)
             && emission.emitted_facts.as_deref() == Some(facts.as_str());
         if due
