@@ -282,49 +282,50 @@ impl Service {
             }
             _ => (None, false),
         };
+        let cause =
+            closed.then(|| aq_playbook_domain::host_rejection::classify(intent.reason.as_deref()));
+        if let Some(cause) = cause.filter(|cause| !cause.recoverable()) {
+            self.record_refusal_notice(&mut tx, intent, &cause).await?;
+        }
         tx.commit().await?;
-        if closed {
-            self.closed_unsettled(intent).await;
+        if let Some(cause) = cause {
+            tracing::warn!(
+                command = %intent.command.name,
+                intent = %intent.id,
+                run = %intent.run,
+                class = cause.class.as_str(),
+                code = cause.code,
+                required_action = cause.required_action,
+                deadline_at_ms = intent.deadline_at_ms,
+                now_ms = self.current_time(),
+                "playbook host closed a command that never settled before its deadline"
+            );
         }
         Ok(reply)
     }
 
-    /// A command recovery just closed because it never settled before its
-    /// deadline: the server says why (the engine's receipt carries no
-    /// reason) and, when waiting cannot help, tells a supervisor once per
-    /// cause. The delivery workflow announces the result again either way.
-    async fn closed_unsettled(&self, intent: &Intent) {
-        let cause = aq_playbook_domain::host_rejection::classify(intent.reason.as_deref());
-        tracing::warn!(
-            command = %intent.command.name,
-            intent = %intent.id,
-            run = %intent.run,
-            class = cause.class.as_str(),
-            code = cause.code,
-            required_action = cause.required_action,
-            deadline_at_ms = intent.deadline_at_ms,
-            now_ms = self.current_time(),
-            "playbook host closed a command that never settled before its deadline"
-        );
-        if cause.recoverable() {
-            return;
-        }
+    /// Keep the supervisor notice and the closure in one transaction so a failed write can retry both.
+    async fn record_refusal_notice(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        intent: &Intent,
+        cause: &aq_playbook_domain::host_rejection::Rejection,
+    ) -> Result<()> {
         let task = intent.input["subject"]["id"].as_str();
         let task = task.and_then(|task| Uuid::parse_str(task).ok());
-        let located = match (task, self.ports()) {
-            (Some(task), Ok(ports)) => ports.routing.located(task).await.ok().flatten(),
-            _ => None,
+        let located = match task {
+            Some(task) => routing::task_location(&mut **tx, task).await?,
+            None => None,
         };
         let project = located.map_or(self.namespace.project_id, |(_, project)| project);
-        let raised = aq_playbook_domain::host_rejection::notify_supervisor(
-            &self.pool,
+        aq_playbook_domain::host_rejection::notify_supervisor(
+            tx,
             self.current_time(),
             (intent, task, project),
-            &cause,
-        );
-        if let Err(error) = raised.await {
-            tracing::warn!(intent = %intent.id, %error, "could not raise a refused playbook command");
-        }
+            cause,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Validates the intent, locks the namespace, and resolves the retained

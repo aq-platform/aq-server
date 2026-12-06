@@ -149,7 +149,7 @@ pub fn view(receipt: &Value) -> Option<RejectionView> {
 /// being refused for the same cause does not raise it again. `Some` when
 /// this call raised it.
 pub async fn notify_supervisor(
-    pool: &sqlx::PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     now_ms: i64,
     (intent, task, project): (
         &aq_playbook_host::runner::Intent,
@@ -174,14 +174,12 @@ pub async fn notify_supervisor(
     let command = intent.command.name.as_str();
     let cause = rejection.supervisor_cause(command);
     let words = rejection.supervisor_words(command);
-    let raised = store::Queue::at(pool, now_ms).record_failure(
-        store::FailureCause {
-            purpose: Purpose::PlaybookCall,
-            affected: &affected,
-            cause: &cause,
-        },
-        (Reason::NoCandidate, &words),
-    );
+    let failure = store::FailureCause {
+        purpose: Purpose::PlaybookCall,
+        affected: &affected,
+        cause: &cause,
+    };
+    let raised = failure.record_in(tx, now_ms, (Reason::NoCandidate, &words));
     raised.await.map_err(|_| crate::Error::Unknown)
 }
 

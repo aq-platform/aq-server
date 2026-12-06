@@ -2495,6 +2495,18 @@ mod delivery {
         second.status = IntentStatus::Unknown;
         second.reason = Some("authority revoked".into());
         h.later(5_000);
+        // A failed supervisor write must leave the closure retryable.
+        sqlx::query("ALTER TABLE internal_tasks ADD CONSTRAINT simulate_notice_failure CHECK (FALSE) NOT VALID")
+            .execute(&pool).await.unwrap();
+        assert!(h.service.host_retained(h.grant, 1, &refused).await.is_err());
+        assert_eq!(
+            super::adapters::effect_rows(&pool, &h.service.namespace, "revoked-read").await,
+            0
+        );
+        sqlx::query("ALTER TABLE internal_tasks DROP CONSTRAINT simulate_notice_failure")
+            .execute(&pool)
+            .await
+            .unwrap();
         for intent in [&refused, &second] {
             let closed = h.service.host_retained(h.grant, 1, intent).await.unwrap();
             let closed = closed.expect("an unsettled read is closed at its deadline");
