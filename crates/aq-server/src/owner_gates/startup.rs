@@ -7,7 +7,7 @@ use aq_role_settings::{
 };
 
 #[cfg(feature = "test-support")]
-const OWNER_GATE_FORMAT: u32 = 220;
+const OWNER_GATE_FORMAT: u32 = 222;
 
 pub(crate) struct StartupGate<'a> {
     pub task: &'a TaskRevision,
