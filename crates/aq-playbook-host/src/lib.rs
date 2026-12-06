@@ -428,9 +428,17 @@ impl Owner {
             shared: shared.clone(),
         };
         let (ready_tx, ready_rx) = oneshot::channel();
+        // The host logs on this thread. Without a subscriber of its own it
+        // uses the process's global one (the server's); a subscriber scoped
+        // to the starting thread, as a test sets, is carried over so the
+        // host's diagnostics reach it too.
+        let trace = tracing::dispatcher::get_default(|current| {
+            (!current.is::<tracing::subscriber::NoSubscriber>()).then(|| current.clone())
+        });
         std::thread::Builder::new()
             .name("aq-playbook-owner".into())
             .spawn(move || {
+                let _trace = trace.as_ref().map(tracing::dispatcher::set_default);
                 let _exit = ThreadExit(shared.clone());
                 let result = factory().and_then(|store| worker::open(&shared, namespace, store));
                 let engine = match result {
