@@ -30,12 +30,13 @@ pub mod inbox;
 mod answer;
 mod ask;
 pub use answer::answer;
-pub use ask::ask;
+pub(crate) use answer::answer_in;
+pub use ask::{ask, ask_checkpoint};
 
-use aq_wait_engine::question::{Command, Route};
 pub use aq_wait_engine::question::{
-    DecisionRevision, MAX_ANSWER_BYTES, MAX_QUESTION_BYTES, ROUTES, Submission,
+    Checkpoint, DecisionRevision, MAX_ANSWER_BYTES, MAX_QUESTION_BYTES, ROUTES, Signoff, Submission,
 };
+use aq_wait_engine::question::{Command, Route};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuestionError(pub &'static str);
 pub type Result<T> = std::result::Result<T, QuestionError>;
@@ -60,6 +61,10 @@ impl From<WaitError> for QuestionError {
     }
 }
 
+/// The result revision a checkpoint question is bound to, as the agent and
+/// the owner see it, with the comment that answered it, if one did.
+pub(crate) const CHECKPOINT_JSON: &str = "(SELECT jsonb_build_object('result_id',p.result_id,'report_id',c.report_id,'revision',c.report_revision,'signoff',c.signoff,'comment_answer',(SELECT jsonb_build_object('operation_id',o.operation_id,'outcome',o.outcome,'comment_id',o.comment_id,'comment_revision',o.comment_revision::text,'author_id',o.author_id,'acting_user_id',o.acting_user_id,'supervisor_actor_id',o.supervisor_actor_id,'recorded_at_ms',o.recorded_at_ms) FROM checkpoint_comment_outcomes o WHERE o.decision_id=c.decision_id AND o.outcome<>'clarification_requested')) FROM question_checkpoints c JOIN result_revision_pins p ON p.report_id=c.report_id AND p.report_revision=c.report_revision WHERE c.decision_id=question_decisions.decision_id) AS checkpoint";
+
 fn view(row: &sqlx::postgres::PgRow, with_answer: bool) -> Value {
     let mut value = json!({
         "api_version": 1,
@@ -73,6 +78,9 @@ fn view(row: &sqlx::postgres::PgRow, with_answer: bool) -> Value {
         "wait_id": row.get::<Uuid, _>("wait_id"),
         "expires_at_ms": row.get::<i64, _>("expires_at_ms"),
     });
+    if let Ok(Some(checkpoint)) = row.try_get::<Option<Value>, _>("checkpoint") {
+        value["checkpoint"] = checkpoint;
+    }
     if with_answer && let Some(answer) = row.get::<Option<String>, _>("answer") {
         value["answer"] = json!(answer);
         value["receipt_digest"] = json!(row.get::<Option<String>, _>("receipt_digest"));
@@ -83,9 +91,9 @@ fn view(row: &sqlx::postgres::PgRow, with_answer: bool) -> Value {
 pub async fn show(state: &AppState, node: Uuid, attempt: Uuid, decision_id: Uuid) -> Result<Value> {
     let mut tx = state.store.pool.begin().await?;
     let caller = waits::load_caller(state, &mut tx, node, attempt).await?;
-    let row = sqlx::query(
-        "SELECT * FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND workspace_id=$3 AND task_id=$4",
-    )
+    let row = sqlx::query(&format!(
+        "SELECT *,{CHECKPOINT_JSON} FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND workspace_id=$3 AND task_id=$4",
+    ))
     .bind(decision_id)
     .bind(caller.fence.scope.project_id)
     .bind(caller.fence.scope.workspace_id)
@@ -107,6 +115,23 @@ async fn notify(
     let _ = crate::notifications::policy::Policy::new(crate::notifications::api::service(state))
         .observe_question(origin, decision, open)
         .await;
+}
+
+/// The F4 notification of an answer recorded through [`answer_in`], after
+/// the caller's transaction committed.
+pub(crate) async fn notify_answered(
+    state: &AppState,
+    operation: Uuid,
+    scope: wire::Scope,
+    decision: Uuid,
+) {
+    notify(
+        state,
+        aq_notifications::policy::Origin::new(operation, scope),
+        decision,
+        false,
+    )
+    .await;
 }
 
 pub fn machine_routes() -> Router<AppState> {
@@ -153,12 +178,14 @@ async fn dispatch(state: AppState, headers: HeaderMap, body: Bytes, route: Route
         Ok(Command::Ask {
             operation_id,
             question,
+            checkpoint,
         }) => {
-            ask(
+            ask_checkpoint(
                 &state,
                 node,
                 attempt,
                 Submission::new(operation_id, &question),
+                checkpoint.as_ref(),
             )
             .await
         }
