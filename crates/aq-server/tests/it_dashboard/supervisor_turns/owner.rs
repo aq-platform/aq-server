@@ -1314,3 +1314,5 @@ mod platform_diagnostics {
 mod settings;
 
 mod questions;
+
+mod decisions;

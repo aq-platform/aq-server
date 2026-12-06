@@ -2,6 +2,9 @@
 use super::{AuthorityFence, wire};
 use uuid::Uuid;
 
+mod checkpoint;
+pub use checkpoint::{Checkpoint, CommentIntent, Signoff, comment_intent};
+
 pub struct QuestionWait {
     pub decision_id: Uuid,
     pub wait_id: Uuid,
@@ -219,6 +222,8 @@ pub enum Command {
         operation_id: Uuid,
         question: String,
         shape: QuestionShape,
+        /// The result revision a checkpoint question asks the owner to review.
+        checkpoint: Option<Checkpoint>,
     },
     Show {
         decision_id: Uuid,
@@ -235,6 +240,9 @@ impl Route {
         match self {
             Self::Ask => {
                 let body: AskBody = parse(bytes, |b: &AskBody| b.api_version)?;
+                if body.checkpoint.as_ref().is_some_and(|c| !c.valid()) {
+                    return Err("invalid_request");
+                }
                 Ok(Command::Ask {
                     operation_id: body.operation_id,
                     question: body.question,
@@ -242,6 +250,7 @@ impl Route {
                         options: body.options,
                         result: body.result,
                     },
+                    checkpoint: body.checkpoint,
                 })
             }
             Self::Show => {
@@ -263,6 +272,8 @@ struct AskBody {
     options: Option<Vec<ChoiceOption>>,
     #[serde(default)]
     result: Option<ResultLink>,
+    #[serde(default)]
+    checkpoint: Option<Checkpoint>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -441,5 +452,46 @@ mod tests {
             Err("unsupported_api_version")
         ));
         assert!(matches!(Route::Ask.decode(&bytes), Err("invalid_request")));
+    }
+
+    #[test]
+    fn ask_decodes_an_optional_checkpoint_binding() {
+        let operation = Uuid::from_u128(1);
+        let result = Uuid::from_u128(2);
+        let plain =
+            serde_json::json!({"api_version":1,"operation_id":operation,"question":"Ready?"});
+        let Ok(Command::Ask { checkpoint, .. }) =
+            Route::Ask.decode(&serde_json::to_vec(&plain).unwrap())
+        else {
+            panic!("a plain question decodes");
+        };
+        assert_eq!(checkpoint, None);
+        let mut bound = plain.clone();
+        bound["checkpoint"] = serde_json::json!({"result_id":result,"revision":"a".repeat(64)});
+        let Ok(Command::Ask { checkpoint, .. }) =
+            Route::Ask.decode(&serde_json::to_vec(&bound).unwrap())
+        else {
+            panic!("a checkpoint question decodes");
+        };
+        let checkpoint = checkpoint.unwrap();
+        assert_eq!(checkpoint.result_id, result);
+        assert_eq!(checkpoint.signoff, Signoff::Comment);
+        for bad in [
+            serde_json::json!({"result_id":result,"revision":"A".repeat(64)}),
+            serde_json::json!({"result_id":result,"revision":"a".repeat(63)}),
+            serde_json::json!({"result_id":Uuid::nil(),"revision":"a".repeat(64)}),
+            serde_json::json!({"result_id":result,"revision":"a".repeat(64),"signoff":"maybe"}),
+            serde_json::json!({"result_id":result,"revision":"a".repeat(64),"extra":1}),
+        ] {
+            let mut body = plain.clone();
+            body["checkpoint"] = bad.clone();
+            assert!(
+                matches!(
+                    Route::Ask.decode(&serde_json::to_vec(&body).unwrap()),
+                    Err("invalid_request")
+                ),
+                "{bad}"
+            );
+        }
     }
 }

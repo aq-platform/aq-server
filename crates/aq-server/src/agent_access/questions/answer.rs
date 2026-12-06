@@ -9,11 +9,43 @@ pub async fn answer(
     decision: DecisionRevision,
     submission: Submission<'_>,
 ) -> Result<Value> {
+    let mut tx = state.store.pool.begin().await?;
+    let (receipt, recorded) = answer_in(state, &mut tx, owner, decision, submission).await?;
+    tx.commit().await?;
+    if let Some(recorded) = recorded {
+        recorded.notify(state).await;
+    }
+    Ok(receipt)
+}
+
+/// A newly recorded answer. After commit, [`Recorded::notify`] resolves the
+/// question's notification episode.
+pub struct Recorded {
+    origin: aq_notifications::policy::Origin,
+    decision: Uuid,
+}
+
+impl Recorded {
+    pub async fn notify(self, state: &AppState) {
+        notify(state, self.origin, self.decision, false).await;
+    }
+}
+
+/// [`answer`] inside the caller's transaction, so another receipt can commit
+/// with it. Answers the receipt and, for a new answer, what to notify.
+pub async fn answer_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    submission: Submission<'_>,
+) -> Result<(Value, Option<Recorded>)> {
     if !submission.valid(MAX_ANSWER_BYTES) {
         return Err(QuestionError("invalid_request"));
     }
-    record(
+    record_in(
         state,
+        tx,
         owner,
         decision,
         submission.operation_id,
@@ -33,31 +65,38 @@ pub async fn answer_choice(
     if operation_id.is_nil() {
         return Err(QuestionError("invalid_request"));
     }
-    record(
+    let mut tx = state.store.pool.begin().await?;
+    let (receipt, recorded) = record_in(
         state,
+        &mut tx,
         owner,
         decision,
         operation_id,
         Reply::Choice(option_id),
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    if let Some(recorded) = recorded {
+        recorded.notify(state).await;
+    }
+    Ok(receipt)
 }
 /// A reply that does not fit the question (text for a choice question, an
 /// option for a free-text question, an unknown option) is `invalid_request`.
 /// An answered question refuses another operation's answer as
 /// `stale_revision`; the answering operation's replay with other bytes is
 /// `id_conflict`.
-async fn record(
+pub(crate) async fn record_in(
     state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     decision: DecisionRevision,
     operation_id: Uuid,
     reply: Reply<'_>,
-) -> Result<Value> {
-    let mut tx = state.store.pool.begin().await?;
+) -> Result<(Value, Option<Recorded>)> {
     let row = sqlx::query("SELECT * FROM question_decisions WHERE decision_id=$1 FOR UPDATE")
         .bind(decision.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(QuestionError("not_found"))?;
     let options = shape(&row).options;
@@ -73,10 +112,10 @@ async fn record(
         option_id: chosen.map(|o| o.option_id.as_str()),
     };
     if row.get::<String, _>("state") == "answered" {
-        return answer.replay(&row);
+        return answer.replay(&row).map(|receipt| (receipt, None));
     }
     let revision = answer.current_revision(&row)?;
-    require_owner(&mut tx, owner).await?;
+    require_owner(tx, owner).await?;
     let next = revision + 1;
     let at = now(state);
     let receipt_digest =
@@ -88,22 +127,21 @@ async fn record(
         workspace_id: row.get("workspace_id"),
     };
     let recorded_at = AnswerTime { next, at };
-    let delivery = answer.delivery(&mut tx, &row, recorded_at).await?;
+    let delivery = answer.delivery(tx, &row, recorded_at).await?;
     let recorded = RecordedAnswer {
         time: recorded_at,
         digest: receipt_digest,
         delivery,
     };
-    let row = answer.write(&mut tx, recorded).await?;
-    tx.commit().await?;
-    notify(
-        state,
-        aq_notifications::policy::Origin::new(operation_id, scope),
-        decision.id,
-        false,
-    )
-    .await;
-    Ok(receipt(&row))
+    let row = answer.write(tx, recorded).await?;
+    crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
+    Ok((
+        receipt(&row),
+        Some(Recorded {
+            origin: aq_notifications::policy::Origin::new(operation_id, scope),
+            decision: decision.id,
+        }),
+    ))
 }
 
 struct Answer<'a> {

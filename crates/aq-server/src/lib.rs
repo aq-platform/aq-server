@@ -2,6 +2,7 @@ pub mod admin_api;
 pub mod admission;
 pub mod agent_access;
 pub mod authz;
+pub mod checkpoint_feedback;
 pub mod commands;
 pub mod config;
 pub mod dashboard_api;
@@ -566,6 +567,9 @@ async fn run_with_listeners_and_dashboard(
     let server_control_task = tokio::spawn(server_control::run(state.clone(), rx.clone()));
     let waits_task = tokio::spawn(agent_access::waits::run(state.clone(), rx.clone()));
     let wakes_task = tokio::spawn(agent_access::wakes::run(state.clone(), rx.clone()));
+    // Delivers checkpoint feedback a restart left queued, then keeps the queue drained.
+    let checkpoint_feedback_task =
+        tokio::spawn(checkpoint_feedback::run(state.clone(), rx.clone()));
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
@@ -639,6 +643,8 @@ async fn run_with_listeners_and_dashboard(
     let _ = waits_task.await;
     wakes_task.abort();
     let _ = wakes_task.await;
+    checkpoint_feedback_task.abort();
+    let _ = checkpoint_feedback_task.await;
     terminal_task.abort();
     let _ = terminal_task.await;
     notification_task.abort();

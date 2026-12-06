@@ -2,6 +2,8 @@
 //! Ordered migrations must create the ledger in the assembled daemon.
 #[path = "profiled_results/cancellation.rs"]
 mod cancellation;
+#[path = "profiled_results/checkpoint_comments.rs"]
+mod checkpoint_comments;
 use crate::common;
 #[path = "profiled_results/notification_sources.rs"]
 mod notification_sources;

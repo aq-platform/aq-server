@@ -533,6 +533,17 @@ pub enum Question {
         /// The exact 64-hex result revision the question is about.
         #[arg(long, requires = "result_id")]
         result_revision: Option<String>,
+        /// Make it a checkpoint: bind it to this result (or report) ID, the
+        /// result the owner is asked to review. Needs `--checkpoint-revision`.
+        #[arg(long, requires = "checkpoint_revision")]
+        checkpoint_result: Option<Uuid>,
+        /// The reviewed result revision (64 hex characters).
+        #[arg(long, requires = "checkpoint_result")]
+        checkpoint_revision: Option<String>,
+        /// Only the owner's own answer approves the checkpoint, never a
+        /// supervisor reading the owner's Results comment.
+        #[arg(long, requires = "checkpoint_result")]
+        explicit_signoff: bool,
     },
     /// Show one of your questions, with its answer once given.
     Show { id: Uuid },
@@ -582,11 +593,23 @@ pub fn question_invocation(c: &Question) -> Result<Option<Invocation>> {
             options,
             result_id,
             result_revision,
+            checkpoint_result,
+            checkpoint_revision,
+            explicit_signoff,
         } => {
             let mut p = obj(json!({"question":input::text(text)?}));
             put(&mut p, "options", choices(options)?);
             if let (Some(id), Some(revision)) = (result_id, result_revision) {
                 p.insert("result".into(), json!({"result_id":id,"revision":revision}));
+            }
+            if let (Some(result), Some(revision)) = (checkpoint_result, checkpoint_revision) {
+                let signoff = if *explicit_signoff {
+                    "explicit"
+                } else {
+                    "comment"
+                };
+                let checkpoint = json!({"result_id":result,"revision":revision,"signoff":signoff});
+                p.insert("checkpoint".into(), checkpoint);
             }
             Some(Invocation::mutation("question.ask", p, true))
         }

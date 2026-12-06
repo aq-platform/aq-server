@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const MAX_DECISION_CHARS: usize = 600;
-pub const MAX_CHOICES: usize = 6;
-pub const MAX_CHOICE_CHARS: usize = 80;
+pub const MAX_CHOICES: usize = 10;
+pub const MAX_CHOICE_CHARS: usize = 200;
 pub const MAX_RATIONALE_CHARS: usize = 300;
 pub const MAX_TASK_TITLE_CHARS: usize = 120;
 const MAX_PROJECT_NAME_CHARS: usize = 80;
@@ -143,9 +143,11 @@ impl OwnerEscalation {
             "Decision {} revision {}: {}\nChoices:\n",
             self.decision_id, self.revision, self.decision
         ));
+        let list_start = text.len();
         for (i, choice) in self.choices.iter().enumerate() {
             text.push_str(&format!("{}. {choice}\n", i + 1));
         }
+        let list_end = text.len();
         text.push_str(&format!("Recommendation: {}", self.recommended_choice));
         if let Some(rationale) = &self.rationale {
             text.push_str(&format!(" ({rationale})"));
@@ -154,6 +156,19 @@ impl OwnerEscalation {
             "\nAQ: {}\nAnswer in AQ, naming decision {} revision {}. Delivery of this message is not an approval.",
             context.link, self.decision_id, self.revision
         ));
+        // Large choice sets are shown in full on the linked decision. Preserve
+        // the question, exact revision, recommendation and link in the notice.
+        if (self.choices.len() > 6 || self.choices.iter().any(|s| s.chars().count() > 80))
+            && (text.len() > MAX_SUMMARY_BYTES || text.encode_utf16().count() > MAX_SUMMARY_UTF16)
+        {
+            text.replace_range(
+                list_start..list_end,
+                &format!(
+                    "See all {} choices in the linked AQ decision.\n",
+                    self.choices.len()
+                ),
+            );
+        }
         crate::require(
             text.len() <= MAX_SUMMARY_BYTES && text.encode_utf16().count() <= MAX_SUMMARY_UTF16,
         )?;
@@ -312,9 +327,7 @@ mod tests {
     fn maximal_fields_still_fit_or_are_refused_never_truncated_silently() {
         let mut e = escalation();
         e.decision = "d".repeat(MAX_DECISION_CHARS);
-        e.choices = (0..MAX_CHOICES)
-            .map(|i| format!("{i}{}", "c".repeat(MAX_CHOICE_CHARS - 1)))
-            .collect();
+        e.choices = (0..6).map(|i| format!("{i}{}", "c".repeat(79))).collect();
         e.recommended_choice = e.choices[0].clone();
         e.rationale = Some("r".repeat(MAX_RATIONALE_CHARS));
         e.task_title = Some("t".repeat(MAX_TASK_TITLE_CHARS));

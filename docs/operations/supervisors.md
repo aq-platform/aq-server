@@ -49,6 +49,11 @@ the AQ link, and says that delivery is not an approval.
   in AQ decides.
 - `resolved: true` with the same decision and revision closes the episode
   after the owner answered.
+- When `decision_id` is an open F5 owner question or startup exception, AQ
+  checks the project, task and revision against that decision, links the
+  escalation to it and has the Discord bot prompt the owner with buttons that
+  answer it directly. See
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions).
 
 Deployment: the webhook URL is a protected secret, never configuration. Put
 it in an owner-only regular file (mode 0600, owned by the server UID 10001,
@@ -444,7 +449,11 @@ row.
   automatic delivery can use `result.delivery.ancestry` with existing passing
   CI evidence for the exact synced main commit. A definitively unpublished
   result can use `task.retry` with `fresh=true`. An exact terminal rejection
-  of a Git-granted publication can use ordinary `task.retry`. A project
+  of a Git-granted publication can use ordinary `task.retry`. When a Git-granted result was merged outside AQ,
+  the supervisor can attest the exact synced main and its passing CI. AQ
+  verifies the retained head and settles through the delivery playbook once.
+  A running or queued publication returns `publication_in_flight`.
+  See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
   supervisor acts only in its own project. The global supervisor can act when
   the project supervisor lacks the grant. Each path runs at
   most `attempts_per_path` times with backoff from `backoff_base_ms` doubling

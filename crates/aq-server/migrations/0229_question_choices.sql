@@ -3,6 +3,10 @@
 -- that option's label as the answer text. A question may link one exact result
 -- revision. Legacy free-text questions keep every new column NULL.
 SET LOCAL lock_timeout = '5s';
+ALTER TABLE owner_decision_escalations
+ DROP CONSTRAINT owner_decision_escalations_choices_check,
+ ADD CONSTRAINT owner_decision_escalations_choices_check
+ CHECK (jsonb_typeof(choices)='array' AND jsonb_array_length(choices) BETWEEN 2 AND 10);
 ALTER TABLE question_decisions
  ADD COLUMN options JSONB CHECK(options IS NULL OR (jsonb_typeof(options)='array' AND jsonb_array_length(options) BETWEEN 2 AND 10 AND octet_length(options::text)<=8192)),
  ADD COLUMN selected_option_id TEXT CHECK(selected_option_id IS NULL OR selected_option_id ~ '^[a-z0-9][a-z0-9_-]{0,63}$'),
@@ -13,4 +17,4 @@ ALTER TABLE question_decisions
  ADD CONSTRAINT question_decisions_choice_answered CHECK(options IS NULL OR state<>'answered' OR selected_option_id IS NOT NULL);
 CREATE INDEX question_decisions_result ON question_decisions(result_id,result_revision) WHERE result_id IS NOT NULL;
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='223' WHERE key='state_format_version';
+UPDATE meta SET value='229' WHERE key='state_format_version';

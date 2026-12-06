@@ -4749,10 +4749,36 @@
       "principals": {
         "agent": {
           "body": "params_with_api_version",
-          "params_digest": "sha256:ed9953fd2209aa526230f40e3e4ea114a29d5a1e6aaa8f42e2bb3abfcbdbfe5d",
+          "params_digest": "sha256:fcb25d3ab446e5c7193294091e74b689b7c5cfe325db3c3fd560268a81ae2e07",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
+              "checkpoint": {
+                "additionalProperties": false,
+                "description": "Bind the question to the result revision it asks the owner to review",
+                "properties": {
+                  "result_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "signoff": {
+                    "description": "comment (default): the supervisor may record approval from the owner's unambiguous Results comment; explicit: only the owner's answer approves",
+                    "enum": [
+                      "comment",
+                      "explicit"
+                    ]
+                  }
+                },
+                "required": [
+                  "result_id",
+                  "revision"
+                ],
+                "type": "object"
+              },
               "operation_id": {
                 "format": "uuid",
                 "type": "string"
@@ -4823,6 +4849,43 @@
       "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
       "target": {
         "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "question",
+        "comment-decide"
+      ],
+      "grant": "question.answer",
+      "kind": "mutation",
+      "name": "question.comment_decide",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:ae559547c416c2b09a977ab3467e6fde329db70d301455967b93868cd2d70721",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=question.comment_decide"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "decision_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_revision",
+            "type": "decision",
+            "version_key": "decision"
+          }
+        }
+      },
+      "summary": "Approve a checkpoint question, record requested changes or ask one clarifying question from the owner's exact Results comment revision",
+      "target": {
+        "rule": "subject"
       }
     },
     {
@@ -8427,7 +8490,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:ae37b4cfa83451c5b92d3e69d7fcea7a466b520663d6274cbcdf8e37ba2f443c",
+          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8449,7 +8512,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "Your stable ID for this decision; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
                 "format": "uuid",
                 "type": "string"
               },
@@ -8507,7 +8570,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:ae37b4cfa83451c5b92d3e69d7fcea7a466b520663d6274cbcdf8e37ba2f443c",
+          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8529,7 +8592,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "Your stable ID for this decision; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
                 "format": "uuid",
                 "type": "string"
               },

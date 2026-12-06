@@ -15,11 +15,21 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.ancestry",
         "result.delivery.ancestry",
-        "Attest CI on the exact latest synced main SHA that contains an exact retained result's original head after an indeterminate publication; AQ verifies ancestry and no revert, records delivery once and lets policy settle; never publishes or approves a human phase",
+        "Attest CI on the exact latest synced main SHA that contains an exact retained result's original head after an indeterminate publication or an external merge of a Git-granted result; AQ verifies ancestry and no revert, records delivery once and lets policy or the delivery playbook settle; never publishes or approves a human phase",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/ancestry",
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","operation_id","attempt_id","assignment_generation","original_head","published_head","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1},"original_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#,
+        ),
+    ),
+    owner_write(
+        "result.delivery.merged",
+        "result.delivery.merged",
+        "Record a Git-granted retained result whose pull request was opened and merged outside delivery: AQ finds the task branch's merged pull request into the protected base, verifies repository, base, branch and exact retained head (or, for a branch updated with main, that the retained change survived), records the merge once and lets the delivery playbook replay it; never pushes, merges, settles or approves",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The merged pull request you saw; omitted: the one AQ finds for the task branch"}}}"#,
         ),
     ),
     read(
