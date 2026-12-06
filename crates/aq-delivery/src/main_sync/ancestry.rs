@@ -276,6 +276,24 @@ impl WireResult for Ancestry {
     }
 }
 
+/// Whether `ancestor` is `descendant` or one of its ancestors in the bound
+/// repository (aq-git's `contains`, `git merge-base --is-ancestor`). A read.
+pub async fn commit_contains(
+    socket: &Path,
+    repository: &GitTarget,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool> {
+    if !hex40(descendant) {
+        return Err(DeliveryError::Protocol);
+    }
+    let pair = AncestryPair {
+        ancestor,
+        descendant,
+    };
+    contains(socket, repository, pair, Duration::from_secs(5)).await
+}
+
 struct AncestryPair<'a> {
     ancestor: &'a str,
     descendant: &'a str,

@@ -58,3 +58,59 @@ under the existing dispatch fence; recovery never force-pushes or resends an
 uncertain publication. The ordinary settlement path produces one completion
 receipt. A CI receipt grants no independent human review or phase approval;
 human-owned policies remain with their separate decision owner.
+
+## Settle an indeterminate publication already on main
+
+A publication can end `indeterminate` (a lost acknowledgment, or AQ's recorded
+head moved during the compare-and-set) although the exact retained commit did
+reach main. Such a result is held as `delivery_indeterminate`, its replacement
+is refused as `replacement_effects_unreconciled`, and `task.retry` cannot
+recover it. When main has moved on and still contains that commit, the owner or
+project supervisor runs the applicable repository CI on the exact latest synced
+main commit and records it:
+
+```json
+{
+  "command": "result.delivery.ancestry",
+  "params": {
+    "project_id": "PROJECT_UUID",
+    "report_id": "ORIGINAL_RESULT_UUID",
+    "revision": "ORIGINAL_REPORT_DIGEST",
+    "operation_id": "STABLE_OBSERVATION_UUID",
+    "attempt_id": "ORIGINAL_ATTEMPT_UUID",
+    "assignment_generation": 1,
+    "original_head": "EXACT_RETAINED_COMMIT",
+    "published_head": "LATEST_SYNCED_MAIN_COMMIT",
+    "commands": [{"command": "repository CI command", "exit_code": 0}]
+  }
+}
+```
+
+AQ binds the receipt to the original report revision, attempt, assignment
+generation and retained head, and to the project's `fast_forward` target as
+last recorded by main sync; any other head or a moved main is refused with
+409. It then reads, through aq-git only: the commit ancestry of the retained
+head in that main commit, the original patch (lineage base to retained head)
+and the later patch (retained head to main). Both are read per path, with
+each file's existence, blob and mode (creations, deletions, renames, copies
+and mode-only changes included). Only the paths the original changed are
+judged, and only on what it changed there: a later change to another file, or
+to an attribute the original left alone, is kept as unrelated. A changed path,
+blob or mode back at its exact pre-change value is a revert
+(`delivered_change_reverted`). Any other later change of the same attribute
+(an edit after a revert, a deletion or move of a changed file, a blob Git did
+not print, a patch this reader does not parse exactly) cannot be proven and
+holds the result as `delivery_ancestry_unverifiable`, with the path and cause
+in the observation's `detail`. Only an ancestor with passing commands and an
+intact change records `published` delivery evidence (kind
+`aq.delivered-by-ancestry.v1`, keeping the earlier indeterminate evidence under
+`previous`); the default completion policy then re-evaluates and completes the
+task through the ordinary Graph compare-and-set. Otherwise the result stays held
+and the reason (`delivered_change_reverted`, `published_head_ci_failed`,
+`original_head_not_in_published_main` or `delivery_ancestry_unverifiable`) is
+returned and kept as `ancestry_observation` beside the indeterminate evidence.
+Repeating the request after delivery changes nothing and sends nothing. A result
+under a human review policy records the delivery fact only; its approval stays
+with the owner. Limits: work built on later in the same file is held as
+unverifiable, never delivered, until an owner decides; and a later patch above
+aq-git's `diff.patch` bound (4 MiB) leaves the result held as unverifiable.

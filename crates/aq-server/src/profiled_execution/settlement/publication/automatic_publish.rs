@@ -85,6 +85,7 @@ enum Step {
 }
 
 mod admission;
+pub mod ancestry;
 mod candidate;
 mod dispatch;
 mod evidence;

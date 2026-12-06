@@ -12,6 +12,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","operation_id","head","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"operation_id":{"type":"string","format":"uuid"},"head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#,
         ),
     ),
+    owner_write(
+        "result.delivery.ancestry",
+        "result.delivery.ancestry",
+        "Attest CI on the exact latest synced main SHA that contains an exact retained result's original head after an indeterminate publication; AQ verifies ancestry and no revert, records delivery once and lets policy settle; never publishes or approves a human phase",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/ancestry",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","operation_id","attempt_id","assignment_generation","original_head","published_head","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1},"original_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#,
+        ),
+    ),
     read(
         "result.publication.show",
         op::RESULT_READ,
