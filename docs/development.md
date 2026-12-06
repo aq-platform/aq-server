@@ -496,6 +496,12 @@ directory, whose path it prints. Public manifests, runner/image identities and
 logs are also retained on success (`AQ_UPDATE_EVIDENCE_DIR` selects the destination).
 The first run compiles all dependencies;
 later runs reuse BuildKit cache mounts.
+Independent preparation runs in the background: the `aq-updater` build
+alongside image A's server build, and the pinned worker image (built once,
+tagged for every release) alongside the B and C0 server builds, which stay
+in order on the shared cargo cache. Releases are pushed and published once
+their images exist. Each step's, background job's and the whole suite's wall
+time is printed at the end and kept as `timings.tsv` in the evidence directory.
 
 ## Releases and operations
 
