@@ -29,7 +29,7 @@ pub mod inbox;
 
 mod answer;
 mod ask;
-pub use answer::answer;
+pub use answer::{Recorded, answer, answer_in};
 pub use ask::ask;
 
 use aq_wait_engine::question::{Command, Route};

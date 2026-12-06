@@ -68,22 +68,53 @@ async fn owner_id(policy: &Policy) -> Result<Uuid> {
         .ok_or(Error::NotFound)
 }
 
+/// The interactive Discord prompt of an escalation bound to an actual AQ
+/// decision: `sent` with the message a reply refers to, `failed` after an
+/// unsuccessful delivery, else `pending`. Null for a notification-only one.
+async fn interactive(policy: &Policy, decision: Uuid, revision: u64) -> Result<Value> {
+    let revision = i64::try_from(revision).map_err(|_| Error::Invalid)?;
+    let row = sqlx::query("SELECT EXISTS(SELECT 1 FROM owner_decision_escalations WHERE decision_id=$1 AND revision=$2) AS bound,(SELECT min(message_id) FROM owner_gate_discord_prompts WHERE decision_id=$1 AND revision=$2) AS message_id,(SELECT failures FROM owner_decision_prompt_failures WHERE decision_id=$1 AND revision=$2) AS failures")
+        .bind(decision).bind(revision).fetch_one(&policy.service().pool).await?;
+    if !row.get::<bool, _>("bound") {
+        return Ok(Value::Null);
+    }
+    let message: Option<String> = row.get("message_id");
+    let failures: Option<i64> = row.get("failures");
+    let state = match (&message, failures) {
+        (Some(_), _) => "sent",
+        (None, Some(_)) => "failed",
+        (None, None) => "pending",
+    };
+    Ok(json!({"state": state, "message_id": message, "failures": failures.unwrap_or(0)}))
+}
+
 impl Policy {
     /// Records the escalation (or its resolution) and answers the outcome with
     /// the route and delivery state. A retry of the same revision replays.
     pub async fn escalate_to_owner(&self, request: OwnerEscalation) -> Result<Value> {
+        self.escalate_to_owner_linked(request, None).await
+    }
+
+    /// [`Self::escalate_to_owner`] with the AQ link of the actual decision,
+    /// when the escalation names one; else the task's or project's link.
+    pub async fn escalate_to_owner_linked(
+        &self,
+        request: OwnerEscalation,
+        decision_link: Option<String>,
+    ) -> Result<Value> {
         let request = request.normalized(crate::platform_diagnostics::scrub)?;
         let row = sqlx::query("SELECT binding->>'name' AS name,(binding->>'graph_workspace_id')::uuid AS workspace_id FROM project_execution_bindings WHERE project_id=$1 AND binding->>'enabled'='true'")
             .bind(request.project_id).fetch_optional(&self.service().pool).await?.ok_or(Error::NotFound)?;
         let workspace: Uuid = row.get("workspace_id");
         let name: Option<String> = row.get("name");
         let origin = self.service().public_origin.trim_end_matches('/');
-        let link = match request.task_id {
-            Some(task) => format!(
+        let link = match (decision_link, request.task_id) {
+            (Some(link), _) => link,
+            (None, Some(task)) => format!(
                 "{origin}/api/human/projects/{}/tasks/{task}",
                 request.project_id
             ),
-            None => format!("{origin}/api/projects/{}", request.project_id),
+            (None, None) => format!("{origin}/api/projects/{}", request.project_id),
         };
         let context = Context {
             workspace_id: workspace,
@@ -123,7 +154,11 @@ impl Policy {
             }
             None => (Vec::new(), "not_routed", Value::Null),
         };
+        let interactive = interactive(self, decision, revision).await?;
         let attention = match (route, delivery) {
+            // The bot's own prompt reached the owner's channel.
+            _ if interactive["state"] == "sent" => None,
+            _ if interactive["state"] == "failed" => Some("interactive_delivery_failed"),
             (_, "accepted") => None,
             (_, "failed") => Some("delivery_failed"),
             (_, "unknown") => Some("delivery_unknown"),
@@ -143,6 +178,7 @@ impl Policy {
             "delivery": delivery,
             "deliveries": items,
             "attention": attention,
+            "interactive": interactive,
             "approval": "none",
         }))
     }

@@ -1,21 +1,31 @@
-//! Owner decisions for scheduler-owned, individually waivable conditions.
+//! Owner decisions answered from Discord and AQ supervisor chat: the startup
+//! checkpoint exception (a scheduler-owned, individually waivable condition)
+//! and F5 owner questions that a supervisor escalated with its own choices.
+//! Every entry point resolves through [`apply`] against the decision's own
+//! table; nothing here is a second gate.
 mod chat;
+mod choices;
 pub(crate) mod discord;
+mod escalation;
+mod question;
 mod startup;
 
 pub(crate) use chat::routes;
+pub(crate) use escalation::escalate;
 pub(crate) use startup::{StartupGate, resolve_startup};
 
 #[cfg(feature = "test-support")]
 pub use self::{
     discord::{
         fixture_dispatch as discord_fixture_dispatch, fixture_prompt as discord_fixture_prompt,
+        fixture_publish as discord_fixture_publish,
     },
     startup::fixture_startup as owner_gate_fixture_startup,
 };
 
 use crate::agent_access::supervisor_conversation::system_message_in;
 use crate::{AppState, error::AppError, store::User};
+use choices::{Answer, Item};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -64,76 +74,26 @@ impl Decision {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Choice {
-    Allow,
-    KeepBlocked,
+/// The kind of decision a prompt or reply names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Startup,
+    Question,
 }
 
-impl Choice {
-    const ALL: [Self; 2] = [Self::Allow, Self::KeepBlocked];
-
-    fn code(self) -> &'static str {
+impl Kind {
+    fn as_str(self) -> &'static str {
         match self {
-            Self::Allow => "allow",
-            Self::KeepBlocked => "keep_blocked",
+            Self::Startup => "startup",
+            Self::Question => "question",
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Allow => "Allow this startup input",
-            Self::KeepBlocked => "Keep blocked",
-        }
-    }
-
-    fn text(self, text: &str) -> bool {
-        match self {
-            Self::Allow => matches!(
-                text,
-                "allow this startup input"
-                    | "go ahead"
-                    | "yes, go ahead"
-                    | "please go ahead"
-                    | "go ahead with this startup input"
-            ),
-            Self::KeepBlocked => {
-                matches!(text, "keep blocked" | "keep it blocked" | "do not proceed")
-            }
-        }
-    }
-}
-
-enum Answer<'a> {
-    Button(Choice),
-    Text(&'a str),
-}
-
-impl Answer<'_> {
-    fn choice(&self) -> Option<Choice> {
-        match self {
-            Self::Button(choice) => Some(*choice),
-            Self::Text(text) => {
-                // Match whole, bounded phrases. Quoting, negation, conditions and
-                // combined requests must never reduce to a positive substring.
-                let normalized = text
-                    .trim()
-                    .trim_end_matches(['.', '!'])
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_lowercase();
-                Choice::ALL
-                    .into_iter()
-                    .find(|choice| choice.text(&normalized))
-            }
-        }
-    }
-
-    fn digest(&self) -> [u8; 32] {
-        match self {
-            Self::Button(choice) => Sha256::digest(choice.code().as_bytes()).into(),
-            Self::Text(text) => Sha256::digest(text.as_bytes()).into(),
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "startup" => Some(Self::Startup),
+            "question" => Some(Self::Question),
+            _ => None,
         }
     }
 }
@@ -142,20 +102,71 @@ impl Answer<'_> {
 struct Receipt {
     disposition: String,
     acknowledgment: String,
+    /// A newly recorded question answer resolves its notification after commit.
+    #[serde(skip)]
+    answered: Option<crate::agent_access::questions::Recorded>,
+}
+
+impl Receipt {
+    fn new(disposition: &str, acknowledgment: String) -> Self {
+        Self {
+            disposition: disposition.into(),
+            acknowledgment,
+            answered: None,
+        }
+    }
+
+    /// Best-effort follow-up once the receipt committed.
+    async fn committed(mut self, state: &AppState) -> Self {
+        if let Some(answered) = self.answered.take() {
+            answered.notify(state).await;
+        }
+        self
+    }
 }
 
 struct Reply<'a> {
     source: &'static str,
     event: &'a str,
+    kind: Kind,
     decision: Uuid,
     revision: i64,
     origin: Value,
     answer: Answer<'a>,
 }
 
+/// What one subject kind decided for a reply.
+struct Outcome {
+    disposition: &'static str,
+    choice: Option<String>,
+    acknowledgment: String,
+    answered: Option<crate::agent_access::questions::Recorded>,
+}
+
+impl Outcome {
+    fn of(disposition: &'static str, choice: Option<&Item>, acknowledgment: String) -> Self {
+        Self {
+            disposition,
+            choice: choice.map(|item| item.code.clone()),
+            acknowledgment,
+            answered: None,
+        }
+    }
+
+    /// The decision is not open at the replied revision. The selected choice
+    /// is still recorded with the receipt.
+    fn stale(choice: Option<&Item>) -> Self {
+        Self::of(
+            "stale",
+            choice,
+            "This decision is no longer open at that revision. Open the current decision before replying.".into(),
+        )
+    }
+}
+
 /// The source-specific entry point authenticates and binds the origin first.
-/// Owner authority, current refusal, decision revision, replay and side effects
-/// are then checked together in this transaction.
+/// Owner authority, the decision's current state, its revision, replay and
+/// side effects are then checked together in this transaction.
 async fn apply(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -169,7 +180,7 @@ async fn apply(
             reply.decision,
             reply.revision,
             reply.origin,
-            hex::encode(reply.answer.digest())
+            hex::encode(Sha256::digest(reply.answer.bytes()))
         ]))
         .map_err(|_| AppError::Internal)?,
     )
@@ -184,6 +195,44 @@ async fn apply(
     if let Some(receipt) = replay(tx, &reply, &hash).await? {
         return Ok(receipt);
     }
+    let outcome = match reply.kind {
+        Kind::Startup => startup_reply(state, tx, &reply, now).await?,
+        Kind::Question => question::reply(state, tx, user, &reply, now).await?,
+    };
+    sqlx::query(
+        "INSERT INTO owner_gate_replies
+            (source,event_id,owner_id,decision_id,request_digest,origin,expected_revision,
+             choice,disposition,acknowledgment,received_at_ms,subject_kind)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+    )
+    .bind(reply.source)
+    .bind(reply.event)
+    .bind(user.id)
+    .bind(reply.decision)
+    .bind(hash.as_slice())
+    .bind(&reply.origin)
+    .bind(reply.revision)
+    .bind(&outcome.choice)
+    .bind(outcome.disposition)
+    .bind(&outcome.acknowledgment)
+    .bind(now)
+    .bind(reply.kind.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(crate::error::db)?;
+    Ok(Receipt {
+        disposition: outcome.disposition.into(),
+        acknowledgment: outcome.acknowledgment,
+        answered: outcome.answered,
+    })
+}
+
+async fn startup_reply(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    reply: &Reply<'_>,
+    now: i64,
+) -> Result<Outcome> {
     let decision: Decision =
         sqlx::query_as("SELECT * FROM owner_gate_decisions WHERE id=$1 FOR UPDATE")
             .bind(reply.decision)
@@ -191,7 +240,8 @@ async fn apply(
             .await
             .map_err(crate::error::db)?
             .ok_or_else(not_found)?;
-    let choice = reply.answer.choice();
+    let items = choices::startup();
+    let choice = reply.answer.select(&items).map(|i| &items[i]);
     let current: Option<bool> = sqlx::query_scalar(
         "SELECT r.owner_gate_decision IS NOT DISTINCT FROM $2 AND r.refusal->>'code'=$3
          FROM task_offer_refusals r WHERE r.task_id=$1 AND r.project_id=$4 FOR UPDATE",
@@ -203,81 +253,70 @@ async fn apply(
     .fetch_optional(&mut **tx)
     .await
     .map_err(crate::error::db)?;
-    let project: Option<(i64, bool)> = sqlx::query_as(
+    let project = project_state(tx, decision.project_id).await?;
+    let answered = answered(tx, decision.id).await?;
+    let Some((_, paused)) = project.filter(|(revision, _)| {
+        reply.revision == REVISION
+            && decision.project_revision == *revision
+            && current == Some(true)
+            && !answered
+    }) else {
+        return Ok(Outcome::stale(choice));
+    };
+    Ok(match choice {
+        None => Outcome::of("clarify", None, choices::clarify(&items)),
+        Some(_) if !task_is_current(state, &decision).await? => {
+            // Retire this prompt. A new refusal on the current task
+            // revision can open a new decision.
+            sqlx::query("UPDATE task_offer_refusals SET owner_gate_decision=NULL WHERE owner_gate_decision=$1 AND task_id=$2")
+                .bind(decision.id)
+                .bind(decision.task_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(crate::error::db)?;
+            Outcome::of(
+                "stale",
+                choice,
+                "The task changed after this decision was opened. Check the current task before replying.".into(),
+            )
+        }
+        Some(item) if item.code == "keep_blocked" => Outcome::of(
+            "kept",
+            choice,
+            "Decision recorded. The startup limit still applies.".into(),
+        ),
+        Some(_) => Outcome::of(
+            "released",
+            choice,
+            release(tx, &decision, paused, now).await?,
+        ),
+    })
+}
+
+/// The enabled project binding's revision and whether it is paused.
+async fn project_state(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+) -> Result<Option<(i64, bool)>> {
+    sqlx::query_as(
         "SELECT revision, paused IS NOT NULL FROM project_execution_bindings
          WHERE project_id=$1 AND binding @> '{\"enabled\":true}' FOR SHARE",
     )
-    .bind(decision.project_id)
+    .bind(project)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(crate::error::db)?;
-    let answered: bool = sqlx::query_scalar(
+    .map_err(crate::error::db)
+}
+
+async fn answered(tx: &mut Transaction<'_, Postgres>, decision: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM owner_gate_replies WHERE decision_id=$1
-          AND disposition IN ('released','kept'))",
+          AND disposition IN ('released','kept','answered'))",
     )
-    .bind(decision.id)
+    .bind(decision)
     .fetch_one(&mut **tx)
     .await
-    .map_err(crate::error::db)?;
-    let (disposition, acknowledgment) = if let Some((revision, paused)) = project
-        && reply.revision == REVISION
-        && decision.project_revision == revision
-        && current == Some(true)
-        && !answered
-    {
-        match choice {
-            None => (
-                "clarify",
-                format!(
-                    "Which action do you want for this task? Choose \"{}\" or \"{}\".",
-                    Choice::Allow.label(),
-                    Choice::KeepBlocked.label()
-                ),
-            ),
-            Some(_) if !task_is_current(state, &decision).await? => {
-                // Retire this prompt. A new refusal on the current task
-                // revision can open a new decision.
-                sqlx::query("UPDATE task_offer_refusals SET owner_gate_decision=NULL WHERE owner_gate_decision=$1 AND task_id=$2")
-                    .bind(decision.id)
-                    .bind(decision.task_id)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(crate::error::db)?;
-                ("stale", "The task changed after this decision was opened. Check the current task before replying.".into())
-            }
-            Some(Choice::KeepBlocked) => (
-                "kept",
-                "Decision recorded. The startup limit still applies.".into(),
-            ),
-            Some(Choice::Allow) => ("released", release(tx, &decision, paused, now).await?),
-        }
-    } else {
-        ("stale", "This decision is no longer open at that revision. Open the current decision before replying.".into())
-    };
-    sqlx::query(
-        "INSERT INTO owner_gate_replies
-            (source,event_id,owner_id,decision_id,request_digest,origin,expected_revision,
-             choice,disposition,acknowledgment,received_at_ms)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    )
-    .bind(reply.source)
-    .bind(reply.event)
-    .bind(user.id)
-    .bind(reply.decision)
-    .bind(hash.as_slice())
-    .bind(&reply.origin)
-    .bind(reply.revision)
-    .bind(choice.map(Choice::code))
-    .bind(disposition)
-    .bind(&acknowledgment)
-    .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(crate::error::db)?;
-    Ok(Receipt {
-        disposition: disposition.into(),
-        acknowledgment,
-    })
+    .map_err(crate::error::db)
 }
 
 async fn task_is_current(state: &AppState, decision: &Decision) -> Result<bool> {
@@ -340,10 +379,7 @@ async fn replay(
             "decision reply identity already used".into(),
         ));
     }
-    Ok(Some(Receipt {
-        disposition,
-        acknowledgment,
-    }))
+    Ok(Some(Receipt::new(&disposition, acknowledgment)))
 }
 
 async fn release(
@@ -358,25 +394,7 @@ async fn release(
         .execute(&mut **tx)
         .await
         .map_err(crate::error::db)?;
-    let holds: Vec<String> = sqlx::query_scalar(
-        "SELECT reason FROM task_holds_current WHERE task_id=$1 ORDER BY reason",
-    )
-    .bind(decision.task_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(crate::error::db)?;
-    let mut blockers: Vec<_> = holds
-        .iter()
-        .map(|code| aq_machine_control::holds::phrase(code))
-        .collect();
-    if paused {
-        blockers.insert(0, "project execution is paused".into());
-    }
-    let status = if blockers.is_empty() {
-        "AQ will check remaining scheduling gates before starting work.".into()
-    } else {
-        format!("Recorded blockers still apply. {}.", blockers.join(". "))
-    };
+    let status = blockers(tx, decision.task_id, paused).await?;
     let message = format!(
         "Owner decision {} allows the exact startup input for task {}. {}",
         decision.id, decision.task_id, status
@@ -387,37 +405,33 @@ async fn release(
     ))
 }
 
+/// What still stands between the task and a start after this decision.
+async fn blockers(tx: &mut Transaction<'_, Postgres>, task: Uuid, paused: bool) -> Result<String> {
+    let holds: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM task_holds_current WHERE task_id=$1 ORDER BY reason",
+    )
+    .bind(task)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(crate::error::db)?;
+    let mut blockers: Vec<_> = holds
+        .iter()
+        .map(|code| aq_machine_control::holds::phrase(code))
+        .collect();
+    if paused {
+        blockers.insert(0, "project execution is paused".into());
+    }
+    Ok(if blockers.is_empty() {
+        "AQ will check remaining scheduling gates before starting work.".into()
+    } else {
+        format!("Recorded blockers still apply. {}.", blockers.join(". "))
+    })
+}
+
 fn not_found() -> AppError {
     AppError::NotFound("owner gate decision not found in this thread".into())
 }
 
 fn denied() -> AppError {
     AppError::Forbidden("current owner identity required for this decision reply".into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_complete_unconditional_choices_are_actionable() {
-        assert!(matches!(
-            Answer::Text(" Yes, go ahead! ").choice(),
-            Some(Choice::Allow)
-        ));
-        assert!(matches!(
-            Answer::Text("keep it blocked").choice(),
-            Some(Choice::KeepBlocked)
-        ));
-        for text in [
-            "yes",
-            "go ahead if tests pass",
-            "don't go ahead",
-            "\"go ahead\"",
-            "go ahead or keep blocked",
-            "go ahead?",
-        ] {
-            assert!(Answer::Text(text).choice().is_none(), "{text}");
-        }
-    }
 }
