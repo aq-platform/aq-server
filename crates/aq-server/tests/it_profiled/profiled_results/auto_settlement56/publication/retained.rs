@@ -2,11 +2,25 @@ use super::*;
 
 #[tokio::test]
 async fn retained_result_publishes_then_completes_and_advances_source() {
+    Box::pin(publishes_on_current_base(false)).await;
+}
+
+/// An external publication advanced main before admission. AQ's older recorded
+/// head must not become the candidate base: that can conflict before any push.
+#[tokio::test]
+async fn current_base_with_stale_recorded_head_publishes_the_retained_result() {
+    Box::pin(publishes_on_current_base(true)).await;
+}
+
+async fn publishes_on_current_base(stale_recorded_head: bool) {
     use aq_server::profiled_execution::settlement::publication;
     let p = publish_env().await;
     let env = &p.env;
     let pool = env.f.db.pool().await;
     let base = admitted(env).await.resolved_object.hex;
+    if stale_recorded_head {
+        seed_older_recorded_head(env).await;
+    }
     let candidate = "c".repeat(40);
     let peer = git_peer(
         pool.clone(),
@@ -32,6 +46,19 @@ async fn retained_result_publishes_then_completes_and_advances_source() {
         "dependents released only after publication"
     );
     check_publication_requests(&sent, &base, &env.checkpoint);
+    let (_, evidence) = evidence_rows(env)
+        .await
+        .into_iter()
+        .find(|(_, value)| value["report_id"] == json!(env.report.report_id))
+        .unwrap();
+    assert_eq!(
+        evidence["recorded_head"]["hex"],
+        if stale_recorded_head {
+            "b".repeat(40)
+        } else {
+            base.clone()
+        }
+    );
     // The project's source head advanced to the published commit, retained by
     // the candidate handle.
     let source = &admitted(env).await;
@@ -47,7 +74,7 @@ async fn retained_result_publishes_then_completes_and_advances_source() {
     .expect("source head");
     assert_eq!(head.oid, candidate);
     assert_eq!(head.previous, base);
-    assert_eq!(head.sequence, 1);
+    assert_eq!(head.sequence, if stale_recorded_head { 2 } else { 1 });
     assert_eq!(json!(head.retention_handle), sent[0]["operation_id"]);
     // Replay is idempotent and does no aq-git I/O (no socket listens now).
     std::fs::remove_file(&p.socket).unwrap();
@@ -57,6 +84,30 @@ async fn retained_result_publishes_then_completes_and_advances_source() {
         .unwrap();
     assert_eq!(again.disposition, AutoDisposition::Confirmed);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+async fn seed_older_recorded_head(env: &AutoEnv) {
+    use aq_server::profiled_execution::settlement::publication::SourceHead;
+    let source = admitted(env).await;
+    let candidate_op = Uuid::new_v4();
+    let head = SourceHead {
+        schema_version: 1,
+        project_id: source.project_id,
+        repository_id: source.repository_id,
+        binding_generation: source.repository_binding_generation,
+        target: "refs/heads/main".into(),
+        sequence: 1,
+        oid: "b".repeat(40),
+        retention_handle: candidate_op,
+        candidate_operation_id: candidate_op,
+        publication_operation_id: Uuid::new_v4(),
+        previous: "f".repeat(40),
+    };
+    // Historical publication evidence, separate from this report's source.
+    sqlx::query("INSERT INTO profiled_delivery_evidence(attempt_id,source_operation_id,state,evidence,recorded_at_ms) VALUES($1,$2,'published',$3,$4)")
+        .bind(env.report.binding.attempt_id).bind(Uuid::new_v4())
+        .bind(json!({"source_head":head})).bind(NOW as i64)
+        .execute(&env.f.db.pool().await).await.unwrap();
 }
 
 /// Owner decision 2026-11-13: an attempt that finishes successfully without

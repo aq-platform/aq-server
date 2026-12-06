@@ -2,6 +2,10 @@ use super::*;
 
 pub(super) struct Prepared<'a> {
     pub(super) publication: &'a Publication,
+    /// The original target, or after a `target_moved` refusal its rebased one.
+    pub(super) target: PublicationTarget,
+    /// The head AQ had recorded (or the lineage base) when publication started.
+    pub(super) recorded: ObjectId,
     pub(super) base: ObjectId,
     pub(super) candidate: Candidate,
 }
@@ -13,13 +17,15 @@ impl Prepared<'_> {
         result: Option<&Value>,
         head: Option<&SourceHead>,
     ) -> Value {
-        self.publication
+        let mut evidence = self
             .target
             .evidence(&self.base, self.candidate.oid())
-            .render(phase, result, head)
+            .render(phase, result, head);
+        evidence["recorded_head"] = json!(self.recorded);
+        evidence
     }
     /// Replaces this owner's fence with the final evidence. A published head
-    /// advances by compare-and-swap from the exact expected_old; if the recorded
+    /// advances by compare-and-swap from the frozen recorded AQ head; if that
     /// head moved meanwhile, the publication is recorded indeterminate (held).
     pub(super) async fn record(&self, state: &AppState, recorded: Recorded) -> Result<Step> {
         let publication = self.publication;
@@ -31,7 +37,7 @@ impl Prepared<'_> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,57))")
             .bind(format!(
                 "aq-d1-source-head:{}:{}",
-                admitted.repository_id, publication.target.policy.target
+                admitted.repository_id, self.target.policy.target
             ))
             .execute(&mut *tx)
             .await
@@ -58,39 +64,17 @@ impl Prepared<'_> {
         let admitted = &r.spec.source;
         let row = match recorded {
             Recorded::Published { outcome, head } => {
-                let mut current = current_head(
+                let current = current_head(
                     &mut **tx,
                     admitted.project_id,
                     admitted.repository_id,
                     admitted.repository_binding_generation,
-                    &publication.target.policy.target,
+                    &self.target.policy.target,
                 )
                 .await?;
-                // An external fast-forward may precede this admitted base.
-                // Only a retained sync newer than the latest AQ publication
-                // can bridge that gap; a later AQ publication still wins.
-                if let Some(head) = &mut current
-                    && head.oid != self.base.hex
-                {
-                    let superseded: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM profiled_main_syncs m
-                         WHERE m.project_id=$1 AND m.repository_id=$2 AND m.binding_generation=$3
-                           AND m.reference=$4 AND m.head=$5
-                           AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence e WHERE e.state='published'
-                             AND e.evidence->'source_head'->>'repository_id'=$2::uuid::text
-                             AND e.evidence->'source_head'->>'target'=$4
-                             AND e.recorded_at_ms>=m.synced_at_ms))")
-                        .bind(admitted.project_id).bind(admitted.repository_id)
-                        .bind(admitted.repository_binding_generation as i64)
-                        .bind(&publication.target.policy.target).bind(&self.base.hex)
-                        .fetch_one(&mut **tx).await.map_err(db)?;
-                    if superseded {
-                        head.oid = self.base.hex.clone();
-                    }
-                }
-                if let Some(head) = publication
+                if let Some(head) = self
                     .target
-                    .advance(current.as_ref(), &self.base, head)
+                    .advance(current.as_ref(), (&self.recorded, &self.base), head)
                     .map_err(|_| conflict())?
                 {
                     ("published", outcome, Some(head))
