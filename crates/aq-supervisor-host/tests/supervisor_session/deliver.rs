@@ -407,6 +407,18 @@ async fn live_mail(recover: bool) {
                 .iter()
                 .any(|m| m["message_id"] == json!(id) && m["body"] == "Please reply.")
         );
+        // Listing advances the delivery cursor, but only a body read (or an
+        // explicit acknowledgement) creates a read receipt. Have the native
+        // fixture follow the queued message through the live broker too.
+        let pointer = f.owner_pointer(id);
+        f.input(&pointer).await;
+        f.wait_input(&pointer).await;
+        f.wait_idle().await;
+        let read: Value =
+            serde_json::from_slice(&std::fs::read(f.home().join("message.body.json")).unwrap())
+                .unwrap();
+        assert_eq!(read["message_id"], json!(id));
+        assert_eq!(read["body"], "Please reply.");
         let (enabled, after): (bool, Value) = sqlx::query_as(
             "SELECT enabled,profile FROM supervisor_controls WHERE conversation_id=$1",
         )
