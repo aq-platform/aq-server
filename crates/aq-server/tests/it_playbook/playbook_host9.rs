@@ -261,6 +261,9 @@ mod adapters {
         /// Storage latency inside a command: each attempt-count read moves
         /// this clock by that many ms.
         pub read_cost: Mutex<Option<(Arc<AtomicI64>, i64)>>,
+        /// While set, the attempt-count read inside a command does not answer
+        /// (the transient `playbook_capacity_exhausted` of a busy store).
+        pub unavailable: Mutex<bool>,
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -279,6 +282,9 @@ mod adapters {
         async fn attempts(&self, _: Uuid) -> Result<(u32, u32)> {
             if let Some((clock, ms)) = self.read_cost.lock().unwrap().as_ref() {
                 clock.fetch_add(*ms, Ordering::SeqCst);
+            }
+            if *self.unavailable.lock().unwrap() {
+                return Err(Error::Overloaded);
             }
             Ok(*self.attempts.lock().unwrap())
         }
@@ -396,6 +402,7 @@ mod adapters {
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
             read_cost: Mutex::default(),
+            unavailable: Mutex::default(),
         });
         let service = Service::new_host2(
             &f.state,
@@ -2068,6 +2075,7 @@ mod delivery {
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
             read_cost: Mutex::default(),
+            unavailable: Mutex::default(),
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2946,6 +2954,8 @@ mod delivery {
             github::GitHubResult,
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
+        // Task 6e732601: a rejected first read recovers on the timer to one publication.
+        mod read_recovery;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
