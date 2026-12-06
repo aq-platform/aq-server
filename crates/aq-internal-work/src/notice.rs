@@ -34,6 +34,9 @@ pub fn supervisor(row: &Row) -> String {
     let reason = row.reason.as_ref().map_or_else(|| "unknown".into(), name);
     let detail = row.detail.as_deref().unwrap_or_default();
     let _ = writeln!(text, "Reason: {reason}: {}", clip(detail));
+    if let Some(diagnostic) = row.diagnostic() {
+        let _ = writeln!(text, "Diagnostic: {}", name(&diagnostic));
+    }
     if let Some(earlier) = row.retry_of {
         let _ = writeln!(text, "It retried run {earlier}.");
     } else if !row.escalate {
@@ -62,8 +65,17 @@ pub fn supervisor(row: &Row) -> String {
         "If nobody retries or escalates it within 30 minutes, it goes to the owner."
     );
     let _ = writeln!(text, "Attempts:");
-    if row.attempts.is_empty() {
-        let _ = writeln!(text, "- none: no candidate ran");
+    match row.diagnostic() {
+        _ if !row.attempts.is_empty() => {}
+        Some(crate::Diagnostic::RecordedFailure) => {
+            let _ = writeln!(
+                text,
+                "- none: the server recorded this failure itself; no model was asked"
+            );
+        }
+        _ => {
+            let _ = writeln!(text, "- none: no candidate ran");
+        }
     }
     for attempt in &row.attempts {
         let reason = attempt

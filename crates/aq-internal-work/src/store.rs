@@ -8,7 +8,7 @@ use serde_json::Value;
 use sqlx::{PgPool, postgres::PgRow};
 
 /// The failure detail of a task whose deadline passed while it was queued.
-const QUEUED_PAST_DEADLINE: &str = "deadline passed before a runner took the task";
+pub(crate) const QUEUED_PAST_DEADLINE: &str = "deadline passed before a runner took the task";
 
 mod attempts;
 mod claims;

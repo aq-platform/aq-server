@@ -13,13 +13,13 @@ use crate::subscription::{
     Identity, copy_back, exec_arguments, exec_finish, exec_overrides, native_command, read_reply,
     redact_login, stage_login,
 };
-use aq_internal_work::{Reason, Usage, validate};
+use aq_internal_work::{Reason, Usage, diagnostic::launch, validate};
 use serde_json::Value;
 use std::{path::Path, process::ExitStatus};
 use zeroize::Zeroizing;
 
 /// The failure of a Codex agent candidate on a host whose sandbox fails its probe.
-pub(crate) const SANDBOX_CANNOT_START: &str = "codex sandbox cannot start on this host";
+pub(crate) const SANDBOX_CANNOT_START: &str = launch::SANDBOX_CANNOT_START;
 
 /// Runs `run`'s task once on the Codex login of `h` in its session.
 /// The per-run home under `homes` and working directory under `scratch` are
@@ -67,7 +67,7 @@ fn native(
         "read-only"
     };
     let args = exec_arguments(sandbox, &candidate.model, cwd, output)
-        .map_err(|_| failure(Reason::ProviderError, "native run could not be prepared"))?;
+        .map_err(|_| failure(Reason::ProviderError, launch::NOT_PREPARED))?;
     // The level's effort; without one Codex keeps its default.
     let mut overrides = exec_overrides(candidate.reasoning.as_deref());
     if agent {
@@ -138,7 +138,7 @@ impl Captured {
             run.keep(transcript.finish(|text| redact(text.to_owned())));
         }
         let (status, stdout) =
-            ran.map_err(|_| failure(Reason::ProviderError, "native run could not start"))?;
+            ran.map_err(|_| failure(Reason::ProviderError, launch::NOT_STARTED))?;
         if !agent {
             events = Events::parse(&stdout);
         }
@@ -175,7 +175,7 @@ async fn attempt(
         return Err(failure(Reason::ProviderUnavailable, SANDBOX_CANNOT_START));
     }
     let auth = stage_login(&h.secret_file, home, identity)
-        .map_err(|_| failure(Reason::ProviderUnavailable, "login file unusable"))?;
+        .map_err(|_| failure(Reason::ProviderUnavailable, launch::LOGIN_UNUSABLE))?;
     let auth_path = home.join("auth.json");
     // From here on the login is copied back however this ends, a panic
     // included, and before the run's directories go.
