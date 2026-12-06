@@ -989,7 +989,7 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     };
     let mut db = c.pool.acquire().await.unwrap();
     let old = plan(&mut db).await.pop().unwrap();
-    delivery_store::sent(&mut db, &old, NOW as i64)
+    delivery_store::sent(&mut db, &old, NOW as i64, Uuid::new_v4())
         .await
         .unwrap();
     assert!(plan(&mut db).await.is_empty());
@@ -1008,7 +1008,7 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     let fresh = plan(&mut db).await.pop().unwrap();
     assert_eq!(fresh.pending, old.pending);
     assert_ne!(fresh.facts, old.facts, "the new event has a distinct ID");
-    delivery_store::sent(&mut db, &fresh, NOW as i64)
+    delivery_store::sent(&mut db, &fresh, NOW as i64, Uuid::new_v4())
         .await
         .unwrap();
     assert!(plan(&mut db).await.is_empty());
