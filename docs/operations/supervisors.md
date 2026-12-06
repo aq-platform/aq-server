@@ -396,7 +396,14 @@ row.
   mechanism is the stalled one, or already failed for the finding, is skipped:
   a stalled publication repair (`forge_publication`) recovers through
   `result.delivery.ancestry` when the head is on main, else `task.retry` with
-  `fresh=true`. A project supervisor acts only in its own project; when it
+  `fresh=true`. A Git-granted result whose playbook never dispatched and whose
+  head the owner merged outside AQ (stale delivery) also recovers through
+  `result.delivery.ancestry`: AQ records the delivery once and settles it
+  through the delivery playbook's `work.complete` settlement (task completed,
+  claim released, decision `completed`), never by `attempt.abandon` and
+  `task.complete`. It is refused with `publication_in_flight` while a
+  publication operation for the result is running or queued
+  ([procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result)). A project supervisor acts only in its own project; when it
   lacks a grant, the global supervisor acts if it has one. Each path runs at
   most `attempts_per_path` times with backoff from `backoff_base_ms` doubling
   up to `backoff_max_ms`. Action IDs derive from the finding, command and
