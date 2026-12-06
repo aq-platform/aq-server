@@ -131,9 +131,6 @@ pub struct Controller {
     /// Failed steps in a row and when the first of them failed.
     failures: u64,
     failing_since: Option<u64>,
-    /// The session row may carry a step failure (from this process or an
-    /// earlier one) that a successful step must clear.
-    error_shown: bool,
 }
 impl Controller {
     pub fn new(config: ServiceConfig, pool: PgPool) -> Result<Self> {
@@ -162,7 +159,6 @@ impl Controller {
             stage: "control",
             failures: 0,
             failing_since: None,
-            error_shown: true,
         })
     }
     /// Integration fixtures point at the built host binary, never a different runtime.
@@ -222,10 +218,9 @@ impl Controller {
     pub(crate) async fn report_error(&mut self, stage: &'static str, now: u64) {
         self.failures = self.failures.saturating_add(1);
         let since = *self.failing_since.get_or_insert(now);
-        self.error_shown = true;
         let message = failure_message(stage, self.failures, since);
         let _ = sqlx::query(
-            "UPDATE supervisor_sessions SET last_error=$3,heartbeat_at_ms=$2 WHERE conversation_id=$1",
+            "UPDATE supervisor_sessions SET last_error=$3,heartbeat_at_ms=$2,controller_error_since_ms=COALESCE(controller_error_since_ms,$2),controller_errors=controller_errors+1 WHERE conversation_id=$1",
         )
         .bind(self.config.conversation_id)
         .bind(now as i64)
@@ -233,21 +228,14 @@ impl Controller {
         .execute(&self.pool)
         .await;
     }
-    /// A successful step ends a run of failures and clears their signal.
-    async fn recovered(&mut self) {
+    /// Persist every successful pass independently of the liveness heartbeat,
+    /// including after adoption of a session from an earlier controller.
+    async fn recovered(&mut self, now: u64) -> Result<()> {
+        sqlx::query("UPDATE supervisor_sessions SET last_controller_step_at_ms=$2,controller_error_since_ms=NULL,controller_errors=0,last_error=NULL WHERE conversation_id=$1")
+            .bind(self.config.conversation_id).bind(now as i64).execute(&self.pool).await?;
         self.failures = 0;
         self.failing_since = None;
-        if self.error_shown
-            && sqlx::query(
-                "UPDATE supervisor_sessions SET last_error=NULL WHERE conversation_id=$1 AND last_error IS NOT NULL",
-            )
-            .bind(self.config.conversation_id)
-            .execute(&self.pool)
-            .await
-            .is_ok()
-        {
-            self.error_shown = false;
-        }
+        Ok(())
     }
     /// The stage the last step reached; the stage that failed if it failed.
     pub fn stage(&self) -> &'static str {
@@ -356,10 +344,15 @@ impl Controller {
     /// success clears an earlier failure's signal.
     pub async fn step(&mut self, now: u64) -> Result<()> {
         self.stage = "control";
-        let outcome = self.reconcile(now).await;
-        match &outcome {
-            Ok(()) => self.recovered().await,
-            Err(_) => self.report_error(self.stage, now).await,
+        let outcome = match self.reconcile(now).await {
+            Ok(()) => {
+                self.stage = "health";
+                self.recovered(now).await
+            }
+            Err(error) => Err(error),
+        };
+        if outcome.is_err() {
+            self.report_error(self.stage, now).await;
         }
         outcome
     }
