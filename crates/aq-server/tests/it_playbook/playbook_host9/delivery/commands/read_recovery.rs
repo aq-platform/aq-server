@@ -180,6 +180,14 @@ impl Recovery {
             })
             .collect()
     }
+    /// The host's effect rows (its ledger) of one intent: their statuses.
+    async fn effect_rows(&self, intent: &str) -> Vec<String> {
+        let sql = "SELECT status FROM playbook_effects WHERE namespace_id=$1 AND generation=$2 AND intent_id=$3";
+        let namespace = &self.h.service.namespace;
+        let query = sqlx::query_scalar(sql).bind(namespace.namespace_id);
+        let query = query.bind(namespace.generation).bind(intent);
+        query.fetch_all(&self.h.pool().await).await.unwrap()
+    }
     /// The protected publication fence: dispatches retained for `result`.
     async fn dispatched(&self, result: Uuid) -> Vec<Uuid> {
         let sql = "SELECT operation_id FROM retained_publication_dispatches WHERE report_id=$1";
@@ -219,6 +227,38 @@ impl Recovery {
         assert!(self.publications().await.is_empty());
         assert!(self.pushes().is_empty());
         first
+    }
+}
+
+/// The server's log output, as an operator reads it on stderr.
+#[derive(Clone, Default)]
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl LogWriter {
+    /// Captures this thread's log, and the playbook owner thread's once a
+    /// driver is started under the returned guard.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+    fn lines(&self, containing: &str) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let lines = text.lines().filter(|line| line.contains(containing));
+        lines.map(str::to_owned).collect()
     }
 }
 
@@ -429,5 +469,80 @@ async fn a_result_superseded_during_recovery_never_publishes_on_its_replacements
         .filter(|run| run.outcome.as_deref() == Some("delivered"));
     assert_eq!(delivered.map(|run| &run.id).collect::<Vec<_>>(), [&own.run]);
     assert_ne!(own.run, first.id);
+    r.driver.stop().await.unwrap();
+}
+
+/// Task f2779dda: a delivery `work.read` the host refuses before its effect
+/// row exists leaves no row, and the engine keeps no reason (its receipt is
+/// `operation_rejected`). On the ordinary driver path (timer, fan-out, the
+/// registered `work.read` adapter) the host logs one classified warning for
+/// it, with its run and intent and nothing of the task. The read that later
+/// succeeds keeps its usual receipt and logs nothing.
+#[tokio::test]
+async fn a_read_refused_before_its_effect_row_logs_one_classified_diagnostic() {
+    const REFUSED: &str = "playbook host refused a dispatched command";
+    let (log, _trace) = LogWriter::capture();
+    let r = recovery().await;
+    let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
+    let first = r.rejected_first_read().await;
+    let effects = r.effects(&first.id).await;
+    let read = effects.iter().find(|e| e.command == "work.read").unwrap();
+    assert_eq!(read.status, "rejected");
+    // Refused before the host's ledger: no effect row for the intent.
+    assert_eq!(r.effect_rows(&read.id).await, Vec::<String>::new());
+
+    let refused = log.lines(REFUSED);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let line = &refused[0];
+    assert!(
+        line.starts_with(" WARN") || line.starts_with("WARN"),
+        "{line}"
+    );
+    for expected in [
+        "command=work.read".to_string(),
+        format!("intent={}", read.id),
+        format!("run={}", first.id),
+        "rejected".into(),
+        "host_adapter".into(),
+        "unavailable".into(),
+        "capacity_exhausted".into(),
+        "received_ms=".into(),
+        "remaining_at_receipt_ms=".into(),
+        "answered_ms=".into(),
+    ] {
+        assert!(line.contains(&expected), "{expected} not in {line}");
+    }
+    // Nothing of the task, its result or the host's reason text.
+    let p = &r.original;
+    for private in [
+        r.task.to_string(),
+        p.result_id.to_string(),
+        p.attempt_id.to_string(),
+        p.project_id.to_string(),
+        oid('a'),
+        "playbook_capacity_exhausted".into(),
+    ] {
+        assert!(!line.contains(&private), "{private} in {line}");
+    }
+
+    // The ordinary path: once the service is back, the timer's next run
+    // reads through the same adapter, which records its usual receipt.
+    *r.h.routing.unavailable.lock().unwrap() = false;
+    r.h.later(repeat);
+    let runs = r
+        .until("the recovery run delivers", |runs| {
+            runs.iter()
+                .any(|run| run.outcome.as_deref() == Some("delivered"))
+        })
+        .await;
+    let second = runs.iter().find(|run| run.id != first.id).unwrap();
+    let effects = r.effects(&second.id).await;
+    let read = effects.iter().find(|e| e.command == "work.read").unwrap();
+    assert_eq!(read.status, "completed");
+    assert_eq!(r.effect_rows(&read.id).await, ["observed"]);
+    // Still exactly the one line: success, admission and publication log no refusal.
+    assert_eq!(log.lines(REFUSED).len(), 1);
+    assert!(log.lines("playbook host could not settle").is_empty());
+    assert!(log.lines(&second.id).iter().all(|l| !l.contains(REFUSED)));
     r.driver.stop().await.unwrap();
 }
