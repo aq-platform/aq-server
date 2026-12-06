@@ -357,13 +357,16 @@ impl Sweep<'_> {
             .execute(&mut *tx)
             .await?;
         // Lock nodes before their accounting rows, as ingestion does. Candidates
-        // whose attempts are not all fenced/eligible or still have events stay put.
+        // whose attempts are not all fenced/eligible or still have events stay put,
+        // and so do those with a quarantined record not yet recovered.
         let query = format!(
             r#"SELECT p.node_id,p.message_id,p.charged_bytes FROM observation_packet_retention p
       WHERE p.recorded_at_ms<$2 AND cardinality(p.attempt_ids)>0
       AND NOT EXISTS(SELECT 1 FROM unnest(p.attempt_ids) a(id) WHERE NOT EXISTS(
         SELECT 1 FROM execution_attempts e JOIN retention_closed_attempts c USING(attempt_id) WHERE e.attempt_id=a.id AND {ELIGIBLE}))
       AND NOT EXISTS(SELECT 1 FROM observation_events o WHERE o.node_id=p.node_id AND o.sequence BETWEEN p.first_sequence AND p.last_sequence)
+      AND NOT EXISTS(SELECT 1 FROM observation_quarantine q WHERE q.node_id=p.node_id AND q.sequence BETWEEN p.first_sequence AND p.last_sequence
+        AND NOT EXISTS(SELECT 1 FROM observation_quarantine_recoveries v WHERE v.node_id=q.node_id AND v.sequence=q.sequence))
       ORDER BY p.node_id,p.message_id LIMIT $3"#
         );
         let rows = sqlx::query(&query)

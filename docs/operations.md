@@ -14,6 +14,10 @@ To give a reviewer an exact retained patch when result reads are not
 routable for them, see
 [Recover an exact retained patch for review](operations/retained-result-recovery.md).
 
+To preview, apply and reconcile observation records whose source has no
+enrollment or whose final drain is over, see
+[Observation quarantine and recovery](operations/observation-quarantine.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:
