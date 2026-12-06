@@ -195,7 +195,7 @@ by the same Setting.
 
 ## Record a pull request merged outside delivery
 
-Migration 0223 (task d5ea8d9f). A supervisor or operator sometimes restores
+Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores
 the exact retained commit to its task branch `aq/<task>` and opens the pull
 request after the original dispatch was lost. GitHub merges it, but AQ holds
 no publication, pull request or merge for the result: the task waits as

@@ -215,8 +215,13 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
                 forwarded.extensions_mut().insert(*peer);
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
+            forwarded.extensions_mut().insert(permit.supervisor);
             let response: Response = DELEGATED_OWNER
-                .scope(permit.owner, owner_app.oneshot(forwarded))
+                .scope(
+                    permit.owner,
+                    crate::read::DELEGATED_SUPERVISOR
+                        .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                )
                 .await
                 .unwrap_or_else(|never| match never {});
             response

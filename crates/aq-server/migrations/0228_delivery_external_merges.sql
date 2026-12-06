@@ -20,4 +20,4 @@ CREATE TRIGGER delivery_external_merge_immutable BEFORE UPDATE OR DELETE ON deli
  FOR EACH ROW EXECUTE FUNCTION delivery_immutable();
 
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='223' WHERE key='state_format_version';
+UPDATE meta SET value='228' WHERE key='state_format_version';

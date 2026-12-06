@@ -15,11 +15,38 @@ use std::{os::unix::fs::OpenOptionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const GUILD: &str = "101";
-const CHANNEL: &str = "202";
-const OWNER: &str = "303";
+pub(super) const GUILD: &str = "101";
+pub(super) const CHANNEL: &str = "202";
+pub(super) const OWNER: &str = "303";
 const PROMPT: &str = "404";
 const OTHER_PROMPT: &str = "405";
+
+/// The Discord binding of `owner` to the fixture guild, channel and user, with
+/// a protected bot token file in `dir`.
+pub(super) fn discord_config(
+    owner: Uuid,
+    dir: &std::path::Path,
+) -> Arc<aq_notifications::discord_inbound::Config> {
+    #[derive(serde::Deserialize)]
+    struct Extra {
+        #[serde(deserialize_with = "aq_notifications::discord_inbound::deserialize")]
+        discord: Option<Arc<aq_notifications::discord_inbound::Config>>,
+    }
+    let key = dir.join("bot-token");
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    write!(file, "fixture-{}", Uuid::new_v4().simple()).unwrap();
+    let extra: Extra = toml::from_str(&format!(
+        "[discord]\nowner_id='{owner}'\nowner_issuer='dev'\nowner_subject='owner@localhost'\nguild_id='{GUILD}'\nchannel_id='{CHANNEL}'\nuser_id='{OWNER}'\ntoken_file='{}'\n",
+        key.display()
+    ))
+    .unwrap();
+    extra.discord.unwrap()
+}
 
 struct Gates {
     f: Fixture,
@@ -39,26 +66,10 @@ impl Drop for Gates {
 
 impl Gates {
     async fn new() -> Self {
-        #[derive(serde::Deserialize)]
-        struct Extra {
-            #[serde(deserialize_with = "aq_notifications::discord_inbound::deserialize")]
-            discord: Option<Arc<aq_notifications::discord_inbound::Config>>,
-        }
         let mut f = Fixture::new(aq_server::STATE_FORMAT_VERSION).await;
         let (graph, server, dir) = graph_runtime(&mut f.state).await;
-        let key = dir.path().join("bot-token");
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&key)
-            .unwrap();
-        write!(file, "fixture-{}", Uuid::new_v4().simple()).unwrap();
-        let extra: Extra = toml::from_str(&format!(
-            "[discord]\nowner_id='{}'\nowner_issuer='dev'\nowner_subject='owner@localhost'\n             guild_id='{GUILD}'\nchannel_id='{CHANNEL}'\nuser_id='{OWNER}'\ntoken_file='{}'\n",
-            f.user.id, key.display()
-        )).unwrap();
-        Arc::make_mut(&mut f.state.config).discord_decisions = extra.discord;
+        let discord = discord_config(f.user.id, dir.path());
+        Arc::make_mut(&mut f.state.config).discord_decisions = Some(discord);
         f.app = aq_server::build_admin_router(f.state.clone());
         let (workspace, project, other_project) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for project in [project, other_project] {
@@ -150,7 +161,7 @@ impl Gates {
     }
 }
 
-fn button(id: u64, prompt: &str, decision: Uuid, revision: i64, choice: &str) -> Value {
+pub(super) fn button(id: u64, prompt: &str, decision: Uuid, revision: i64, choice: &str) -> Value {
     json!({
         "id":id.to_string(), "guild_id":GUILD, "channel_id":CHANNEL, "type":3,
         "member":{"user":{"id":OWNER}},"message":{"id":prompt},
@@ -159,7 +170,7 @@ fn button(id: u64, prompt: &str, decision: Uuid, revision: i64, choice: &str) ->
     })
 }
 
-fn threaded(id: u64, prompt: &str, content: &str) -> Value {
+pub(super) fn threaded(id: u64, prompt: &str, content: &str) -> Value {
     json!({"id":id.to_string(),"guild_id":GUILD,"channel_id":prompt,
            "author":{"id":OWNER},"type":0,"content":content})
 }
