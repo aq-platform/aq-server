@@ -577,6 +577,21 @@ mod hibernation {
             }),
         )
         .unwrap();
+        // The generic wait ACK cannot invent an admission for this suspension.
+        let wire::Command::ContinuationAck(mut forged) = ack.body.command.clone() else {
+            unreachable!();
+        };
+        forged.admission_id = Uuid::new_v4();
+        let forged =
+            wire::Request::seal(Uuid::new_v4(), wire::Command::ContinuationAck(forged)).unwrap();
+        let refused = waits::ack(&state, node, next, &forged).await.unwrap();
+        assert!(matches!(
+            refused.body,
+            wire::ResponseBody::Refused {
+                code: wire::RefusalCode::StaleGeneration,
+                ..
+            }
+        ));
         let acked = waits::ack(&state, node, next, &ack).await.unwrap();
         let wire::ResponseBody::ContinuationAcknowledged {
             acknowledgment_receipt,
