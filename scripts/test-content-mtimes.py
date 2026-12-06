@@ -91,7 +91,7 @@ class ContentMtimesTests(unittest.TestCase):
 
     def run_build(self, features=()):
         """The Dockerfile step: content-mtimes, then cargo. Returns (rebuilt packages, outputs)."""
-        subprocess.run(["python3", "-I", str(SCRIPT), str(self.cache / ".aq-content-mtimes.json"),
+        subprocess.run(["python3", "-I", str(SCRIPT), str(self.cache),
                         "Cargo.toml", "crates", "vendor"], cwd=self.build, env=self.env, check=True,
                        capture_output=True)
         rebuilt = set()
@@ -175,6 +175,67 @@ class ContentMtimesTests(unittest.TestCase):
         state.write_text(json.dumps(data))
         self.checkout(mtime=OLD)
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= self.run_build()[0])
+
+
+    def advance_cache(self, ns, state=True):
+        """Move the cache ahead of the clock: its files' and directories' mtimes, and (state) the stored ones."""
+        path = self.cache / ".aq-content-mtimes.json"
+        if state:
+            data = json.loads(path.read_text())
+            for entry in data["entries"].values():
+                entry[1] += ns
+            path.write_text(json.dumps(data))
+        for path in sorted(self.cache.rglob("*"), key=lambda p: -len(p.parts)):  # Files before their directories.
+            if state or path.name != ".aq-content-mtimes.json":
+                st = os.lstat(path)
+                os.utime(path, ns=(st.st_atime_ns + ns, st.st_mtime_ns + ns), follow_symlinks=False)
+
+    def test_cache_ahead_of_the_clock_never_yields_old_source(self):
+        self.checkout()
+        self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+        outside = self.tmp / "outside"  # A symlink out of the cache must not lead the cleanup out of it.
+        outside.mkdir()
+        (outside / "keep").write_text("keep\n")
+        (self.cache / "link").symlink_to(outside, target_is_directory=True)
+        self.advance_cache(3600 * 10**9)  # Cargo's artifacts and the state from a clock an hour ahead.
+        lib_b = {"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}
+        self.checkout(lib_b, mtime=OLD)
+        rebuilt, outputs = self.run_build()
+        self.assertEqual(outputs, ("lib-b other 2 2", "tool-a"))
+        self.assertTrue({"app", "lib", "other", "scan", "tool"} <= rebuilt)
+        self.assertEqual((outside / "keep").read_text(), "keep\n")
+        self.assertFalse(os.path.lexists(self.cache / "link"))
+        self.checkout(lib_b, mtime=OLD)  # Recovered: hot reuse again.
+        self.assertEqual(self.run_build(), (set(), outputs))
+
+    def test_artifacts_ahead_of_the_clock_with_trusted_state_never_yield_old_source(self):
+        self.checkout()
+        self.run_build()
+        self.advance_cache(3600 * 10**9, state=False)  # Only cargo's files are ahead.
+        lib_b = {"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}
+        self.checkout(lib_b, mtime=OLD)
+        self.assertEqual(self.run_build()[1], ("lib-b other 2 2", "tool-a"))
+
+    def test_missing_state_with_a_populated_cache_never_yields_old_source(self):
+        self.checkout()
+        self.run_build()
+        (self.cache / ".aq-content-mtimes.json").unlink()
+        lib_b = {"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}
+        self.checkout(lib_b, mtime=OLD)
+        rebuilt, outputs = self.run_build()
+        self.assertEqual(outputs, ("lib-b other 2 2", "tool-a"))
+        self.assertTrue({"app", "lib", "other", "scan", "tool"} <= rebuilt)
+        self.checkout(mtime=OLD)  # Switching back after the recovery rebuilds only what changed.
+        self.assertEqual(self.run_build(), ({"lib", "app"}, ("lib-a other 2 2", "tool-a")))
+
+    def test_refuses_a_cache_it_must_not_clear(self):
+        self.checkout()
+        for cache in ("crates", "crates/lib", ".", "..", str(self.build / "Cargo.toml")):
+            result = subprocess.run(["python3", "-I", str(SCRIPT), cache, "Cargo.toml", "crates"],
+                                    cwd=self.build, env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, cache)
+            self.assertIn("CACHE must", result.stderr, cache)
+        self.assertEqual((self.build / "crates/lib/src/lib.rs").read_text(), WORKSPACE["crates/lib/src/lib.rs"])
 
 
 if __name__ == "__main__":
