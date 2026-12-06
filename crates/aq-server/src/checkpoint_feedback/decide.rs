@@ -328,30 +328,6 @@ fn checkpoint_choice<'a>(
     }
 }
 
-#[cfg(test)]
-mod choice_tests {
-    use super::*;
-    #[test]
-    fn approval_only_picks_an_unambiguous_checkpoint_option() {
-        let options = [
-            ChoiceOption {
-                option_id: "ok".into(),
-                label: "Approve".into(),
-            },
-            ChoiceOption {
-                option_id: "publish".into(),
-                label: "Approve and publish".into(),
-            },
-        ];
-        assert_eq!(
-            checkpoint_choice(&options, Outcome::Approve, "Looks good!"),
-            Ok("ok")
-        );
-        assert!(checkpoint_choice(&options[1..], Outcome::Approve, "Looks good!").is_err());
-        assert!(checkpoint_choice(&options, Outcome::Approve, "Looks good if CI passes").is_err());
-    }
-}
-
 fn bounded(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -492,5 +468,29 @@ async fn replay(
         Ok(Some(receipt(&row)))
     } else {
         Err(DecideError("id_conflict"))
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    #[test]
+    fn approval_only_picks_an_unambiguous_checkpoint_option() {
+        let options = [
+            ChoiceOption {
+                option_id: "ok".into(),
+                label: "Approve".into(),
+            },
+            ChoiceOption {
+                option_id: "publish".into(),
+                label: "Approve and publish".into(),
+            },
+        ];
+        assert_eq!(
+            checkpoint_choice(&options, Outcome::Approve, "Looks good!"),
+            Ok("ok")
+        );
+        assert!(checkpoint_choice(&options[1..], Outcome::Approve, "Looks good!").is_err());
+        assert!(checkpoint_choice(&options, Outcome::Approve, "Looks good if CI passes").is_err());
     }
 }
