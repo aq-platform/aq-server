@@ -25,7 +25,7 @@ project supervisor escalates to the global supervisor with
 (and its title), a `decision_id` with its `revision`, the exact decision, two
 to six choices of the supervisor's own, the `recommended_choice` (one of them)
 and an optional rationale. AQ records one notification episode
-(`supervisor.owner_escalation`, migration 0220) per decision revision and sends
+(`supervisor.owner_escalation`, migration 0221) per decision revision and sends
 it to the owner's notification routes of that project, so it reaches Discord
 through the same durable queue, rate-limit handling, retry budget and restart
 recovery as every other notification. The Discord text names the project, the
