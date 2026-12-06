@@ -267,10 +267,13 @@ fn describe_settings(help: &mut Value, name: &str) {
 
 fn describe_action(request: &mut Value, name: &str) -> Result<String> {
     use serde_json::json;
+    use std::sync::OnceLock;
 
-    let actions: Value = serde_json::from_str(include_str!(
-        "../../../protocol/dashboard-actions/v1/schema.json"
-    ))?;
+    static ACTIONS: OnceLock<Value> = OnceLock::new();
+    let actions = ACTIONS.get_or_init(|| {
+        serde_json::from_slice(&aq_server::dashboard_api::actions::schema_bytes())
+            .expect("generated action schema")
+    });
     let action = &actions["$defs"]["ActionRequest"];
     let variant = action["oneOf"]
         .as_array()
@@ -423,6 +426,39 @@ mod tests {
             );
             assert_eq!(forward.body.as_ref(), Some(&expected));
         }
+    }
+
+    #[cfg(all(feature = "project_environments", feature = "supervisor_full_access"))]
+    #[test]
+    fn task_needs_help_describes_the_postgres_service_payload() {
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let help = describe(&json!({"name":"task.needs.set","kind":"mutation"})).unwrap();
+        let schema = &help["request_schema"];
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["params"]["required"],
+            json!(["task_id"])
+        );
+        let params_schema = &schema["properties"]["params"];
+        let mut params = json!({
+            "task_id":Uuid::new_v4(),"project_id":Uuid::new_v4(),"expected_version":"3",
+            "needs":[{"service":"postgres"}]
+        });
+        assert!(
+            aq_agent_api::check(params_schema, params_schema, &params),
+            "{schema}"
+        );
+        params["needs"] = json!(["node", "postgres"]);
+        assert!(
+            aq_agent_api::check(params_schema, params_schema, &params),
+            "{schema}"
+        );
+        params["needs"] = json!([{"service":"unknown"}]);
+        assert!(
+            !aq_agent_api::check(params_schema, params_schema, &params),
+            "{schema}"
+        );
     }
 
     #[cfg(feature = "supervisor_full_access")]

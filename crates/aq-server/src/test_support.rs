@@ -418,3 +418,8 @@ pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<St
         reasons
     }
 }
+
+#[cfg(feature = "test-support")]
+pub use crate::owner_gates::{
+    discord_fixture_dispatch, discord_fixture_prompt, owner_gate_fixture_startup,
+};

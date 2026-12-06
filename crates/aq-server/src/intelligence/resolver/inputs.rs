@@ -28,12 +28,14 @@ pub(super) async fn collect(
         .credentials
         .iter()
         .map(|credential| {
-            let usage = usage
-                .iter()
-                .find(|u| {
-                    u.provider_id == credential.provider
-                        && u.account_ref == credential.account_reference
-                })
+            let account = usage.iter().find(|u| {
+                u.provider_id == credential.provider
+                    && u.account_ref == credential.account_reference
+            });
+            let prepaid_credits = account
+                .and_then(|u| u.prepaid_credits.as_ref())
+                .and_then(aq_provider_quota::prepaid_measurement);
+            let usage = account
                 .and_then(|u| {
                     u.windows
                         .iter()
@@ -63,6 +65,7 @@ pub(super) async fn collect(
                 provider: credential.provider.clone(),
                 account_reference: credential.account_reference.clone(),
                 usage,
+                prepaid_credits,
                 ..Default::default()
             }
         })

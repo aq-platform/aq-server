@@ -55,3 +55,48 @@ starting reservations; unknown providers have their own entry.
 
 Previously stored routes with legacy `pinned` intent keep their preference
 behavior, including fallback when their preferred provider has no capacity.
+
+## Prepaid credit preference
+
+The owner can keep one provider account preferred past its included usage
+limit while an expiring prepaid credit budget lasts. The preference is
+account-scoped and has an end date. It is saved through the swarm limits
+Settings endpoint with the usual operation id and revision fence:
+`credit_preference: {provider, account_reference, ends_at_ms}` sets or replaces
+the preference for that account, and `ends_at_ms: null` removes it. Settings
+store at most 32 preferences, in `credit_preferences`.
+
+The host producer (`scripts/refresh-provider-usage.py`) reads the credit status
+from the `credits` block of the same Codex `account/rateLimits/read` response
+that supplies the included windows: `has_credits`, `unlimited` and the decimal
+`balance`, with their own observation time. With `--codex-account-email` the
+producer first checks `account/read` and refuses the reading unless the
+installed login is that ChatGPT account, the account the workers use. Missing or
+malformed data is `unknown`, never a zero balance. The producer and server only
+read credits. They never buy credits, enable automatic reloads or redeem resets.
+
+Selection evaluates the preference per account (`credit_preference` in the score
+trace):
+
+| State | Meaning | Effect |
+| --- | --- | --- |
+| `active` | before the end, with a fresh (`stale_after_ms`) balance that is positive or unlimited | the hard ceiling does not apply to the account, and it ranks ahead of the other eligible accounts |
+| `policy_expired` | the end has passed | normal balancing |
+| `balance_missing` | no known credit status, or credits reported without a balance | normal balancing |
+| `balance_stale` | the observation is older than `stale_after_ms`, or future-dated | normal balancing |
+| `balance_exhausted` | zero or negative balance, or no credits | normal balancing |
+
+The preference only reorders candidates that are otherwise eligible. Required
+harnesses and providers, the intelligence level, provider and cell concurrency
+limits, and provider cooldowns still apply. A quota refusal from the provider
+makes the candidate unavailable until its cooldown ends, so the work moves to
+another provider and returns once the account is reported available again. An
+active preference also bounds the decision's lifetime by the balance's freshness
+and the preference's end. The included-window usage in the trace stays as
+reported.
+
+`GET /api/v1/provider-usage` reports `prepaid_credits` (state, flags, balance and
+observation) for each Codex account, apart from `reset_credits` (banked resets).
+For an account with a preference it also reports
+`credit_preference: {ends_at, selection_reason}`, evaluated the way selection
+evaluates it.
