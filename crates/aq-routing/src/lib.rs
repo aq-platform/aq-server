@@ -293,15 +293,21 @@ impl CompactRoute {
         }
     }
 
-    /// The balancing policy selection applies. An owner route's `harnesses`
-    /// and `providers` (`task.route.set`) are limits, so they become the
-    /// policy's requirements where it states none; a router's lists stay
-    /// legacy preferences (its playbook states requirements in `balancing`).
-    /// Read on every placement, so a stored owner route and its retries are
-    /// honored the same way.
+    /// The balancing policy selection applies. A current owner route's
+    /// `harnesses` and `providers` (`task.route.set`) are limits, so they
+    /// become the policy's requirements where it states none; a router's
+    /// lists stay legacy preferences (its playbook states requirements in
+    /// `balancing`). Only historical records carry `i: pinned` (the current
+    /// writer always stores `any`); their lists keep their old meaning of
+    /// preferences, so spare capacity elsewhere can still serve them. Read on
+    /// every placement, so a stored owner route and its retries are honored
+    /// the same way.
     fn policy(&self) -> Option<BalancingPolicy> {
         let mut policy = self.balancing.as_deref().cloned();
-        if self.s != Source::Owner || (self.h.is_empty() && self.p.is_empty()) {
+        if self.s != Source::Owner
+            || self.i == ProviderIntent::Pinned
+            || (self.h.is_empty() && self.p.is_empty())
+        {
             return policy;
         }
         let p = policy.get_or_insert_with(BalancingPolicy::default);
@@ -516,6 +522,19 @@ mod tests {
         assert_eq!(owner.compact(1).unwrap().limits().balancing, None);
         // The router's lists remain legacy preferences.
         assert_eq!(route().compact(1).unwrap().limits().balancing, None);
+    }
+
+    #[test]
+    fn a_legacy_pinned_owner_record_keeps_its_lists_as_preferences() {
+        let mut owner = route();
+        owner.source = Source::Owner;
+        let mut legacy = owner.compact(1).unwrap();
+        legacy.i = ProviderIntent::Pinned;
+        assert_eq!(legacy.limits().balancing, None);
+        // The current writer stores `any`, so a new owner route is enforced.
+        let current = owner.compact(1).unwrap().limits().balancing.unwrap();
+        assert_eq!(current.required_harnesses, ["codex"]);
+        assert_eq!(current.required_providers, ["openai"]);
     }
 
     #[test]
