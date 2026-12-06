@@ -604,6 +604,37 @@ async fn project_supervisor_can_submit_the_retry_form_from_a_budget_notification
     );
 }
 
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn project_supervisor_sets_postgres_on_an_existing_task() {
+    let o = project_owner().await;
+    let (task, _) = o.draft();
+    let mut updated = o.graph.nodes.lock().unwrap()[&task].clone();
+    updated["version"] = json!(4);
+    updated["metadata"]["aq:needs"] = json!(["postgres"]);
+    *o.graph.reply.lock().unwrap() = Some((200, change_set(vec![updated])));
+    let request = json!({"operation_id":Uuid::new_v4(),"params":{
+        "project_id":o.project,"task_id":task,"expected_version":"3",
+        "needs":[{"service":"postgres"}]
+    }});
+    let mut other = request.clone();
+    other["params"]["project_id"] = json!(o.other);
+    let (status, out) = o.command("task.needs.set", other).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    let (status, out) = o.command("task.needs.set", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
+    let (status, replay) = o.command("task.needs.set", request).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], out["data"]);
+    let posts = o.graph.posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0]["operations"][0]["patch"]["metadata"]["aq:needs"],
+        json!(["postgres"])
+    );
+}
+
 #[tokio::test]
 async fn project_supervisor_is_refused_outside_its_project() {
     let o = project_owner().await;
