@@ -113,10 +113,10 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
             .ok_or_else(corrupt)?,
         )?;
     }
-    if supported >= 220 {
+    if supported >= 223 {
         let name = "wake_supervisor_followthrough";
         let body = aq_profiled_state::sql_function_body(
-            include_str!("../../migrations/0220_supervisor_followthrough.sql"),
+            include_str!("../../migrations/0223_supervisor_followthrough.sql"),
             name,
         )
         .ok_or_else(corrupt)?;

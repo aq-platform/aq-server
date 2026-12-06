@@ -50,4 +50,4 @@ CREATE TRIGGER followthrough_checks AFTER INSERT ON profiled_check_evidence
 CREATE TRIGGER followthrough_main AFTER INSERT ON profiled_main_syncs
     FOR EACH STATEMENT EXECUTE FUNCTION wake_supervisor_followthrough();
 
-UPDATE meta SET value='220' WHERE key='state_format_version';
+UPDATE meta SET value='223' WHERE key='state_format_version';
