@@ -42,7 +42,7 @@ pub(super) fn routes() -> Router<AppState> {
 fn refused(why: &str) -> AppError {
     AppError::Conflict(format!("external merge refused: {why}"))
 }
-fn error(e: aq_delivery::DeliveryError) -> AppError {
+pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
     match e {
         aq_delivery::DeliveryError::Transport => {
             AppError::UpdatesUnavailable("the forge or central Git is unavailable".into())
@@ -113,7 +113,8 @@ async fn record(
         }
     };
     let mut tx = s.store.pool.begin().await.map_err(db)?;
-    let (hold, _) = eligible(&s, &mut tx, &id, &q).await?;
+    let (hold, result) = eligible(&s, &mut tx, &id).await?;
+    assignment(&result, &q)?;
     aq_profiled_state::result_reads::lock_settlement(&mut tx, id.report_id)
         .await
         .map_err(db)?;
@@ -154,19 +155,16 @@ fn answer(q: &Report, receipt: Value) -> Value {
 
 /// The exact current result of a stopped Git-granted attempt that still holds
 /// its task, with no decision on it but a hold. Returns the hold's reason.
-async fn eligible(
+pub(super) async fn eligible(
     s: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     id: &Identity,
-    q: &Report,
 ) -> Result<(Option<String>, RecordedResult)> {
     let r = crate::profiled_execution::results::load_locked(s, tx, id.report_id).await?;
     if r.spec.lifecycle.project_id != id.project_id
         || r.receipt.report_digest.as_str() != id.revision
         || !r.is_current_report_head
-        || r.report.binding.attempt_id != q.attempt_id
-        || q.attempt_id != id.attempt_id
-        || r.report.binding.assignment_generation != q.assignment_generation
+        || r.report.binding.attempt_id != id.attempt_id
     {
         return Err(refused(
             "not the exact current report, attempt and assignment generation",
@@ -203,10 +201,20 @@ async fn eligible(
     }
 }
 
+fn assignment(result: &RecordedResult, report: &Report) -> Result<()> {
+    if result.report.binding.attempt_id != report.attempt_id
+        || result.report.binding.assignment_generation != report.assignment_generation
+    {
+        return Err(refused("not the exact current assignment"));
+    }
+    Ok(())
+}
+
 /// Reads under the result lock, released before any forge or Git read.
 async fn freeze(s: &AppState, id: &Identity, q: &Report) -> Result<Frozen> {
     let mut tx = s.store.pool.begin().await.map_err(db)?;
-    let (_, r) = eligible(s, &mut tx, id, q).await?;
+    let (_, r) = eligible(s, &mut tx, id).await?;
+    assignment(&r, q)?;
     let target = ServerDelivery::new(s.clone())
         .target(id.project_id)
         .await

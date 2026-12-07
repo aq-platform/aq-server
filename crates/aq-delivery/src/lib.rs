@@ -29,6 +29,7 @@ pub mod result_patch;
 pub mod result_work;
 pub mod retained_publication;
 mod retained_source;
+pub mod reviewed_revision;
 pub mod source_checks;
 pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};

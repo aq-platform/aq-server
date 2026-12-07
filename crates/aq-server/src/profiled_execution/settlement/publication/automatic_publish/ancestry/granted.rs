@@ -89,31 +89,6 @@ async fn recorded(
     }
 }
 
-/// A queued or authorized dispatch not yet sent, or a publication command of
-/// this result still running.
-async fn in_flight(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    report: Uuid,
-    superseded: Option<Uuid>,
-) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
-           WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
-           AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
-                OR o.command_name LIKE 'pull_request.%'))
-         OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
-           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
-                          WHERE d.authorization_id=q.operation_id)
-           AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
-                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id)))",
-    )
-    .bind(report)
-    .bind(superseded)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)
-}
-
 /// Reads under the report lock. The fences of a delivery recorded later are
 /// checked again by [`record`].
 async fn fences(
@@ -143,9 +118,16 @@ async fn fences(
     if head.as_deref() != Some(o.original_head.as_str()) {
         return Err(refused("original_head is not the retained result head"));
     }
-    use aq_delivery::retained_publication::{lock_publication, superseded_first};
+    use aq_delivery::retained_publication::{in_flight, lock_publication, superseded_first};
 
     lock_publication(tx, s.report).await.map_err(db)?;
+    if aq_delivery::reviewed_revision::receipt(tx, s.report)
+        .await
+        .map_err(|_| unavailable())?
+        .is_some()
+    {
+        return Err(refused("the task has a separate reviewed correction"));
+    }
     let mut retired = None;
     if let Some((retry, merge)) = superseded_first(tx, s.report).await.map_err(db)? {
         let git = GitTarget {
@@ -167,7 +149,10 @@ async fn fences(
             }
         }
     }
-    if in_flight(tx, s.report, retired.map(|(retry, _)| retry)).await? {
+    if in_flight(tx, s.report, retired.map(|(retry, _)| retry))
+        .await
+        .map_err(db)?
+    {
         return Err(refused(PUBLICATION_IN_FLIGHT));
     }
     Ok(retired)
