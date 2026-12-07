@@ -110,7 +110,9 @@ pub(super) async fn bound_dispatch(
     let inspect = |operation| {
         delivery.inspect_publication(target, operation, identity.task_id, lease, &identity.head)
     };
-    let journal = if dispatch == selected {
+    // The durable request may predate another recovery of this dispatch.
+    // Check its live journal under the attempt lock before issuing a side effect.
+    let journal = if dispatch == selected && !pre_dispatch_intent(selected_journal) {
         selected_journal.clone()
     } else {
         inspect(dispatch).await

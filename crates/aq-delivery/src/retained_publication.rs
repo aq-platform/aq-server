@@ -56,6 +56,23 @@ pub async fn identity(
     revision: &str,
     repository: Uuid,
 ) -> Result<Identity> {
+    identity_on(
+        &mut *pool.acquire().await?,
+        project,
+        report,
+        revision,
+        repository,
+    )
+    .await
+}
+
+async fn identity_on(
+    db: &mut PgConnection,
+    project: Uuid,
+    report: Uuid,
+    revision: &str,
+    repository: Uuid,
+) -> Result<Identity> {
     let row = sqlx::query(
         "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,
          (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
@@ -72,7 +89,7 @@ pub async fn identity(
     .bind(revision)
     .bind(repository)
     .bind(project)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?
     .ok_or(DeliveryError::InvalidInput(
         "exact retained result not found",
@@ -359,18 +376,42 @@ pub async fn reconcile(
     original: Uuid,
     actor: Uuid,
 ) -> Result<Value> {
-    let mut tx = pool.begin().await?;
-    let evidence = observe(
-        pool, &mut tx, delivery, target, identity, operation, original, actor,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(evidence)
+    loop {
+        let mut tx = pool.begin().await?;
+        let observation = observe(
+            RequestWriter::Current,
+            &mut tx,
+            delivery,
+            target,
+            identity,
+            operation,
+            original,
+            actor,
+        )
+        .await?;
+        tx.commit().await?;
+        if let Observation::Finished(evidence) = observation {
+            return Ok(evidence);
+        }
+        // The request is now durable. Reacquire and recheck eligibility before resuming it.
+    }
 }
+
+enum Observation {
+    RequestPrepared,
+    Finished(Value),
+}
+
+enum RequestWriter<'a> {
+    Current,
+    // Playbook steps own their outer transaction and require an independent durable write.
+    Independent(&'a PgPool),
+}
+
 /// `reconcile` in the caller's transaction `db`, which may already hold the attempt lock.
 #[allow(clippy::too_many_arguments)]
 async fn observe(
-    pool: &PgPool,
+    writer: RequestWriter<'_>,
     db: &mut PgConnection,
     delivery: &Delivery,
     target: &DeliveryTarget,
@@ -378,9 +419,9 @@ async fn observe(
     operation: Uuid,
     original: Uuid,
     actor: Uuid,
-) -> Result<Value> {
-    let recorded = self::identity(
-        pool,
+) -> Result<Observation> {
+    let recorded = identity_on(
+        db,
         identity.project_id,
         identity.report_id,
         &identity.revision,
@@ -410,7 +451,7 @@ async fn observe(
         if row.get::<Value, _>("request") != request {
             return Err(DeliveryError::IdempotencyConflict);
         }
-        return Ok(row.get("evidence"));
+        return Ok(Observation::Finished(row.get("evidence")));
     }
     let eligible: Option<bool> = sqlx::query_scalar(
         "SELECT a.holds_task AND h.report_id=$2
@@ -447,8 +488,17 @@ async fn observe(
         row.get("publisher")
     } else {
         let journal = delivery.inspect_publication(target,original,identity.task_id,frozen["expected_old"].as_str(),&identity.head).await;
-        sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
-            .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
+        let insert = sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
+            .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal);
+        match writer {
+            RequestWriter::Current => {
+                insert.execute(&mut *db).await?;
+                return Ok(Observation::RequestPrepared);
+            }
+            RequestWriter::Independent(pool) => {
+                insert.execute(pool).await?;
+            }
+        }
         journal
     };
     // A selected journal that proves nothing defers to the current dispatch:
@@ -481,7 +531,7 @@ async fn observe(
         "observation":observation});
     sqlx::query("INSERT INTO retained_publication_recoveries(operation_id,publication_operation_id,report_id,request,evidence) VALUES($1,$2,$3,$4,$5)")
         .bind(operation).bind(original).bind(identity.report_id).bind(request).bind(&evidence).execute(&mut *db).await?;
-    Ok(evidence)
+    Ok(Observation::Finished(evidence))
 }
 /// Lift the `publication_stuck` hold of the exact result, if it has one.
 async fn clear_publication_hold(db: &mut PgConnection, identity: &Identity) -> Result<bool> {
@@ -798,7 +848,7 @@ async fn observe_dispatch(
     let operation =
         uuid::Builder::from_custom_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid();
     match observe(
-        pool,
+        RequestWriter::Independent(pool),
         db,
         delivery,
         target,
@@ -809,7 +859,8 @@ async fn observe_dispatch(
     )
     .await
     {
-        Ok(evidence) => Ok(Some(Observed {
+        Ok(Observation::RequestPrepared) => unreachable!("independent request write committed"),
+        Ok(Observation::Finished(evidence)) => Ok(Some(Observed {
             identity,
             dispatch,
             evidence,
