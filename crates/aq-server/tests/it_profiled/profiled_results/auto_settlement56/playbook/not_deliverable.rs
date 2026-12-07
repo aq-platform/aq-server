@@ -126,9 +126,14 @@ async fn an_unsourced_result_never_completes_its_task() {
 
 #[tokio::test]
 async fn the_incident_result_is_refused_after_recovery_without_a_send() {
-    // f02c5ec3: failed, no source receipt, nothing pushed, and a completion
-    // prepared by a run before recovery that a redriven run would send.
-    let env = delivery_env(ProcessOutcome::Failed, ReportSource::Unpushed).await;
+    // f02c5ec3 reported failure and pushed the unchanged launch base.
+    // A previous run had already prepared a completion before recovery.
+    let env = delivery_env(
+        ProcessOutcome::Failed,
+        ReportSource::Pushed { changed: false },
+    )
+    .await;
+    assert!(env.report.source_receipt_ids.is_empty());
     left_by_an_earlier_run(&env, "prepared", 0).await;
     assert_eq!(complete(&env).await, Settled::NotDeliverable);
     check_held(&env, "process_outcome_not_success").await;

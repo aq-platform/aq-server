@@ -120,7 +120,13 @@ pub(crate) async fn auto_env_source(
     if let Some(conclusion) = conclusion {
         report.conclusion = Label::new(conclusion).unwrap();
     }
-    finish_auto_env(f, report, graph_status, ReportSource::Legacy { changed }).await
+    Box::pin(finish_auto_env(
+        f,
+        report,
+        graph_status,
+        ReportSource::Legacy { changed },
+    ))
+    .await
 }
 
 enum ReportSource {
