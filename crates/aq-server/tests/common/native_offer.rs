@@ -72,21 +72,26 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false, None).await
+    setup_with(additional, false, None, None).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true, None)).await
+    Box::pin(setup_with(None, true, None, None)).await
 }
 
 pub async fn setup_with_task_body(body: &str) -> Case {
-    Box::pin(setup_with(None, false, Some(body))).await
+    Box::pin(setup_with(None, false, Some(body), None)).await
+}
+
+pub async fn setup_with_policy(policy: &str) -> Case {
+    Box::pin(setup_with(None, false, None, Some(policy))).await
 }
 
 async fn setup_with(
     additional: Option<aq_selection::TaskLineage>,
     secondary: bool,
     body: Option<&str>,
+    policy: Option<&str>,
 ) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
@@ -304,7 +309,7 @@ async fn setup_with(
         .await
         .unwrap(),
     ));
-    let policy_body = "Synthetic owner policy: scoped read and mandatory review.";
+    let policy_body = policy.unwrap_or("Synthetic owner policy: scoped read and mandatory review.");
     env.env.body["policy"] = json!({"identity":"native-test-policy","revision":"1","digest":Digest::of(policy_body.as_bytes())});
     env.env.app = aq_server::build_admin_router(env.env.state.clone());
     let (status, body) = selection::call(

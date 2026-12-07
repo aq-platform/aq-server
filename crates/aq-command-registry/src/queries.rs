@@ -349,6 +349,7 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
             const { &[req("repository_id", UUID)] }
         }
+        // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
             const {
                 &[
@@ -413,6 +414,9 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
                 )]
             }
         }
+        // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
+        "/api/projects/{project}/source-transfers/{transfer}"
+        | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
         | "/api/projects/{id}/admission-capacity"

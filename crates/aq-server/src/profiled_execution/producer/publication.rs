@@ -150,13 +150,18 @@ pub(super) async fn publish(
             && retained.fact().canonical_bytes()? == fact.canonical_bytes()?;
         // Spec 0007: a handoff successor's own export of the saved commit, or a re-pin; or an
         // export of the moving ref, observed for a retained base out of date.
+        // A fresh research export is authorized by its batch base evidence.
         let predecessor = replacement.predecessor_attempt_id;
-        let moving = matches!(
+        let reselected = matches!(
             built.source.admission.selection,
             aq_admission::SourceSelection::NamedRef { .. }
         );
+        #[cfg(feature = "research_loops")]
+        let reselected = reselected
+            || aq_research::base::Origin::from_observation(&built.source.bytes)
+                .is_some_and(|origin| origin.task == built.spec.task.task_id);
         if !shared
-            && !moving
+            && !reselected
             && !super::super::handoff::export_is_handoff(&mut tx, predecessor, export.request())
                 .await?
             && !repins_retained(&mut tx, predecessor, export.request()).await?

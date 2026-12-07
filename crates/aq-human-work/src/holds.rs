@@ -14,6 +14,7 @@ pub async fn holding_executions(
     }
     let rows = sqlx::query(
         "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+         COALESCE((e.state#>>'{offer,binding,assignment_generation}')::BIGINT,(e.state#>>'{offer,attempt,generation}')::BIGINT) AS assignment_generation, \
          (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
          WHERE e.task_id=ANY($1) AND e.kind='profiled_v1' AND e.holds_task \
@@ -38,6 +39,9 @@ pub async fn holding_executions(
                 // none yet), so a hung launch can be told from a quiet run.
                 "node_id": row.try_get::<Uuid, _>("node_id")?,
                 "last_event_at_ms": row.try_get::<Option<i64>, _>("last_event_at_ms")?,
+                // The launch binding's generation: what `result.delivery.ancestry` and
+                // `result.delivery.merged` name for this attempt's result.
+                "assignment_generation": row.try_get::<Option<i64>, _>("assignment_generation")?,
             });
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);

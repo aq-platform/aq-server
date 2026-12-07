@@ -2,10 +2,18 @@
 //! the later edit's input therefore use the same line coordinates.
 use std::ops::Range;
 
+#[derive(Clone, Copy)]
+pub(super) enum Intermediate {
+    Before,
+    After,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub(super) struct TextEdits {
+pub(super) struct TextEdits<'a> {
     before: Vec<Range<u64>>,
     after: Vec<Range<u64>>,
+    intermediate: Vec<(u64, &'a [u8])>,
+    unterminated: bool,
 }
 
 fn extent(bytes: &[u8], prefix: u8) -> Option<Range<u64>> {
@@ -22,22 +30,19 @@ fn extent(bytes: &[u8], prefix: u8) -> Option<Range<u64>> {
     Some(start..start + count)
 }
 
-impl TextEdits {
-    pub(super) fn parse(path: &[u8], body: &[&[u8]]) -> Option<Self> {
-        let [old, new, hunks @ ..] = body else {
-            return None;
-        };
-        if old.strip_prefix(b"--- a/")? != path || new.strip_prefix(b"+++ b/")? != path {
-            return None;
-        }
+impl<'a> TextEdits<'a> {
+    pub(super) fn parse(hunks: &[&'a [u8]], side: Intermediate) -> Option<Self> {
         let mut lines = hunks.iter().copied().peekable();
         let (mut old_end, mut new_end) = (0, 0);
+        let (mut old_eof, mut new_eof) = (false, false);
         let mut edits = Self::default();
         while let Some(header) = lines.next() {
             let mut fields = header.strip_prefix(b"@@ ")?.split(|&c| c == b' ');
             let old = extent(fields.next()?, b'-')?;
             let new = extent(fields.next()?, b'+')?;
-            if fields.next()? != b"@@"
+            if old_eof
+                || new_eof
+                || fields.next()? != b"@@"
                 || old.start.checked_sub(old_end)? != new.start.checked_sub(new_end)?
             {
                 return None;
@@ -45,11 +50,32 @@ impl TextEdits {
             let (mut a, mut b) = (old.start, new.start);
             let mut run = None;
             let previous = edits.before.len();
+            let mut prefix = None;
             while let Some(&line) = lines.peek() {
                 if line.starts_with(b"@@ ") {
                     break;
                 }
-                match line.first()? {
+                lines.next();
+                if line == b"\\ No newline at end of file" {
+                    match prefix.take()? {
+                        b' ' => (old_eof, new_eof) = (true, true),
+                        b'-' => old_eof = true,
+                        b'+' => new_eof = true,
+                        _ => return None,
+                    }
+                    continue;
+                }
+                let (&kind, content) = line.split_first()?;
+                prefix = Some(kind);
+                match (side, kind) {
+                    (Intermediate::Before, b' ' | b'-') => edits.intermediate.push((a, content)),
+                    (Intermediate::After, b' ' | b'+') => edits.intermediate.push((b, content)),
+                    _ => {}
+                }
+                match kind {
+                    b' ' if old_eof || new_eof => return None,
+                    b'-' if old_eof => return None,
+                    b'+' if new_eof => return None,
                     b' ' => {
                         edits.close(&mut run, a, b);
                         a += 1;
@@ -65,7 +91,6 @@ impl TextEdits {
                     }
                     _ => return None,
                 }
-                lines.next();
             }
             edits.close(&mut run, a, b);
             if a != old.end || b != new.end || edits.before.len() == previous {
@@ -73,6 +98,7 @@ impl TextEdits {
             }
             (old_end, new_end) = (a, b);
         }
+        edits.unterminated = old_eof || new_eof;
         (!edits.before.is_empty()).then_some(edits)
     }
     fn close(&mut self, run: &mut Option<(u64, u64)>, a: u64, b: u64) {
@@ -82,6 +108,10 @@ impl TextEdits {
         }
     }
     pub(super) fn disjoint_from(&self, later: &Self) -> bool {
+        // Keep the comparison to complete lines.
+        if self.unterminated || later.unterminated {
+            return false;
+        }
         let mut first = 0;
         for (old, block) in self.before.iter().zip(&self.after) {
             while later
@@ -104,6 +134,24 @@ impl TextEdits {
                 if !beside_addition {
                     return false;
                 }
+            }
+        }
+        true
+    }
+
+    pub(super) fn intermediate_agrees(&self, later: &Self) -> bool {
+        // The index headers name the same blob. Every line shown on both
+        // intermediate sides must also agree at its stated coordinate.
+        let mut next = later.intermediate.iter().peekable();
+        for (line, content) in &self.intermediate {
+            while next.peek().is_some_and(|(other, _)| other < line) {
+                next.next();
+            }
+            if next
+                .peek()
+                .is_some_and(|(other, text)| other == line && text != content)
+            {
+                return false;
             }
         }
         true

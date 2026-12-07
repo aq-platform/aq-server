@@ -712,3 +712,128 @@ async fn start_new_offer(
     started::record(state, &node, &request).await.unwrap();
     request.binding.attempt_id
 }
+
+#[test]
+fn supervisor_recovers_a_no_grant_result_and_reevaluates_dependents() {
+    common::on_large_stack(recover_no_grant_result);
+}
+
+async fn recover_no_grant_result() {
+    let mut held = Box::pin(retained::unpublished(vec![
+        aq_delivery::local_integration::required_check(),
+    ]))
+    .await;
+    held.history(intact());
+    let pool = authorize(&held).await;
+    let forge = forge(&mut held, &pool).await;
+    let env = &held.env;
+    env.assert_not_completed(
+        &env.settle().await,
+        AutoDisposition::Held,
+        "required_check_evidence_missing",
+    )
+    .await;
+    let dependent = Uuid::new_v4();
+    let mut node = env.recovery.active.lock().unwrap().clone();
+    node["id"] = json!(dependent);
+    env.recovery.downstream.lock().unwrap().push(node);
+    env.recovery.write_status.store(503, Ordering::SeqCst);
+
+    held_for(&held, &pool, "forge branch head has superseded synced main").await;
+    assert!(retained::landings(&held).await.is_empty());
+
+    *forge.head.lock().unwrap() = MAIN.into();
+    *forge.status_head.lock().unwrap() = MAIN.into();
+    env.f.time.store(OVERDUE as i64 + 60_001, Ordering::SeqCst);
+    sweep(&held).await;
+    assert_eq!(retained::landings(&held).await.len(), 1);
+    assert_eq!(forge.check_reads.load(Ordering::SeqCst), 1);
+    assert!(env.holds_task().await);
+    let next_check: i64 = sqlx::query_scalar(
+        "SELECT next_graph_check_at_ms FROM profiled_auto_settlements
+         WHERE report_id=$1 AND disposition='possible'",
+    )
+    .bind(env.report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let saved = ledger(&pool).await;
+    let finding = saved
+        .findings
+        .values()
+        .find(|f| f.cause.subject == env.report.report_id)
+        .unwrap();
+    assert_eq!(finding.affected[&dependent].state, Some(TaskState::Waiting));
+    assert!(
+        finding
+            .actions
+            .iter()
+            .any(|a| a.command == "result.delivery.ancestry" && a.outcome == Outcome::Pending)
+    );
+
+    // Graph wrote the task update even though its answer was lost.
+    env.recovery.active.lock().unwrap()["task_state"] = json!("completed");
+    env.recovery.has_receipt.store(true, Ordering::SeqCst);
+    env.f.time.store(next_check + 1, Ordering::SeqCst);
+    sweep(&held).await;
+    assert_eq!(env.recovery.lookups.lock().unwrap().len(), 1);
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "confirmed"
+    );
+    assert!(!env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    sweep(&held).await;
+    let source = admitted(env).await;
+    let git = aq_delivery::commands::GitTarget {
+        repository_id: source.repository_id,
+        binding_generation: source.repository_binding_generation,
+    };
+    let required = main_sync::OfferAncestry::of_completed(
+        &pool,
+        git,
+        dependent,
+        vec![env.f.selection.lineage.task_id],
+    )
+    .await
+    .unwrap();
+    let socket = &env
+        .f
+        .state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .config
+        .git_socket;
+    let follower = main_sync::MainFollower::new(&pool, socket, || OVERDUE + 60_001);
+    held.git
+        .ancestry
+        .lock()
+        .unwrap()
+        .insert((held.head.clone(), held.base.clone()), false);
+    assert!(
+        required
+            .verify_or_refresh(&follower, &held.base, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        required
+            .verify_or_refresh(&follower, MAIN, None)
+            .await
+            .is_ok()
+    );
+    let saved = ledger(&pool).await;
+    let finding = saved
+        .findings
+        .values()
+        .find(|f| f.cause.subject == env.report.report_id)
+        .unwrap();
+    assert_eq!(finding.affected[&dependent].state, Some(TaskState::Ready));
+    assert!(
+        finding
+            .actions
+            .iter()
+            .any(|a| a.command == "result.delivery.ancestry" && a.outcome == Outcome::Done)
+    );
+}

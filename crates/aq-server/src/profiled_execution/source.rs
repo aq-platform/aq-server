@@ -409,12 +409,20 @@ impl<'a> Observer<'a> {
             self.policy,
         );
         reader.admit()?;
-        let fixed = match (offer, recovered) {
-            (Some(context), Some(recovered)) => {
+        #[cfg(feature = "research_loops")]
+        let fixed = match offer {
+            Some(context) => selection::research_base(reader, context.revision.task_id)
+                .await?
+                .or(fixed),
+            None => fixed,
+        };
+        let fixed = match (fixed, offer, recovered) {
+            (Some(fixed), _, _) => Some(fixed),
+            (None, Some(context), Some(recovered)) => {
                 Some(reader.recovered_source(recovered, context).await?)
             }
-            (Some(context), None) => reader.unpublished_fresh_source(context).await?,
-            _ => fixed,
+            (None, Some(context), None) => reader.unpublished_fresh_source(context).await?,
+            _ => None,
         };
         let mut selected = Selected::new(self.policy, fixed, reader.now()?);
         let object = selected.resolve(reader, enrolled, offer).await?;

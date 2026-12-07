@@ -71,8 +71,18 @@ impl OfferAncestry {
         task: Uuid,
         context: &Value,
     ) -> std::result::Result<Self, Wait> {
+        Self::load_with_landing_check(pool, repository, task, context, true).await
+    }
+
+    pub async fn load_with_landing_check(
+        pool: &PgPool,
+        repository: GitTarget,
+        task: Uuid,
+        context: &Value,
+        check_landing: bool,
+    ) -> std::result::Result<Self, Wait> {
         let blockers = completed_blockers(task, context)?;
-        Self::of_completed(pool, repository, task, blockers).await
+        Self::of_completed_with_landing_check(pool, repository, task, blockers, check_landing).await
     }
 
     /// The merges required by `blockers`, every one of them a completed direct
@@ -85,13 +95,26 @@ impl OfferAncestry {
         task: Uuid,
         blockers: Vec<Uuid>,
     ) -> std::result::Result<Self, Wait> {
+        Self::of_completed_with_landing_check(pool, repository, task, blockers, true).await
+    }
+
+    /// Even when a caller supplies a base directly, completed blockers and
+    /// any recorded merge ancestry still apply.
+    pub async fn of_completed_with_landing_check(
+        pool: &PgPool,
+        repository: GitTarget,
+        task: Uuid,
+        blockers: Vec<Uuid>,
+        check_landing: bool,
+    ) -> std::result::Result<Self, Wait> {
         let merges = if blockers.is_empty() {
             Vec::new()
         } else {
-            if limits(pool)
-                .await
-                .map_err(sync_failed)?
-                .require_landed_results
+            if check_landing
+                && limits(pool)
+                    .await
+                    .map_err(sync_failed)?
+                    .require_landed_results
                 && let Some(prerequisite) = undelivered(pool, &blockers, &repository)
                     .await
                     .map_err(|error| {
@@ -112,7 +135,14 @@ impl OfferAncestry {
                  UNION SELECT d.task_id,d.merge_sha FROM reviewed_revision_deliveries d \
                  JOIN profiled_auto_settlements s USING(report_id) \
                  WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
-                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) m \
+                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text \
+                 UNION SELECT a.task_id,d.original_head FROM profiled_delivery_landings d \
+                 JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                 JOIN execution_attempts a USING(attempt_id) \
+                 WHERE a.task_id=ANY($1) AND d.evidence#>>'{main_sync,repository_id}'=$2 \
+                   AND (d.evidence#>>'{main_sync,binding_generation}')::bigint=$3 \
+                   AND s.disposition='confirmed' \
+                   AND s.evidence#>>'{delivery,landing,operation_id}'=d.operation_id::text) m \
                  ORDER BY task_id, merge_sha",
             )
             .bind(blockers)

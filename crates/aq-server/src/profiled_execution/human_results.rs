@@ -4,7 +4,10 @@ use crate::{AppState, authz::RequireOwner, error::AppError, results_feedback::de
 use crate::{profiled_execution::settlement::actor::ActorPin, store::User};
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     routing::get,
 };
 use std::sync::Arc;
@@ -32,6 +35,10 @@ pub fn unavailable_reason(error: &AppError) -> &'static str {
     }
 }
 use crate::error::db;
+/// How long a listing visits reports before it returns a shorter page. With
+/// one more report's lock wait (1 s) and the final fence it stays well inside
+/// the 4 s read bound of [`bounded`].
+const LIST_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Validated keyset discovery. UUID order is stable; it is not chronological Latest.
 pub async fn read(
     state: &AppState,
@@ -87,9 +94,10 @@ async fn read_inner(
 ) -> Result<ResultPage> {
     use aq_profiled_state::result_reads as sql;
     let limit = page.limit.unwrap_or(sql::DEFAULT_LIMIT);
-    if !sql::query_is_valid(limit, page.project_id, page.after, exact) {
-        return Err(AppError::BadRequest("invalid result metadata query".into()));
+    if let Some(reason) = sql::query_error(limit, page.project_id, page.after, exact) {
+        return Err(AppError::BadRequest(reason.into()));
     }
+    let started = tokio::time::Instant::now();
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sql::bound_waits(&mut tx).await.map_err(db)?;
     if let Some(actor) = owner_check
@@ -108,9 +116,16 @@ async fn read_inner(
         };
         sql::page_ids(&mut tx, query).await.map_err(db)?
     };
-    let more = ids.len() > limit as usize;
+    let mut more = ids.len() > limit as usize;
     let mut found = Collector::new(page.profile, page.project_id, exact.map(|(_, r)| r));
-    for id in ids.into_iter().take(limit as usize) {
+    for (index, id) in ids.into_iter().take(limit as usize).enumerate() {
+        // A listing that has spent its budget (reports waiting on common
+        // locks) ends here and continues after the last report visited, so
+        // the caller gets a shorter page instead of the read's timeout.
+        if index > 0 && exact.is_none() && started.elapsed() >= LIST_BUDGET {
+            more = true;
+            break;
+        }
         if let (Some(project), Some(_)) = (page.project_id, exact)
             && !sql::in_project(&mut tx, id, project).await.map_err(db)?
         {
@@ -192,20 +207,35 @@ async fn bounded(
     .map_err(|_| AppError::IdentityUnavailable("result read unavailable".into()))??;
     Ok(([("cache-control", "no-store")], Json(value)).into_response())
 }
+/// A malformed query is a typed `bad_request` that names the accepted forms,
+/// not axum's plain-text rejection.
+fn page(query: std::result::Result<Query<Page>, QueryRejection>) -> Result<Page> {
+    query.map(|Query(page)| page).map_err(|_| {
+        AppError::BadRequest(
+            "invalid result query: profile is recorded_legacy_native_only or recorded_native_v2, project_id is a project UUID, after is a report UUID (the next_after of the previous page), limit is an integer from 1 to 25".into(),
+        )
+    })
+}
 async fn list(
     State(state): State<AppState>,
     RequireOwner(user): RequireOwner,
-    Query(page): Query<Page>,
+    query: std::result::Result<Query<Page>, QueryRejection>,
     Extension(budget): Extension<Arc<Semaphore>>,
 ) -> Result<axum::response::Response> {
-    bounded(&state, user, page, None, budget).await
+    bounded(&state, user, page(query)?, None, budget).await
 }
 async fn detail(
     State(state): State<AppState>,
     RequireOwner(user): RequireOwner,
-    Path((id, revision)): Path<(Uuid, String)>,
-    Query(page): Query<Page>,
+    path: std::result::Result<Path<(Uuid, String)>, PathRejection>,
+    query: std::result::Result<Query<Page>, QueryRejection>,
     Extension(budget): Extension<Arc<Semaphore>>,
 ) -> Result<axum::response::Response> {
-    bounded(&state, user, page, Some((id, &revision)), budget).await
+    let Path((id, revision)) = path.map_err(|_| {
+        AppError::BadRequest(format!(
+            "result_id must be a report UUID; {}",
+            aq_profiled_state::result_reads::REVISION_FORM
+        ))
+    })?;
+    bounded(&state, user, page(query)?, Some((id, &revision)), budget).await
 }

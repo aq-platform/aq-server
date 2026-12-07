@@ -400,6 +400,95 @@ impl Case {
     }
 }
 #[tokio::test]
+async fn owner_publication_command_reads_retained_outcome_only_for_its_repository() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    let original = c.original().await;
+    let git = tempfile::tempdir().unwrap();
+    let socket = git.path().join("git.sock");
+    let calls = super::super::git_peer::silent_git(&socket);
+    let config = aq_server::source_retention::SourceRetentionConfig {
+        keep_per_task: 2,
+        max_age: 30 * 86400,
+        staging_root: git.path().join("staging"),
+        git_root: git.path().join("git"),
+        git_socket: socket,
+        bulk_concurrency: 2,
+        incomplete_ttl_secs: 60,
+        git_deadline_ms: 30_000,
+    };
+    let mut state = c.env.f.state.clone();
+    state.source_retention = Some(Arc::new(
+        aq_server::source_retention::Runtime::new(config).unwrap(),
+    ));
+    let app = aq_server::build_admin_router(state);
+    let params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+        "revision":c.id.revision,"repository_id":c.id.repository_id});
+    // Go through the mounted registry endpoint, including query construction
+    // and the handler's retained-result authorization, rather than inspect().
+    for repository in [c.id.repository_id, Uuid::new_v4()] {
+        let mut params = params.clone();
+        params["repository_id"] = json!(repository);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/commands/result.publication.show")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"params":params}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+        if repository == c.id.repository_id {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["identity"], json!(c.id));
+            let operations = body["operations"].as_array().unwrap();
+            assert_eq!(operations.len(), 1, "{body}");
+            assert_eq!(operations[0]["operation_id"], json!(original));
+            assert_eq!(operations[0]["status"], "refused");
+            assert_eq!(operations[0]["diagnostic"], "remote_rejected");
+            assert_eq!(operations[0]["reason"], "unreachable");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.get("identity").is_none() && body.get("operations").is_none(),
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "inspection sends nothing to aq-git"
+    );
+    // Inspection cannot create a publication dispatch or mutate the retained outcome.
+    let dispatches: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retained_publication_dispatches WHERE report_id=$1",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(dispatches, 0);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+            .bind(original)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "refused");
+}
+
+#[tokio::test]
 async fn exact_result_refusal_and_uncertain_success_recover_an_idempotent_receipt_without_republication()
  {
     let c = Box::pin(Case::new()).await;
@@ -949,6 +1038,111 @@ async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once
     assert_eq!(c.duplicate().await.outcome, "refused");
     assert_eq!(c.pushes().len(), 1);
     assert!(c.decision().await.is_some());
+    assert!(c.env.holds_task().await);
+}
+
+/// Incident 2026-12-07 (aq-worker cd1a4561): aq-git's transport was down, the
+/// publish landed on the forge while its client saw a transport failure, every
+/// duplicate was refused `unreachable` until the result was held
+/// `publication_stuck`, and the original journal stayed unreadable. Reconcile
+/// now observes the forge branch at the exact commit, records the receipt and
+/// lifts the hold; redispatch agrees that it is already published.
+#[tokio::test]
+async fn a_push_that_landed_during_a_transport_outage_settles_on_reconcile() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(1).await;
+    // The dispatch is committed; its client saw only a transport failure.
+    let original = c.dispatch().await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    // During the outage neither aq-git nor the forge can be read: held.
+    let step = c.duplicate().await;
+    assert_eq!(step.diagnostic, Some("reconciliation_required"));
+    assert_eq!(
+        c.decision().await,
+        Some(("held".into(), Some("publication_stuck".into())))
+    );
+    let held = c.recover(Uuid::new_v4(), original).await.unwrap();
+    assert_eq!(held["observation"]["state"], "held");
+    assert_eq!(held["publisher"]["state"], "unavailable");
+    assert_eq!(held["publisher"]["failure"], "git_transport");
+    assert!(
+        c.decision().await.is_some(),
+        "an unproven observation keeps the hold"
+    );
+    // The push had landed: the forge branch is at the exact retained commit,
+    // while the publisher journal is still unreadable.
+    *c.forge.branch.lock().unwrap() = Some(Some(c.id.head.clone()));
+    let operation = Uuid::new_v4();
+    let receipt = c.recover(operation, original).await.unwrap();
+    assert_eq!(receipt["publisher"]["state"], "unavailable");
+    assert_eq!(receipt["observation"]["state"], "published");
+    assert_eq!(receipt["observation"]["receipt"], "forge_branch");
+    assert_eq!(receipt["observation"]["head"], json!(c.id.head));
+    assert_eq!(receipt["observation"]["caused_by_this_operation"], false);
+    assert_eq!(c.decision().await, None, "the publication hold is lifted");
+    assert_eq!(c.recover(operation, original).await.unwrap(), receipt);
+    // Redispatch agrees: the exact result is already published.
+    assert!(matches!(
+        publication::authorize_redispatch(&c.pool, &c.id, Uuid::new_v4(), c.env.f.actor).await,
+        Err(aq_delivery::DeliveryError::InvalidInput(
+            "the exact result is already published"
+        ))
+    ));
+    // The next announcement reuses the receipt: published, nothing pushed.
+    let step = c.duplicate().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert!(c.pushes().is_empty());
+    assert_eq!(
+        c.journal.reads.load(Ordering::SeqCst),
+        0,
+        "nothing to reconcile in aq-git"
+    );
+    assert_eq!(
+        aq_delivery::commands::published_head(&c.pool, c.id.task_id)
+            .await
+            .unwrap(),
+        Some(c.id.head.clone())
+    );
+    assert!(
+        c.env.holds_task().await,
+        "recovery does not release or accept"
+    );
+}
+
+/// Whenever redispatch refuses "already published", reconcile of a refused
+/// operation records the receipt from that same evidence and lifts the hold,
+/// even with the journal and the forge unreadable.
+#[tokio::test]
+async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(1).await;
+    let original = c.dispatch().await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(c.duplicate().await.outcome, "refused");
+    assert!(c.decision().await.is_some(), "held");
+    // A later publication of the exact commit completed after the hold.
+    let late = Uuid::new_v4();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,0,$5,'published',$6,$7,$7)")
+        .bind(late).bind(c.ns).bind(late.to_string()).bind(c.id.task_id.to_string())
+        .bind(c.request()).bind(json!({"head":c.id.head})).bind(NOW as i64)
+        .execute(&c.pool).await.unwrap();
+    assert!(matches!(
+        publication::authorize_redispatch(&c.pool, &c.id, Uuid::new_v4(), c.env.f.actor).await,
+        Err(aq_delivery::DeliveryError::InvalidInput(
+            "the exact result is already published"
+        ))
+    ));
+    let receipt = c.recover(Uuid::new_v4(), original).await.unwrap();
+    assert_eq!(receipt["publisher"]["state"], "unavailable");
+    assert_eq!(receipt["observation"]["state"], "published");
+    assert_eq!(receipt["observation"]["receipt"], "aq_receipt");
+    assert_eq!(
+        receipt["observation"]["journal_observation"]["reason"],
+        "publisher_inspection_required"
+    );
+    assert_eq!(c.decision().await, None, "the publication hold is lifted");
+    assert!(c.pushes().is_empty());
     assert!(c.env.holds_task().await);
 }
 
