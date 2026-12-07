@@ -716,10 +716,16 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         required_capabilities: required_caps,
     };
     let time = now(state)?;
+    if !super::super::source::binding_current_at(&decision.project, time) {
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::BindingExpired,
+        ));
+    }
     let deadline = [
         time.checked_add(30000)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
+        decision.project.binding_observation.expires_at_ms,
         selected.expires_at_ms,
         ready.stamp.expires_at_ms,
         context.stamp.expires_at_ms,

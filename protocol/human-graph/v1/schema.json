@@ -2300,6 +2300,19 @@
           {
             "type": "object",
             "properties": {
+              "code": { "const": "source_observation" },
+              "reason": {
+                "enum": ["read_contention", "git_service_unavailable", "git_read_busy", "git_operation_failed", "binding_expired", "binding_changed", "binding_unverified", "policy_changed", "commit_mismatch", "retained_object_mismatch", "observation_expired", "invalid_observation", "export_unavailable", "export_mismatch"]
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "reason", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "code": { "enum": ["slot_resources_short"] },
               "node_id": { "type": "string", "format": "uuid" },
               "required": { "$ref": "#/components/schemas/HumanSlotResources" },
