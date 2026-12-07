@@ -25,6 +25,7 @@ mod observations;
 mod role_settings;
 mod routing;
 mod scheduling_reads;
+mod stall_guard;
 mod stall_ladder;
 mod worker_api;
 mod worker_auth_context;

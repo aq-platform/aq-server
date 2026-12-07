@@ -217,6 +217,28 @@ explicit state and message. Only files of messages received by that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
 identities and receipts are retained across uncertain responses.
 
+### Recovering a confirmed source import
+
+Use `source.transfer.show` with `project_id` and `transfer_id` to inspect
+one transfer's Server receipt, original import operation and current task hold.
+When a transfer is `import_pending` with `dispatch_intent: true` and a null
+receipt, invoke `source.transfer.reconcile` with the same parameters. The
+Server checks the recorded operation and active retention on the bound
+central AQ Git repository. A repeat after recovery returns the stored receipt.
+If Git cannot confirm the operation or the binding or authority has changed,
+record the refusal with the transfer and operation IDs for the owner.
+
+For Marketplace task `fa7a457d-f877-4a96-85cb-acb6ac6cd03c`, use transfer
+`0ee9ba42-d174-4fbb-831e-ca04254858ad`. Record the deployed supervisor's
+before-and-after observations with original operation
+`e83bc9c7-8e87-40fa-9d55-e1ee34df4de0`, artifact
+`37f034b7-54f0-4754-8a8c-a32d9e7a13ca` and source
+`b0e34647bf98f212372b14877e0346decc42256f`. Use `result.show` to record the
+exact stopped result revision and its disposition separately. The owner or
+global supervisor can look up an abandonment receipt using
+`attempt.disposition.show` with the attempt ID from the transfer. Successful
+execution requires its own evidence.
+
 ## Cutover and rollback
 
 Deploy the server and supervisor images from the same source and feature set:
@@ -307,6 +329,33 @@ retains its audit intent with a null exit code. Execution is refused if the
 initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
+
+### Reconcile obsolete merge queue runs
+
+When a queue rebuild leaves old runs waiting for runners, run
+`gh queue-cleanup OWNER/REPO` from the native supervisor. The selected GitHub
+profile needs repository Contents read and Actions write access. AQ checks
+GitHub's current advertised branches, including the default branch and queue
+refs, and reads the active workflow runs. It cancels only a `merge_group` run
+for the default branch's queue when the synthetic branch is absent and its SHA
+is neither advertised nor an ancestor of the default branch, main, or a live
+queue ref. AQ repeats the ref inventory and reads the exact run immediately
+before sending each cancellation.
+
+An HTTP 202 records GitHub's acceptance. The command reads the run attempt once
+and returns, including its audit ID and any terminal conclusion. Continue
+project work while a run is pending and run the same command at the next queue
+check to record its terminal conclusion. If an accepted normal cancellation
+still has work queued or running after five minutes, use
+`gh queue-cleanup OWNER/REPO --force` to repeat the safety checks before one
+force-cancellation request. Incomplete, stale, or unavailable inventories
+stop the sweep.
+
+The supervisor action log retains the pre-cancellation evidence, GitHub
+receipt, errors, and terminal status under the run's audit ID. A missing
+receipt after recorded intent means the request is uncertain. Later sweeps
+read its status without replaying that request. Runs and their logs remain
+available under the retained GitHub run URL.
 
 ## Manager recovery and release preflight
 

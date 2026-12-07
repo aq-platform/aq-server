@@ -14,6 +14,22 @@ pub fn host_error(error: aq_playbook_host::Error) -> Error {
         _ => Error::Unknown,
     }
 }
+/// `playbook.driver.recover`'s answer when the owner thread did not reconcile:
+/// a typed refusal, never `Unknown` (503). Recovery writes nothing outside the
+/// engine's own reconciliation, so a caller (the supervisor follow-through)
+/// can record the refusal instead of replaying a 503 every pass.
+pub fn recover_error(error: aq_playbook_host::Error) -> Error {
+    use aq_playbook_host::Error as Host;
+    match error {
+        Host::Overloaded => Error::Overloaded,
+        // The driver was stopped or its owner thread is gone: fenced.
+        Host::Stopped | Host::Thread => Error::Fenced,
+        // The owner did not answer within the driver's deadline.
+        Host::Unknown => Error::DeadlineElapsed,
+        Host::Invalid => Error::Invalid,
+        Host::Engine(_) | Host::Stale(_) | Host::NotFound(_) => Error::Conflict,
+    }
+}
 /// An engine answer to a new event or admission: an unknown outcome or a
 /// storage failure is `Unknown` (left pending, delivered again); a refusal
 /// is `Invalid` (held).
@@ -107,5 +123,32 @@ pub fn retained_dispatch<T>(
         _ => DispatchResult::Unknown {
             reason: missing.into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod recover_error_tests {
+    use super::*;
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    #[test]
+    fn driver_recovery_failures_are_typed_and_never_503() {
+        use aq_playbook_host::Error as Host;
+        for (error, code) in [
+            (Host::Overloaded, "playbook_capacity_exhausted"),
+            (Host::Stopped, "playbook_runtime_fenced"),
+            (Host::Thread, "playbook_runtime_fenced"),
+            (Host::Unknown, aq_playbook_host::HOST_DEADLINE_ELAPSED),
+            (Host::Invalid, "playbook_invalid_request"),
+            (Host::Engine("refused".into()), "playbook_identity_conflict"),
+            (Host::Stale("old".into()), "playbook_identity_conflict"),
+            (Host::NotFound("gone".into()), "playbook_identity_conflict"),
+        ] {
+            let mapped = recover_error(error);
+            assert_eq!(mapped.to_string(), code);
+            let status = mapped.into_response().status();
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{code}");
+            assert!(status.is_client_error(), "{code}: {status}");
+        }
     }
 }

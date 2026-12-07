@@ -253,7 +253,9 @@ impl Selected {
         let follower =
             aq_delivery::main_sync::MainFollower::new(pool, &runtime.config.git_socket, clock);
         let verified = async {
-            offer_ancestry(state, repository, offer)
+            let check_landing =
+                !cfg!(feature = "research_loops") || !self.evidence.contains_key("research_base");
+            offer_ancestry(state, repository, offer, check_landing)
                 .await?
                 .verify_or_refresh(&follower, &object.hex, moving.as_ref())
                 .await
@@ -266,6 +268,44 @@ impl Selected {
         }
     }
 }
+
+#[cfg(feature = "research_loops")]
+pub(super) async fn research_base(
+    reader: Observer<'_>,
+    task: Uuid,
+) -> Result<Option<Fixed>, AppError> {
+    use aq_delivery::commands::{GitTarget, SocketGit};
+    use aq_research::base;
+    let binding = &reader.project.project.binding;
+    let pool = &reader.state.store.pool;
+    let repo = GitTarget {
+        repository_id: binding.repository_id,
+        binding_generation: binding.repository_binding_generation,
+    };
+    let Some(base) = base::load(pool, binding.project_id, &repo, task)
+        .await
+        .map_err(crate::error::db)?
+    else {
+        return Ok(None);
+    };
+    reader.admit()?;
+    let hex = base.head.ok_or_else(refused)?;
+    let runtime = reader.state.source_retention.as_ref().ok_or_else(refused)?;
+    let git = SocketGit::new(&runtime.config.git_socket).waiting(std::time::Duration::from_millis(
+        runtime.config.git_deadline_ms,
+    ));
+    let retention_handle = base::retain(&git, &repo, &hex).await.map_err(|error| {
+        tracing::warn!(%task, code = %error.code, "research base could not be retained");
+        refused()
+    })?;
+    Ok(Some(Fixed {
+        selection: None,
+        hex,
+        retention_handle,
+        evidence: Some(("research_base", json!(base.origin))),
+    }))
+}
+
 /// The merges an offer's base must contain: those of the task's completed
 /// blockers. A Context that omitted relationships cannot list every blocker,
 /// so Graph's relationship pages list them, checked against its aggregate.
@@ -273,11 +313,19 @@ pub(super) async fn offer_ancestry(
     state: &AppState,
     repository: aq_delivery::commands::GitTarget,
     offer: &TaskContext,
+    check_landing: bool,
 ) -> std::result::Result<aq_delivery::main_sync::OfferAncestry, DeliveryAncestryWait> {
     use aq_delivery::main_sync::OfferAncestry;
     let (pool, task) = (&state.store.pool, offer.revision.task_id);
     if !offer.truncated {
-        return OfferAncestry::load(pool, repository, task, &offer.context).await;
+        return OfferAncestry::load_with_landing_check(
+            pool,
+            repository,
+            task,
+            &offer.context,
+            check_landing,
+        )
+        .await;
     }
     let graph = state.agent_access.as_deref();
     let listed = match graph {
@@ -292,7 +340,8 @@ pub(super) async fn offer_ancestry(
         tracing::warn!(%task, ?error, "listing the task's blockers from Graph failed");
         DeliveryAncestryWait::GraphContextIncomplete
     })?;
-    OfferAncestry::of_completed(pool, repository, task, blockers).await
+    OfferAncestry::of_completed_with_landing_check(pool, repository, task, blockers, check_landing)
+        .await
 }
 fn sha1(hex: String) -> ObjectId {
     ObjectId {
@@ -335,7 +384,7 @@ async fn sync_current(
     };
     if let Some(offer) = offer {
         let task = offer.revision.task_id;
-        let required = offer_ancestry(state, (&scope).into(), offer).await;
+        let required = offer_ancestry(state, (&scope).into(), offer, true).await;
         let synced = match required {
             Ok(required) => follower.dependent_on(&scope, &required).await,
             Err(wait) => Err(wait),

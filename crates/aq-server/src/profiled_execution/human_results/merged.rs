@@ -10,6 +10,7 @@
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use crate::profiled_execution::results::RecordedResult;
+use crate::profiled_execution::settlement::publication::ancestry::unbound;
 use aq_delivery::{
     commands::{DeliveryTarget, GitTarget},
     external_merge::{self, CentralLineage, Claim, Verdict},
@@ -161,14 +162,11 @@ pub(super) async fn eligible(
     id: &Identity,
 ) -> Result<(Option<String>, RecordedResult)> {
     let r = crate::profiled_execution::results::load_locked(s, tx, id.report_id).await?;
-    if r.spec.lifecycle.project_id != id.project_id
-        || r.receipt.report_digest.as_str() != id.revision
-        || !r.is_current_report_head
-        || r.report.binding.attempt_id != id.attempt_id
-    {
-        return Err(refused(
-            "not the exact current report, attempt and assignment generation",
-        ));
+    if r.spec.lifecycle.project_id != id.project_id {
+        return Err(refused("the report is not a result of this project"));
+    }
+    if let Some(why) = unbound(&r, &id.revision, id.attempt_id, None) {
+        return Err(refused(&why));
     }
     if !crate::profiled_execution::has_delivery_grant(&mut **tx, id.attempt_id).await? {
         return Err(refused(
@@ -201,13 +199,15 @@ pub(super) async fn eligible(
     }
 }
 
+/// The caller names the result's exact attempt and assignment generation; the
+/// refusal names which one differs, with the expected and the supplied value.
 fn assignment(result: &RecordedResult, report: &Report) -> Result<()> {
-    if result.report.binding.attempt_id != report.attempt_id
-        || result.report.binding.assignment_generation != report.assignment_generation
-    {
-        return Err(refused("not the exact current assignment"));
+    let revision = result.receipt.report_digest.as_str();
+    let generation = Some(report.assignment_generation);
+    match unbound(result, revision, report.attempt_id, generation) {
+        Some(why) => Err(refused(&why)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Reads under the result lock, released before any forge or Git read.

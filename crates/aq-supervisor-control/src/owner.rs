@@ -16,6 +16,30 @@ tokio::task_local! {
     /// The approving owner while a bridged request runs. Owner checks that
     /// see only headers (manual agents, supervisor controls) read it.
     pub static DELEGATED_OWNER: ReadOwner;
+    static OWNER_CREDENTIAL_DIGEST: String;
+}
+
+/// Recheck the precise supervisor lease inside a handler's final write
+/// transaction after the bridge dropped the admission locks for I/O.
+pub async fn fence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at_ms: u64,
+) -> Result<Option<ReadOwner>, aq_manual_sessions::Error> {
+    let Some(admitted) = crate::read::acting_supervisor() else {
+        return Ok(None);
+    };
+    let revoked =
+        || aq_manual_sessions::Error(StatusCode::UNAUTHORIZED, "Supervisor owner lease changed");
+    let digest = OWNER_CREDENTIAL_DIGEST
+        .try_with(Clone::clone)
+        .map_err(|_| revoked())?;
+    let current = crate::session::authenticate_digest(tx, &digest, "owner", at_ms)
+        .await?
+        .ok_or_else(revoked)?;
+    if current.actor_id != admitted.actor_id || current.project_id != admitted.project_id {
+        return Err(revoked());
+    }
+    crate::read::owner(tx, current.actor_id).await.map(Some)
 }
 
 mod attempts;
@@ -68,15 +92,17 @@ async fn project_body(
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
-    if attempts::authorize(pool, project, method, uri.path()).await? {
+    if attempts::authorize(pool, project, method, uri.path()).await?
+        || attempts::authorize_routes(pool, project, method, uri.path()).await?
+    {
         return Ok(body);
     }
     if !names_only(project, method, uri.path(), json.as_ref()) {
         return Err(refusal());
     }
-    // Graph actions require an exclusive workspace. Binding reads and retained
-    // publication recovery bind their data directly to the project.
-    if !reads_own_binding(project, method, uri.path()) && !publication_recovery(method, uri.path())
+    // Graph actions require an exclusive workspace. These routes bind their
+    // data directly to the project.
+    if !reads_own_project(project, method, uri.path()) && !publication_recovery(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
@@ -109,7 +135,15 @@ fn publication_recovery(method: &Method, path: &str) -> bool {
         )
 }
 
-/// Whether the request is `GET /api/projects/<project>` (no query), the `project.show` read.
+/// These reads are scoped by a project key in AQ storage.
+fn reads_own_project(project: uuid::Uuid, method: &Method, path: &str) -> bool {
+    if let Some(binding) = path.strip_suffix("/admission-capacity") {
+        return reads_own_binding(project, method, binding);
+    }
+    reads_own_binding(project, method, path)
+}
+
+/// Whether the request is the project's binding read.
 pub fn reads_own_binding(project: uuid::Uuid, method: &Method, path: &str) -> bool {
     method == Method::GET
         && matches!(path.split('/').collect::<Vec<_>>()[..],
@@ -216,11 +250,14 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
             forwarded.extensions_mut().insert(permit.supervisor);
-            let response: Response = DELEGATED_OWNER
+            let response: Response = OWNER_CREDENTIAL_DIGEST
                 .scope(
-                    permit.owner,
-                    crate::read::DELEGATED_SUPERVISOR
-                        .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    permit.credential_digest,
+                    DELEGATED_OWNER.scope(
+                        permit.owner,
+                        crate::read::DELEGATED_SUPERVISOR
+                            .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    ),
                 )
                 .await
                 .unwrap_or_else(|never| match never {});
@@ -233,7 +270,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{names_only, reads_own_binding};
+    use super::{names_only, reads_own_project};
     use axum::http::Method;
     use serde_json::json;
     use uuid::Uuid;
@@ -248,21 +285,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_own_binding_read_skips_the_shared_workspace_check() {
+    fn project_storage_reads_skip_the_shared_workspace_check() {
         let own = format!("/api/projects/{P}");
-        assert!(reads_own_binding(P, &Method::GET, &own));
-        assert!(!reads_own_binding(P, &Method::POST, &own));
-        assert!(!reads_own_binding(
+        assert!(reads_own_project(P, &Method::GET, &own));
+        assert!(reads_own_project(
+            P,
+            &Method::GET,
+            &format!("{own}/admission-capacity")
+        ));
+        assert!(!reads_own_project(
+            Q,
+            &Method::GET,
+            &format!("{own}/admission-capacity")
+        ));
+        assert!(!reads_own_project(P, &Method::POST, &own));
+        assert!(!reads_own_project(
             P,
             &Method::GET,
             &format!("/api/projects/{Q}")
         ));
-        assert!(!reads_own_binding(
+        assert!(!reads_own_project(
             P,
             &Method::GET,
             &format!("{own}/disable")
         ));
-        assert!(!reads_own_binding(
+        assert!(!reads_own_project(
             P,
             &Method::GET,
             &format!("/api/human/projects/{P}/tasks")
