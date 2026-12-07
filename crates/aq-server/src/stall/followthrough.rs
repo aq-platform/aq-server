@@ -90,7 +90,7 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
         pool,
         RECONCILER,
         SWEEP_BOUND,
-        reconcile(state, owner, graph),
+        Box::pin(reconcile(state, owner, graph)),
     )
     .await
     {
@@ -148,7 +148,7 @@ async fn reconcile(
             };
             // One slow owner command must not use up the whole sweep: the
             // others and their settlement would never run.
-            let run = commands::run(state, owner, &effect, current, &ancestry);
+            let run = Box::pin(commands::run(state, owner, &effect, current, &ancestry));
             match tokio::time::timeout(COMMAND_BOUND, run).await {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
