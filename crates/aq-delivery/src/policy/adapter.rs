@@ -143,6 +143,12 @@ pub enum MergeOutcome {
         names: Vec<String>,
         merge_group: Option<String>,
     },
+    /// The merge queue took it out with `invalid_merge_commit`: GitHub could
+    /// not make a valid merge group commit for the open pull request at the
+    /// expected head, which does not conflict (incident 2026-12-07, #463).
+    /// Not a judgement of the pull request: the delivery commands refresh it
+    /// onto its current base once an unchanged retry also failed.
+    InvalidMergeCommit,
     Refused {
         reason: MergeRefusal,
         message: String,

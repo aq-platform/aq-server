@@ -163,6 +163,8 @@ impl MergeTarget<'_> {
             // The queue records the merge before the pull request reads merged.
             "merged" => MergeOutcome::Queued,
             "merge_conflict" => MergeOutcome::Conflict,
+            // GitHub could not build the merge group commit; the head itself is fine.
+            "invalid_merge_commit" => MergeOutcome::InvalidMergeCommit,
             "failed_checks" => {
                 let (names, merge_group) = s.merge_group_failures(self.base, group).await?;
                 MergeOutcome::ChecksFailed { names, merge_group }

@@ -21,6 +21,8 @@ mod git;
 mod host;
 mod renumber;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+mod requeue;
+pub use requeue::{MergePin, RecordedRefresh, Requeue, invalid_merge_commit_note};
 
 pub use git::{
     GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
@@ -184,6 +186,9 @@ pub enum Step {
 enum MergeAttempt {
     Confirmed(String),
     Unconfirmed(Step),
+    /// The merge queue took the pull request out with `invalid_merge_commit`
+    /// ([`requeue`]): the caller decides between a retry and a refresh.
+    InvalidMergeCommit,
 }
 
 /// The task branch and the idempotency key for one operation on it.
@@ -513,9 +518,13 @@ impl Delivery {
         pr: u64,
         guard: MergeGuard<'_>,
     ) -> Step {
-        if let MergeAttempt::Unconfirmed(step) = self.merge_on_github(scope.target, pr, guard).await
-        {
-            return step;
+        match self.merge_on_github(scope.target, pr, guard).await {
+            MergeAttempt::Confirmed(_) => {}
+            MergeAttempt::Unconfirmed(step) => return step,
+            // Without the host's records there is no earlier retry to know of.
+            MergeAttempt::InvalidMergeCommit => {
+                return Step::Done(Completion::invalid_merge_commit(guard.expected_head));
+            }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
         self.finish_merge(scope, pr, (central, guard.expected_head))
@@ -586,6 +595,7 @@ impl Delivery {
                 };
                 done(Self::merge_group_failed(pr, expected_head, &names, log))
             }
+            Ok(MergeOutcome::InvalidMergeCommit) => MergeAttempt::InvalidMergeCommit,
             Ok(MergeOutcome::Refused { reason, .. }) => done(match reason {
                 MergeRefusal::HeadMoved => Completion::refused("head_changed"),
                 MergeRefusal::Closed => Completion::refused("no_pull_request"),
