@@ -98,6 +98,7 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 struct Git {
     contains: Arc<AtomicBool>,
     patches: Arc<Mutex<Patches>>,
+    path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 impl Git {
@@ -107,6 +108,7 @@ impl Git {
         let git = Self {
             contains: Arc::new(AtomicBool::new(true)),
             patches: Arc::default(),
+            path_reads: Arc::default(),
             requests: Arc::default(),
         };
         let (contains, patches, requests) = (
@@ -114,6 +116,7 @@ impl Git {
             git.patches.clone(),
             git.requests.clone(),
         );
+        let path_reads = git.path_reads.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -127,12 +130,24 @@ impl Git {
                     }
                     "contains" => json!({"contains":contains.load(Ordering::SeqCst),
                         "semantics":"strict_commit_ancestry_v1"}),
+                    op @ ("diff" | "tree") => {
+                        path_reads.lock().unwrap()[&(op.to_string(), p.to_string())].clone()
+                    }
                     "diff.patch" => {
                         let key = (
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
                         let bytes = patches.lock().unwrap()[&key].clone();
+                        if bytes.len() > 4194304 {
+                            let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":false,"error":{"code":"limit_exceeded","details":{"limit":4194304}}});
+                            reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            continue;
+                        }
                         json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
                             "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
                             "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
@@ -828,3 +843,5 @@ async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge
     assert!(!env.holds_task().await);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }
+
+mod path_proof;

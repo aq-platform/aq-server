@@ -59,7 +59,7 @@ struct Frozen {
     sync: MainSync,
 }
 enum Verdict {
-    Delivered { original: String, later: String },
+    Delivered { patches: Value },
     Held(&'static str, Value),
 }
 
@@ -247,6 +247,26 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),
+        (Ok(original), Err(PatchError::LimitExceeded { .. })) => {
+            return match diff_patch::unchanged_paths(
+                socket,
+                repository,
+                &original,
+                &o.published_head,
+            )
+            .await
+            {
+                Ok(Some(proof)) => Ok(Verdict::Delivered {
+                    patches: json!({"original_sha256":original.sha256,"later_path_proof":proof}),
+                }),
+                Err(PatchError::Unavailable) => Err(unavailable()),
+                Ok(None) => Ok(Verdict::Held(
+                    UNVERIFIABLE,
+                    json!("an original path changed on published main"),
+                )),
+                Err(error) => Ok(Verdict::Held(UNVERIFIABLE, json!(error.to_string()))),
+            };
+        }
         (Err(PatchError::Unavailable), _) | (_, Err(PatchError::Unavailable)) => {
             return Err(unavailable());
         }
@@ -266,8 +286,7 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
         }
     }
     Ok(Verdict::Delivered {
-        original: original.sha256,
-        later: later.map(|p| p.sha256).unwrap_or_default(),
+        patches: json!({"original_sha256":original.sha256,"later_sha256":later.map(|p| p.sha256).unwrap_or_default()}),
     })
 }
 
@@ -312,9 +331,9 @@ async fn record(
     let previous = row.map(|(_, evidence)| evidence).unwrap_or_default();
     let time = now(state)?;
     let query = match verdict {
-        Verdict::Delivered { original, later } => {
+        Verdict::Delivered { patches } => {
             let mut evidence = observation;
-            evidence["patches"] = json!({"original_sha256":original,"later_sha256":later});
+            evidence["patches"] = patches.clone();
             evidence["previous"] = json!({"state":"indeterminate","evidence":previous});
             sqlx::query("UPDATE profiled_delivery_evidence SET state='published',evidence=$3,recorded_at_ms=$4 WHERE attempt_id=$1 AND source_operation_id=$2 AND state='indeterminate'")
                 .bind(attempt).bind(f.source_op).bind(evidence).bind(time)
