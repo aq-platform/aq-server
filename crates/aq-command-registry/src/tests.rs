@@ -828,6 +828,9 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "message.body",
         "message.ack",
     ];
+    // Its own supervisor route admits only the global supervisor.
+    #[cfg(feature = "research_loops")]
+    let kept = [&kept[..], &["project.execution.set"]].concat();
     let r = Registry::new(&actions()).unwrap();
     for c in r.commands() {
         let Some(owner) = c.owner.filter(|o| o.body != Body::Local) else {
