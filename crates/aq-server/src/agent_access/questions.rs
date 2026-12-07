@@ -29,8 +29,7 @@ pub mod inbox;
 
 mod answer;
 mod ask;
-pub use answer::answer;
-pub(crate) use answer::answer_in;
+pub use answer::{Recorded, answer, answer_in};
 pub use ask::{ask, ask_checkpoint};
 
 pub use aq_wait_engine::question::{
@@ -115,23 +114,6 @@ async fn notify(
     let _ = crate::notifications::policy::Policy::new(crate::notifications::api::service(state))
         .observe_question(origin, decision, open)
         .await;
-}
-
-/// The F4 notification of an answer recorded through [`answer_in`], after
-/// the caller's transaction committed.
-pub(crate) async fn notify_answered(
-    state: &AppState,
-    operation: Uuid,
-    scope: wire::Scope,
-    decision: Uuid,
-) {
-    notify(
-        state,
-        aq_notifications::policy::Origin::new(operation, scope),
-        decision,
-        false,
-    )
-    .await;
 }
 
 pub fn machine_routes() -> Router<AppState> {

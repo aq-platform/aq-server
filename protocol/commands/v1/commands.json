@@ -8435,7 +8435,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:ae37b4cfa83451c5b92d3e69d7fcea7a466b520663d6274cbcdf8e37ba2f443c",
+          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8457,7 +8457,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "Your stable ID for this decision; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
                 "format": "uuid",
                 "type": "string"
               },
@@ -8515,7 +8515,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:ae37b4cfa83451c5b92d3e69d7fcea7a466b520663d6274cbcdf8e37ba2f443c",
+          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -8537,7 +8537,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "Your stable ID for this decision; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
                 "format": "uuid",
                 "type": "string"
               },

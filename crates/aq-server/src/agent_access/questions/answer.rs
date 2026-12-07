@@ -9,29 +9,36 @@ pub async fn answer(
     submission: Submission<'_>,
 ) -> Result<Value> {
     let mut tx = state.store.pool.begin().await?;
-    let (receipt, scope) = answer_in(state, &mut tx, owner, decision, submission).await?;
+    let (receipt, recorded) = answer_in(state, &mut tx, owner, decision, submission).await?;
     tx.commit().await?;
-    if let Some(scope) = scope {
-        notify(
-            state,
-            aq_notifications::policy::Origin::new(submission.operation_id, scope),
-            decision.id,
-            false,
-        )
-        .await;
+    if let Some(recorded) = recorded {
+        recorded.notify(state).await;
     }
     Ok(receipt)
 }
 
-/// [`answer`] in the caller's transaction, which must commit before the
-/// returned scope is notified. The scope is `None` for a replayed answer.
-pub(crate) async fn answer_in(
+/// A newly recorded answer. After commit, [`Recorded::notify`] resolves the
+/// question's notification episode.
+pub struct Recorded {
+    origin: aq_notifications::policy::Origin,
+    decision: Uuid,
+}
+
+impl Recorded {
+    pub async fn notify(self, state: &AppState) {
+        notify(state, self.origin, self.decision, false).await;
+    }
+}
+
+/// [`answer`] inside the caller's transaction, so another receipt can commit
+/// with it. Answers the receipt and, for a new answer, what to notify.
+pub async fn answer_in(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     decision: DecisionRevision,
     submission: Submission<'_>,
-) -> Result<(Value, Option<wire::Scope>)> {
+) -> Result<(Value, Option<Recorded>)> {
     if !submission.valid(MAX_ANSWER_BYTES) {
         return Err(QuestionError("invalid_request"));
     }
@@ -65,9 +72,14 @@ pub(crate) async fn answer_in(
         delivery,
     };
     let row = answer.write(tx, recorded).await?;
-    // Queued Results feedback for this checkpoint has nothing left to decide.
     crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
-    Ok((receipt(&row), Some(scope)))
+    Ok((
+        receipt(&row),
+        Some(Recorded {
+            origin: aq_notifications::policy::Origin::new(submission.operation_id, scope),
+            decision: decision.id,
+        }),
+    ))
 }
 
 struct Answer<'a> {

@@ -1,5 +1,12 @@
 # Discord owner decisions
 
+AQ prompts the owner on Discord for two kinds of decision, and both resolve
+through the same revision-checked action as AQ supervisor chat:
+
+- a startup checkpoint exception (below), prompted as soon as it opens, and
+- an F5 owner question that the global supervisor escalated with
+  `supervisor.owner_escalate` (see "Escalated decisions" below).
+
 AQ can ask the owner to allow the exact startup input for a task whose startup
 text exceeds its configured limit. A decision identifies the task revision,
 project revision, harness, execution profile, input and byte bounds. A change
@@ -45,6 +52,44 @@ message. Plain text can be a Discord reply to the prompt or a reply in the
 public thread started from it. For example, say “go ahead” or “keep blocked.”
 A conditional or mixed reply asks for an explicit choice.
 
+## Escalated decisions
+
+When `supervisor.owner_escalate` names the ID of an open owner question or
+startup exception, AQ checks it against the decision itself: the escalation's
+project and task (if given) must be the decision's, and its `revision` must be
+the decision's current open revision (`1` for both kinds today). Otherwise the
+escalation is refused with `409 notification_conflict`. A retry of a recorded
+escalation replays, even after the owner answered. An ID that is not an AQ
+decision stays a notification only, as before.
+
+AQ records the escalation once per decision revision (migration 0227). The
+answer adds `decision` (`kind`, `task_id`, the `choices` its prompt offers and
+`link`, the owner's view at `GET /api/human/owner-decisions/{decision}`), and
+the escalation's notification links to that view. The prompt's buttons are
+the decision's own: the supervisor's choices for a question, and "Allow this
+startup input" and "Keep blocked" for a startup exception. A startup exception
+that already had its prompt keeps that one message. The bot posts the prompt in
+the configured channel, not through the notification webhook, because Discord
+sends component interactions only for the application's own messages. Its
+message ID is stored once, and buttons and replies resolve to that decision
+revision.
+
+A selected question choice is recorded as the owner's answer at the
+question's revision, through the same answer path as the AQ inbox. The asking
+attempt wakes by its wait, or its continuation gets task mail. A startup
+choice releases or keeps only its own refusal. Either way the project's
+supervisor gets an inbox notice. A plain reply selects a choice when it is the
+choice's text, or a clear go-ahead ("go ahead", "yes, go ahead") or refusal
+("keep blocked", "do not proceed") that fits exactly one choice. A choice is an
+approval when it starts with words such as "approve", "allow", "proceed" or
+"go"; two approvals, or none, make a go-ahead ask again. A reply after the
+decision was answered elsewhere is `stale` and changes nothing.
+
+If Discord does not accept a prompt, AQ retries it and tells the global
+supervisor once, in its inbox. `supervisor.owner_escalation.show` reports the
+prompt as `interactive` (`pending`, `sent` with its `message_id`, or `failed`)
+and sets `attention` to `interactive_delivery_failed` until it is sent.
+
 ## Reply from AQ supervisor chat
 
 `aqv2 chat --decisions` lists the current decision IDs and revisions.
@@ -57,5 +102,6 @@ The authenticated chat API exposes the same operations at
 `GET /api/human/conversations/{conversation}/decisions` and
 `POST /api/human/conversations/{conversation}/decisions/{decision}/reply`.
 The reply body has `operation_id`, `expected_revision` and `text`.
-The global conversation lists all open decisions. A project conversation
-lists its own. The server requires a direct owner login for a decision reply.
+The global conversation lists all open decisions, including escalated owner
+questions (`kind` `question`, with the supervisor's choices). A project
+conversation lists its own. The server requires a direct owner login for a decision reply.

@@ -96,14 +96,17 @@ async fn retry(
 
 /// `supervisor.owner_escalate`: the owner, or the global supervisor through
 /// the owner bridge (the path names no project, so a project supervisor is
-/// refused there).
+/// refused there). An escalation of an actual open owner question or startup
+/// exception also gets its interactive Discord prompt.
 async fn escalate(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Json(request): Json<aq_notifications::escalation::OwnerEscalation>,
 ) -> Result<Json<Value>> {
     let policy = super::policy::Policy::new(service(&state));
-    Ok(Json(policy.escalate_to_owner(request).await?))
+    Ok(Json(
+        crate::owner_gates::escalate(&state, &policy, request).await?,
+    ))
 }
 /// `supervisor.owner_escalation.show`.
 async fn escalation(

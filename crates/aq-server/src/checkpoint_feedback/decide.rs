@@ -230,10 +230,10 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
         )),
         Outcome::Clarify => None,
     };
-    let scope = match &answer {
+    let recorded = match &answer {
         Some(text) => {
             let text = bounded(text, MAX_ANSWER_BYTES);
-            let (_, scope) = questions::answer_in(
+            let (_, recorded) = questions::answer_in(
                 state,
                 &mut tx,
                 comment.author,
@@ -241,7 +241,7 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
                 Submission::new(d.operation_id, text),
             )
             .await?;
-            scope
+            recorded
         }
         None => {
             if !comment.thread_open {
@@ -253,8 +253,8 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
     };
     let row = record(&mut tx, actor, &d, &comment, now).await?;
     tx.commit().await?;
-    if let Some(scope) = scope {
-        questions::notify_answered(state, d.operation_id, scope, d.decision_id).await;
+    if let Some(recorded) = recorded {
+        recorded.notify(state).await;
     }
     Ok(receipt(&row))
 }

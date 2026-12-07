@@ -49,6 +49,11 @@ the AQ link, and says that delivery is not an approval.
   in AQ decides.
 - `resolved: true` with the same decision and revision closes the episode
   after the owner answered.
+- When `decision_id` is an open F5 owner question or startup exception, AQ
+  checks the project, task and revision against that decision, links the
+  escalation to it and has the Discord bot prompt the owner with buttons that
+  answer it directly. See
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions).
 
 Deployment: the webhook URL is a protected secret, never configuration. Put
 it in an owner-only regular file (mode 0600, owned by the server UID 10001,
