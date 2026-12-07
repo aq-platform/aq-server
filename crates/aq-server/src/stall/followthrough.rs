@@ -1,5 +1,6 @@
 //! Installation-wide follow-through. PostgreSQL owns the ledger and command
 //! intents; Graph and the live owner routes supply work and recovery evidence.
+mod admission;
 mod ancestry;
 mod commands;
 mod observe;
@@ -19,6 +20,25 @@ const SCAN: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(15);
 const CHANNEL: &str = "supervisor_followthrough";
 const RECONCILER: i64 = 0x4151_4654;
+
+pub(crate) async fn wake_for_admission(state: &AppState, conn: &mut sqlx::PgConnection, now: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let last = &state.store.admission_wake_ms;
+    // A fleet of workers can see the same hold. Wake promptly on the first
+    // observation and coalesce subsequent polls within the scan interval.
+    if last
+        .fetch_update(Relaxed, Relaxed, |at| {
+            (at == 0 || now.saturating_sub(at) >= SCAN.as_millis() as u64).then_some(now)
+        })
+        .is_ok()
+        && let Err(error) = sqlx::query("SELECT pg_notify($1,'')")
+            .bind(CHANNEL)
+            .execute(conn)
+            .await
+    {
+        tracing::warn!(%error, "admission capacity wake deferred");
+    }
+}
 
 tokio::task_local! {
     /// Internal only. The owner routes compare these with their own locked
@@ -117,6 +137,7 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
     tx.commit().await?;
 
     let mut outbox = ledger.outbox.clone();
+    let mut capacity_changed = false;
     // Mail and its receipt are entirely local. Deliver it even when a remote
     // command is slow or currently unavailable.
     outbox.sort_by_key(|effect| matches!(effect, Effect::Run { .. }));
@@ -139,6 +160,13 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
         } else {
             Outcome::Done
         };
+        capacity_changed |= matches!(
+            &effect,
+            Effect::Run {
+                admission_capacity: true,
+                ..
+            }
+        );
         // A failed commit can have an unknown outcome. Reload PostgreSQL on
         // the next sweep before attempting any further outbox writes.
         settle(state, &obs, &mut ledger, &effect, outcome).await?;
@@ -147,7 +175,11 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
     let next = wake.map_or(SCAN, |at| Duration::from_millis(at.saturating_sub(now)));
     guard.commit().await?;
     Ok(if ledger.outbox.is_empty() {
-        next.clamp(Duration::from_secs(1), SCAN)
+        if capacity_changed {
+            Duration::from_secs(1)
+        } else {
+            next.clamp(Duration::from_secs(1), SCAN)
+        }
     } else {
         RETRY
     })

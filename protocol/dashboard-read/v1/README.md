@@ -184,6 +184,19 @@ slots, so neither appears as a hold.
 `history_cap_reached` (spec 0008) says that a live sealed-history cap holds new offers.
 On a node it applies to that node; in `waiting.reasons`, a message starting
 `Project <id>:` applies to one project and one starting `Server:` to all.
+For admission artifact holds, `waiting.admission_capacity` gives the project and
+server usage and how many artifacts or bytes must leave before another offer fits.
+The global view includes each project's candidate count. A project-scoped read
+also lists up to 64 live attempts by potential release. A candidate's releasable
+usage is the charge that would leave if its attempt became inactive in that
+snapshot. An artifact still pinned by
+another live attempt or an active offer stage stays charged. The response includes
+stop and claim state, recorded protected delivery evidence, and current hold
+references. The supervisor can advance a stopped Git-granted result through
+ancestry settlement when the existing protected delivery checks pass. Worker
+polls still decide when a new offer fits.
+`project.admission.capacity` returns this view for one project, or null when
+neither admission artifact cap holds it.
 `history_rate_limited` is unused: no server sends it since the offer and worker report
 rate limits were removed on 2026-11-13. It stays in the schema for compatibility.
 `tasks_held` (R6, `waiting.reasons` only) says a project has tasks that a server-side hold
