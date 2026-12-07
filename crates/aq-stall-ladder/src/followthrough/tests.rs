@@ -257,6 +257,37 @@ fn old_pending_notice_is_repaired_when_the_ledger_is_loaded() {
 }
 
 #[test]
+fn a_previous_success_does_not_confirm_a_new_recovery_attempt() {
+    let mut obs = incident(T0 + 50 * MIN);
+    obs.transitions.retain(|t| t.task == A2);
+    let mut ledger = Ledger::default();
+    step(&mut ledger, &obs, &Policy::v1());
+    let f = ledger.findings.values_mut().next().unwrap();
+    let first = f.actions.last().unwrap().clone();
+    let mut retry = first.clone();
+    retry.id = crate::action_id(f.id, &retry.command, 1);
+    f.actions.push(retry);
+    let suggested = f.next_action.clone();
+
+    ledger.settle(first.id, Outcome::Done, obs.now_ms);
+    assert_eq!(finding_of(&ledger, A2).next_action, suggested);
+
+    let f = ledger.findings.values_mut().next().unwrap();
+    let path = catalog::paths(f.cause.stage)
+        .iter()
+        .find(|p| p.command == first.command && p.mechanism == first.mechanism)
+        .unwrap();
+    f.next_action = format!(
+        "{} ran {}: {}; check again",
+        path_actor(first.actor),
+        first.command,
+        path.does
+    );
+    let restored = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    assert_eq!(finding_of(&restored, A2).next_action, suggested);
+}
+
+#[test]
 fn incident_replay_detects_recovers_and_verifies_pickup_without_prompting() {
     let policy = Policy::v1();
     let now = T0 + 50 * MIN;

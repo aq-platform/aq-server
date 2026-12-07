@@ -320,7 +320,7 @@ impl Ledger {
         // Older ledgers wrote a past-tense claim when an action was only
         // planned. Repair both the finding and any notice awaiting replay.
         for f in ledger.findings.values_mut() {
-            for action in &f.actions {
+            for action in f.actions.iter().rev() {
                 let Some(path) = catalog::paths(f.cause.stage)
                     .iter()
                     .find(|p| p.command == action.command && p.mechanism == action.mechanism)
@@ -333,9 +333,9 @@ impl Ledger {
                     action.command,
                     path.does
                 );
-                let new = action_text(action, path);
+                let suggestion = suggested_action(path);
                 if f.next_action == old {
-                    f.next_action = new.clone();
+                    f.next_action = action_text(action, path);
                 }
                 for effect in &mut ledger.outbox {
                     if let Effect::Notify { finding, body, .. } = effect
@@ -343,7 +343,8 @@ impl Ledger {
                     {
                         *body = body.replace(
                             &format!("next action: {old};"),
-                            &format!("next action: {new};"),
+                            // Old notices have no operation ID to disambiguate retries.
+                            &format!("next action: {suggestion};"),
                         );
                     }
                 }
@@ -364,6 +365,7 @@ impl Ledger {
         let Some(f) = self.findings.get_mut(&finding) else {
             return;
         };
+        let latest = f.actions.last().is_some_and(|action| action.id == id);
         if let Some(record) = f.actions.iter_mut().find(|a| a.id == id) {
             match &outcome {
                 Outcome::Refused { .. } => {
@@ -374,9 +376,10 @@ impl Ledger {
                 _ => {}
             }
             record.outcome = outcome;
-            if let Some(path) = catalog::paths(f.cause.stage)
-                .iter()
-                .find(|p| p.command == record.command && p.mechanism == record.mechanism)
+            if latest
+                && let Some(path) = catalog::paths(f.cause.stage)
+                    .iter()
+                    .find(|p| p.command == record.command && p.mechanism == record.mechanism)
                 && f.next_action == suggested_action(path)
             {
                 f.next_action = action_text(record, path);
