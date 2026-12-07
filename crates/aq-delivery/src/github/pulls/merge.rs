@@ -15,7 +15,7 @@ pub(super) struct MergeTarget<'a> {
     pub(super) repo: &'a GitHubRepository,
     pub(super) head: &'a str,
     pub(super) base: &'a str,
-    pub(super) queue: QueueWait,
+    pub(super) queue: QueueWait<'a>,
 }
 impl MergeTarget<'_> {
     fn moved(&self, actual: &str) -> MergeOutcome {
@@ -89,6 +89,11 @@ impl MergeTarget<'_> {
         // Behind is no obstacle to a merge queue: it merges onto the base it builds.
         if let Some(outcome) = self.through_queue(s, &pull).await? {
             return Ok(outcome);
+        }
+        if !matches!(self.queue.action, QueueAction::Normal) {
+            return Ok(MergeOutcome::NotMergeable {
+                message: "the base no longer requires the merge queue".into(),
+            });
         }
         if pull.mergeability(PullRequestState::Open) == Mergeability::Behind {
             return Ok(MergeOutcome::Behind);

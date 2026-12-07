@@ -22,7 +22,6 @@ mod host;
 mod renumber;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 mod requeue;
-pub use requeue::{MergePin, RecordedRefresh, Requeue, invalid_merge_commit_note};
 
 pub use git::{
     GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
@@ -36,7 +35,7 @@ pub use host::{
 use crate::github::GitHubApiError;
 use crate::policy::{
     ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequestState, QueueWait,
+    Mergeability, PullRequestState, QueueRemoval, QueueWait,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -188,7 +187,9 @@ enum MergeAttempt {
     Unconfirmed(Step),
     /// The merge queue took the pull request out with `invalid_merge_commit`
     /// ([`requeue`]): the caller decides between a retry and a refresh.
-    InvalidMergeCommit,
+    InvalidMergeCommit(QueueRemoval),
+    QueueReady,
+    EnqueueDeferred,
 }
 
 /// The task branch and the idempotency key for one operation on it.
@@ -222,7 +223,7 @@ pub struct MergeGuard<'a> {
     pub result_head: Option<&'a str>,
     /// A base branch with a merge queue: when the merge began and whether its
     /// wait (Settings `delivery-limits.longest_merge_queue_wait_ms`) is over.
-    pub queue: QueueWait,
+    pub queue: QueueWait<'a>,
     /// Settings `delivery-limits.check_log_bytes`, for the failed checks of a
     /// merge group the queue took the pull request out for.
     pub check_log_bytes: u64,
@@ -522,8 +523,14 @@ impl Delivery {
             MergeAttempt::Confirmed(_) => {}
             MergeAttempt::Unconfirmed(step) => return step,
             // Without the host's records there is no earlier retry to know of.
-            MergeAttempt::InvalidMergeCommit => {
-                return Step::Done(Completion::invalid_merge_commit(guard.expected_head));
+            MergeAttempt::InvalidMergeCommit(_) => {
+                return Step::Done(Completion::invalid_merge_commit_unrecovered(
+                    "no durable queue recovery is available for this merge".into(),
+                ));
+            }
+            MergeAttempt::QueueReady => return Step::Retry("the merge queue is ready".into()),
+            MergeAttempt::EnqueueDeferred => {
+                return Step::Retry("the queue state is not confirmed".into());
             }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
@@ -567,6 +574,11 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::NotMergeable { message })
+                if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
+            {
+                done(Completion::invalid_merge_commit_unrecovered(message))
+            }
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }
@@ -595,7 +607,11 @@ impl Delivery {
                 };
                 done(Self::merge_group_failed(pr, expected_head, &names, log))
             }
-            Ok(MergeOutcome::InvalidMergeCommit) => MergeAttempt::InvalidMergeCommit,
+            Ok(MergeOutcome::InvalidMergeCommit(removal)) => {
+                MergeAttempt::InvalidMergeCommit(removal)
+            }
+            Ok(MergeOutcome::QueueReady) => MergeAttempt::QueueReady,
+            Ok(MergeOutcome::EnqueueDeferred) => MergeAttempt::EnqueueDeferred,
             Ok(MergeOutcome::Refused { reason, .. }) => done(match reason {
                 MergeRefusal::HeadMoved => Completion::refused("head_changed"),
                 MergeRefusal::Closed => Completion::refused("no_pull_request"),

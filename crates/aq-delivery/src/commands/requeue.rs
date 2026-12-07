@@ -1,242 +1,527 @@
-//! A merge the merge queue took out with `invalid_merge_commit`.
-//!
-//! Incident 2026-12-07: GitHub removed aq-platform/aq-server#463 with
-//! `invalid_merge_commit` at 01:47:12, 01:47:45 and 01:48:11 UTC. Its head
-//! had not changed and did not conflict, and main kept advancing. Every merge
-//! enqueued the same head again, so the bounded retry ran out and #465 kept
-//! waiting. The branch later took a clean, non-force merge of main.
-//!
-//! The first such removal of a head ends the merge as `not_mergeable`, with
-//! the note [`invalid_merge_commit_note`]. The playbook's retry then enqueues
-//! the same inputs again. If a later merge of the same head is removed for
-//! the same reason, the merge does not enqueue the same inputs a third time.
-//! It re-reads the pull request, its base and its checks. When the head is
-//! still open, unchanged, green and without a conflict, it asks GitHub to
-//! merge the current base into the branch (`update-branch`, pinned to the
-//! head: a merge commit, never a force push), and the host records the
-//! refresh. The merge then waits for GitHub's merge commit. It pins that
-//! commit once its parents are exactly [head, base], and enqueues it when
-//! its required checks allow. Removals from before the refresh no longer
-//! count. Anything else (a closed pull request, a moved head, a conflict,
-//! failed checks, a refused refresh) is answered as it would be without
-//! this recovery, or names the gate that remains.
+//! Recovery of an invalid merge-group commit within an admitted merge. Each
+//! mutation is reserved in PostgreSQL before it is sent. An interrupted or
+//! ambiguous dispatch is observed to its deadline instead of being resent.
+use super::host::{MergeStep, record_refresh};
 use super::*;
+use crate::DeliveryError;
+use crate::policy::{PullRequest, QueueAction};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool, types::Json};
 
-const INVALID: &str = "invalid_merge_commit";
-/// The diagnostic of an `invalid_merge_commit` removal that this recovery
-/// could not get past. Its detail names the remaining gate.
-const UNRECOVERED: &str = "invalid_merge_commit_unrecovered";
-/// The most of GitHub's refusal message a gate keeps.
-const GATE_BYTES: usize = 512;
-
-/// The note the host keeps with a merge that ended at the first
-/// `invalid_merge_commit` removal of `head` (`<diagnostic>: <detail>`). Its
-/// exact text tells a later merge that a retry of these inputs already ran.
-pub fn invalid_merge_commit_note(head: &str) -> String {
-    format!("{INVALID}: {head}")
-}
-
-/// The refresh the host recorded for a merge's result head
-/// (`delivery_branch_refreshes`). Default: none.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RecordedRefresh {
-    pub from: Option<String>,
-    pub base: Option<String>,
-    pub merged: Option<String>,
-    pub requested_at_ms: Option<i64>,
-}
-impl RecordedRefresh {
-    /// When a refresh from `head` was asked for. A refresh that was only
-    /// queued, or that was asked for from another head, gives `None`.
-    fn requested_from(&self, head: &str) -> Option<i64> {
-        self.requested_at_ms
-            .filter(|_| self.from.as_deref() == Some(head))
-    }
-}
-
-/// The head a merge is pinned to, given the refresh recorded for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergePin {
-    /// Merge at `head`. Only queue removals at or after `since_ms` count, so
-    /// a removal from before the refresh is not taken as this head's.
-    /// `verified`: this look found GitHub's merge commit of the recorded
-    /// refresh, with the parents [from, base]. The host records it.
-    At {
-        head: String,
-        since_ms: i64,
-        verified: bool,
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(super) enum Recovery {
+    RetryReady {
+        removal: QueueRemoval,
+        from: String,
     },
-    /// This merge asked for a refresh of the pinned head, and GitHub has not
-    /// made the merge commit yet.
-    Refreshing,
-}
-
-/// What a merge does about an `invalid_merge_commit` removal.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Requeue {
-    Done(Completion),
-    /// Nothing to decide on this look.
-    Retry(String),
-    /// GitHub was asked to merge the base into the head. The host records it.
-    Requested(Refreshed),
+    Retrying {
+        removal: QueueRemoval,
+        from: String,
+    },
+    Refreshing {
+        removal: QueueRemoval,
+        from: String,
+        base: String,
+    },
+    Refreshed {
+        removal: QueueRemoval,
+        head: String,
+    },
+    Requeued {
+        removal: QueueRemoval,
+        head: String,
+    },
 }
 
 impl Completion {
-    /// `not_mergeable` at the first `invalid_merge_commit` removal of `head`.
-    pub(super) fn invalid_merge_commit(head: &str) -> Self {
+    pub(super) fn invalid_merge_commit_unrecovered(gate: String) -> Self {
         Self {
-            diagnostic: Some(INVALID),
-            detail: Some(head.to_owned()),
-            ..Self::new("not_mergeable", json!({}))
-        }
-    }
-    /// `not_mergeable`, naming the gate the recovery could not pass.
-    pub fn invalid_merge_commit_unrecovered(gate: String) -> Self {
-        Self {
-            diagnostic: Some(UNRECOVERED),
-            detail: Some(gate),
+            diagnostic: Some("invalid_merge_commit_unrecovered"),
+            detail: Some(bounded_text(&gate, 512).to_owned()),
             ..Self::new("not_mergeable", json!({}))
         }
     }
 }
 
-impl Delivery {
-    /// The head merge operation `pr` is pinned to. `frozen` is the head and
-    /// queue start time frozen with the request, and `refresh` is the refresh
-    /// recorded for the result head. Only a refresh asked for from the frozen
-    /// head moves the pin. Once that refresh is recorded as merged, nothing is
-    /// read: the merge commit is the pin. Otherwise the pull request is read.
-    /// A head that has not moved waits, but only if this merge asked for the
-    /// refresh (`requested_at_ms` at or after the queue start). A moved head
-    /// becomes the pin only if its parents are exactly [from, base]. Any other
-    /// head leaves the pin, and the merge refuses it as `head_changed`.
-    pub async fn merge_pin(
+fn gate(detail: impl Into<String>) -> MergeAttempt {
+    MergeAttempt::Unconfirmed(Step::Done(Completion::invalid_merge_commit_unrecovered(
+        detail.into(),
+    )))
+}
+
+fn retry(detail: impl Into<String>) -> MergeAttempt {
+    MergeAttempt::Unconfirmed(Step::Retry(detail.into()))
+}
+
+pub(super) struct QueueRecovery<'a> {
+    pub(super) merge: &'a MergeStep<'a>,
+    pub(super) delivery: &'a Delivery,
+    pub(super) target: &'a DeliveryTarget,
+    pub(super) number: u64,
+    pub(super) identity: &'a Value,
+    pub(super) result: &'a str,
+}
+
+impl QueueRecovery<'_> {
+    pub(super) async fn load(
         &self,
-        target: &DeliveryTarget,
-        pr: u64,
-        (pin, since_ms): (&str, i64),
-        refresh: &RecordedRefresh,
-    ) -> crate::github::GitHubResult<MergePin> {
-        let at = |head: &str, since_ms, verified| MergePin::At {
-            head: head.to_owned(),
-            since_ms,
-            verified,
+        db: &mut PgConnection,
+    ) -> Result<Option<(i64, Json<Recovery>)>, DeliveryError> {
+        Ok(sqlx::query_as(
+            "SELECT deadline_ms, state FROM delivery_merge_queue_recoveries
+             WHERE task_id=$1 AND result_head=$2 AND target=$3 AND pull_request=$4",
+        )
+        .bind(self.merge.task)
+        .bind(self.result)
+        .bind(self.identity)
+        .bind(self.number as i64)
+        .fetch_optional(db)
+        .await?)
+    }
+
+    async fn queue<'a>(&self, mut guard: MergeGuard<'a>, action: QueueAction<'a>) -> MergeAttempt {
+        guard.queue.action = action;
+        self.delivery
+            .merge_on_github(self.target, self.number, guard)
+            .await
+    }
+
+    pub(super) async fn advance(
+        &self,
+        pool: &PgPool,
+        mut guard: MergeGuard<'_>,
+        recovery: Option<&(i64, Json<Recovery>)>,
+    ) -> Result<MergeAttempt, DeliveryError> {
+        let Some((deadline, Json(recovery))) = recovery else {
+            return match self
+                .delivery
+                .merge_on_github(self.target, self.number, guard)
+                .await
+            {
+                MergeAttempt::InvalidMergeCommit(removal) if !guard.queue.give_up => {
+                    if self.merge.frozen.request.get("merge_target") != Some(self.identity) {
+                        return Ok(gate(
+                            "the approved merge did not pin the repository for recovery",
+                        ));
+                    }
+                    self.begin(pool, guard, removal).await
+                }
+                MergeAttempt::InvalidMergeCommit(_) => Ok(gate(
+                    "the merge wait ended after an invalid merge-group commit",
+                )),
+                attempt => Ok(attempt),
+            };
         };
-        let Some(requested) = refresh.requested_from(pin) else {
-            return Ok(at(pin, since_ms, false));
+
+        guard.queue.give_up = self.merge.now_ms >= *deadline;
+        let removal = match recovery {
+            Recovery::Refreshing {
+                removal,
+                from,
+                base,
+            } => {
+                return self
+                    .observe_refresh(pool, guard, removal, (from, base))
+                    .await;
+            }
+            Recovery::RetryReady { removal, .. }
+            | Recovery::Retrying { removal, .. }
+            | Recovery::Refreshed { removal, .. }
+            | Recovery::Requeued { removal, .. } => removal,
         };
-        let after = since_ms.max(requested);
-        if let Some(merged) = &refresh.merged {
-            return Ok(at(merged, after, false));
-        }
-        let current = self.github.pull_request(&target.github, pr).await?;
-        if current.head_sha == pin {
-            let ours = requested >= since_ms && current.state == PullRequestState::Open;
-            return Ok(if ours {
-                MergePin::Refreshing
-            } else {
-                at(pin, after, false)
-            });
-        }
-        let parents = self
-            .github
-            .commit_parents(&target.github, &current.head_sha)
-            .await?;
-        // GitHub merges the base it has when it runs the refresh; main may have moved since.
-        let made = matches!(parents.as_slice(), [first, second]
-            if first == pin
-                && (refresh.base.as_deref() == Some(second.as_str()) || *second == current.base_sha));
-        Ok(if made {
-            at(&current.head_sha, after, true)
-        } else {
-            at(pin, after, false)
+        let attempt = self.queue(guard, QueueAction::Observe(removal)).await;
+        let retrying = matches!(
+            recovery,
+            Recovery::RetryReady { .. } | Recovery::Retrying { .. }
+        );
+        Ok(match attempt {
+            MergeAttempt::InvalidMergeCommit(repeated) if retrying && !guard.queue.give_up => {
+                return self.start_refresh(pool, guard, repeated).await;
+            }
+            MergeAttempt::InvalidMergeCommit(_) if retrying => gate(
+                "the unchanged retry was removed with an invalid merge-group commit at the deadline",
+            ),
+            MergeAttempt::InvalidMergeCommit(_) => {
+                gate("the queue rejected the refreshed head with an invalid merge-group commit")
+            }
+            MergeAttempt::QueueReady
+                if !guard.queue.give_up
+                    && matches!(
+                        recovery,
+                        Recovery::RetryReady { .. } | Recovery::Refreshed { .. }
+                    ) =>
+            {
+                return self.try_enqueue(pool, guard, recovery, removal).await;
+            }
+            MergeAttempt::QueueReady | MergeAttempt::Unconfirmed(Step::Retry(_))
+                if guard.queue.give_up =>
+            {
+                let detail = match recovery {
+                    Recovery::RetryReady { .. } => {
+                        "the unchanged head could not be retried before the deadline"
+                    }
+                    Recovery::Retrying { .. } => {
+                        "the unchanged retry did not merge before the deadline"
+                    }
+                    Recovery::Refreshed { .. } => {
+                        "the verified head was not eligible to enqueue before the deadline"
+                    }
+                    Recovery::Requeued { .. } => {
+                        "the verified head did not merge before the deadline"
+                    }
+                    Recovery::Refreshing { .. } => {
+                        unreachable!("handled before the queue observation")
+                    }
+                };
+                gate(detail)
+            }
+            MergeAttempt::QueueReady => retry("waiting for GitHub to confirm the reserved enqueue"),
+            attempt => attempt,
         })
     }
 
-    /// The merge queue took pull request `pr` out at `pin` with
-    /// `invalid_merge_commit`. `retried` says whether an earlier merge of the
-    /// same head already ended at the same removal. On the first removal the
-    /// merge answers `not_mergeable` with [`invalid_merge_commit_note`], and
-    /// the playbook's retry runs the same inputs again. On a later removal the
-    /// merge reads the pull request, its base and its checks again. If the
-    /// pull request is still open at `pin`, green and without a conflict, it
-    /// asks GitHub once per (head, base) to merge the base into the head.
-    pub async fn requeue_invalid(
+    /// Re-read the exact head, destination and required checks before reserving a write.
+    async fn eligible(
         &self,
-        target: &DeliveryTarget,
-        pr: u64,
-        pin: &str,
-        retried: bool,
-        refresh: &RecordedRefresh,
-    ) -> Requeue {
-        if !retried {
-            return Requeue::Done(Completion::invalid_merge_commit(pin));
-        }
-        let checks = match self.github.checks(&target.github, pr, None).await {
+        guard: MergeGuard<'_>,
+    ) -> std::ops::ControlFlow<MergeAttempt, PullRequest> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let checks = match self
+            .delivery
+            .github
+            .checks(&self.target.github, self.number, None)
+            .await
+        {
             Ok(checks) => checks,
             Err(e) => {
-                return Requeue::Retry(format!(
-                    "reread the pull request before a refresh: {}",
+                return Break(retry(format!(
+                    "read required checks before queue recovery: {}",
                     e.code()
-                ));
-            }
-        };
-        let current = &checks.pull_request;
-        // Closed, merged, moved or retargeted: the next look answers it as such.
-        if current.state != PullRequestState::Open
-            || current.head_sha != pin
-            || current.base_branch != target.default_branch
-        {
-            return Requeue::Retry("the pull request changed since the queue took it out".into());
-        }
-        if current.mergeability == Mergeability::Conflict {
-            return Requeue::Done(Completion::new("conflict", json!({})));
-        }
-        match checks.state {
-            ChecksState::Pending => {
-                return Requeue::Retry("required checks of the head have not concluded".into());
-            }
-            ChecksState::Failed => {
-                return Requeue::Done(Completion::invalid_merge_commit_unrecovered(format!(
-                    "required checks failed on {pin}: {}",
-                    checks.failed.join(", ")
                 )));
             }
-            ChecksState::Passed => {}
+        };
+        let pr = checks.pull_request;
+        if pr.state == PullRequestState::Closed {
+            return Break(MergeAttempt::Unconfirmed(Step::Done(Completion::refused(
+                "no_pull_request",
+            ))));
         }
-        let base = current.base_sha.clone();
-        if refresh.requested_from(pin).is_some() && refresh.base.as_deref() == Some(base.as_str()) {
-            return Requeue::Done(Completion::invalid_merge_commit_unrecovered(format!(
-                "the refresh of {pin} onto {base} was asked for and GitHub made no merge commit"
-            )));
+        if pr.number != self.number
+            || pr.head_sha != guard.expected_head
+            || pr.base_branch != self.target.default_branch
+        {
+            return Break(MergeAttempt::Unconfirmed(Step::Done(Completion::refused(
+                "head_changed",
+            ))));
         }
-        match self.github.update_branch(&target.github, pr, pin).await {
-            Ok(()) => Requeue::Requested(Refreshed::Requested {
-                from: pin.to_owned(),
-                base,
-            }),
-            Err(
-                e @ (GitHubApiError::Transport(_)
-                | GitHubApiError::Retryable { .. }
-                | GitHubApiError::Status {
-                    status: 500..=599, ..
-                }),
-            ) => Requeue::Retry(format!("ask GitHub for the refresh again: {}", e.code())),
-            Err(GitHubApiError::Invalid { message })
-                if message.to_ascii_lowercase().contains("conflict") =>
+        if pr.state == PullRequestState::Merged {
+            return Break(retry("confirm the pull request merge"));
+        }
+        if pr.mergeability == Mergeability::Conflict {
+            return Break(MergeAttempt::Unconfirmed(Step::Done(Completion::new(
+                "conflict",
+                json!({}),
+            ))));
+        }
+        if checks.state == ChecksState::Failed {
+            let log = if guard.check_log_bytes > 0 && !checks.failed.is_empty() {
+                self.delivery
+                    .github
+                    .failed_check_log(
+                        &self.target.github,
+                        &pr.head_sha,
+                        &checks.failed,
+                        guard.check_log_bytes,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let mut completion =
+                Delivery::merge_group_failed(self.number, &pr.head_sha, &checks.failed, log);
+            completion.diagnostic = Some("head_checks_failed");
+            return Break(MergeAttempt::Unconfirmed(Step::Done(completion)));
+        }
+        if checks.state == ChecksState::Pending || pr.mergeability == Mergeability::Unknown {
+            return Break(retry(
+                "waiting for required checks and mergeability before queue recovery",
+            ));
+        }
+        if !checks.merge_queue || pr.mergeability == Mergeability::Blocked {
+            return Break(gate(
+                "the pull request is blocked or the base no longer requires the queue",
+            ));
+        }
+        Continue(pr)
+    }
+
+    async fn begin(
+        &self,
+        pool: &PgPool,
+        guard: MergeGuard<'_>,
+        removal: QueueRemoval,
+    ) -> Result<MergeAttempt, DeliveryError> {
+        let deadline = self.merge.frozen.request["queue_deadline_at_ms"]
+            .as_i64()
+            .ok_or(DeliveryError::InvalidInput("queue_deadline_at_ms"))?;
+        let ready = Recovery::RetryReady {
+            removal: removal.clone(),
+            from: guard.expected_head.to_owned(),
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO delivery_merge_queue_recoveries
+             (task_id,result_head,target,pull_request,state,deadline_ms)
+             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.merge.task)
+        .bind(self.result)
+        .bind(self.identity)
+        .bind(self.number as i64)
+        .bind(Json(&ready))
+        .bind(deadline)
+        .execute(pool)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(retry("observe the recorded queue recovery"));
+        }
+        self.try_enqueue(pool, guard, &ready, &removal).await
+    }
+
+    async fn try_enqueue(
+        &self,
+        pool: &PgPool,
+        guard: MergeGuard<'_>,
+        ready: &Recovery,
+        removal: &QueueRemoval,
+    ) -> Result<MergeAttempt, DeliveryError> {
+        if let std::ops::ControlFlow::Break(attempt) = self.eligible(guard).await {
+            return Ok(attempt);
+        }
+        let next = if matches!(ready, Recovery::Refreshed { .. }) {
+            Recovery::Requeued {
+                removal: removal.clone(),
+                head: guard.expected_head.to_owned(),
+            }
+        } else {
+            Recovery::Retrying {
+                removal: removal.clone(),
+                from: guard.expected_head.to_owned(),
+            }
+        };
+        self.save_state(pool, &next).await?;
+        // The adapter re-reads the PR and queue, and only enqueues if this
+        // removal is still the latest event and there is no active entry.
+        Ok(
+            match self.queue(guard, QueueAction::Enqueue(removal)).await {
+                MergeAttempt::EnqueueDeferred => {
+                    // The observation failed before dispatch, so the next
+                    // look may still enqueue if the anchor is current.
+                    self.save_state(pool, ready).await?;
+                    retry("the queue state changed before enqueue")
+                }
+                MergeAttempt::InvalidMergeCommit(_) | MergeAttempt::QueueReady => {
+                    retry("the queue changed before enqueue")
+                }
+                attempt => attempt,
+            },
+        )
+    }
+
+    async fn start_refresh(
+        &self,
+        pool: &PgPool,
+        guard: MergeGuard<'_>,
+        removal: QueueRemoval,
+    ) -> Result<MergeAttempt, DeliveryError> {
+        let pr = match self.eligible(guard).await {
+            std::ops::ControlFlow::Continue(pr) => pr,
+            std::ops::ControlFlow::Break(attempt) => return Ok(attempt),
+        };
+        if pr.base_sha.len() != 40 || !object_id(&pr.base_sha) || pr.base_sha == pr.head_sha {
+            return Ok(gate(
+                "GitHub did not report a valid base to merge into the branch",
+            ));
+        }
+        let next = Recovery::Refreshing {
+            removal: removal.clone(),
+            from: pr.head_sha.clone(),
+            base: pr.base_sha.clone(),
+        };
+        let mut tx = pool.begin().await?;
+        self.save_state(&mut *tx, &next).await?;
+
+        self.record(
+            &mut tx,
+            Refreshed::Requested {
+                from: pr.head_sha.clone(),
+                base: pr.base_sha.clone(),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+
+        let branch = task_branch(self.merge.task);
+        Ok(
+            match self
+                .delivery
+                .github
+                .refresh_queue_branch(&self.target.github, &pr, &branch, &removal)
+                .await
             {
-                Requeue::Done(Completion::new("conflict", json!({})))
+                Ok(()) => retry("waiting for GitHub to update the approved branch"),
+                Err(GitHubApiError::Invalid { message })
+                    if message.to_ascii_lowercase().contains("conflict") =>
+                {
+                    MergeAttempt::Unconfirmed(Step::Done(Completion::new("conflict", json!({}))))
+                }
+                Err(GitHubApiError::Invalid { message }) => {
+                    gate(format!("GitHub refused the branch refresh: {message}"))
+                }
+                Err(
+                    e @ (GitHubApiError::Transport(_)
+                    | GitHubApiError::Retryable { .. }
+                    | GitHubApiError::Status {
+                        status: 500..=599, ..
+                    }),
+                ) => retry(format!(
+                    "observe the uncertain branch refresh: {}",
+                    e.code()
+                )),
+                Err(e) => gate(format!("GitHub refused the branch refresh: {}", e.code())),
+            },
+        )
+    }
+
+    async fn observe_refresh(
+        &self,
+        pool: &PgPool,
+        guard: MergeGuard<'_>,
+        removal: &QueueRemoval,
+        (from, base): (&str, &str),
+    ) -> Result<MergeAttempt, DeliveryError> {
+        let pr = match self
+            .delivery
+            .github
+            .pull_request(&self.target.github, self.number)
+            .await
+        {
+            Ok(pr) => pr,
+            Err(e) => {
+                return Ok(if guard.queue.give_up {
+                    gate(format!("could not verify the refreshed head: {}", e.code()))
+                } else {
+                    retry(format!("read the refreshed pull request: {}", e.code()))
+                });
             }
-            Err(GitHubApiError::Invalid { message }) => {
-                Requeue::Done(Completion::invalid_merge_commit_unrecovered(format!(
-                    "GitHub refused to merge {base} into {pin}: {}",
-                    bounded_text(&message, GATE_BYTES)
-                )))
-            }
-            Err(e) => Requeue::Done(Completion::invalid_merge_commit_unrecovered(format!(
-                "GitHub refused to merge {base} into {pin}: {}",
-                e.code()
-            ))),
+        };
+        if pr.state == PullRequestState::Closed {
+            return Ok(MergeAttempt::Unconfirmed(Step::Done(Completion::refused(
+                "no_pull_request",
+            ))));
         }
+        if pr.number != self.number || pr.base_branch != self.target.default_branch {
+            return Ok(gate(
+                "the pull request changed destination during the branch refresh",
+            ));
+        }
+        if pr.head_sha == from {
+            if pr.state == PullRequestState::Merged {
+                return Ok(self.queue(guard, QueueAction::Observe(removal)).await);
+            }
+            if pr.mergeability == Mergeability::Conflict {
+                return Ok(MergeAttempt::Unconfirmed(Step::Done(Completion::new(
+                    "conflict",
+                    json!({}),
+                ))));
+            }
+            return Ok(if guard.queue.give_up {
+                gate(format!(
+                    "GitHub did not produce a branch merge of {base} into {from} before the deadline"
+                ))
+            } else {
+                retry("waiting for the reserved branch refresh")
+            });
+        }
+        if pr.head_sha.len() != 40 || !object_id(&pr.head_sha) {
+            return Ok(gate("GitHub did not report a valid refreshed head"));
+        }
+        match self
+            .delivery
+            .github
+            .commit_parents(&self.target.github, &pr.head_sha)
+            .await
+        {
+            Ok(parents) if matches!(parents.as_slice(), [first, second] if first == from && second == base) =>
+                {}
+            Ok(_) => {
+                return Ok(gate(format!(
+                    "the new pull request head is not a merge of {base} into {from}"
+                )));
+            }
+            Err(e) => {
+                return Ok(if guard.queue.give_up {
+                    gate(format!(
+                        "could not verify the refreshed commit's parents: {}",
+                        e.code()
+                    ))
+                } else {
+                    retry(format!("read the refreshed commit's parents: {}", e.code()))
+                });
+            }
+        }
+        let next = Recovery::Refreshed {
+            removal: removal.clone(),
+            head: pr.head_sha.clone(),
+        };
+        let mut tx = pool.begin().await?;
+        self.save_state(&mut *tx, &next).await?;
+        self.record(&mut tx, Refreshed::Merged(pr.head_sha)).await?;
+        tx.commit().await?;
+        Ok(retry(
+            "verified the branch refresh; check its eligibility for the queue",
+        ))
+    }
+
+    async fn save_state<'e>(
+        &self,
+        db: impl sqlx::PgExecutor<'e>,
+        next: &Recovery,
+    ) -> Result<(), DeliveryError> {
+        // The host's repository lock is held while reading and advancing this
+        // row. This transaction commits independently, before any forge write.
+        let updated = sqlx::query(
+            "UPDATE delivery_merge_queue_recoveries SET state=$5
+             WHERE task_id=$1 AND result_head=$2 AND target=$3 AND pull_request=$4",
+        )
+        .bind(self.merge.task)
+        .bind(self.result)
+        .bind(self.identity)
+        .bind(self.number as i64)
+        .bind(Json(next))
+        .execute(db)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(DeliveryError::Protocol);
+        }
+        Ok(())
+    }
+
+    async fn record(
+        &self,
+        db: &mut PgConnection,
+        refreshed: Refreshed,
+    ) -> Result<(), DeliveryError> {
+        record_refresh(
+            db,
+            self.result,
+            (self.merge.project, self.merge.task, self.target),
+            &refreshed,
+            self.merge.now_ms,
+        )
+        .await
     }
 }

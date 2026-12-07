@@ -118,6 +118,7 @@ async fn merge(delivery: &Delivery, give_up: bool) -> Step {
                 queue: QueueWait {
                     since_ms: 0,
                     give_up,
+                    ..QueueWait::default()
                 },
                 check_log_bytes: 0,
             },
