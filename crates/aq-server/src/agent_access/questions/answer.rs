@@ -8,13 +8,36 @@ pub async fn answer(
     decision: DecisionRevision,
     submission: Submission<'_>,
 ) -> Result<Value> {
+    let mut tx = state.store.pool.begin().await?;
+    let (receipt, scope) = answer_in(state, &mut tx, owner, decision, submission).await?;
+    tx.commit().await?;
+    if let Some(scope) = scope {
+        notify(
+            state,
+            aq_notifications::policy::Origin::new(submission.operation_id, scope),
+            decision.id,
+            false,
+        )
+        .await;
+    }
+    Ok(receipt)
+}
+
+/// [`answer`] in the caller's transaction, which must commit before the
+/// returned scope is notified. The scope is `None` for a replayed answer.
+pub(crate) async fn answer_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    submission: Submission<'_>,
+) -> Result<(Value, Option<wire::Scope>)> {
     if !submission.valid(MAX_ANSWER_BYTES) {
         return Err(QuestionError("invalid_request"));
     }
-    let mut tx = state.store.pool.begin().await?;
     let row = sqlx::query("SELECT * FROM question_decisions WHERE decision_id=$1 FOR UPDATE")
         .bind(decision.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(QuestionError("not_found"))?;
     let answer = Answer {
@@ -23,10 +46,10 @@ pub async fn answer(
         submission,
     };
     if row.get::<String, _>("state") == "answered" {
-        return answer.replay(&row);
+        return answer.replay(&row).map(|receipt| (receipt, None));
     }
     let revision = answer.current_revision(&row)?;
-    require_owner(&mut tx, owner).await?;
+    require_owner(tx, owner).await?;
     let next = revision + 1;
     let at = now(state);
     let receipt_digest = submission.receipt_digest(owner, decision.id, next)?;
@@ -35,22 +58,16 @@ pub async fn answer(
         workspace_id: row.get("workspace_id"),
     };
     let recorded_at = AnswerTime { next, at };
-    let delivery = answer.delivery(&mut tx, &row, recorded_at).await?;
+    let delivery = answer.delivery(tx, &row, recorded_at).await?;
     let recorded = RecordedAnswer {
         time: recorded_at,
         digest: receipt_digest,
         delivery,
     };
-    let row = answer.write(&mut tx, recorded).await?;
-    tx.commit().await?;
-    notify(
-        state,
-        aq_notifications::policy::Origin::new(submission.operation_id, scope),
-        decision.id,
-        false,
-    )
-    .await;
-    Ok(receipt(&row))
+    let row = answer.write(tx, recorded).await?;
+    // Queued Results feedback for this checkpoint has nothing left to decide.
+    crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
+    Ok((receipt(&row), Some(scope)))
 }
 
 struct Answer<'a> {

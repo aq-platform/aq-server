@@ -6,7 +6,8 @@
 //! by path, mode and blob; a revert, or an ambiguous later change of the same
 //! file, stays held), then records published delivery evidence once and lets
 //! D3's policy re-evaluate. Nothing is pushed, and a human-owned review gate
-//! stays with its decision owner.
+//! stays with its decision owner. A Git-granted attempt's result is observed
+//! by [`granted`] and settles through the delivery playbook's settlement.
 use super::*;
 use crate::{error::AppError, profiled_execution::settlement::actor::ActorPin};
 use aq_delivery::{
@@ -18,6 +19,9 @@ use aq_delivery::{
     source_checks::hex40,
 };
 use serde::{Deserialize, Serialize};
+
+mod granted;
+pub use granted::PUBLICATION_IN_FLIGHT;
 
 /// The owner's receipt: the exact original result it binds, the published main
 /// SHA it observed and the CI commands executed on that tree.
@@ -78,9 +82,13 @@ pub(crate) async fn observe(
     let Some(_flight) = Flight::take(subject.report) else {
         return Err(AppError::Busy);
     };
+    // The grant is frozen with the attempt; `bound` checks the attempt is the report's.
+    if crate::profiled_execution::has_delivery_grant(&state.store.pool, o.attempt_id).await? {
+        return granted::observe(state, actor, subject, o).await;
+    }
     let verdict = match freeze(state, subject, o).await? {
         Some(frozen) => {
-            let verdict = verify(state, &frozen, o).await?;
+            let verdict = verify(state, &frozen.base, &frozen.git, o).await?;
             record(state, actor, subject, o, &frozen, &verdict).await?;
             Some(verdict)
         }
@@ -198,8 +206,9 @@ async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Op
     }))
 }
 
-/// Git reads only: ancestry, then the original and later patches.
-async fn verify(state: &AppState, f: &Frozen, o: &Observation) -> Result<Verdict> {
+/// Git reads only: ancestry, then the original and later patches of the
+/// change from `base`.
+async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) -> Result<Verdict> {
     if !ci::passed(&o.commands) {
         return Ok(Verdict::Held(CI_FAILED, Value::Null));
     }
@@ -210,15 +219,15 @@ async fn verify(state: &AppState, f: &Frozen, o: &Observation) -> Result<Verdict
         .config
         .git_socket;
     let contained =
-        main_sync::commit_contains(socket, &f.git, &o.original_head, &o.published_head).await;
+        main_sync::commit_contains(socket, git, &o.original_head, &o.published_head).await;
     match contained {
         Ok(true) => {}
         Ok(false) => return Ok(Verdict::Held(NOT_IN_MAIN, Value::Null)),
         Err(_) => return Err(unavailable()),
     }
     let repository = diff_patch::Repository {
-        repository_id: f.git.repository_id,
-        binding_generation: f.git.binding_generation,
+        repository_id: git.repository_id,
+        binding_generation: git.binding_generation,
     };
     let read = |base: &str, target: &str| {
         let (base, target) = (base.to_owned(), target.to_owned());
@@ -230,7 +239,7 @@ async fn verify(state: &AppState, f: &Frozen, o: &Observation) -> Result<Verdict
             diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
         }
     };
-    let original = read(&f.base, &o.original_head).await;
+    let original = read(base, &o.original_head).await;
     let later = if o.original_head == o.published_head {
         Ok(None)
     } else {

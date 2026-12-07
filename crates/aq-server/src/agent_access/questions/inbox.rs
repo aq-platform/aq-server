@@ -40,6 +40,9 @@ const MAX_LIMIT: u16 = 50;
 const CURSOR_TTL_MS: u64 = 300_000;
 const BRIEF_TIMEOUT: Duration = Duration::from_secs(1);
 const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery";
+fn columns() -> String {
+    format!("{COLUMNS},{}", super::CHECKPOINT_JSON)
+}
 
 struct Runtime {
     codec: CursorCodec,
@@ -187,6 +190,11 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         .get::<Option<i64>, _>("answered_at_ms")
         .map(ms)
         .transpose()?;
+    let checkpoint = row
+        .get::<Option<Value>, _>("checkpoint")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ApiError::unavailable())?;
     Ok(QuestionItem {
         kind: QuestionKind::Question,
         decision_id: row.get("decision_id"),
@@ -202,6 +210,7 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         answer: row.get("answer"),
         answered_at_ms,
         delivery,
+        checkpoint,
     })
 }
 
@@ -225,7 +234,8 @@ impl ListQuery {
             ),
         };
         let sql = format!(
-            "SELECT {COLUMNS} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1) AND {filter} ORDER BY {order} LIMIT $4"
+            "SELECT {} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1) AND {filter} ORDER BY {order} LIMIT $4",
+            columns()
         );
         let rows = sqlx::query(&sql)
             .bind(self.project_id)
@@ -297,7 +307,8 @@ async fn list(
 
 async fn detail(state: &AppState, user: &User, id: Uuid) -> Result<QuestionInboxDetail> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM question_decisions WHERE decision_id=$1"
+        "SELECT {} FROM question_decisions WHERE decision_id=$1",
+        columns()
     ))
     .bind(id)
     .fetch_optional(&state.store.pool)

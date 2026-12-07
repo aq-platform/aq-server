@@ -69,6 +69,19 @@ impl Drop for Permit<'_> {
 pub fn deliverable(snapshot: &aq_selection::CapabilitySnapshot, now: u64) -> bool {
     window(snapshot.observed_at_ms, snapshot.expires_at_ms, now)
 }
+/// A heartbeat may replace a late snapshot only if the node still reports
+/// the same installation and the new report has its own delivery window.
+pub fn refresh(
+    snapshot: &mut aq_selection::CapabilitySnapshot,
+    current: aq_selection::CapabilitySnapshot,
+    now: u64,
+) -> bool {
+    if !deliverable(&current, now) || !snapshot.carried_by(&current) {
+        return false;
+    }
+    *snapshot = current;
+    true
+}
 fn window(observed: u64, expires: u64, now: u64) -> bool {
     observed <= now
         && now < expires
@@ -86,6 +99,38 @@ mod tests {
         assert!(!window(1000, 31000, 999));
         assert!(window(1000, 2000, 1400));
         assert!(!window(1000, 2000, 1600));
+    }
+    #[test]
+    fn slow_assembly_resumes_only_with_equivalent_fresh_inventory() {
+        let mut original = aq_selection::CapabilitySnapshot {
+            target: aq_selection::ExecutionTarget::Worker {
+                node_id: Uuid::from_u128(1),
+                boot_id: Uuid::from_u128(2),
+            },
+            backend_kind: None,
+            revision: 8,
+            observed_at_ms: 1000,
+            expires_at_ms: 31000,
+            harnesses: vec![],
+            credential_bindings: vec![],
+            material_delivery: None,
+        };
+        let mut current = original.clone();
+        assert!(!refresh(&mut original, current.clone(), 20000));
+        current.observed_at_ms = 18000;
+        current.expires_at_ms = 48000;
+        current.revision = 7;
+        assert!(!refresh(&mut original, current.clone(), 20000));
+        current.revision = 9;
+        let mut rebooted = current.clone();
+        rebooted.target = aq_selection::ExecutionTarget::Worker {
+            node_id: Uuid::from_u128(1),
+            boot_id: Uuid::from_u128(3),
+        };
+        assert!(!refresh(&mut original, rebooted, 20000));
+        assert_eq!(original.expires_at_ms, 31000);
+        assert!(refresh(&mut original, current, 20000));
+        assert_eq!((original.revision, original.expires_at_ms), (9, 48000));
     }
     #[test]
     fn a_task_has_one_assembler_until_its_claim_is_dropped() {
