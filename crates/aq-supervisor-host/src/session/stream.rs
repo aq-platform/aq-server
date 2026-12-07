@@ -1,6 +1,6 @@
 //! Disposable read-only tmux attaches use the worker's shared PTY. Reconnects
 //! never touch the CLI; the controller retries a lost relay on its next pass.
-//! Frames follow `protocol/terminal-stream/v1/README.md`: every attach sends a
+//! Frames follow `protocol/terminal-stream/v1/README.md`: a negotiated attach sends a
 //! v1 `ready` at the pane's exact size and a watch-start `snapshot`, and a pane
 //! size change re-attaches at the new size with a new `ready`.
 use super::{Controller, State, tmux};
@@ -79,7 +79,7 @@ struct View {
     pty: Pty,
     columns: u16,
     rows: u16,
-    snapshot: Value,
+    snapshot: Option<Value>,
 }
 /// Format of the pane state query, parsed by [`pane_state`].
 const PANE_STATE: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{alternate_on}";
@@ -142,7 +142,18 @@ impl View {
             .as_u64()
             .context("terminal generation")?;
         let state = pane(exe, socket).await?;
-        let capture = tmux(exe, socket, &["capture-pane", "-p", "-e", "-t", tmux::NAME]).await?;
+        let snapshot = if value["protocol"]
+            .as_u64()
+            .is_some_and(|v| v >= terminal_stream::VERSION)
+        {
+            let capture =
+                tmux(exe, socket, &["capture-pane", "-p", "-e", "-t", tmux::NAME]).await?;
+            Some(terminal_stream::snapshot_frame(
+                connection, &state, &capture,
+            ))
+        } else {
+            None
+        };
         let (columns, rows) = (state.columns, state.rows);
         let mut command = Command::new(exe);
         // -r also enforces read-only in tmux. The relay never writes to the PTY.
@@ -160,21 +171,30 @@ impl View {
             pty,
             columns,
             rows,
-            snapshot: terminal_stream::snapshot_frame(connection, &state, &capture),
+            snapshot,
         })
     }
     fn matches(&self, value: &Value) -> bool {
         value["connection_id"] == self.connection.to_string()
             && value["generation"] == self.generation
     }
-    /// `ready` at the attach's exact size, then the watch-start snapshot.
-    fn opening(&self) -> [Message; 2] {
-        let ready = json!({"kind":"ready","version":terminal_stream::VERSION,
-            "connection_id":self.connection,"columns":self.columns,"rows":self.rows});
-        [ready, self.snapshot.clone()].map(|frame| Message::Text(frame.to_string().into()))
+    fn opening(&self) -> Vec<Message> {
+        let mut ready = json!({"kind":"ready","connection_id":self.connection,"columns":self.columns,"rows":self.rows});
+        if self.snapshot.is_some() {
+            ready["version"] = json!(terminal_stream::VERSION);
+        }
+        std::iter::once(&ready)
+            .chain(self.snapshot.as_ref())
+            .map(|frame| Message::Text(frame.to_string().into()))
+            .collect()
     }
     fn reattach(&self) -> Value {
-        json!({"connection_id":self.connection,"generation":self.generation,"read_only":true})
+        let mut attach =
+            json!({"connection_id":self.connection,"generation":self.generation,"read_only":true});
+        if self.snapshot.is_some() {
+            attach["protocol"] = json!(terminal_stream::VERSION);
+        }
+        attach
     }
 }
 async fn relay(
@@ -213,7 +233,7 @@ async fn relay(
                 frame.extend(bytes?);
                 ws.send(Message::Binary(frame.into())).await?;
             }
-            _ = size.tick(), if view.is_some() => {
+            _ = size.tick(), if view.as_ref().is_some_and(|v| v.snapshot.is_some()) => {
                 // The viewer draws at the ready's exact size: a pane that changed
                 // size is re-attached at its new size and announced again.
                 let current = view.as_ref().map(|v| (v.columns, v.rows));
@@ -269,13 +289,16 @@ mod tests {
             pty: Pty::command(Command::new("true"), 100, 30).unwrap(),
             columns: 100,
             rows: 30,
-            snapshot: terminal_stream::snapshot_frame(connection, &state, b"$ ls\n"),
+            snapshot: Some(terminal_stream::snapshot_frame(
+                connection, &state, b"$ ls\n",
+            )),
         };
-        let [Message::Text(ready), Message::Text(snapshot)] = view.opening() else {
+        let opening = view.opening();
+        let [Message::Text(ready), Message::Text(snapshot)] = opening.as_slice() else {
             panic!("text frames expected");
         };
-        let ready: Value = serde_json::from_str(&ready).unwrap();
-        let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+        let ready: Value = serde_json::from_str(ready).unwrap();
+        let snapshot: Value = serde_json::from_str(snapshot).unwrap();
         assert_eq!(
             ready,
             json!({"kind":"ready","version":1,"connection_id":connection,"columns":100,"rows":30})
@@ -289,5 +312,6 @@ mod tests {
         assert_eq!(snapshot["cursor"], json!({"column":2,"row":3}));
         assert!(view.matches(&view.reattach()));
         assert_eq!(view.reattach()["read_only"], true);
+        assert_eq!(view.reattach()["protocol"], 1);
     }
 }
