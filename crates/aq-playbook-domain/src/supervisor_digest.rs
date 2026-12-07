@@ -169,6 +169,8 @@ pub struct CredentialNeedsReload {
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
+    /// Current node slot union and journal coverage, refreshed by every sweep.
+    pub worker_slots: Vec<(Uuid, String, String)>,
     pub default_branch_checks: Vec<aq_delivery::default_branch_checks::Observation>,
     pub active: Vec<ActiveAttempt>,
     pub failures: Vec<StepFailures>,
@@ -203,6 +205,7 @@ pub enum Signal {
     NoProgress,
     ObservationGap,
     MergeQueue,
+    WorkerAvailability,
     IdleSlots,
     ThroughputDrop,
     RepeatedOverride,
@@ -222,6 +225,7 @@ impl Signal {
             Self::NoProgress => "Tasks without progress",
             Self::ObservationGap => "Observation gaps",
             Self::MergeQueue => "Merge queue and CI",
+            Self::WorkerAvailability => "Worker slot availability",
             Self::IdleSlots => "Idle slots while work is ready",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
@@ -251,6 +255,7 @@ impl Signal {
             Self::NoProgress => "tasks without progress",
             Self::MergeQueue if one => "result waiting to merge",
             Self::MergeQueue => "results waiting to merge",
+            Self::WorkerAvailability => "worker slot availability",
             Self::IdleSlots => "idle slots while work is ready",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
@@ -583,6 +588,16 @@ fn throughput(
 }
 
 fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
+    for (node, key, detail) in &sources.worker_slots {
+        out.push(finding(
+            Signal::WorkerAvailability,
+            key,
+            None,
+            node.to_string(),
+            (1, now),
+            format!("node {node}: {detail}"),
+        ));
+    }
     for c in &sources.credentials {
         let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
         out.push(finding(

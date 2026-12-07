@@ -168,6 +168,16 @@ pub enum ReportedState {
     Unavailable,
     Unreported,
 }
+/// Live database allocations at the instant of the swarm read. Pending manual
+/// sessions count here before they occupy a scheduler slot.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmAllocation {
+    pub schema_version: u32,
+    pub compute_claims: u64,
+    pub manual_sessions: u64,
+    pub observed_at: Timestamp,
+}
 /// One worker node of a machine.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +199,9 @@ pub struct SwarmNode {
     /// Always `unreported`: no node reports it yet.
     pub agent_channel: ReportedState,
     pub last_seen_at: Option<Timestamp>,
+    /// Absent when the server cannot read native allocation evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation: Option<SwarmAllocation>,
     pub slots: NodeSlots,
     pub holding: Vec<HoldReason>,
     pub agents: Vec<SwarmAgent>,

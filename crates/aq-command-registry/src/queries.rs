@@ -227,6 +227,14 @@ const QUESTIONS: &[QueryParam] = &[
     ),
     PROJECT,
     opt("cursor", CURSOR),
+    opt(
+        "result_id",
+        r#"{"type":"string","format":"uuid","description":"With result_revision: only questions linked to exactly this result revision"}"#,
+    ),
+    opt(
+        "result_revision",
+        r#"{"type":"string","pattern":"^[0-9a-f]{64}$","description":"With result_id"}"#,
+    ),
 ];
 
 const REVIEW_DECISIONS: &[QueryParam] = &[
@@ -338,6 +346,9 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
+            const { &[req("repository_id", UUID)] }
+        }
         // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
             const {
@@ -361,6 +372,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // notifications/api.rs::inbox (`Page`), ::inspect
         "/api/notifications" => NOTIFICATION_INBOX,
         "/api/notifications/{message}" => NONE,
+        // notifications/escalations.rs::show
+        "/api/owner-escalations/{decision_id}/revisions/{revision}" => NONE,
         // playbooks/inspection/catalog.rs::activations, ::definitions
         "/api/playbooks/inspection/catalog/activations"
         | "/api/playbooks/inspection/catalog/definitions" => PLAYBOOK_CATALOG,
@@ -408,6 +421,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/projects/{target}/workspace-requests" => NONE,
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
+        // server_control/release_checks.rs::read
+        "/api/server/release-checks/{commit}" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read

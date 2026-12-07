@@ -142,6 +142,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             "/api/human/conversations/{conversation}/attachments/{attachment}/metadata",
             get(attachments::metadata),
         )
+        .merge(crate::owner_gates::routes())
         .layer(DefaultBodyLimit::max(131072))
         .layer(Extension(service.clone()))
         .layer(middleware::from_fn_with_state(service, gate))

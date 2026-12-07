@@ -1,0 +1,44 @@
+{
+  "commands_added": [
+    "research.batch.start",
+    "research.loop.stop",
+    "research.policy.revise",
+    "research.round.start"
+  ],
+  "context_views": [
+    "work",
+    "project",
+    "execution_options",
+    "evidence",
+    "health_observations"
+  ],
+  "events_added": [
+    "aq.research.batch_completed",
+    "aq.research.round_started"
+  ],
+  "fingerprint": "sha256:c1bf27daad290a3ad57b5c16c57f90cf2d6f1c808a65dcb1f8a58c7f77de7554",
+  "supersedes": {
+    "fingerprint": "sha256:219dcb01fe2f92fcef96209b1e9a5b6e70f10be88381bfdde6b705267091ddc6",
+    "version": "2.10.0"
+  },
+  "version": "2.11.0",
+  "work_change_variants": [
+    "requirements",
+    "priority",
+    "dependencies",
+    "execution_constraints",
+    "hold",
+    "release_hold"
+  ],
+  "work_kinds": [
+    "implementation",
+    "investigation",
+    "planning",
+    "review",
+    "repair",
+    "supervisor_authoring",
+    "spec_ingestion",
+    "fidelity_review",
+    "onboarding"
+  ]
+}

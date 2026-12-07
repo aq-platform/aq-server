@@ -34,6 +34,15 @@ impl Service {
             .lock(tx)
             .await
     }
+    /// [`Self::namespace_locked`]'s checks without its row lock (inspection).
+    pub(in crate::playbooks) async fn namespace_read(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<sqlx::postgres::PgRow> {
+        NamespaceRecord::new(&self.namespace, self.profile, SOURCE)
+            .read(tx)
+            .await
+    }
     /// Rolling deletion (architecture 0006): one bridge table's finished rows
     /// beyond the newest `keep_finished`, at most `delete_batch` of them.
     pub async fn prune(
@@ -66,9 +75,12 @@ impl Service {
         }
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
-        aq_playbook_domain::host_operations::Operations(&self.namespace)
-            .require_project_workspace(&mut *tx)
-            .await?;
+        let scope = aq_playbook_domain::host_operations::Operations(&self.namespace);
+        if self.installation_routing {
+            scope.require_installation_workspace(&mut *tx).await?;
+        } else {
+            scope.require_project_workspace(&mut *tx).await?;
+        }
         NamespaceRecord::new(&self.namespace, self.profile, SOURCE)
             .initialize(&mut tx, actor)
             .await?;

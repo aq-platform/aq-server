@@ -385,6 +385,72 @@
       ],
       "type": "object"
     },
+    "CheckpointCommentAnswer": {
+      "additionalProperties": false,
+      "description": "Who said what: the immutable comment revision, its human author, the\nacting supervisor (null when the owner acted directly) and the outcome.",
+      "properties": {
+        "acting_user_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "author_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "comment_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "comment_revision": {
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "operation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/CheckpointCommentOutcome"
+        },
+        "recorded_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "supervisor_actor_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "operation_id",
+        "outcome",
+        "comment_id",
+        "comment_revision",
+        "author_id",
+        "acting_user_id",
+        "recorded_at_ms"
+      ],
+      "type": "object"
+    },
+    "CheckpointCommentOutcome": {
+      "enum": [
+        "approved",
+        "changes_requested"
+      ],
+      "type": "string"
+    },
+    "CheckpointSignoff": {
+      "description": "Who may approve a checkpoint question: the supervisor from the owner's\nunambiguous Results comment, or only the owner's own answer.",
+      "enum": [
+        "comment",
+        "explicit"
+      ],
+      "type": "string"
+    },
     "Completeness": {
       "enum": [
         "complete",
@@ -517,6 +583,41 @@
       },
       "required": [
         "state"
+      ],
+      "type": "object"
+    },
+    "CreditPreferenceReason": {
+      "oneOf": [
+        {
+          "enum": [
+            "policy_expired",
+            "balance_missing",
+            "balance_stale",
+            "balance_exhausted"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "Fresh positive balance: the account stays preferred past its included limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "CreditPreferenceStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "ends_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "selection_reason": {
+          "$ref": "#/$defs/CreditPreferenceReason",
+          "description": "Why selection does or does not prefer the account now."
+        }
+      },
+      "required": [
+        "ends_at",
+        "selection_reason"
       ],
       "type": "object"
     },
@@ -1628,6 +1729,17 @@
       "additionalProperties": false,
       "description": "A node's slots: `total`/`idle` are null when no backend advertises them.",
       "properties": {
+        "availability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotAvailabilityObservation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Worker source coverage and reasons; absent in older server responses."
+        },
         "idle": {
           "format": "uint32",
           "minimum": 0,
@@ -1973,6 +2085,42 @@
       ],
       "type": "object"
     },
+    "PrepaidCredits": {
+      "additionalProperties": false,
+      "properties": {
+        "balance": {
+          "description": "Decimal balance exactly as reported, when stated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_credits": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "observation": {
+          "$ref": "#/$defs/Observation"
+        },
+        "state": {
+          "$ref": "#/$defs/ResetCreditState",
+          "description": "`known` only with an explicit `has_credits` and `unlimited` report."
+        },
+        "unlimited": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "observation"
+      ],
+      "type": "object"
+    },
     "Principal": {
       "additionalProperties": false,
       "properties": {
@@ -2219,11 +2367,33 @@
             }
           ]
         },
+        "credit_preference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditPreferenceStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The owner's credit preference for this account, when one is set."
+        },
         "preferred_window_id": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "prepaid_credits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrepaidCredits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Prepaid credit balance, independent of banked resets and of the\nincluded windows. Read only; never purchased or reloaded."
         },
         "provider_id": {
           "type": "string"
@@ -2263,6 +2433,47 @@
         "unknown"
       ],
       "type": "string"
+    },
+    "QuestionCheckpoint": {
+      "additionalProperties": false,
+      "description": "The result revision a checkpoint question asks the owner to review.",
+      "properties": {
+        "comment_answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointCommentAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The answer a supervisor recorded from a Results comment; null when the\nquestion is pending or the owner answered it directly."
+        },
+        "report_id": {
+          "description": "The exact report of the reviewed revision.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "result_id": {
+          "description": "The Results aggregate (`/api/v1/results/{result_id}`).",
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signoff": {
+          "$ref": "#/$defs/CheckpointSignoff"
+        }
+      },
+      "required": [
+        "result_id",
+        "report_id",
+        "revision",
+        "signoff"
+      ],
+      "type": "object"
     },
     "QuestionDelivery": {
       "description": "How a recorded answer reached the agent: the waiting attempt's H4 wait, or\ntask-addressed mail for the continuation when the asking attempt had ended.",
@@ -2388,6 +2599,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionCheckpoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set for a checkpoint question: the result revision it was bound to when\nit was asked, and the Results comment that answered it, if one did.\nNull for an ordinary question."
+        },
         "decision_id": {
           "format": "uuid",
           "type": "string"
@@ -2415,6 +2638,19 @@
         "kind": {
           "$ref": "#/$defs/QuestionKind"
         },
+        "options": {
+          "default": null,
+          "description": "A choice question's creator-defined options in display order; null for\na free-text question. Older servers omit it.",
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "maxItems": 10,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "project_id": {
           "format": "uuid",
           "type": "string"
@@ -2424,6 +2660,27 @@
           "maxLength": 4096,
           "minLength": 1,
           "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionResultLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The one exact result revision this question is linked to, if any."
+        },
+        "selected_option_id": {
+          "default": null,
+          "description": "The chosen `options[].option_id` once a choice question is answered\n(`answer` then holds its label); null otherwise.",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "state": {
           "$ref": "#/$defs/QuestionState"
@@ -2464,6 +2721,46 @@
         "question"
       ],
       "type": "string"
+    },
+    "QuestionOption": {
+      "additionalProperties": false,
+      "description": "One creator-defined choice of a question.",
+      "properties": {
+        "label": {
+          "description": "The button text and, once chosen, the recorded answer (1..200 bytes).",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "option_id": {
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "option_id",
+        "label"
+      ],
+      "type": "object"
+    },
+    "QuestionResultLink": {
+      "additionalProperties": false,
+      "description": "The link from a question to one exact result revision.",
+      "properties": {
+        "result_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result_id",
+        "revision"
+      ],
+      "type": "object"
     },
     "QuestionState": {
       "enum": [
@@ -3514,6 +3811,78 @@
       ],
       "type": "object"
     },
+    "SlotAvailabilityObservation": {
+      "additionalProperties": false,
+      "properties": {
+        "age_ms": {
+          "description": "Server receive age; independent of the worker's clock.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotAvailabilityReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SlotAvailabilityState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "SlotAvailabilityReport": {
+      "additionalProperties": false,
+      "properties": {
+        "boot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "node_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "observed_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unavailable": {
+          "items": {
+            "$ref": "#/$defs/UnavailableSlot"
+          },
+          "maxItems": 1024,
+          "type": "array"
+        }
+      },
+      "required": [
+        "node_id",
+        "boot_id",
+        "observed_at_ms",
+        "unavailable"
+      ],
+      "type": "object"
+    },
+    "SlotAvailabilityState": {
+      "enum": [
+        "fresh",
+        "stale",
+        "superseded_boot",
+        "unreported"
+      ],
+      "type": "string"
+    },
     "SlotSummary": {
       "additionalProperties": false,
       "description": "Shared compute slots across online, unrevoked nodes. Occupied includes native\nattempts without stop proof and claimed manual sessions. Historical servers\ncan leave totals unknown; current counts come from server Settings.",
@@ -3895,6 +4264,37 @@
       ],
       "type": "object"
     },
+    "SwarmAllocation": {
+      "additionalProperties": false,
+      "description": "Live database allocations at the instant of the swarm read. Pending manual\nsessions count here before they occupy a scheduler slot.",
+      "properties": {
+        "compute_claims": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manual_sessions": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "compute_claims",
+        "manual_sessions",
+        "observed_at"
+      ],
+      "type": "object"
+    },
     "SwarmMachine": {
       "additionalProperties": false,
       "description": "A group of worker nodes that report the same machine key.",
@@ -4010,6 +4410,17 @@
             "$ref": "#/$defs/SwarmAgent"
           },
           "type": "array"
+        },
+        "allocation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SwarmAllocation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent when the server cannot read native allocation evidence."
         },
         "backend_kind": {
           "description": "`docker-local`, `boat` and so on.",
@@ -4228,6 +4639,34 @@
       },
       "required": [
         "accuracy"
+      ],
+      "type": "object"
+    },
+    "UnavailableSlot": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$",
+          "type": "string"
+        },
+        "since_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slot": {
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slot",
+        "code",
+        "since_ms"
       ],
       "type": "object"
     },

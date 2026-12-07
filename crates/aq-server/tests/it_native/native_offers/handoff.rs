@@ -43,7 +43,7 @@ async fn granted(c: &mut Case, offer: &NativeOffer) -> InitialGrantDelivery {
         .await
         .unwrap()
 }
-fn sole_offer(body: &Value) -> NativeOffer {
+pub(super) fn sole_offer(body: &Value) -> NativeOffer {
     let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(body).unwrap()).unwrap()
     else {
         panic!("{body}")
@@ -219,7 +219,7 @@ async fn run_and_hand_off(
     replacement::release(state, task, &r).await.unwrap();
 }
 
-async fn retain_checkpoint(
+pub(super) async fn retain_checkpoint(
     c: &Case,
     binding: &aq_admission::LaunchBinding,
     checkpoint: &str,
@@ -606,7 +606,12 @@ async fn workspace_service_successor_is_granted_under_the_same_pinned_role() {
 
 #[tokio::test]
 async fn workspace_approval_wakes_only_capable_offer_and_freezes_scope() {
-    let c = native_offer::setup().await;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let (mut c, predecessor) = handed_off().await;
     let pool = &c.env.env.pool;
     let (home, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
     let (sibling, repository) = (Uuid::new_v4(), Uuid::new_v4());
@@ -624,13 +629,14 @@ async fn workspace_approval_wakes_only_capable_offer_and_freezes_scope() {
     sqlx::query(
         "INSERT INTO task_workspace_sources
          (home_project_id,task_id,target_project_id,project_revision,repository_id,
-          binding_generation,commit_oid,access,state)
-         VALUES($1,$2,$3,1,$4,1,repeat('a',40),'read','pending')",
+          binding_generation,commit_oid,access,state,requested_attempt_id)
+         VALUES($1,$2,$3,1,$4,1,repeat('a',40),'read','pending',$5)",
     )
     .bind(home)
     .bind(task)
     .bind(sibling)
     .bind(repository)
+    .bind(predecessor)
     .execute(pool)
     .await
     .unwrap();
@@ -658,6 +664,7 @@ async fn workspace_approval_wakes_only_capable_offer_and_freezes_scope() {
     assert!(decoded.offers[0].workspace_required);
     let offer = decoded.offers[0].native.clone();
     let attempt = offer.offered.offer.binding.attempt_id;
+    assert_ne!(attempt, predecessor);
     let frozen: Value =
         sqlx::query_scalar("SELECT scope FROM task_workspace_offer_fences WHERE attempt_id=$1")
             .bind(attempt)
@@ -668,4 +675,30 @@ async fn workspace_approval_wakes_only_capable_offer_and_freezes_scope() {
     assert_eq!(frozen["sources"][0]["commit_oid"], json!("a".repeat(40)));
     assert_eq!(frozen["services"], json!([]));
     refused_poll(&c).await;
+
+    let grant = granted(&mut c, &offer).await;
+    assert_eq!(grant.original.grant.binding.attempt_id, attempt);
+    Arc::make_mut(&mut c.env.env.state.config).delivery =
+        Some(aq_delivery::github::DeliveryConfig {
+            git_http_socket: Some(c.env.env._dir.path().join("git-http.sock")),
+            ..Default::default()
+        });
+    let reply = aq_server::build_worker_router(c.env.env.state.clone())
+        .oneshot(
+            Request::get(format!("/v1/git/grants/{attempt}/workspaces"))
+                .header("authorization", format!("Bearer {}", c.env.env.credential))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = reply.status();
+    let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let checkout: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(checkout["workspaces"].as_array().unwrap().len(), 1);
+    let source = &checkout["workspaces"][0];
+    assert_eq!(source["project_id"], json!(sibling));
+    assert_eq!(source["access"], "read");
+    assert_eq!(source["checkout_head"], frozen["sources"][0]["commit_oid"]);
 }

@@ -29,6 +29,9 @@ pub struct MachineIdentity {
 #[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MachineReport {
+    /// Complete journal snapshot for the authenticated node and its current boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_availability: Option<aq_dashboard_contract::SlotAvailabilityReport>,
     pub schema_version: u32,
     pub machine: MachineIdentity,
     pub observed_at_ms: u64,
@@ -105,6 +108,13 @@ impl MachineReport {
             return Err("schema_version");
         }
         self.machine.validate()?;
+        if self
+            .slot_availability
+            .as_ref()
+            .is_some_and(|r| !r.validate() || r.observed_at_ms != self.observed_at_ms)
+        {
+            return Err("slot_availability");
+        }
         if !(1..=4096).contains(&self.logical_cpus) {
             return Err("logical_cpus");
         }
@@ -135,9 +145,33 @@ pub async fn record(
 ) -> sqlx::Result<()> {
     let received = received_at_ms as i64;
     let mut tx = pool.begin().await?;
+    if let Some(r) = &report.slot_availability {
+        let delegated: Option<Uuid> = sqlx::query_scalar(
+            "SELECT boot_id FROM delegated_node_boots WHERE node_id=$1 FOR SHARE",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let boot: Option<String> = sqlx::query_scalar(
+            "SELECT state#>>'{identity,boot_id}' FROM execution_nodes WHERE node_id=$1 FOR SHARE",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        if r.node_id != node_id
+            || delegated.map(|b| b.to_string()).or(boot).as_deref()
+                != Some(r.boot_id.to_string().as_str())
+        {
+            return Err(sqlx::Error::Protocol(
+                "slot availability node or boot mismatch".into(),
+            ));
+        }
+    }
     sqlx::query(
         "INSERT INTO node_machine_reports (node_id, report, received_at_ms) VALUES ($1,$2,$3) \
-         ON CONFLICT(node_id) DO UPDATE SET report=EXCLUDED.report, received_at_ms=EXCLUDED.received_at_ms",
+         ON CONFLICT(node_id) DO UPDATE SET report=EXCLUDED.report, received_at_ms=EXCLUDED.received_at_ms \
+         WHERE (NOT (EXCLUDED.report ? 'slot_availability') AND NOT (node_machine_reports.report ? 'slot_availability')) OR (EXCLUDED.report ? 'slot_availability' AND node_machine_reports.report#>>'{slot_availability,boot_id}' IS DISTINCT FROM EXCLUDED.report#>>'{slot_availability,boot_id}') OR (node_machine_reports.report->>'observed_at_ms')::numeric < (EXCLUDED.report->>'observed_at_ms')::numeric",
     )
     .bind(node_id)
     .bind(serde_json::to_value(report).unwrap_or_default())

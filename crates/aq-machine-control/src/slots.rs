@@ -23,6 +23,7 @@ pub async fn count(conn: &mut PgConnection, node: Uuid) -> Result<u32, Error> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SlotView {
+    pub availability: Option<aq_dashboard_contract::SlotAvailabilityObservation>,
     pub total: u32,
     pub occupied: u32,
     pub idle: u32,
@@ -32,6 +33,49 @@ pub struct SlotView {
     pub all_blocked: bool,
 }
 impl SlotView {
+    /// Stable finding identity: counts, coverage and reason codes, excluding ages.
+    pub fn observation_key(&self) -> String {
+        let mut key = format!("{}/{}/{}", self.total, self.occupied, self.idle);
+        if let Some(a) = &self.availability {
+            key.push_str(&format!("/{:?}", a.state));
+            if let Some(r) = &a.report {
+                let reasons: std::collections::BTreeSet<_> = r
+                    .unavailable
+                    .iter()
+                    .map(|s| (s.slot, s.code.as_str()))
+                    .collect();
+                key.push_str(&format!("/{reasons:?}"));
+            }
+        }
+        key
+    }
+    /// A current scheduling observation for the automatic supervisor digest.
+    pub fn observation_detail(&self) -> String {
+        let mut detail = format!(
+            "{} configured, {} occupied/unavailable, {} idle slots",
+            self.total, self.occupied, self.idle
+        );
+        if let Some(a) = &self.availability {
+            detail.push_str(&format!(
+                "; worker journal {:?}, report age {}ms",
+                a.state,
+                a.age_ms.map_or_else(|| "unknown".into(), |v| v.to_string())
+            ));
+            if let Some(r) = &a.report {
+                for s in &r.unavailable {
+                    detail.push_str(&format!(
+                        "; slot {} {} for {}ms at report",
+                        s.slot,
+                        s.code,
+                        r.observed_at_ms.saturating_sub(s.since_ms)
+                    ));
+                }
+            }
+        } else {
+            detail.push_str("; worker journal unreported");
+        }
+        detail
+    }
     pub fn free(&self, slot: u32) -> bool {
         slot > 0
             && slot <= self.total
@@ -45,6 +89,15 @@ impl SlotView {
 }
 
 pub async fn view(conn: &mut PgConnection, node: Uuid) -> Result<SlotView, Error> {
+    view_at(
+        conn,
+        node,
+        chrono::Utc::now().timestamp_millis().max(0) as u64,
+    )
+    .await
+}
+
+pub async fn view_at(conn: &mut PgConnection, node: Uuid, now: u64) -> Result<SlotView, Error> {
     let total = count(conn, node).await?;
     if !available(conn).await? {
         let held: bool = sqlx::query_scalar(
@@ -54,6 +107,7 @@ pub async fn view(conn: &mut PgConnection, node: Uuid) -> Result<SlotView, Error
         .fetch_one(conn)
         .await?;
         return Ok(SlotView {
+            availability: None,
             total,
             occupied: u32::from(held),
             idle: u32::from(!held),
@@ -62,8 +116,9 @@ pub async fn view(conn: &mut PgConnection, node: Uuid) -> Result<SlotView, Error
         });
     }
     let rows = sqlx::query("SELECT s.slot, a.kind<>'profiled_v1' AS legacy FROM execution_attempts a LEFT JOIN execution_attempt_slots s USING(attempt_id) WHERE a.node_id=$1 AND a.holds_task AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released) UNION ALL SELECT s.slot,FALSE FROM manual_agent_sessions m LEFT JOIN manual_agent_slots s ON s.session_id=m.id WHERE m.node_id=$1 AND m.stopped_at_ms IS NULL AND m.status<>'pending'")
-        .bind(node).fetch_all(conn).await?;
-    let occupied = rows.len() as u32;
+        .bind(node).fetch_all(&mut *conn).await?;
+
+    let claims = rows.len() as u32;
     let mut all_blocked = false;
     let mut blocked = Vec::new();
     for row in rows {
@@ -75,17 +130,43 @@ pub async fn view(conn: &mut PgConnection, node: Uuid) -> Result<SlotView, Error
             None => all_blocked = true,
         }
     }
-    Ok(SlotView {
+    let availability = crate::slot_availability::latest(conn, node, now).await?;
+    let mut view = assemble(total, blocked, all_blocked, availability);
+    if all_blocked {
+        // Unbound claims have no identities to union. Preserve known overload
+        // above the configured limit while treating every configured slot as held.
+        view.occupied = view.occupied.max(claims);
+    }
+    Ok(view)
+}
+
+/// Server claims and worker holds share slot identities, not additive counts.
+pub fn assemble(
+    total: u32,
+    mut blocked: Vec<u32>,
+    all_blocked: bool,
+    availability: aq_dashboard_contract::SlotAvailabilityObservation,
+) -> SlotView {
+    if availability.state == aq_dashboard_contract::SlotAvailabilityState::Fresh
+        && let Some(report) = &availability.report
+    {
+        blocked.extend(report.unavailable.iter().map(|s| s.slot));
+    }
+    blocked.sort_unstable();
+    blocked.dedup();
+    let occupied = if all_blocked {
+        total.max(blocked.len() as u32)
+    } else {
+        blocked.len() as u32
+    };
+    SlotView {
         total,
         occupied,
-        idle: if all_blocked {
-            0
-        } else {
-            total.saturating_sub(occupied)
-        },
+        idle: total.saturating_sub(occupied),
         blocked,
         all_blocked,
-    })
+        availability: Some(availability),
+    }
 }
 
 pub async fn poll_free(conn: &mut PgConnection, node: Uuid, slot: u32) -> Result<bool, Error> {
@@ -165,15 +246,23 @@ pub async fn validate(conn: &mut PgConnection, supported: u32) -> Result<(), Err
     let slots = include_str!("../../aq-server/migrations/0135_node_slots.sql");
     let allocation =
         include_str!("../../aq-server/migrations/0185_node_allocation_and_compute_release.sql");
+    let hibernation =
+        include_str!("../../aq-server/migrations/0230_hibernation_compute_release.sql");
     let current = if supported >= 185 { allocation } else { slots };
+    // Format 230 adds the parked stopped predecessor to the compute proof.
+    let proof = if supported >= 230 { hibernation } else { slots };
     let mut functions = vec![
         ("initialize_node_slots", current),
-        ("native_attempt_holds_compute", slots),
-        ("native_compute_reuse_proven", slots),
+        ("native_attempt_holds_compute", proof),
+        ("native_compute_reuse_proven", proof),
         ("node_slot_assignment_guard", current),
     ];
     if supported >= 185 {
         functions.push(("execution_attempt_compute_refresh", allocation));
+    }
+    if supported >= 230 {
+        functions.push(("hibernation_parked_stopped", hibernation));
+        functions.push(("hibernation_compute_refresh", hibernation));
     }
     for (name, source) in functions {
         let expected = source
@@ -302,6 +391,7 @@ mod tests {
     #[test]
     fn occupancy_above_a_lowered_limit_blocks_even_an_empty_lower_index() {
         let view = SlotView {
+            availability: None,
             total: 1,
             occupied: 1,
             idle: 0,

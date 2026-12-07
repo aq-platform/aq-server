@@ -642,6 +642,56 @@ async fn an_unconfirmed_agent_operation_keeps_its_id_and_is_never_resent() {
     }
 }
 #[tokio::test]
+async fn question_ask_sends_ordered_choices_and_the_result_link() {
+    let mut fake = fake(default_reply).await;
+    let revision = "1e".repeat(32);
+    fake.run(&[
+        "question",
+        "ask",
+        "How should this change be delivered?",
+        "--option",
+        "restore_branch=Restore branch",
+        "--option",
+        "publish_new_branch=Publish on a new branch",
+        "--option",
+        "drop_change=Drop change",
+        "--result-id",
+        DECISION,
+        "--result-revision",
+        &revision,
+    ])
+    .await
+    .unwrap();
+    let seen = fake.drain();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/api/v1/commands/question.ask");
+    let params = &seen[0].body["params"];
+    assert_eq!(params["question"], "How should this change be delivered?");
+    assert_eq!(
+        params["options"],
+        json!([
+            {"option_id":"restore_branch","label":"Restore branch"},
+            {"option_id":"publish_new_branch","label":"Publish on a new branch"},
+            {"option_id":"drop_change","label":"Drop change"},
+        ])
+    );
+    assert_eq!(
+        params["result"],
+        json!({"result_id":DECISION,"revision":revision})
+    );
+    // A free-text question sends neither field.
+    fake.run(&["question", "ask", "Free text?"]).await.unwrap();
+    let seen = fake.drain();
+    assert!(seen[0].body["params"].get("options").is_none());
+    assert!(seen[0].body["params"].get("result").is_none());
+    let err = fake
+        .run(&["question", "ask", "Q?", "--option", "no-label"])
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], "invalid_arguments");
+    assert!(fake.drain().is_empty());
+}
+#[tokio::test]
 async fn question_wait_polls_show_until_answered_within_its_bound() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = calls.clone();
