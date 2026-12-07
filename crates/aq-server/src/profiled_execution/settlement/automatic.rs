@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod deliverable;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 
@@ -765,6 +766,9 @@ async fn playbook_locked<'a>(
 /// A first completion expects the task's current Graph version when only its
 /// scheduling metadata (priority, route, labels) moved since the attempt
 /// started ([`rebase`]); a content edit keeps the pinned version.
+/// A result that is not deliverable (its process outcome is not success, or
+/// it has no source receipt) never completes its task, on any of these paths
+/// ([`deliverable`]): it is held with `delivery_result_not_deliverable`.
 pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<Settled> {
     complete_at(state, report_id, None).await
 }
@@ -784,6 +788,11 @@ async fn complete_at(
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
     let prior = existing.as_ref().map(status).transpose()?;
+    if deliverable::guards(prior.as_ref(), fenced)
+        && let Some(cause) = deliverable::refusal(&mut tx, &r).await?
+    {
+        return deliverable::hold(state, tx, &r, prior.as_ref(), cause).await;
+    }
     match prior {
         Some(s)
             if s.disposition == AutoDisposition::Possible
