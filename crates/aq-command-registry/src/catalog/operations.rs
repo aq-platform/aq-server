@@ -273,3 +273,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
 ];
+
+pub(super) fn held_slot_diagnostics() -> [CommandSpec; 2] {
+    let mut request = mutation(
+        "worker.hold_diagnosis.request",
+        "graph.read",
+        TargetRule::Own,
+        "Request a fresh journal diagnosis for an enrolled worker's held slot. The slot must match an attempt in the supervisor’s scope. Repeat the same operation ID to retry",
+    );
+    request.supervisor = Some(post_route(
+        "/v1/supervisor/held-slot-diagnostics",
+        &[],
+        r#"{"type":"object","additionalProperties":false,"required":["operation_id","target"],"properties":{"operation_id":{"type":"string","format":"uuid"},"target":{"type":"object","additionalProperties":false,"required":["machine_id","node_id","boot_id","slot","expected_attempt_id","expected_generation"],"properties":{"machine_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"},"node_id":{"type":"string","format":"uuid"},"boot_id":{"type":"string","format":"uuid"},"slot":{"type":"integer","minimum":1,"maximum":1024},"expected_attempt_id":{"type":"string","format":"uuid"},"expected_generation":{"type":"integer","minimum":1}}}}}"#,
+    ));
+    let mut show = read(
+        "worker.hold_diagnosis.show",
+        "graph.read",
+        TargetRule::Own,
+        "Read a held-slot diagnosis by operation ID, including its verified evidence or the reason fresh evidence is unavailable",
+    );
+    show.supervisor = Some(Route::get(
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}",
+        &[],
+    ));
+    [request, show]
+}

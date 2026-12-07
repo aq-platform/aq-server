@@ -144,6 +144,7 @@ impl Request {
     fn available(&self, shared: &Shared) -> bool {
         if let Request::Activate { artifact, .. }
         | Request::ActivateAt { artifact, .. }
+        | Request::RestoreActivate { artifact, .. }
         | Request::ConfigureBinding { artifact, .. } = self
             && shared
                 .stale_artifacts
@@ -210,6 +211,10 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let state = self.engine.snapshot().map_err(engine_error)?;
         json(state.bindings.get(name).ok_or(Error::Invalid)?)
     }
+    fn artifact(&self, digest: &str) -> Result<Value, Error> {
+        let state = self.engine.snapshot().map_err(engine_error)?;
+        json(state.artifacts.get(digest))
+    }
     fn runs(&self, after: Option<String>, limit: usize) -> Result<Value, Error> {
         json(
             self.engine
@@ -234,6 +239,40 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 .map_err(engine_error)?,
         };
         Ok(Value::Null)
+    }
+    /// Install `artifacts` and activate `target` in one owner step. The
+    /// engine disposes of an unreferenced artifact outside its per-source
+    /// rollback window in the install's own commit, and an artifact it
+    /// disposed of before ranks below every recorded activation of its
+    /// source; so the window is widened for this step and the stored policy
+    /// written back after it, whatever the outcome. The activation makes the
+    /// target the newest of its source, inside the window again. A stop in
+    /// between leaves the wider window until the next open writes the
+    /// configured `artifact_keep` back.
+    fn restore(
+        &self,
+        artifacts: Vec<Artifact>,
+        target: Activation,
+        at: Option<i64>,
+    ) -> Result<Value, Error> {
+        let state = self.engine.snapshot().map_err(engine_error)?;
+        let policy = state.retention.policy.clone();
+        let keep = state.artifacts.len().saturating_add(artifacts.len()) + 1;
+        let wide = runner::RetentionPolicy {
+            artifact_keep: policy.artifact_keep.max(keep),
+            ..policy.clone()
+        };
+        self.engine
+            .set_retention_policy(wide)
+            .map_err(engine_error)?;
+        let result = artifacts
+            .into_iter()
+            .try_for_each(|a| install(self.engine, self.shared, a).map(|_| ()))
+            .and_then(|()| self.activate(target, at));
+        let restored = self.engine.set_retention_policy(policy);
+        let value = result?;
+        restored.map_err(engine_error)?;
+        Ok(value)
     }
     fn configure(
         &self,
@@ -321,6 +360,7 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         match request {
             Inspect { query } => self.inspect(query),
             Binding { binding } => self.binding(&binding),
+            InstalledArtifact { digest } => self.artifact(&digest),
             Runs { after, limit } => self.runs(after, limit),
             EventStatus { event_key } => event_status(self.engine, &event_key),
             Admission { key } => self.admission(&key),
@@ -350,6 +390,17 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 authority,
                 now_ms,
             } => self.activate(Activation::new(binding, artifact, authority), Some(now_ms)),
+            RestoreActivate {
+                artifacts,
+                binding,
+                artifact,
+                authority,
+                now_ms,
+            } => self.restore(
+                artifacts,
+                Activation::new(binding, artifact, authority),
+                now_ms,
+            ),
             ConfigureBinding {
                 binding,
                 artifact,

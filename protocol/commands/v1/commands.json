@@ -11902,6 +11902,124 @@
     {
       "cli": [
         "worker",
+        "hold-diagnosis",
+        "request"
+      ],
+      "grant": "graph.read",
+      "kind": "mutation",
+      "name": "worker.hold_diagnosis.request",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:2418427eb3bcf95487e5dc93054b9d13aa4a20a1fcec2fd712a542793eb4b744",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "properties": {
+                  "boot_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_attempt_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_generation": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "machine_id": {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "slot": {
+                    "maximum": 1024,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "machine_id",
+                  "node_id",
+                  "boot_id",
+                  "slot",
+                  "expected_attempt_id",
+                  "expected_generation"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "operation_id",
+              "target"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/held-slot-diagnostics"
+          }
+        }
+      },
+      "summary": "Request a fresh journal diagnosis for an enrolled worker's held slot. The slot must match an attempt in the supervisor’s scope. Repeat the same operation ID to retry",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "hold-diagnosis",
+        "show"
+      ],
+      "grant": "graph.read",
+      "kind": "read",
+      "name": "worker.hold_diagnosis.show",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/held-slot-diagnostics/{operation_id}"
+          }
+        }
+      },
+      "summary": "Read a held-slot diagnosis by operation ID, including its verified evidence or the reason fresh evidence is unavailable",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
         "list"
       ],
       "grant": "dashboard.read",

@@ -75,6 +75,21 @@ pub(crate) async fn current(state: &AppState, id: Uuid) -> Result<ProjectRecord>
     let row=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1").bind(id).fetch_optional(&state.store.pool).await.map_err(db)?.ok_or_else(||AppError::NotFound("project not found".into()))?;
     record(row)
 }
+pub(crate) async fn current_locked(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<ProjectRecord> {
+    let row = sqlx::query(
+        "SELECT revision,binding,validated_at_ms,binding_observation
+         FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    record(row)
+}
 async fn inspect(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
