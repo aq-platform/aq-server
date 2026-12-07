@@ -157,6 +157,7 @@ async fn supervisor_reuses_exact_attestation_and_recovers_a_lost_graph_answer() 
 
 struct Forge {
     head: Arc<Mutex<String>>,
+    status_head: Arc<Mutex<String>>,
     check_reads: Arc<AtomicUsize>,
 }
 
@@ -175,6 +176,8 @@ async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     let addr = listener.local_addr().unwrap();
     let head = Arc::new(Mutex::new("6".repeat(40)));
     let branch = head.clone();
+    let status_head = Arc::new(Mutex::new("6".repeat(40)));
+    let status_commit = status_head.clone();
     let check_reads = Arc::new(AtomicUsize::new(0));
     let reads = check_reads.clone();
     let app = Router::new()
@@ -221,7 +224,10 @@ async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
         )
         .route(
             "/repos/aq/fixture/commits/{head}/status",
-            get(|| async { Json(json!({"statuses":[]})) }),
+            get(move || {
+                let sha = status_commit.lock().unwrap().clone();
+                async move { Json(json!({"sha":sha,"statuses":[]})) }
+            }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let key = held._dir.path().join("fixture-app.pem");
@@ -246,11 +252,19 @@ async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
         ..Default::default()
     });
     f.state.config = Arc::new(config);
-    Forge { head, check_reads }
+    Forge {
+        head,
+        status_head,
+        check_reads,
+    }
 }
 
-#[tokio::test]
-async fn supervisor_collects_ci_and_completes_without_an_owner_command() {
+#[test]
+fn supervisor_collects_ci_and_completes_without_an_owner_command() {
+    common::on_large_stack(replay_supervisor_recovery);
+}
+
+async fn replay_supervisor_recovery() {
     let mut worker = Box::pin(common::native_offer::setup()).await;
     let next = worker.env.lineage.clone();
     let parent = aq_selection::TaskLineage {
@@ -308,6 +322,20 @@ async fn supervisor_collects_ci_and_completes_without_an_owner_command() {
     assert_eq!(forge.check_reads.load(Ordering::SeqCst), 0);
 
     let env = &held.env;
+    *forge.head.lock().unwrap() = MAIN.into();
+    env.f.time.store(OVERDUE as i64 + 60_001, Ordering::SeqCst);
+    // The forge answered for a different commit even though its branch now
+    // agrees with the retained main. Neither a receipt nor a claim release is safe.
+    held_for(
+        &held,
+        &pool,
+        "protected CI evidence is unavailable from GitHub",
+    )
+    .await;
+    assert_eq!(forge.check_reads.load(Ordering::SeqCst), 1);
+    sweep(&held).await;
+    assert_eq!(forge.check_reads.load(Ordering::SeqCst), 1);
+
     let mut node = env.recovery.active.lock().unwrap().clone();
     node["id"] = json!(next.task_id);
     node["metadata"] = json!({"aq:project_id":next.project_id});
@@ -319,8 +347,8 @@ async fn supervisor_collects_ci_and_completes_without_an_owner_command() {
     assert_eq!(before["body"]["offers"], json!([]));
     common::native_offer::assembled(&worker).await;
 
-    *forge.head.lock().unwrap() = MAIN.into();
-    env.f.time.store(OVERDUE as i64 + 60_001, Ordering::SeqCst);
+    *forge.status_head.lock().unwrap() = MAIN.into();
+    env.f.time.store(OVERDUE as i64 + 120_002, Ordering::SeqCst);
     env.recovery.cas.store(true, Ordering::SeqCst);
     // Lose the local command acknowledgment after the owner route has settled.
     sqlx::raw_sql(
@@ -391,7 +419,15 @@ async fn supervisor_collects_ci_and_completes_without_an_owner_command() {
             .iter()
             .any(|a| a.command == "result.delivery.ancestry" && a.outcome == Outcome::Done)
     );
-    assert_eq!(forge.check_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(forge.check_reads.load(Ordering::SeqCst), 2);
+    let final_observations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM supervisor_protected_ci WHERE head=$1 AND retry_at_ms IS NULL",
+    )
+    .bind(MAIN)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(final_observations, 1);
     // The fixture's scheduling peer now advertises the task just observed ready.
     worker.mode.store(0, Ordering::SeqCst);
     let result = tokio::time::timeout(

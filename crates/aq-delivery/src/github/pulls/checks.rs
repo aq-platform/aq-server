@@ -156,6 +156,11 @@ impl Session<'_> {
         }
         let statuses = self
             .pages(&format!("/commits/{sha}/status"), |v| {
+                if !allow_skipped && v["sha"].as_str() != Some(sha) {
+                    return Err(GitHubApiError::Protocol(
+                        "combined status does not name the requested commit".into(),
+                    ));
+                }
                 array(v, Some("statuses"))
             })
             .await?;
