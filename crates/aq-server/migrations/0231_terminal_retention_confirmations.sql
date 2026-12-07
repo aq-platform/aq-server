@@ -32,4 +32,4 @@ CREATE TRIGGER profiled_terminal_retention_guard
  BEFORE INSERT OR UPDATE OR DELETE ON profiled_terminal_retention_confirmations
  FOR EACH ROW EXECUTE FUNCTION profiled_terminal_retention_guard();
 
-UPDATE meta SET value='220' WHERE key='state_format_version';
+UPDATE meta SET value='231' WHERE key='state_format_version';

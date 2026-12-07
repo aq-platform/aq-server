@@ -21,7 +21,7 @@ It **grants nothing**. It does not renew execution or publication authority,
 create a result, publish or accept quarantined material, release retained
 source or artifacts, release the task claim, settle effects or complete a
 task. A confirmation is recorded once per attempt
-(`profiled_terminal_retention_confirmations`, migration 0220) and is
+(`profiled_terminal_retention_confirmations`, migration 0231) and is
 immutable. The worker may use the receipt as server evidence for a local
 terminal detachment; what the worker then keeps or frees locally is the
 worker's decision. Settling the task stays with the owner and the existing

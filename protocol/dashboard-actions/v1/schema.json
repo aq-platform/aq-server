@@ -1347,11 +1347,28 @@
               "$id": "urn:aq:dashboard-actions:1:question.answer:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
+              "description": "Exactly one of `answer` (free-text question) or `option_id` (choice question).",
+              "oneOf": [
+                {
+                  "required": [
+                    "answer"
+                  ]
+                },
+                {
+                  "required": [
+                    "option_id"
+                  ]
+                }
+              ],
               "properties": {
                 "answer": {
+                  "description": "The answer text of a free-text question.",
                   "maxLength": 16000,
                   "minLength": 1,
-                  "type": "string"
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "expected_revision": {
                   "description": "The decision revision being answered, as returned when it was asked.",
@@ -1361,14 +1378,100 @@
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "option_id": {
+                  "description": "One of a choice question's `options[].option_id`.",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "expected_revision"
+              ],
+              "title": "QuestionAnswer",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "question.comment_decide"
+            },
+            "payload": {
+              "$defs": {
+                "CommentOutcome": {
+                  "oneOf": [
+                    {
+                      "const": "approve",
+                      "description": "The comment unambiguously approves the checkpoint.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "changes_requested",
+                      "description": "The comment asks for changes.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "clarify",
+                      "description": "The comment is ambiguous or conditional; `message` asks one question.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "$id": "urn:aq:dashboard-actions:1:question.comment_decide:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "comment_id": {
+                  "description": "The owner's Results comment on the checkpoint's result revision.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "comment_revision": {
+                  "description": "The exact (current) revision of that comment.",
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "expected_revision": {
+                  "description": "The checkpoint question's revision, as listed while it is pending.",
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "message": {
+                  "description": "The clarifying question, required for `clarify` only.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/CommentOutcome"
                 }
               },
               "required": [
                 "operation_id",
                 "expected_revision",
-                "answer"
+                "comment_id",
+                "comment_revision",
+                "outcome"
               ],
-              "title": "QuestionAnswer",
+              "title": "CommentDecide",
               "type": "object"
             }
           },
@@ -2640,6 +2743,15 @@
                         "null"
                       ]
                     },
+                    "story_points": {
+                      "format": "uint16",
+                      "maximum": 1000,
+                      "minimum": 1,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "task_state": {
                       "$ref": "#/$defs/InitialState",
                       "default": "active"
@@ -3464,6 +3576,25 @@
       ],
       "type": "string"
     },
+    "CommentOutcome": {
+      "oneOf": [
+        {
+          "const": "approve",
+          "description": "The comment unambiguously approves the checkpoint.",
+          "type": "string"
+        },
+        {
+          "const": "changes_requested",
+          "description": "The comment asks for changes.",
+          "type": "string"
+        },
+        {
+          "const": "clarify",
+          "description": "The comment is ambiguous or conditional; `message` asks one question.",
+          "type": "string"
+        }
+      ]
+    },
     "Completeness": {
       "enum": [
         "complete",
@@ -4021,6 +4152,15 @@
           "minLength": 1,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "story_points": {
+          "format": "uint16",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         },

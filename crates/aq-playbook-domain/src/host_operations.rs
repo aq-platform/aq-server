@@ -92,7 +92,13 @@ pub async fn close_unadmitted_delivery(
     if admitted {
         return Ok(None);
     }
-    let output = json!({"reason":aq_playbook_host::DELIVERY_ADMISSION_EXPIRED});
+    // Why the command never settled, from the reason the engine kept for it
+    // (the host's own answer, or none when the host never answered): the
+    // closure replaces that reason in the engine, so it is kept here, in
+    // operator-safe words (task c7a1e3f0).
+    let cause = crate::host_rejection::classify(intent.reason.as_deref());
+    let output =
+        json!({"reason":aq_playbook_host::DELIVERY_ADMISSION_EXPIRED,"cause":cause.receipt()});
     record_effect(
         db,
         namespace,

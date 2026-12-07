@@ -296,5 +296,7 @@ async fn check_version_conflict(env: &AutoEnv) {
         ("held", Some("graph_version_conflict"))
     );
 }
+#[path = "playbook/external_merge.rs"]
+mod external_merge;
 #[path = "playbook/publication_recovery.rs"]
 mod publication_recovery;

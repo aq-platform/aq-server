@@ -137,7 +137,7 @@ mod findings;
 mod plugins;
 
 use aq_playbook_domain::effect_store::{
-    EffectIdentity, EffectRecord, Effects, Receipt as EffectReceipt, Retained,
+    EffectIdentity, EffectRecord, Effects, Receipt as EffectReceipt, Retained, observation,
 };
 use aq_playbook_domain::host_operations::{OperationKey, OperationRequest};
 use effects::{Effect, PreparedEffect};
@@ -264,10 +264,10 @@ impl Service {
     ) -> Result<Option<HostResult>> {
         let command = HostIntent::new(id, revision, intent);
         let (mut tx, stage, identity) = self.begin(None, command).await?;
-        let reply = match stage {
-            Some(Stage::Retained(result)) => Some(result),
+        let (reply, closed) = match stage {
+            Some(Stage::Retained(result)) => (Some(result), false),
             None if self.profile.is_delivery() => {
-                aq_playbook_domain::host_operations::close_unadmitted_delivery(
+                let closed = aq_playbook_domain::host_operations::close_unadmitted_delivery(
                     &mut tx,
                     &self.namespace,
                     (id, revision),
@@ -275,13 +275,57 @@ impl Service {
                     &identity,
                     self.operation(intent)?,
                     self.now()?,
-                )
-                .await?
+                );
+                let closed = closed.await?;
+                let fresh = closed.is_some();
+                (closed, fresh)
             }
-            _ => None,
+            _ => (None, false),
         };
+        let cause =
+            closed.then(|| aq_playbook_domain::host_rejection::classify(intent.reason.as_deref()));
+        if let Some(cause) = cause.filter(|cause| !cause.recoverable()) {
+            self.record_refusal_notice(&mut tx, intent, &cause).await?;
+        }
         tx.commit().await?;
+        if let Some(cause) = cause {
+            tracing::warn!(
+                command = %intent.command.name,
+                intent = %intent.id,
+                run = %intent.run,
+                class = cause.class.as_str(),
+                code = cause.code,
+                required_action = cause.required_action,
+                deadline_at_ms = intent.deadline_at_ms,
+                now_ms = self.current_time(),
+                "playbook host closed a command that never settled before its deadline"
+            );
+        }
         Ok(reply)
+    }
+
+    /// Keep the supervisor notice and the closure in one transaction so a failed write can retry both.
+    async fn record_refusal_notice(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        intent: &Intent,
+        cause: &aq_playbook_domain::host_rejection::Rejection,
+    ) -> Result<()> {
+        let task = intent.input["subject"]["id"].as_str();
+        let task = task.and_then(|task| Uuid::parse_str(task).ok());
+        let located = match task {
+            Some(task) => routing::task_location(&mut **tx, task).await?,
+            None => None,
+        };
+        let project = located.map_or(self.namespace.project_id, |(_, project)| project);
+        aq_playbook_domain::host_rejection::notify_supervisor(
+            tx,
+            self.current_time(),
+            (intent, task, project),
+            cause,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Validates the intent, locks the namespace, and resolves the retained
@@ -394,7 +438,14 @@ impl Service {
             .await
     }
 
-    /// Fresh-stage commit: recheck expiry and deadline after lock waits.
+    /// Fresh-stage commit: recheck the grant's expiry and the deadline after
+    /// lock waits. The grant is always rechecked. The deadline bounds when
+    /// an effect may start (`begin` refuses a fresh intent past it), so
+    /// a pure observation that started in time still settles when its reads
+    /// outlast the deadline: it changed nothing, and its final row is the
+    /// answer a replay returns. A mutation whose deadline passed while the
+    /// host was carrying it out is refused as [`Error::DeadlineElapsed`],
+    /// not as stale authority.
     async fn commit_fresh(
         &self,
         mut tx: Transaction<'_, Postgres>,
@@ -402,8 +453,8 @@ impl Service {
         intent: &Intent,
     ) -> Result<()> {
         self.check_expiry(&mut tx, id).await?;
-        if intent.deadline_at_ms <= self.now()? {
-            return Err(Error::Forbidden);
+        if intent.deadline_at_ms <= self.now()? && !observation(&intent.command) {
+            return Err(Error::DeadlineElapsed);
         }
         tx.commit().await?;
         Ok(())

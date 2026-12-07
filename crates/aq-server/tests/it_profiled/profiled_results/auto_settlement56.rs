@@ -33,6 +33,7 @@ struct GraphRecovery {
     /// Whether a write applies only at the served task's current version
     /// (Graph's compare-and-set), answering 409 otherwise.
     cas: AtomicBool,
+    downstream: Mutex<Vec<Value>>,
 }
 
 pub(crate) struct AutoEnv {
@@ -374,6 +375,8 @@ impl AutoEnv {
 
 #[path = "auto_settlement56/default_policy.rs"]
 mod default_policy;
+#[path = "auto_settlement56/delivered_ancestry.rs"]
+mod delivered_ancestry;
 #[path = "auto_settlement56/git_peer.rs"]
 mod git_peer;
 #[path = "auto_settlement56/graph_peer.rs"]

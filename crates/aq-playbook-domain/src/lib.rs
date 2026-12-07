@@ -31,6 +31,7 @@ pub mod hold_notice;
 pub mod host10;
 pub mod host9;
 pub mod host_operations;
+pub mod host_rejection;
 pub mod host_requests;
 pub mod host_values;
 pub mod inspection;
@@ -108,6 +109,12 @@ pub enum Error {
     /// Nothing was done. Its text is the reason the engine records.
     #[error("{}", aq_playbook_host::HOST_DEADLINE_EXPIRED)]
     DeadlineExpired,
+    /// A fresh mutation's deadline passed while the host was carrying it out,
+    /// before its final row committed. The row was not recorded; any change
+    /// outside that transaction stays as it is. Before this class existed the
+    /// host answered `playbook_scope_refused`, which reads as stale authority.
+    #[error("{}", aq_playbook_host::HOST_DEADLINE_ELAPSED)]
+    DeadlineElapsed,
     #[error("playbook_identity_conflict")]
     Conflict,
     #[error("playbook_capacity_exhausted")]
@@ -118,6 +125,44 @@ pub enum Error {
     Unknown,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// What kind of failure a host refusal is, for operators: whether waiting
+/// can help, the authority must change, the host's storage or a service was
+/// unavailable, or the request itself is wrong. It names no task, session
+/// or payload, so it can go in an operator-safe receipt or log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    /// The command's deadline passed (before or during the host's work).
+    Timeout,
+    /// The grant, its revision, its expiry or the runtime owner refused.
+    StaleAuthority,
+    /// Storage or a service did not answer, or was at capacity.
+    Unavailable,
+    /// The request is invalid or conflicts with a recorded one.
+    Permanent,
+}
+impl FailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::StaleAuthority => "stale_authority",
+            Self::Unavailable => "unavailable",
+            Self::Permanent => "permanent",
+        }
+    }
+}
+impl Error {
+    /// The operator-facing class of this error ([`FailureClass`]).
+    pub fn class(&self) -> FailureClass {
+        match self {
+            Error::DeadlineExpired | Error::DeadlineElapsed => FailureClass::Timeout,
+            Error::Forbidden | Error::Fenced => FailureClass::StaleAuthority,
+            Error::Overloaded | Error::Unknown => FailureClass::Unavailable,
+            Error::Invalid | Error::Conflict => FailureClass::Permanent,
+        }
+    }
+}
 impl From<aq_playbook_host::Error> for Error {
     fn from(error: aq_playbook_host::Error) -> Self {
         match error {
@@ -450,11 +495,51 @@ impl IntoResponse for Error {
         let retryable = self == Error::Overloaded;
         let status = match self {
             Error::Invalid => StatusCode::BAD_REQUEST,
-            Error::Forbidden | Error::DeadlineExpired => StatusCode::NOT_FOUND,
+            Error::Forbidden | Error::DeadlineExpired | Error::DeadlineElapsed => {
+                StatusCode::NOT_FOUND
+            }
             Error::Conflict | Error::Fenced => StatusCode::CONFLICT,
             Error::Overloaded => StatusCode::TOO_MANY_REQUESTS,
             Error::Unknown => StatusCode::SERVICE_UNAVAILABLE,
         };
         (status,Json(json!({"code":code,"disposition":if unknown{"unknown"}else{"refused"},"retryable":retryable}))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod failure_class_tests {
+    use super::{Error, FailureClass};
+
+    /// A deadline is never reported as stale authority, and the class an
+    /// operator sees tells waiting apart from changing the grant.
+    #[test]
+    fn each_host_error_has_one_operator_class() {
+        let cases = [
+            (Error::DeadlineExpired, FailureClass::Timeout),
+            (Error::DeadlineElapsed, FailureClass::Timeout),
+            (Error::Forbidden, FailureClass::StaleAuthority),
+            (Error::Fenced, FailureClass::StaleAuthority),
+            (Error::Overloaded, FailureClass::Unavailable),
+            (Error::Unknown, FailureClass::Unavailable),
+            (Error::Invalid, FailureClass::Permanent),
+            (Error::Conflict, FailureClass::Permanent),
+        ];
+        for (error, class) in cases {
+            assert_eq!(error.class(), class, "{error}");
+        }
+        assert_eq!(
+            Error::DeadlineElapsed.to_string(),
+            aq_playbook_host::HOST_DEADLINE_ELAPSED
+        );
+        assert_ne!(
+            Error::DeadlineElapsed.to_string(),
+            Error::Forbidden.to_string()
+        );
+        // The host may retire a routing run only on the expiry before dispatch.
+        assert_ne!(
+            aq_playbook_host::HOST_DEADLINE_ELAPSED,
+            aq_playbook_host::HOST_DEADLINE_EXPIRED
+        );
+        assert_eq!(FailureClass::StaleAuthority.as_str(), "stale_authority");
     }
 }

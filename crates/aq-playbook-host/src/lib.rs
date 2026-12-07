@@ -2,8 +2,8 @@
 //! are registered. Synchronous engine work runs only on one dedicated OS thread.
 use aq_playbooks_model::{Artifact, CommandContract, EventEnvelope, Registry};
 use aq_playbooks_runner::{
-    Authority, CancellationResult, DispatchResult, Engine, EngineConfig, Host, IndexQuery, Intent,
-    IntentStatus, KeyedAdmissionRequest, Storage,
+    Authority, CancellationResult, DispatchResult, EffectQueueKind, Engine, EngineConfig, Host,
+    IndexQuery, Intent, IntentStatus, KeyedAdmissionRequest, Storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,7 +48,34 @@ pub struct AcquiredOwner {
     pub incarnation: String,
 }
 
+/// A catalog lookup that prevented a plugin dispatch from reaching its adapter.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginLookupFailure {
+    ArtifactPins,
+    Run,
+}
+
+impl PluginLookupFailure {
+    pub fn outcome(self) -> DispatchResult {
+        DispatchResult::Unknown {
+            reason: match self {
+                Self::ArtifactPins => "cannot read plugin artifact pins",
+                Self::Run => "cannot read plugin run",
+            }
+            .into(),
+        }
+    }
+}
+
 pub trait DomainHost: Host {
+    fn plugin_lookup_failed(
+        &self,
+        _intent: &Intent,
+        failure: PluginLookupFailure,
+        _at: i64,
+    ) -> DispatchResult {
+        failure.outcome()
+    }
     fn set_mode(&mut self, mode: HostMode);
     /// Use the caller's logical time unless this host owns a live clock.
     fn transition_time(&self, now_ms: i64) -> i64 {
@@ -428,9 +455,17 @@ impl Owner {
             shared: shared.clone(),
         };
         let (ready_tx, ready_rx) = oneshot::channel();
+        // The host logs on this thread. Without a subscriber of its own it
+        // uses the process's global one (the server's); a subscriber scoped
+        // to the starting thread, as a test sets, is carried over so the
+        // host's diagnostics reach it too.
+        let trace = tracing::dispatcher::get_default(|current| {
+            (!current.is::<tracing::subscriber::NoSubscriber>()).then(|| current.clone())
+        });
         std::thread::Builder::new()
             .name("aq-playbook-owner".into())
             .spawn(move || {
+                let _trace = trace.as_ref().map(tracing::dispatcher::set_default);
                 let _exit = ThreadExit(shared.clone());
                 let result = factory().and_then(|store| worker::open(&shared, namespace, store));
                 let engine = match result {
@@ -668,6 +703,12 @@ pub const DELIVERY_ADMISSION_EXPIRED: &str = "delivery_request_expired_before_ad
 /// routing run blocked by this answer is retired like one the engine expired.
 pub const HOST_DEADLINE_EXPIRED: &str = "command deadline expired before host dispatch";
 
+/// The reason a host gives when a mutation's deadline passed while the host
+/// was carrying it out, before its final row committed. Unlike
+/// [`HOST_DEADLINE_EXPIRED`] the host had started: a change outside its own
+/// transaction may have been made, so nothing may be retired on this reason.
+pub const HOST_DEADLINE_ELAPSED: &str = "command deadline elapsed during host dispatch";
+
 fn delivery_recovery_page(
     state: &runner::State,
     ids: &[String],
@@ -810,15 +851,18 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
         if let Some(stale) = self.stale_artifacts
             && plugins::command_plugin(&intent.command.name).is_some()
         {
+            let at = self.host.transition_time(0);
             let Ok(state) = self.engine.snapshot() else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin artifact pins".into(),
-                };
+                return self.host.plugin_lookup_failed(
+                    intent,
+                    PluginLookupFailure::ArtifactPins,
+                    at,
+                );
             };
             let Some(run) = state.runs.get(&intent.run) else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin run".into(),
-                };
+                return self
+                    .host
+                    .plugin_lookup_failed(intent, PluginLookupFailure::Run, at);
             };
             if stale.contains(&run.artifact)
                 || state
@@ -984,19 +1028,23 @@ pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {
     })
 }
 
+fn effect_queued<S: Storage>(engine: &Engine<S>, kind: EffectQueueKind) -> Result<bool, Error> {
+    let page = engine
+        .query(&IndexQuery::Effects {
+            kind,
+            scope_after: None,
+            limit: 1,
+        })
+        .map_err(engine_error)?;
+    Ok(!page.items.is_empty())
+}
+
 fn cancel_effect<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
     now_ms: i64,
 ) -> Result<bool, Error> {
-    let page = engine
-        .query(&IndexQuery::Effects {
-            kind: runner::EffectQueueKind::Cancel,
-            scope_after: None,
-            limit: 1,
-        })
-        .map_err(engine_error)?;
-    if page.items.is_empty() {
+    if !effect_queued(engine, EffectQueueKind::Cancel)? {
         return Ok(false);
     }
     // This owner serializes all engine calls. Do not invoke dispatch_next in

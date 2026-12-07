@@ -112,6 +112,7 @@ impl Env {
             scope: self.scope.clone(),
             transition,
             title: format!("{subject} needs attention"),
+            detail: None,
         }
     }
     async fn messages(&self) -> Vec<String> {
@@ -131,5 +132,6 @@ impl Env {
 }
 
 mod episodes;
+mod escalations;
 mod producers;
 mod retention;

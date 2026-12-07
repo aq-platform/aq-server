@@ -612,6 +612,29 @@ async fn a_bounded_drive_hands_the_command_it_created_to_the_host_before_it_retu
 }
 
 #[tokio::test]
+async fn bounded_drive_does_not_commit_empty_dispatches_after_a_pure_step() {
+    let store = MemoryStorage::default();
+    let counts = Counts::default();
+    let (owner, _) = registered(&counts, store.clone(), &contract()).await;
+    common::install(&owner).await;
+    let before = store.load("registered").unwrap().revision;
+    let done = owner
+        .call(
+            Request::Drive {
+                now_ms: 1,
+                transitions: 1,
+                budget_ms: 60_000,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["transitions"], 1);
+    assert_eq!(done["dispatched"], 0);
+    assert_eq!(store.load("registered").unwrap().revision, before + 1);
+}
+
+#[tokio::test]
 async fn seventy_runs_are_driven_to_the_end_with_every_command_inside_its_deadline() {
     let f = paced("drive-wave", 70).await;
     // Two commands per run, 200 ms of host time each: 28 s of host time
@@ -634,4 +657,51 @@ async fn seventy_runs_are_driven_to_the_end_with_every_command_inside_its_deadli
     assert_eq!(f.dispatched.load(Ordering::SeqCst), 140);
     assert_eq!(f.shortest_window.load(Ordering::SeqCst), 1000);
     assert!(f.store.load("drive-wave").unwrap().state.runs.is_empty());
+}
+
+/// Counts the events it receives.
+struct Counted(Arc<AtomicUsize>);
+impl tracing::Subscriber for Counted {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Task f2779dda: what the host logs on the owner thread reaches the
+/// subscriber of the thread that started the owner, so a fixture that
+/// captures the server's log also captures the host's dispatch diagnostics.
+#[tokio::test]
+async fn the_owner_thread_logs_to_the_starting_threads_subscriber() {
+    let events = Arc::new(AtomicUsize::new(0));
+    let _trace = tracing::subscriber::set_default(Counted(events.clone()));
+    let owner = Owner::start_registered(
+        Registration::new(
+            "traced".into(),
+            aq_playbook_host::Limits::default(),
+            Registry::default(),
+        ),
+        || Ok(MemoryStorage::default()),
+        |_| {
+            assert_eq!(std::thread::current().name(), Some("aq-playbook-owner"));
+            tracing::warn!("host logged on the owner thread");
+            Ok(Peer {
+                counts: Counts::default(),
+                mode: HostMode::Dispatch,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.load(Ordering::SeqCst), 1);
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
 }

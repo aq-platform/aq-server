@@ -141,6 +141,10 @@ pub struct EffectView {
     pub status: String,
     pub deadline_at_ms: Option<i64>,
     pub cancel_requested: bool,
+    /// Why a `rejected` effect was rejected, in operator-safe words, and
+    /// what to do about it; null for other effects and for rejections the
+    /// host has not recorded (task c7a1e3f0).
+    pub rejection: Option<crate::host_rejection::RejectionView>,
 }
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ReceiptView {
@@ -252,7 +256,20 @@ pub fn effect(v: Value) -> Result<EffectView> {
         status: text(&v, "status")?,
         deadline_at_ms: v["deadline_at_ms"].as_i64(),
         cancel_requested: v["cancel_requested"].as_bool().ok_or(Error::Unknown)?,
+        rejection: None,
     })
+}
+/// An engine inspection call that did not answer in time: the owner is busy
+/// with a quantum (a host command it runs can hold it for seconds) or its
+/// queue is full. That is a retryable busy answer, not "storage unknown"
+/// (HTTP 503), which a reader cannot tell from a broken server (task
+/// c7a1e3f0). A refusal of the query itself stays a refusal.
+pub fn owner_read_error(error: aq_playbook_host::Error) -> Error {
+    match error {
+        aq_playbook_host::Error::Overloaded | aq_playbook_host::Error::Unknown => Error::Overloaded,
+        aq_playbook_host::Error::Invalid => Error::Invalid,
+        _ => Error::Unknown,
+    }
 }
 pub fn receipt(v: Value) -> Result<ReceiptView> {
     Ok(ReceiptView {
@@ -363,6 +380,24 @@ mod tests {
         let mut event = v;
         event["pending"] = serde_json::json!({"kind":"event","intent":"x"});
         assert!(run(event).unwrap().pending_intents.is_empty());
+    }
+    #[test]
+    fn a_busy_owner_is_a_retryable_answer_not_storage_unknown() {
+        use aq_playbook_host::Error as Host;
+        assert_eq!(owner_read_error(Host::Unknown), Error::Overloaded);
+        assert_eq!(owner_read_error(Host::Overloaded), Error::Overloaded);
+        assert_eq!(owner_read_error(Host::Invalid), Error::Invalid);
+        assert_eq!(owner_read_error(Host::Stopped), Error::Unknown);
+        use axum::response::IntoResponse;
+        let busy = owner_read_error(Host::Unknown).into_response().status();
+        assert_eq!(busy, axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+    #[test]
+    fn effect_projection_has_no_rejection_until_the_host_adds_one() {
+        let v = serde_json::json!({"id":"i","run":"r","step":"read","command":"work.read","status":"rejected","reason":"Host detail omitted from public inspection","deadline_at_ms":5,"cancel_requested":false});
+        let view = effect(v).unwrap();
+        assert_eq!(view.rejection, None);
+        assert!(!serde_json::to_string(&view).unwrap().contains("omitted"));
     }
     #[test]
     fn public_receipt_projection_excludes_values_and_private_diagnostics() {

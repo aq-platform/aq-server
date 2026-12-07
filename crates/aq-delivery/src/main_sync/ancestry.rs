@@ -101,9 +101,14 @@ impl OfferAncestry {
             {
                 return Err(Wait::PrerequisiteNotDelivered { prerequisite });
             }
+            // A result delivered outside AQ (`result.delivery.ancestry`)
+            // requires its exact original head.
             sqlx::query_as(
-                "SELECT DISTINCT task_id, merge_sha FROM delivery_merge_evidence \
+                "SELECT DISTINCT task_id, merge_sha FROM ( \
+                 SELECT task_id, merge_sha FROM delivery_merge_evidence \
                  WHERE task_id=ANY($1) AND target #>> '{git,repository_id}'=$2 \
+                 UNION SELECT task_id, original_head FROM delivery_ancestry_receipts \
+                 WHERE task_id=ANY($1) AND repository_id::text=$2) m \
                  ORDER BY task_id, merge_sha",
             )
             .bind(blockers)
@@ -162,7 +167,8 @@ impl OfferAncestry {
 /// The first of `blockers` that pushed a result for `repository` (spec 0016
 /// section 5.2) with no recorded merge into that repository. A blocker without
 /// a pushed result, or one that only published its offered base with no earlier
-/// changes on the leased branch, has no code to land.
+/// changes on the leased branch, has no code to land. A delivery recorded
+/// from observed ancestry (`delivery_ancestry_receipts`) has landed.
 async fn undelivered(
     pool: &PgPool,
     blockers: &[Uuid],
@@ -176,6 +182,8 @@ async fn undelivered(
            AND (p.head<>g.base OR (g.lease IS NOT NULL AND g.lease<>g.base)) \
            AND NOT EXISTS (SELECT 1 FROM delivery_merge_evidence m WHERE m.task_id=a.task_id \
                            AND m.target #>> '{git,repository_id}'=$3) \
+           AND NOT EXISTS (SELECT 1 FROM delivery_ancestry_receipts d WHERE d.task_id=a.task_id \
+                           AND d.repository_id=$2) \
          ORDER BY a.task_id LIMIT 1",
     )
     .bind(blockers)
@@ -274,6 +282,24 @@ impl WireResult for Ancestry {
     fn validate(&self, _: &OperationContext, _: &str, _: &Value) -> bool {
         self.semantics == "strict_commit_ancestry_v1"
     }
+}
+
+/// Whether `ancestor` is `descendant` or one of its ancestors in the bound
+/// repository (aq-git's `contains`, `git merge-base --is-ancestor`). A read.
+pub async fn commit_contains(
+    socket: &Path,
+    repository: &GitTarget,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool> {
+    if !hex40(descendant) {
+        return Err(DeliveryError::Protocol);
+    }
+    let pair = AncestryPair {
+        ancestor,
+        descendant,
+    };
+    contains(socket, repository, pair, Duration::from_secs(5)).await
 }
 
 struct AncestryPair<'a> {

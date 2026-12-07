@@ -189,7 +189,7 @@ impl Service {
                 continue;
             };
             self.queue_occurrence(&mut tx, id, &event).await?;
-            store::sent(&mut tx, &d, now).await?;
+            store::sent(&mut tx, &d, now, id).await?;
             count += 1;
         }
         tx.commit().await?;

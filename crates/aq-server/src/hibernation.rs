@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod handoff;
 mod native;
+pub use handoff::{ParkingRelease, SUSPENDED, parking_release};
+pub(crate) use handoff::{bind_successor_locked, claim_hold, parked_stopped_locked};
 
 type Result<T> = std::result::Result<T, AppError>;
 
@@ -108,12 +111,13 @@ struct Row5 {
     attachment: Option<ContinuationAttachment>,
     attachment_digest: Option<String>,
     continuation_packet: Option<Packet>,
+    handoff_attempt_id: Option<Uuid>,
 }
 async fn lock_suspension(
     tx: &mut Transaction<'_, Postgres>,
     continuation_id: Uuid,
 ) -> Result<Option<Row5>> {
-    let Some(row) = sqlx::query("SELECT wait_id,intent,phase,directive_packet,checkpoint,parking,disk_release_directive,successor_attempt_id,attachment,attachment_digest,continuation_packet FROM hibernation_suspensions WHERE continuation_id=$1 FOR UPDATE")
+    let Some(row) = sqlx::query("SELECT wait_id,intent,phase,directive_packet,checkpoint,parking,disk_release_directive,successor_attempt_id,attachment,attachment_digest,continuation_packet,handoff_attempt_id FROM hibernation_suspensions WHERE continuation_id=$1 FOR UPDATE")
         .bind(continuation_id)
         .fetch_optional(&mut **tx)
         .await
@@ -134,6 +138,7 @@ async fn lock_suspension(
         attachment: opt("attachment").map(from_json).transpose()?,
         attachment_digest: row.get("attachment_digest"),
         continuation_packet: opt("continuation_packet").map(from_json).transpose()?,
+        handoff_attempt_id: row.get("handoff_attempt_id"),
     }))
 }
 
