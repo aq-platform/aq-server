@@ -36,6 +36,15 @@ jobs:
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Test changed command contracts before merge queue admission
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA" HEAD -- crates/aq-command-registry protocol/commands .github/workflows/ci.yml)
+          if [[ -n "$changed" ]]; then
+            cargo test --locked -p aq-command-registry --lib --features supervisor_full_access
+          fi
       - name: Build budgets (test binaries and lib size ratchets)
         run: python3 scripts/build-budget.py
       - name: Verify migration numbering and parallel additions
