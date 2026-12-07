@@ -9,8 +9,9 @@
 //! the task and releases the claim on a validated Graph receipt, and the
 //! result's delivery decision becomes `completed`. Nothing is pushed or
 //! forced, and no human phase is approved. A publication operation still in
-//! flight (running, or a queued or authorized dispatch not yet sent) keeps the
-//! refusal: the playbook owns that result until its operation finishes.
+//! flight keeps the refusal. An unissued first retry can be superseded by the
+//! exact external merge under the publication lock. The ancestry receipt
+//! permanently links both records when the change and exact-head CI are verified.
 use super::*;
 use aq_delivery::external_merge::Exact;
 use aq_playbook_domain::delivery_decisions::{self as decisions, Decision, Settled};

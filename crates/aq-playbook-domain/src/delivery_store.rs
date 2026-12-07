@@ -1261,13 +1261,20 @@ async fn due_one(
     now_ms: i64,
     timing: Timing,
 ) -> Result<Option<(String, Option<Uuid>)>> {
-    let first_request: Option<Uuid> = sqlx::query_scalar(
+    let mut first_request: Option<Uuid> = sqlx::query_scalar(
         "SELECT operation_id FROM retained_publication_redispatch_requests
          WHERE report_id=$1 AND publication_operation_id IS NULL",
     )
     .bind(p.result_id)
     .fetch_optional(&mut *db)
     .await?;
+    if first_request.is_some()
+        && aq_delivery::retained_publication::superseded_first(db, p.result_id)
+            .await?
+            .is_some()
+    {
+        first_request = None;
+    }
     let bound = (now_ms, timing.run_bound_ms);
     let emission = emission(db, namespace, p, bound, first_request.is_some()).await?;
     let moving = result_facts(db, p.task_id, p.project_id, None).await?;
