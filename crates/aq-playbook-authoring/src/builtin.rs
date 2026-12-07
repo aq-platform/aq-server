@@ -45,6 +45,8 @@ pub fn routing() -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![ROUTING_OPTIONS.into()],
+        #[cfg(feature = "playbook_calls")]
+        callees: vec![],
         revision: 0,
     };
     // What those commands need, the reconciliation of the judgment included.
@@ -118,6 +120,8 @@ pub fn delivery(environments: bool) -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![],
+        #[cfg(feature = "playbook_calls")]
+        callees: vec![],
         revision: 0,
     };
     #[cfg(not(feature = "project_environments"))]

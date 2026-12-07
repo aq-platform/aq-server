@@ -44,10 +44,12 @@ async fn active(pool: &PgPool, source: &str) -> Result<Value> {
 }
 
 async fn latest(pool: &PgPool, source: &str, now_ms: i64) -> Result<Value> {
-    let row = sqlx::query(
-        "SELECT id,status,question,unable,refusal,internal_task_id,created_at_ms,finished_at_ms
-         FROM playbook_authoring_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 1",
-    )
+    let columns = "id,status,question,unable,refusal,internal_task_id,created_at_ms,finished_at_ms";
+    #[cfg(feature = "playbook_calls")]
+    let columns = format!("{columns},refusal_code");
+    let row = sqlx::query(&format!(
+        "SELECT {columns} FROM playbook_authoring_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 1",
+    ))
     .bind(source)
     .fetch_optional(pool)
     .await?;
@@ -56,7 +58,7 @@ async fn latest(pool: &PgPool, source: &str, now_ms: i64) -> Result<Value> {
     };
     let created: i64 = row.try_get("created_at_ms")?;
     let finished = column::<i64>(&row, "finished_at_ms")?;
-    Ok(json!({
+    let latest = json!({
         "run": row.try_get::<i64, _>("id")?.to_string(),
         "status": row.try_get::<String, _>("status")?,
         "question": json_column(&row, "question")?,
@@ -66,7 +68,14 @@ async fn latest(pool: &PgPool, source: &str, now_ms: i64) -> Result<Value> {
         "created_at_ms": created.max(0),
         "finished_at_ms": finished,
         "elapsed_ms": (finished.unwrap_or(now_ms) - created).max(0),
-    }))
+    });
+    #[cfg(feature = "playbook_calls")]
+    if let Some(code) = column::<String>(&row, "refusal_code")? {
+        let mut latest = latest;
+        latest["refusal_code"] = json!(code);
+        return Ok(latest);
+    }
+    Ok(latest)
 }
 
 /// The `SourceView` of one source; `now_ms` is the server clock.

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+playbook_calls = []
 # Spec 0017: admits the environment commands of host catalog 2.5.0.
 project_environments = []
 # Epic research-loops: admits the research commands and events of host catalog 2.11.0.
