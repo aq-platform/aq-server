@@ -85,8 +85,10 @@ GET /api/attempt-terminals/{attempt}/terminal/live?client_id=<uuid>&generation=<
 ```
 
 An attempt attach takes no `columns` or `rows` (the pane keeps its launch
-geometry); the server's first text frame is `{"kind":"ready","server_time_ms":...,
-"columns":120,"rows":40}` with the pane's geometry. Frames before `ready` are
+geometry); the server's first text frame is `{"kind":"ready","version":1,
+"server_time_ms":...,"columns":120,"rows":40,"repaint":true,"reason":"attach"}`
+with the pane's exact geometry, which the viewer draws at without fitting
+(`protocol/terminal-stream/v1/README.md`). Frames before `ready` are
 dropped, as is input. After `ready` the current non-read-only controller may send
 one text frame:
 
@@ -103,7 +105,10 @@ stream, with the connection and generation it checked, and nothing else:
 {"kind":"resize","columns":100,"rows":30,"connection_id":"<uuid of this attach>","generation":3}
 ```
 
-The worker answers nothing on this frame; the pane's new size shows in its output.
+A stream v1 worker answers with a `ready` at the pane's new size; for a legacy
+worker the server sends the viewer that `ready` itself, so every size change
+reaches the viewer as a `ready` with `"repaint":true` and `"reason":"resize"`
+(`protocol/terminal-stream/v1/README.md`).
 A resize does not count against the input byte budget. It is rejected, with the
 socket closed and a `detach` sent to the worker, when the attach is `read_only`,
 the frame is malformed or out of bounds, the controller changed (a newer

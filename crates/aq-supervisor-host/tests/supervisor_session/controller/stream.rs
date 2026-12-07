@@ -19,9 +19,11 @@ async fn controller_streams_the_existing_pane_without_typing_or_starting_a_cli()
             while let Some(frame) = socket.next().await {
                 match frame.unwrap() {
                     Message::Text(text) => {
-                        let ready: Value = serde_json::from_str(&text).unwrap();
-                        assert_eq!(ready["kind"], "ready");
-                        assert_eq!(ready["connection_id"], connection.to_string());
+                        // Stream v1: a ready, then the watch-start snapshot.
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        assert!(frame["kind"] == "ready" || frame["kind"] == "snapshot", "{frame}");
+                        assert_eq!(frame["version"], 1);
+                        assert_eq!(frame["connection_id"], connection.to_string());
                     }
                     Message::Binary(frame) => {
                         assert_eq!(&frame[..16], connection.as_bytes());

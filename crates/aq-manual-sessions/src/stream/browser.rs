@@ -27,8 +27,17 @@ impl InputWindow {
     }
     fn message(&mut self, frame: Message, read_only: bool) -> Frame {
         let (payload, charge) = match frame {
-            Message::Binary(bytes) if !read_only && self.allowed(&bytes) => {
-                (json!({"kind":"input","bytes":bytes.to_vec()}), bytes.len())
+            Message::Binary(bytes) if !bytes.is_empty() && bytes.len() <= MAX_INPUT_BYTES => {
+                // Terminal replies are the viewer emulator's, never keystrokes.
+                let keys = replies::strip(&bytes);
+                if keys.is_empty() {
+                    return Frame::Ignore;
+                }
+                if read_only || (self.fixed && !complete_terminal_input(&keys, false)) {
+                    return Frame::Disconnect;
+                }
+                let charge = keys.len();
+                (json!({"kind":"input","bytes":keys}), charge)
             }
             Message::Text(text) => match browser_control(&text, self.fixed, read_only) {
                 Some(command) => command,
@@ -49,11 +58,6 @@ impl InputWindow {
             return Frame::Disconnect;
         }
         Frame::Forward(payload)
-    }
-    fn allowed(&self, bytes: &[u8]) -> bool {
-        !bytes.is_empty()
-            && bytes.len() <= MAX_INPUT_BYTES
-            && (!self.fixed || complete_terminal_input(bytes, false))
     }
 }
 
@@ -97,13 +101,24 @@ impl Browser {
             && screen.relay.as_ref().is_some_and(|r| r.id == self.relay.id)
     }
     async fn forward(&self, mut payload: Value) -> bool {
-        let screens = self.s.runtime.0.lock().await;
-        if !screens.get(&self.id).is_some_and(|s| self.attached(s)) {
+        let mut screens = self.s.runtime.0.lock().await;
+        let Some(screen) = screens.get_mut(&self.id).filter(|s| self.attached(s)) else {
             return false;
-        }
+        };
+        let resize = (payload["kind"] == "resize")
+            .then(|| geometry(&payload))
+            .flatten();
         payload["connection_id"] = json!(self.connection);
         payload["generation"] = json!(self.a.generation);
-        self.relay.tx.try_send(payload).is_ok()
+        if self.relay.tx.try_send(payload).is_err() {
+            return false;
+        }
+        if let (Some(size), Some(viewer)) = (resize, screen.viewer.as_mut())
+            && let Some(ready) = viewer.resized(size)
+        {
+            return viewer.tx.try_send(ready).is_ok();
+        }
+        true
     }
     async fn renew(&self) -> bool {
         if (self.s.owner)(self.headers.clone()).await.ok() != Some(self.actor)
@@ -193,5 +208,34 @@ mod tests {
         ));
         let byte = Message::Binary(vec![b'x'].into());
         assert!(matches!(window.message(byte, false), Frame::Disconnect));
+    }
+
+    #[test]
+    fn terminal_replies_never_become_agent_input() {
+        for fixed in [true, false] {
+            let mut window = InputWindow::new(fixed);
+            window.observe_output(&Message::Text(r#"{"kind":"ready"}"#.into()));
+            let replies =
+                Message::Binary(b"\x1b[?1;2c\x1b]11;rgb:0000/0000/0000\x07".to_vec().into());
+            assert!(matches!(
+                window.message(replies.clone(), false),
+                Frame::Ignore
+            ));
+            // A read-only viewer's emulator answering a query is not input either.
+            assert!(matches!(window.message(replies, true), Frame::Ignore));
+            assert_eq!(window.bytes, 0, "replies are not charged");
+            let mixed = Message::Binary(b"\x1bP>|xterm.js(5.5.0)\x1b\\ls\r".to_vec().into());
+            let Frame::Forward(payload) = window.message(mixed, false) else {
+                panic!("keys after a reply are forwarded");
+            };
+            assert_eq!(payload, json!({"kind":"input","bytes":b"ls\r".to_vec()}));
+            assert_eq!(window.bytes, 3);
+            let keys = Message::Binary(b"\x1b[1;5A".to_vec().into());
+            assert!(matches!(
+                window.message(keys.clone(), false),
+                Frame::Forward(_)
+            ));
+            assert!(matches!(window.message(keys, true), Frame::Disconnect));
+        }
     }
 }

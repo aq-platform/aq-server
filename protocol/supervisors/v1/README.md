@@ -20,8 +20,11 @@ Owner terminal viewing reuses the manual terminal protocol:
 1. POST `/api/supervisors/{id}/terminal/connect` with `client_id` and optionally
    `expected_generation` to acquire/renew a viewer lease.
 2. Open `/api/supervisors/{id}/terminal/live?client_id=...&generation=...&read_only=true`
-   as a websocket with the configured browser Origin. Geometry comes in the
-   `ready` frame. Binary frames carry terminal bytes. `repaint` is supported.
+   as a websocket with the configured browser Origin. Frames follow the live
+   terminal stream contract `protocol/terminal-stream/v1/README.md` (version 1):
+   the pane's exact geometry comes in the `ready` frame, which is re-sent when
+   the pane size changes, and a watch-start `snapshot` follows it. Binary frames
+   carry terminal bytes. `repaint` is supported.
 3. Input, escape and resizing are refused, including for the owner (Q7).
    Closing a viewer never stops the supervisor.
 
