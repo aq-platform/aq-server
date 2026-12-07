@@ -66,11 +66,16 @@ pub(super) async fn swarm(
     )
     .await?;
     let now = stamp(state)?;
-    let (input, mut allocations, reason) =
-        timed("database", load(request, &scope, cap, now)).await?;
+    let Loaded {
+        input,
+        mut allocations,
+        admission,
+        reason,
+    } = timed("database", load(request, &scope, cap, now)).await?;
     let mut data = timed("assembly", async move {
         let data = assemble(input)?;
         let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
+        data.waiting.admission_capacity = admission;
         aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
         for node in data
             .machines
@@ -95,12 +100,19 @@ pub(super) async fn swarm(
     envelope(state, scope, data, reason.as_deref())
 }
 
+struct Loaded {
+    input: SwarmInput,
+    allocations: allocation::Counts,
+    admission: Vec<AdmissionCapacity>,
+    reason: Option<String>,
+}
+
 async fn load(
     request: &DashboardRequest,
     scope: &Scope,
     cap: Envelope<Capacity>,
     now: u64,
-) -> Result<(SwarmInput, allocation::Counts, Option<String>)> {
+) -> Result<Loaded> {
     let (state, runtime, _) = request.parts();
     let ids: Vec<Uuid> = cap.data.nodes.iter().map(|n| n.node.id).collect();
     let mut tx = tx(runtime).await?;
@@ -118,6 +130,25 @@ async fn load(
     let projects = projects_of(state);
     let snapshot = history_snapshot(state, &mut tx, now).await?;
     let history = aq_history_caps::swarm_holds(&mut tx, &online, &projects, snapshot).await?;
+    let admission_projects: Vec<_> = projects
+        .iter()
+        .copied()
+        .filter(|p| scope.project().is_none_or(|own| own == *p))
+        .filter(|p| {
+            history.iter().any(|hold| {
+                hold.kind == "admission_artifacts"
+                    && (hold.scope == aq_history_caps::Scope::Global
+                        || hold.scope == aq_history_caps::Scope::Project(*p))
+            })
+        })
+        .collect();
+    let admission = aq_swarm::admission::read(
+        &mut tx,
+        &admission_projects,
+        now as i64,
+        scope.project().is_some(),
+    )
+    .await?;
     // R6: tasks a server-side hold keeps from being offered, per project and reason.
     let task_holds = aq_machine_control::holds::counts(&mut tx, &projects)
         .await
@@ -165,7 +196,12 @@ async fn load(
         task_holds,
         launch_overdue,
     };
-    Ok((input, allocations, reason))
+    Ok(Loaded {
+        input,
+        allocations,
+        admission,
+        reason,
+    })
 }
 async fn task_titles(state: &AppState, user: &User, data: &mut Swarm, deadline: Instant) {
     let reader =
