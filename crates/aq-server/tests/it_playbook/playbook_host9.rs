@@ -3123,6 +3123,9 @@ mod delivery {
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
+            /// The operation runner cannot step a running operation (its
+            /// step fails and is retried next pass), as when the driver stalls.
+            stalled: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3318,6 +3321,17 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn replay_publication(
+                &self,
+                _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                _: &aq_server::playbooks::domain::host10::ResultReady,
+                _: &str,
+            ) -> Result<Option<aq_delivery::commands::Completion>> {
+                match *self.0.stalled.lock().unwrap() {
+                    true => Err(aq_server::playbooks::domain::Error::Unknown),
+                    false => Ok(None),
+                }
+            }
         }
 
         async fn harness() -> (D, Arc<Fake>) {
@@ -3352,6 +3366,7 @@ mod delivery {
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
                 remote: Mutex::new(None),
                 check_reads: Mutex::default(),
+                stalled: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

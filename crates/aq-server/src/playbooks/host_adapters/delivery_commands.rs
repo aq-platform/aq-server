@@ -338,6 +338,12 @@ impl Service {
         let Some(completion) = completion else {
             return Ok(false);
         };
+        // Task 2c3d4e5f: each delivery decision is visible to supervisors
+        // (`platform.diagnostics`), by command, outcome and diagnostic code only.
+        tracing::info!(target: crate::platform_diagnostics::DISPATCH_TARGET,
+            namespace = %self.namespace.namespace_id, %operation, command = %op.command,
+            outcome = completion.outcome, diagnostic = completion.diagnostic.unwrap_or("none"),
+            "delivery operation answered");
         let note = match (completion.diagnostic, &completion.detail) {
             (Some(diagnostic), Some(detail)) => Some(format!("{diagnostic}: {detail}")),
             (diagnostic, _) => diagnostic.map(str::to_owned),
