@@ -186,11 +186,25 @@ pub struct Operations<'a>(pub &'a Namespace);
 
 impl Operations<'_> {
     pub async fn require_project_workspace(&self, db: impl PgExecutor<'_>) -> Result<()> {
+        self.require_binding(
+            db,
+            json!({"enabled": true, "graph_workspace_id": self.0.workspace_id}),
+        )
+        .await
+    }
+
+    /// Installation routing serves other projects even when execution in the host project is paused.
+    pub async fn require_installation_workspace(&self, db: impl PgExecutor<'_>) -> Result<()> {
+        self.require_binding(db, json!({"graph_workspace_id": self.0.workspace_id}))
+            .await
+    }
+
+    async fn require_binding(&self, db: impl PgExecutor<'_>, expected: Value) -> Result<()> {
         let matches: Option<bool> = sqlx::query_scalar(
             "SELECT binding @> $2 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
         )
         .bind(self.0.project_id)
-        .bind(json!({"enabled": true, "graph_workspace_id": self.0.workspace_id}))
+        .bind(expected)
         .fetch_optional(db)
         .await?;
         if matches != Some(true) {

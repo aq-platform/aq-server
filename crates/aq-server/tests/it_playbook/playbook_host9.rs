@@ -3888,6 +3888,46 @@ mod delivery {
         }
 
         #[tokio::test]
+        async fn paused_namespace_project_keeps_installation_delivery_available() {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            h.activated().await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET binding = binding || '{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (task, _) = h.stopped(h.other_project, "success");
+            assert_eq!(h.asked().await, 1);
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.read(task).await.outcome, "observed");
+            let publish = h.accepted("branch.publish", json!({"task":task})).await;
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(
+                h.completions().await,
+                [(
+                    publish,
+                    json!({"outcome":"published","output":{"head":oid('a')}})
+                )]
+            );
+            let binding: Value = sqlx::query_scalar(
+                "SELECT binding FROM project_execution_bindings WHERE project_id=$1",
+            )
+            .bind(h.scope.project_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(binding["enabled"], false);
+            h.service.installation_routing = false;
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            h.service.installation_routing = true;
+            sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
+                .bind(h.scope.project_id).execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+        }
+
+        #[tokio::test]
         async fn a_result_is_published_opened_checked_merged_and_its_branch_deleted() {
             let (h, fake) = harness().await;
             let (task, _) = h.stopped(h.scope.project_id, "success");
