@@ -59,6 +59,7 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         now_ms: now,
         limit: MAX_CANDIDATES,
     };
+    let mut allocations = live_allocations(&mut tx, &ids, now).await?;
     let mut held = aq_swarm::agents::load(&mut tx, query).await?;
     tx.commit().await?;
     task_titles(state, user, &mut held).await;
@@ -85,9 +86,51 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
     })?;
     let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
     aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
+    for node in data
+        .machines
+        .iter_mut()
+        .flat_map(|machine| &mut machine.nodes)
+    {
+        node.allocation = allocations.remove(&node.node.id);
+    }
     state.store.inventory_diagnostics.annotate(&mut data);
     fence(state, runtime, user, &a).await?;
     envelope(state, scope, data, reason.as_deref())
+}
+/// Read all returned nodes in a single statement. Compute release is independent
+/// of result settlement, and a local recovery hold can overlap an active claim.
+async fn live_allocations(
+    conn: &mut sqlx::PgConnection,
+    nodes: &[Uuid],
+    now: u64,
+) -> Result<std::collections::BTreeMap<Uuid, SwarmAllocation>> {
+    let mut allocations = std::collections::BTreeMap::new();
+    if !aq_machine_control::slots::available(conn)
+        .await
+        .map_err(AppError::from)?
+    {
+        return Ok(allocations);
+    }
+    let observed_at = aq_swarm::timestamp(now)?;
+    let rows = sqlx::query_as::<_,(Uuid,i64,i64)>(
+        "SELECT n.id,
+            (SELECT count(*) FROM execution_attempts a WHERE a.node_id=n.id AND a.holds_task
+             AND NOT EXISTS (SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released)),
+            (SELECT count(*) FROM manual_agent_sessions m WHERE m.node_id=n.id AND m.stopped_at_ms IS NULL)
+         FROM unnest($1::uuid[]) AS n(id)"
+    ).bind(nodes).fetch_all(conn).await?;
+    for (id, compute, manual) in rows {
+        allocations.insert(
+            id,
+            SwarmAllocation {
+                schema_version: 1,
+                compute_claims: compute as u64,
+                manual_sessions: manual as u64,
+                observed_at: observed_at.clone(),
+            },
+        );
+    }
+    Ok(allocations)
 }
 async fn task_titles(state: &AppState, user: &User, held: &mut aq_swarm::agents::Held) {
     let reader =

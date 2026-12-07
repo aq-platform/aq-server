@@ -39,6 +39,7 @@ impl SwarmInput {
                 .unwrap_or_default(),
             agent_channel: ReportedState::Unreported,
             last_seen_at: n.last_seen_at.clone(),
+            allocation: None,
             slots: n.slots.clone(),
             holding: node_holds(n, extra, service, &self.history),
             agents,
