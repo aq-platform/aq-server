@@ -34,6 +34,25 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         crate::profiled_execution::config::effective::enabled_projects(state, &mut *tx).await?;
     let snapshot = history_snapshot(state, &mut tx, now).await?;
     let history = aq_history_caps::swarm_holds(&mut tx, &online, &projects, snapshot).await?;
+    let admission_projects: Vec<_> = projects
+        .iter()
+        .copied()
+        .filter(|p| scope.project().is_none_or(|own| own == *p))
+        .filter(|p| {
+            history.iter().any(|hold| {
+                hold.kind == "admission_artifacts"
+                    && (hold.scope == aq_history_caps::Scope::Global
+                        || hold.scope == aq_history_caps::Scope::Project(*p))
+            })
+        })
+        .collect();
+    let admission = aq_swarm::admission::read(
+        &mut tx,
+        &admission_projects,
+        now as i64,
+        scope.project().is_some(),
+    )
+    .await?;
     // R6: tasks a server-side hold keeps from being offered, per project and reason.
     let task_holds = aq_machine_control::holds::counts(&mut tx, &projects)
         .await
@@ -81,6 +100,7 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         launch_overdue,
     })?;
     let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
+    data.waiting.admission_capacity = admission;
     aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
     for node in data
         .machines

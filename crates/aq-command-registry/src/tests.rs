@@ -1304,6 +1304,25 @@ fn published_settings_commands_match_the_registry() {
 }
 
 #[test]
+#[cfg(feature = "supervisor_full_access")]
+fn published_project_admission_capacity_matches_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let capacity = |document: &Value| {
+        document["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "project.admission.capacity")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(capacity(&generated), capacity(&published));
+}
+
+#[test]
 fn owner_escalation_commands_reach_the_owner_and_the_global_supervisor_bridge() {
     let registry = Registry::new(&actions()).unwrap();
     let escalate = registry.get("supervisor.owner_escalate").unwrap();

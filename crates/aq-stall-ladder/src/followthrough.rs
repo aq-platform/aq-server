@@ -265,6 +265,8 @@ pub enum Effect {
         task: Uuid,
         subject: Uuid,
         command: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        admission_capacity: bool,
     },
     Notify {
         id: Uuid,
@@ -348,10 +350,20 @@ impl Ledger {
     /// When the next reconciliation is due: a finding's next check or a
     /// transition's deadline, whichever comes first.
     pub fn next_wake_ms(&self, obs: &Observation) -> Option<u64> {
+        let future: BTreeSet<_> = obs
+            .transitions
+            .iter()
+            .filter(|t| t.expected_by_ms > obs.now_ms)
+            .map(finding_id)
+            .collect();
         let checks = self
             .findings
             .values()
-            .filter(|f| !matches!(f.status, Status::Resolved { .. } | Status::Grouped { .. }))
+            .filter(|f| match f.status {
+                Status::Resolved { .. } | Status::Grouped { .. } => false,
+                Status::Recovering | Status::Escalated => !future.contains(&f.id),
+                Status::Verifying { .. } => true,
+            })
             .map(|f| f.next_check_ms);
         let deadlines = obs
             .transitions
@@ -403,14 +415,13 @@ enum Choice {
 
 fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
     let mut missing = None;
-    let preferred = t
-        .facts
-        .contains(catalog::GRANTED_HEAD_IN_MAIN)
+    let admission = t.facts.contains(catalog::ADMISSION_CAPACITY);
+    let preferred = (admission || t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN))
         .then_some(&catalog::ANCESTRY);
     for path in preferred.into_iter().chain(
         catalog::paths(t.stage)
             .iter()
-            .filter(|path| preferred != Some(*path)),
+            .filter(|path| !admission && preferred != Some(*path)),
     ) {
         if path.mechanism == t.mechanism
             || (t.mechanism == "forge_publication"
@@ -695,6 +706,7 @@ fn recover(
                 task: t.task,
                 subject: t.subject,
                 command: path.command.into(),
+                admission_capacity: t.facts.contains(catalog::ADMISSION_CAPACITY),
             });
         }
         Choice::Escalate(missing) => {
