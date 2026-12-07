@@ -104,7 +104,7 @@ default = ["supervisor_full_access"]
 # Spec 0017 (sandbox environments per project and per task), off by default.
 project_environments = ["aq-agent-grants/project_environments", "aq-playbook-authoring/project_environments", "aq-playbook-domain/project_environments", "aq-command-registry/project_environments", "aq-environments/project_environments", "aq-human-work/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments", "aq-profiles/project_environments", "aq-selection/project_environments"]
 # Epic research-loops (Part B): unattended research loops, off by default.
-research_loops = ["aq-research/research_loops"]
+research_loops = ["aq-research/research_loops", "aq-playbook-authoring/research_loops", "aq-playbook-domain/research_loops", "aq-playbook-host/research_loops"]
 # Supervisors get full access (owner scope), off by default.
 supervisor_full_access = ["aq-command-registry/supervisor_full_access", "aq-supervisor-control/supervisor_full_access", "aq-internal-work/supervisor_full_access"]
 test-support = ["aq-notifications/test-support", "aq-delivery/test-support", "aq-login-store/test-support"]
@@ -116,7 +116,7 @@ futures-util = "0.3"
 tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 nix = { workspace = true, features = ["signal", "process"] }
-aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-compiler", version = "=0.2.0" }
+aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
 aq-server = { path = ".", features = ["test-support"] }
 http-body-util.workspace = true
 rsa.workspace = true

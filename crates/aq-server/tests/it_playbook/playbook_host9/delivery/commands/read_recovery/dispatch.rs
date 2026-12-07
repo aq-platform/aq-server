@@ -157,7 +157,7 @@ async fn a_result_recorded_after_start_is_published_past_results_that_cannot_be_
 
 /// The eligibility `result.publication.redispatch` checks: the attempt still
 /// holds the task, stopped, with this result as its head.
-async fn eligible(h: &D, p: &Pending) {
+pub(super) async fn eligible(h: &D, p: &Pending) {
     let pool = h.pool().await;
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role=replica")

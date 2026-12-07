@@ -4264,6 +4264,37 @@
       ],
       "type": "object"
     },
+    "SwarmAllocation": {
+      "additionalProperties": false,
+      "description": "Live database allocations at the instant of the swarm read. Pending manual\nsessions count here before they occupy a scheduler slot.",
+      "properties": {
+        "compute_claims": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manual_sessions": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "compute_claims",
+        "manual_sessions",
+        "observed_at"
+      ],
+      "type": "object"
+    },
     "SwarmMachine": {
       "additionalProperties": false,
       "description": "A group of worker nodes that report the same machine key.",
@@ -4379,6 +4410,17 @@
             "$ref": "#/$defs/SwarmAgent"
           },
           "type": "array"
+        },
+        "allocation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SwarmAllocation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent when the server cannot read native allocation evidence."
         },
         "backend_kind": {
           "description": "`docker-local`, `boat` and so on.",

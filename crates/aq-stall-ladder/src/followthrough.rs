@@ -221,6 +221,7 @@ pub enum Outcome {
     Pending,
     Done,
     Refused { reason: String },
+    Superseded { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,9 +333,13 @@ impl Ledger {
             return;
         };
         if let Some(record) = f.actions.iter_mut().find(|a| a.id == id) {
-            if let Outcome::Refused { .. } = &outcome {
-                f.failed_mechanisms.insert(record.mechanism.clone());
-                f.next_check_ms = now_ms;
+            match &outcome {
+                Outcome::Refused { .. } => {
+                    f.failed_mechanisms.insert(record.mechanism.clone());
+                    f.next_check_ms = now_ms;
+                }
+                Outcome::Superseded { .. } => f.next_check_ms = now_ms,
+                _ => {}
             }
             record.outcome = outcome;
         }
@@ -398,7 +403,15 @@ enum Choice {
 
 fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
     let mut missing = None;
-    for path in catalog::paths(t.stage) {
+    let preferred = t
+        .facts
+        .contains(catalog::GRANTED_HEAD_IN_MAIN)
+        .then_some(&catalog::ANCESTRY);
+    for path in preferred.into_iter().chain(
+        catalog::paths(t.stage)
+            .iter()
+            .filter(|path| preferred != Some(*path)),
+    ) {
         if path.mechanism == t.mechanism
             || (t.mechanism == "forge_publication"
                 && matches!(path.mechanism, "forge_push" | "forge_observation"))
@@ -593,10 +606,18 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                     continue;
                 };
                 if now < t.expected_by_ms
-                    || now < f.next_check_ms
                     || f.actions
                         .last()
                         .is_some_and(|a| a.outcome == Outcome::Pending)
+                {
+                    continue;
+                }
+                // A permission or a new fact can make an escalated finding
+                // actionable between scheduled checks. Normal retries keep
+                // their backoff and an outstanding action keeps its identity.
+                if now < f.next_check_ms
+                    && !(f.status == Status::Escalated
+                        && matches!(choose(f, t, &obs.grants), Choice::Run(_, _)))
                 {
                     continue;
                 }
@@ -639,6 +660,7 @@ fn recover(
             .iter()
             .rev()
             .take_while(|a| a.command == last.command && a.mechanism == last.mechanism)
+            .filter(|a| !matches!(a.outcome, Outcome::Superseded { .. }))
             .count();
         if tries >= policy.attempts_per_path as usize {
             f.failed_mechanisms.insert(last.mechanism.clone());

@@ -3,6 +3,8 @@ SELECT a.attempt_id AS attempt, a.task_id AS task,
        (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace,
        (l.execution_spec#>>'{source,repository_id}')::uuid AS repository,
        r.report_id AS report, r.report_digest AS revision,
+       g.attempt_id IS NOT NULL AS git_granted,
+       (ancestry.report_id IS NOT NULL AND auto.disposition='possible') IS TRUE AS ancestry_dispatched,
        GREATEST((convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,
                 (convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint) AS result_at,
        d.reason AS delivery_hold, auto.reason AS settlement_hold, auto.updated_at_ms AS settlement_at,
@@ -22,6 +24,8 @@ JOIN profiled_stopped_receipts s USING (attempt_id)
 JOIN profiled_result_heads h USING (attempt_id)
 JOIN profiled_result_reports r USING (attempt_id, report_id)
 LEFT JOIN profiled_auto_settlements auto USING (attempt_id, report_id)
+LEFT JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id
+LEFT JOIN delivery_ancestry_receipts ancestry ON ancestry.report_id=r.report_id AND ancestry.attempt_id=a.attempt_id
 LEFT JOIN delivery_decisions d ON d.result_id=r.report_id AND d.task_id=a.task_id
 LEFT JOIN delivery_tasks dt ON dt.task_id=a.task_id AND dt.emitted_result_id=r.report_id
 LEFT JOIN LATERAL (
@@ -43,4 +47,5 @@ WHERE a.kind='profiled_v1' AND a.holds_task AND hot.state#>>'{stop,kind}'='stopp
   AND NOT EXISTS (SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
   AND NOT EXISTS (SELECT 1 FROM task_holds_current x WHERE x.task_id=a.task_id)
   AND (auto.report_id IS NULL OR (auto.disposition='held'
-       AND auto.reason IN ('delivery_indeterminate','delivery_unpublished')))
+       AND auto.reason IN ('delivery_indeterminate','delivery_unpublished'))
+       OR (ancestry.report_id IS NOT NULL AND auto.disposition IN ('prepared','possible')))

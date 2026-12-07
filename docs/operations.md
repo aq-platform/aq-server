@@ -14,6 +14,10 @@ To give a reviewer an exact retained patch when result reads are not
 routable for them, see
 [Recover an exact retained patch for review](operations/retained-result-recovery.md).
 
+To list tasks that were completed from a failed or unsourced result, or to
+find results the delivery playbook refused to complete, see
+[Undeliverable completions](operations/undeliverable-completions.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:

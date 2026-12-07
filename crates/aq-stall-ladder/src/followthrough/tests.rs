@@ -489,13 +489,49 @@ fn the_owner_is_asked_only_for_a_missing_permission_and_only_once() {
         actor: Actor::GlobalSupervisor,
         command: "server.deploy".into(),
     });
-    obs.now_ms += policy.backoff_max_ms;
+    obs.now_ms += 1;
     let effects = step(&mut l, &obs, &policy);
     assert_eq!(
         runs(&effects),
         vec![(A1, Actor::GlobalSupervisor, "server.deploy".into())]
     );
     assert_eq!(escalations(&effects), 0);
+}
+
+#[test]
+fn fresh_ancestry_evidence_reopens_an_escalation_after_restart() {
+    let policy = Policy::v1();
+    let mut obs = deployment(false);
+    obs.transitions = vec![transition(
+        SERVER,
+        A1,
+        Stage::Publication,
+        "delivery_indeterminate",
+        "forge_publication",
+        T0 + 30 * MIN,
+    )];
+    let mut ledger = Ledger::default();
+    let first = step(&mut ledger, &obs, &policy);
+    assert_eq!(escalations(&first), 1);
+    for effect in first {
+        ledger.settle(effect.id(), Outcome::Done, obs.now_ms);
+    }
+    let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    obs.now_ms += 1;
+    assert!(step(&mut ledger, &obs, &policy).is_empty());
+    obs.transitions[0].facts.insert(HEAD_IN_MAIN.into());
+    let resumed = step(&mut ledger, &obs, &policy);
+    assert_eq!(
+        runs(&resumed),
+        vec![(
+            A1,
+            Actor::ProjectSupervisor(SERVER),
+            "result.delivery.ancestry".into()
+        )]
+    );
+    let mut restored = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    assert_eq!(restored.outbox, resumed);
+    assert!(step(&mut restored, &obs, &policy).is_empty());
 }
 
 #[test]
@@ -593,6 +629,41 @@ fn a_refused_action_moves_recovery_to_an_alternate_path() {
         runs(&effects),
         vec![(A2, Actor::ProjectSupervisor(SERVER), "task.retry".into())]
     );
+}
+
+#[test]
+fn protected_ancestry_precedes_publication_repair_and_can_observe_a_new_head() {
+    let policy = Policy::v1();
+    let mut ledger = Ledger::default();
+    let mut obs = incident(T0 + 50 * MIN);
+    obs.transitions.retain(|t| t.task == A1);
+    obs.transitions[0].mechanism = "forge_observation".into();
+    obs.transitions[0]
+        .facts
+        .extend([HEAD_IN_MAIN.into(), catalog::GRANTED_HEAD_IN_MAIN.into()]);
+    let mut previous = None;
+    for _ in 0..3 {
+        let effects = step(&mut ledger, &obs, &policy);
+        let id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Run { id, command, .. } if command == "result.delivery.ancestry" => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("a new observation");
+        assert_ne!(previous, Some(id));
+        previous = Some(id);
+        ledger.settle(
+            id,
+            Outcome::Superseded {
+                reason: "published main moved".into(),
+            },
+            obs.now_ms,
+        );
+        obs.now_ms += MIN;
+    }
 }
 
 #[test]

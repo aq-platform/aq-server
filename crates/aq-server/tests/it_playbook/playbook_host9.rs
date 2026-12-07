@@ -1339,7 +1339,7 @@ mod adapters {
         use aq_playbooks_compiler::draft;
         use aq_server::playbooks::driver::Driver;
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+            .join("../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
         let workspace = draft::Workspace::read(&example).unwrap();
         let artifact = draft::seal(&workspace).unwrap();
         let h = host(true, Some(Arc::new(LowRisk))).await;
@@ -3123,6 +3123,9 @@ mod delivery {
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
+            /// The operation runner cannot step a running operation (its
+            /// step fails and is retried next pass), as when the driver stalls.
+            stalled: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3318,6 +3321,17 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn replay_publication(
+                &self,
+                _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                _: &aq_server::playbooks::domain::host10::ResultReady,
+                _: &str,
+            ) -> Result<Option<aq_delivery::commands::Completion>> {
+                match *self.0.stalled.lock().unwrap() {
+                    true => Err(aq_server::playbooks::domain::Error::Unknown),
+                    false => Ok(None),
+                }
+            }
         }
 
         async fn harness() -> (D, Arc<Fake>) {
@@ -3352,6 +3366,7 @@ mod delivery {
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
                 remote: Mutex::new(None),
                 check_reads: Mutex::default(),
+                stalled: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
@@ -3870,6 +3885,46 @@ mod delivery {
                 (refused.outcome.as_str(), &refused.output["reason"]),
                 ("refused", &json!("unknown_project"))
             );
+        }
+
+        #[tokio::test]
+        async fn paused_namespace_project_keeps_installation_delivery_available() {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            h.activated().await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET binding = binding || '{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (task, _) = h.stopped(h.other_project, "success");
+            assert_eq!(h.asked().await, 1);
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.read(task).await.outcome, "observed");
+            let publish = h.accepted("branch.publish", json!({"task":task})).await;
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(
+                h.completions().await,
+                [(
+                    publish,
+                    json!({"outcome":"published","output":{"head":oid('a')}})
+                )]
+            );
+            let binding: Value = sqlx::query_scalar(
+                "SELECT binding FROM project_execution_bindings WHERE project_id=$1",
+            )
+            .bind(h.scope.project_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(binding["enabled"], false);
+            h.service.installation_routing = false;
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            h.service.installation_routing = true;
+            sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
+                .bind(h.scope.project_id).execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
         }
 
         #[tokio::test]

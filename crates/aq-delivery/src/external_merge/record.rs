@@ -62,12 +62,21 @@ pub async fn record(
             "an external merge needs its own operation ID",
         ));
     }
+    crate::retained_publication::lock_publication(db, identity.report_id).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,223))")
         .bind(identity.report_id.to_string())
         .execute(&mut *db)
         .await?;
     if let Some(receipt) = recorded(db, identity, operation, actor).await? {
         return Ok(receipt);
+    }
+    if crate::reviewed_revision::receipt(db, identity.report_id)
+        .await?
+        .is_some()
+    {
+        return Err(DeliveryError::InvalidInput(
+            "the task has a separate reviewed correction",
+        ));
     }
     let delivered: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$1)",

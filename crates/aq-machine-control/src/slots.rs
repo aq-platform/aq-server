@@ -246,15 +246,23 @@ pub async fn validate(conn: &mut PgConnection, supported: u32) -> Result<(), Err
     let slots = include_str!("../../aq-server/migrations/0135_node_slots.sql");
     let allocation =
         include_str!("../../aq-server/migrations/0185_node_allocation_and_compute_release.sql");
+    let hibernation =
+        include_str!("../../aq-server/migrations/0230_hibernation_compute_release.sql");
     let current = if supported >= 185 { allocation } else { slots };
+    // Format 230 adds the parked stopped predecessor to the compute proof.
+    let proof = if supported >= 230 { hibernation } else { slots };
     let mut functions = vec![
         ("initialize_node_slots", current),
-        ("native_attempt_holds_compute", slots),
-        ("native_compute_reuse_proven", slots),
+        ("native_attempt_holds_compute", proof),
+        ("native_compute_reuse_proven", proof),
         ("node_slot_assignment_guard", current),
     ];
     if supported >= 185 {
         functions.push(("execution_attempt_compute_refresh", allocation));
+    }
+    if supported >= 230 {
+        functions.push(("hibernation_parked_stopped", hibernation));
+        functions.push(("hibernation_compute_refresh", hibernation));
     }
     for (name, source) in functions {
         let expected = source

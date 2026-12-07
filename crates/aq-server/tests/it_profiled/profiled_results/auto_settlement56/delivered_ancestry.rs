@@ -5,12 +5,18 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/followthrough.rs"]
+mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
 use aq_server::profiled_execution::{
     human_results, replacement, settlement::publication::ancestry as observed,
 };
 use std::collections::HashMap;
 use tower::ServiceExt;
+
+#[path = "delivered_ancestry/reviewed_correction.rs"]
+mod reviewed_correction;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
@@ -191,7 +197,9 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 /// prove nothing was published.
 struct Git {
     contains: Arc<AtomicBool>,
+    ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
+    path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 impl Git {
@@ -200,7 +208,9 @@ impl Git {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let git = Self {
             contains: Arc::new(AtomicBool::new(true)),
+            ancestry: Arc::default(),
             patches: Arc::default(),
+            path_reads: Arc::default(),
             requests: Arc::default(),
         };
         let (contains, patches, requests) = (
@@ -208,6 +218,8 @@ impl Git {
             git.patches.clone(),
             git.requests.clone(),
         );
+        let path_reads = git.path_reads.clone();
+        let ancestry = git.ancestry.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -215,25 +227,62 @@ impl Git {
                 reader.read_line(&mut line).await.unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let p = &req["params"];
-                let result = match req["operation"].as_str().unwrap() {
+                let op = req["operation"].as_str().unwrap();
+                requests.lock().unwrap().push(req.clone());
+                let missing = |code: &str| {
+                    json!({"protocol_version":1,"request_id":req["request_id"],
+                    "ok":false,"error":{"code":code,"details":{}}})
+                };
+                let result = match op {
                     "capabilities" => {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
-                    "contains" => json!({"contains":contains.load(Ordering::SeqCst),
-                        "semantics":"strict_commit_ancestry_v1"}),
+                    "contains" => {
+                        let get = |key: &str| p[key]["hex"].as_str().unwrap().to_owned();
+                        let found = ancestry
+                            .lock()
+                            .unwrap()
+                            .get(&(get("ancestor"), get("descendant")))
+                            .copied()
+                            .unwrap_or_else(|| contains.load(Ordering::SeqCst));
+                        json!({"contains":found,"semantics":"strict_commit_ancestry_v1"})
+                    }
+
+                    op @ ("diff" | "tree") => {
+                        path_reads.lock().unwrap()[&(op.to_string(), p.to_string())].clone()
+                    }
                     "diff.patch" => {
                         let key = (
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
-                        let bytes = patches.lock().unwrap()[&key].clone();
+                        let bytes = patches.lock().unwrap().get(&key).cloned();
+                        let Some(bytes) = bytes else {
+                            reader
+                                .get_mut()
+                                .write_all(
+                                    format!("{}\n", missing("object_unavailable")).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            continue;
+                        };
+
+                        if bytes.len() > 4194304 {
+                            let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":false,"error":{"code":"limit_exceeded","details":{"limit":4194304}}});
+                            reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            continue;
+                        }
                         json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
                             "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
                             "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
                     }
                     other => panic!("unexpected aq-git operation {other}"),
                 };
-                requests.lock().unwrap().push(req.clone());
                 let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
                 let stream = reader.get_mut();
                 stream
@@ -639,7 +688,16 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
 /// with no publication operation, whose exact pushed head the owner merged
 /// outside AQ. Main has been synced at [`MAIN`].
 async fn granted() -> Held {
-    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+    Box::pin(granted_with(transport::ProcessOutcome::Success)).await
+}
+
+async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
+    Box::pin(granted_on(fixture().await, outcome)).await
+}
+
+async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
+    let (f, _, mut report) = Box::pin(prepare_on(
+        f,
         true,
         true,
         None,
@@ -648,6 +706,7 @@ async fn granted() -> Held {
         true,
     ))
     .await;
+    report.outcome = outcome;
     let env = Box::pin(finish_auto_env(
         f,
         report,
@@ -836,3 +895,90 @@ async fn a_git_granted_result_not_delivered_or_still_publishing_is_refused() {
         .await;
     assert_eq!(held.git.operations(), reads, "no Git read while in flight");
 }
+
+#[tokio::test]
+async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge() {
+    use aq_delivery::{external_merge as merge, retained_publication as publication};
+    let held = Box::pin(granted()).await;
+    held.history(intact());
+    let env = &held.env;
+    let source = admitted(env).await;
+    let pool = env.f.db.pool().await;
+    let report = env.report.report_id;
+    let revision: String =
+        sqlx::query_scalar("SELECT report_digest FROM profiled_result_reports WHERE report_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let id = publication::identity(
+        &pool,
+        source.project_id,
+        report,
+        &revision,
+        source.repository_id,
+    )
+    .await
+    .unwrap();
+    let git = aq_delivery::commands::GitTarget {
+        repository_id: id.repository_id,
+        binding_generation: id.binding_generation,
+    };
+    let onboarding = json!({"binding_generation":id.binding_generation, "request":{"github":{"owner":"aq","name":"fixture"}},"default_branch":"main"});
+    sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
+        .bind(Uuid::new_v4()).bind(env.f.actor).bind(id.project_id).bind(id.repository_id)
+        .bind(onboarding).bind(NOW as i64).execute(&pool).await.unwrap();
+    let target = aq_delivery::commands::onboarded_target(&pool, id.project_id, git)
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = Uuid::new_v4();
+    publication::authorize_redispatch(&pool, &id, retry, env.f.actor)
+        .await
+        .unwrap();
+    held.refused(
+        held.receipt(Uuid::new_v4(), 0),
+        observed::PUBLICATION_IN_FLIGHT,
+    )
+    .await;
+    let merged = merge::Merged {
+        pull_request: 22,
+        url: "https://github.com/aq/fixture/pull/22".into(),
+        pull_request_head: id.head.clone(),
+        merge_sha: MAIN.into(),
+        base_branch: "main".into(),
+        required_checks: vec!["tests".into()],
+        fit: merge::Fit::Exact,
+        patches: None,
+    };
+    let verified = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    merge::record(
+        &mut tx,
+        (&target, &id),
+        (verified, env.f.actor),
+        &merged,
+        NOW as i64,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    held.refused(held.receipt(Uuid::new_v4(), 1), observed::CI_FAILED)
+        .await;
+    let operation = Uuid::new_v4();
+    let (status, answer) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["delivery"]["superseded_first_publication"],
+        json!({"request_id":retry,"verified_merge_id":verified})
+    );
+    assert_eq!(answer["settlement"]["settled"], "completed");
+    let (status, again) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(answer, again);
+    assert!(!env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+#[path = "delivered_ancestry/path_proof.rs"]
+mod path_proof;
