@@ -3126,9 +3126,29 @@ mod delivery {
             /// The operation runner cannot step a running operation (its
             /// step fails and is retried next pass), as when the driver stalls.
             stalled: Mutex<bool>,
+            publication_transport_lost: Mutex<bool>,
+            publisher_receipt: Mutex<Option<Uuid>>,
+            open_validation_failed: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
+            async fn inspect_publication(
+                &self,
+                operation: Uuid,
+                _: &GitTarget,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> std::result::Result<Value, GitFailure> {
+                Ok(
+                    if *self.publisher_receipt.lock().unwrap() == Some(operation) {
+                        json!({"status":"complete","outcome":"applied","published":true})
+                    } else {
+                        json!({"state":"unavailable"})
+                    },
+                )
+            }
+
             async fn retain_ref(
                 &self,
                 _: Uuid,
@@ -3154,6 +3174,14 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("publish {reference} lease {lease}"));
+                if *self.publication_transport_lost.lock().unwrap() {
+                    return Err(GitFailure {
+                        code: "transport".into(),
+                        message: "publication response lost".into(),
+                        transient: true,
+                        details: Value::Null,
+                    });
+                }
                 Ok(RefPublication::Published { head: oid('a') })
             }
             async fn delete_ref(
@@ -3210,6 +3238,11 @@ mod delivery {
                 title: &str,
                 _: &str,
             ) -> GitHubResult<PullRequest> {
+                if *self.open_validation_failed.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
+                        message: "Validation Failed".into(),
+                    });
+                }
                 self.log.lock().unwrap().push(format!("open {title}"));
                 Ok(pull(*self.pr_state.lock().unwrap()))
             }
@@ -3268,7 +3301,8 @@ mod delivery {
                 branch: &str,
             ) -> GitHubResult<Option<String>> {
                 self.log.lock().unwrap().push(format!("observe {branch}"));
-                Ok(Some(self.branch_head.lock().unwrap().clone()))
+                let head = self.branch_head.lock().unwrap();
+                Ok((!head.is_empty()).then(|| head.clone()))
             }
             async fn delete_branch(
                 &self,
@@ -3334,8 +3368,8 @@ mod delivery {
             }
         }
 
-        async fn harness() -> (D, Arc<Fake>) {
-            harness_for(DeliveryTarget {
+        fn default_target() -> DeliveryTarget {
+            DeliveryTarget {
                 git: GitTarget {
                     repository_id: Uuid::from_u128(1),
                     binding_generation: 1,
@@ -3345,8 +3379,11 @@ mod delivery {
                     name: "widgets".into(),
                 },
                 default_branch: "main".into(),
-            })
-            .await
+            }
+        }
+
+        async fn harness() -> (D, Arc<Fake>) {
+            harness_for(default_target()).await
         }
 
         async fn harness_for(target: DeliveryTarget) -> (D, Arc<Fake>) {
@@ -3367,6 +3404,9 @@ mod delivery {
                 remote: Mutex::new(None),
                 check_reads: Mutex::default(),
                 stalled: Mutex::default(),
+                publication_transport_lost: Mutex::default(),
+                publisher_receipt: Mutex::default(),
+                open_validation_failed: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
