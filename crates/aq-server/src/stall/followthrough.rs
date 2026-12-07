@@ -110,7 +110,7 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
         grants: commands::grants(&actors, state.config.playbooks.is_some()),
         ..Default::default()
     };
-    observe::read(state, graph, &ledger, &mut obs).await?;
+    let ancestry = observe::read(state, graph, &ledger, &mut obs).await?;
     engine::step(&mut ledger, &obs, &Policy::v1());
     let mut tx = pool.begin().await?;
     save(&mut tx, &ledger, ledger.next_wake_ms(&obs), None).await?;
@@ -129,7 +129,7 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
                     .is_some_and(|f| matches!(f.status, engine::Status::Recovering)),
                 _ => false,
             };
-            match commands::run(state, owner, &effect, current).await {
+            match commands::run(state, owner, &effect, current, &ancestry).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(action = %effect.id(), %error, "supervisor follow-through command deferred");

@@ -782,7 +782,7 @@ async fn playbook_locked<'a>(
 /// it has no source receipt) never completes its task, on any of these paths
 /// ([`deliverable`]): it is held with `delivery_result_not_deliverable`.
 pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<Settled> {
-    complete_at(state, report_id, None, None).await
+    complete_at(state, report_id, None, None, None).await
 }
 
 /// Complete from independently accepted delivery evidence with the normal
@@ -792,13 +792,14 @@ pub(crate) async fn complete_reviewed_revision(
     report_id: Uuid,
     review: Uuid,
 ) -> Result<Settled> {
-    complete_at(state, report_id, None, Some(review)).await
+    complete_at(state, report_id, None, None, Some(review)).await
 }
 
-async fn complete_at(
+pub(super) async fn complete_at(
     state: &AppState,
     report_id: Uuid,
     observed: Option<aq_admission::TaskRevision>,
+    _recovery: Option<&super::actor::ActorPin>,
     review: Option<Uuid>,
 ) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
@@ -811,6 +812,14 @@ async fn complete_at(
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
     let prior = existing.as_ref().map(status).transpose()?;
+    #[cfg(feature = "supervisor_full_access")]
+    if let Some(actor) = _recovery
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
+    {
+        super::publication::ancestry::fence_recovery_settlement(state, &mut tx, &r, actor).await?;
+    }
     let correction = reviewed_revision::receipt(&mut tx, report_id).await?;
     match (&correction, review) {
         (Some(receipt), Some(op)) if receipt["operation_id"] == json!(op) => {}
@@ -856,7 +865,7 @@ async fn complete_at(
         let original = rebase::retained_context(&mut tx, &r).await;
         tx.rollback().await.map_err(db)?;
         let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
-        return Box::pin(complete_at(state, report_id, Some(task), review)).await;
+        return Box::pin(complete_at(state, report_id, Some(task), _recovery, review)).await;
     };
     let task = rebase::expected_for(&r, &observed).clone();
     let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.complete", "report": r.receipt_artifact});
