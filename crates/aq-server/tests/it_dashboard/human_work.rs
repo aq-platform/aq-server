@@ -19,6 +19,8 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod offer_waits;
+
 #[derive(Clone, Default)]
 struct Graph {
     nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
