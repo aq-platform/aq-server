@@ -8490,17 +8490,17 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
+          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
               "choices": {
                 "items": {
-                  "maxLength": 80,
+                  "maxLength": 200,
                   "minLength": 1,
                   "type": "string"
                 },
-                "maxItems": 6,
+                "maxItems": 10,
                 "minItems": 2,
                 "type": "array",
                 "uniqueItems": true
@@ -8527,7 +8527,7 @@
               },
               "recommended_choice": {
                 "description": "One of choices",
-                "maxLength": 80,
+                "maxLength": 200,
                 "minLength": 1,
                 "type": "string"
               },
@@ -8570,17 +8570,17 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
+          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
               "choices": {
                 "items": {
-                  "maxLength": 80,
+                  "maxLength": 200,
                   "minLength": 1,
                   "type": "string"
                 },
-                "maxItems": 6,
+                "maxItems": 10,
                 "minItems": 2,
                 "type": "array",
                 "uniqueItems": true
@@ -8607,7 +8607,7 @@
               },
               "recommended_choice": {
                 "description": "One of choices",
-                "maxLength": 80,
+                "maxLength": 200,
                 "minLength": 1,
                 "type": "string"
               },
