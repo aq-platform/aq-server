@@ -26,7 +26,7 @@ mod owner;
 mod owner_gates;
 mod stream;
 struct Fixture {
-    db: TestDb,
+    db: Arc<TestDb>,
     state: AppState,
     user: User,
     pool: PgPool,
@@ -42,7 +42,7 @@ impl Fixture {
     }
     /// `extra` is appended to the vault `config.toml` (a trailing table).
     async fn configured(version: u32, extra: &str) -> Self {
-        let db = TestDb::create().await;
+        let db = Arc::new(TestDb::create().await);
         let store = with_store_profile(version, db.store()).await;
         let now = Utc.timestamp_millis_opt(1_000_000).unwrap();
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
