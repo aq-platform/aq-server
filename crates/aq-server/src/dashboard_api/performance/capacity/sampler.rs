@@ -122,7 +122,16 @@ struct Ready {
 }
 
 async fn ready(state: &AppState) -> Ready {
-    let (Some(config), Some(graph)) = (&state.config.profiled_execution, &state.agent_access)
+    let (Some(_), Some(graph)) = (&state.config.profiled_execution, &state.agent_access) else {
+        return Ready {
+            count: None,
+            accuracy: "unknown",
+            by_project: BTreeMap::new(),
+        };
+    };
+    let Ok(projects) =
+        crate::profiled_execution::config::effective::enabled_projects(state, &state.store.pool)
+            .await
     else {
         return Ready {
             count: None,
@@ -130,7 +139,6 @@ async fn ready(state: &AppState) -> Ready {
             by_project: BTreeMap::new(),
         };
     };
-    let projects = config.enabled_projects();
     let mut complete = projects.len() <= MAX_PROJECTS;
     let mut read = false;
     let mut workspaces = BTreeSet::new();

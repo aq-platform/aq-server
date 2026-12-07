@@ -12,4 +12,6 @@
 //! [`summary::Direction`], and nothing here decides when a loop stops.
 pub mod output;
 pub mod plan;
+#[cfg(feature = "research_loops")]
+pub mod project_execution;
 pub mod summary;

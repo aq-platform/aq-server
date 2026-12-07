@@ -2,7 +2,7 @@
 //! selection derives authority from installed daemon policy, never a user UUID.
 use super::resolver::Decision;
 use super::*;
-use crate::profiled_execution::config::ProjectPolicyRecord;
+use crate::profiled_execution::config::{ProjectPolicyRecord, effective};
 use aq_selection::{ArtifactRef, Digest};
 use sqlx::{Postgres, Transaction};
 
@@ -23,15 +23,8 @@ impl Principal {
             Ok(Self::Human(actor))
         }
     }
-    pub fn configured(state: &AppState, project: Uuid) -> Result<Self> {
-        let config = state
-            .config
-            .profiled_execution
-            .as_deref()
-            .ok_or_else(|| conflict("profiled project policy not configured"))?;
-        let record = config
-            .project_policy_record(project)
-            .map_err(|_| conflict("project policy unavailable"))?;
+    pub async fn configured(state: &AppState, project: Uuid) -> Result<Self> {
+        let record = effective::record(state, &state.store.pool, project).await?;
         if !record.enabled {
             return Err(conflict("project policy disabled"));
         }
@@ -72,26 +65,25 @@ impl Principal {
                 reference,
                 revision,
             } => {
-                let Self::Policy {
-                    reference: configured,
-                    revision: configured_revision,
-                    ..
-                } = Self::configured(state, *project)?
-                else {
-                    return Err(AppError::Internal);
+                let policy = InstalledPolicy {
+                    reference,
+                    revision: *revision,
                 };
-                if reference != &configured || *revision != configured_revision {
+                #[cfg(feature = "research_loops")]
+                if let Some(stored) = effective::stored_record_locked(state, tx, *project).await? {
+                    return policy.require_match(&stored, *project);
+                }
+                let configured = state
+                    .config
+                    .profiled_execution
+                    .as_deref()
+                    .ok_or_else(|| conflict("profiled project policy not configured"))?
+                    .project_policy_record(*project)
+                    .map_err(|_| conflict("project policy unavailable"))?;
+                if !policy.matches(&configured, *project)? {
                     return Err(conflict("configured project policy changed"));
                 }
-                authorize_project(
-                    tx,
-                    *project,
-                    InstalledPolicy {
-                        reference,
-                        revision: *revision,
-                    },
-                )
-                .await
+                authorize_project(tx, *project, policy).await
             }
         }
     }
@@ -208,20 +200,17 @@ struct InstalledPolicy<'a> {
     revision: u64,
 }
 impl InstalledPolicy<'_> {
-    fn matches(
-        &self,
-        row: &sqlx::postgres::PgRow,
-        installed: &ProjectPolicyRecord,
-        project: Uuid,
-    ) -> Result<bool> {
-        let subject = installed.enabled
+    fn matches(&self, installed: &ProjectPolicyRecord, project: Uuid) -> Result<bool> {
+        Ok(installed.enabled
             && installed.project_id == project
-            && installed.revision == self.revision;
-        let record = row.get::<i64, _>("revision") == self.revision as i64
-            && row.get::<String, _>("policy_digest") == self.reference.digest.as_str();
-        Ok(subject
-            && record
+            && installed.revision == self.revision
             && installed.artifact().map_err(|_| AppError::Internal)? == *self.reference)
+    }
+    fn require_match(&self, installed: &ProjectPolicyRecord, project: Uuid) -> Result<()> {
+        if !self.matches(installed, project)? {
+            return Err(conflict("installed project policy changed or disabled"));
+        }
+        Ok(())
     }
 }
 
@@ -233,8 +222,10 @@ async fn authorize_project(
     let row=sqlx::query("SELECT revision,policy_digest,policy FROM admission_source_policies WHERE project_id=$1 FOR SHARE").bind(project).fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(||conflict("project policy has not been installed"))?;
     let installed: ProjectPolicyRecord =
         serde_json::from_value(row.get("policy")).map_err(|_| AppError::Internal)?;
-    if !policy.matches(&row, &installed, project)? {
+    if row.get::<i64, _>("revision") != policy.revision as i64
+        || row.get::<String, _>("policy_digest") != policy.reference.digest.as_str()
+    {
         return Err(conflict("installed project policy changed or disabled"));
     }
-    Ok(())
+    policy.require_match(&installed, project)
 }

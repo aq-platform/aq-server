@@ -253,19 +253,19 @@ impl<'a> Observer<'a> {
     fn now(self) -> Result<u64, AppError> {
         u64::try_from((self.state.clock)().timestamp_millis()).map_err(|_| refused())
     }
-    fn admit(self) -> Result<u64, AppError> {
+    async fn admit(self) -> Result<u64, AppError> {
         let Self {
             state,
             project,
             policy,
         } = self;
-        let configured = state
-            .config
-            .profiled_execution
-            .as_deref()
-            .ok_or_else(|| refused())?
-            .project_policy_record(project.project.binding.project_id)
-            .map_err(|_| refused())?;
+        let configured = super::config::effective::record(
+            state,
+            &state.store.pool,
+            project.project.binding.project_id,
+        )
+        .await
+        .map_err(|_| refused())?;
         if !policy.enabled
             || serde_json::to_value(policy).map_err(|_| AppError::Internal)?
                 != serde_json::to_value(configured).map_err(|_| AppError::Internal)?
@@ -296,7 +296,7 @@ impl<'a> Observer<'a> {
         let _permit = aq_machine_control::limits::SOURCE_READS
             .enter()
             .ok_or_else(refused)?;
-        let observed = self.admit()?;
+        let observed = self.admit().await?;
         let mut selected = Selected::new(self.policy, fixed, observed);
         let object = selected.resolve(self, enrolled, _offer).await?;
         object.validate().map_err(|_| refused())?;

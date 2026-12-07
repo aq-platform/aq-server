@@ -26,17 +26,26 @@ pub(super) async fn follow(state: AppState, mut stop: tokio::sync::watch::Receiv
 }
 
 async fn pass(state: &AppState, operations: &ServerDelivery) {
-    if let (Some(runtime), Some(config), Some(delivery)) = (
+    if let (Some(runtime), Some(_), Some(delivery)) = (
         &state.source_retention,
         &state.config.profiled_execution,
         &state.config.delivery,
     ) && delivery.task_allowlist.is_none()
     {
-        let projects: Vec<_> = config
-            .projects
-            .iter()
+        let projects =
+            match crate::profiled_execution::config::effective::projects(state, &state.store.pool)
+                .await
+            {
+                Ok(projects) => projects,
+                Err(error) => {
+                    tracing::warn!(%error, "main sync project policies deferred");
+                    Vec::new()
+                }
+            };
+        let projects: Vec<_> = projects
+            .into_iter()
             .filter(|p| p.enabled && delivery.project_allowlist.contains(&p.project_id))
-            .filter_map(|p| match &p.source {
+            .filter_map(|p| match p.source {
                 SourceSelection::NamedRef { reference } => {
                     Some((p.project_id, reference.as_str().to_owned()))
                 }

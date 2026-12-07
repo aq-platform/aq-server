@@ -103,7 +103,12 @@ pub async fn install(state: &AppState) -> Result<InstallReport, AppError> {
         })
         .collect();
     let mut tx = begin_install(state).await?;
-    require_installable_owner(&mut tx, config.revision, &configuration_digest).await?;
+    let _changed =
+        require_installable_owner(&mut tx, config.revision, &configuration_digest).await?;
+    #[cfg(feature = "research_loops")]
+    if super::config::effective::tables(state) {
+        super::project_execution::check_install(state, &mut tx, config, _changed).await?;
+    }
     let old = load_policies(&mut tx, config.revision).await?;
     let requested: BTreeSet<_> = old.keys().chain(configured.keys()).copied().collect();
     let bound = bound_projects(&mut tx, &requested).await?;
@@ -143,7 +148,7 @@ pub async fn install(state: &AppState) -> Result<InstallReport, AppError> {
 }
 
 /// Bounded installer transaction holding the process-wide installer lock.
-async fn begin_install(
+pub(super) async fn begin_install(
     state: &AppState,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
@@ -169,18 +174,19 @@ async fn require_installable_owner(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     revision: u64,
     configuration_digest: &Digest,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let previous: Option<String> =
         sqlx::query_scalar("SELECT value FROM meta WHERE key=$1 FOR UPDATE")
             .bind(OWNER_KEY)
             .fetch_optional(&mut **tx)
             .await
             .map_err(db)?;
-    if let Some(previous) = previous {
-        ConfigurationOwner::decode(&previous)?
-            .require_installable(revision, configuration_digest)?;
-    }
-    Ok(())
+    let Some(previous) = previous else {
+        return Ok(true);
+    };
+    let previous = ConfigurationOwner::decode(&previous)?;
+    previous.require_installable(revision, configuration_digest)?;
+    Ok(previous.revision != revision)
 }
 
 /// Project predicates precede source rows in the admission lock order.

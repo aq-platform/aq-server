@@ -41,14 +41,9 @@ async fn configured_head(
     task: Uuid,
     retain: bool,
 ) -> Result<String> {
-    let cfg = s
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or_else(unavailable)?;
     let project = target.binding.project_id;
-    let policy = cfg
-        .project_policy_record(project)
+    let policy = crate::profiled_execution::config::effective::record(s, &s.store.pool, project)
+        .await
         .map_err(|_| unavailable())?;
     if !policy.enabled {
         return Err(unavailable());

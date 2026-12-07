@@ -42,7 +42,7 @@ pub(crate) async fn resolve_for_scheduler(
     snapshot: &aq_profiles::roles::Snapshot,
     workspace_alternative: bool,
 ) -> Result<Decision> {
-    let subject = principal::Principal::configured(state, request.lineage.project_id)?;
+    let subject = principal::Principal::configured(state, request.lineage.project_id).await?;
     resolve_with_principal(state, subject, request, snapshot, workspace_alternative).await
 }
 /// `snapshot` is the role snapshot the request's frozen binding names; the

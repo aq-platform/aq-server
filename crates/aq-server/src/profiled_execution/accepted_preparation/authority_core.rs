@@ -216,11 +216,8 @@ async fn current_project_locked(
         || binding.repository_id != proposal.spec.source.repository_id
         || binding.repository_binding_generation
             != proposal.spec.source.repository_binding_generation
-        || state
-            .config
-            .profiled_execution
-            .as_ref()
-            .and_then(|c| c.projects.iter().find(|x| x.project_id == project_id))
+        || super::super::config::effective::project(state, &mut **tx, project_id)
+            .await.map_err(db)?
             .is_none_or(|x| !x.enabled)
     {
         return Err(refused());

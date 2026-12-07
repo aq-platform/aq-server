@@ -155,18 +155,6 @@ fn convert<T: serde::de::DeserializeOwned>(value: impl Serialize) -> Result<T, A
 }
 use crate::error::db;
 
-fn policy(state: &AppState, project_id: Uuid) -> Option<PlacementPolicy> {
-    state
-        .config
-        .profiled_execution
-        .as_ref()?
-        .projects
-        .iter()
-        .find(|p| p.project_id == project_id)?
-        .placement
-        .clone()
-}
-
 async fn active(
     conn: &mut PgConnection,
     nodes: &[Uuid],
@@ -275,13 +263,17 @@ pub async fn facts(
 ) -> Result<Option<aq_selection::Placement>, AppError> {
     let template = template(state, &state.store.pool, environment).await?;
     let book = crate::observations::catalog::rate_book(state);
+    let placement = super::config::effective::project(state, &state.store.pool, project_id)
+        .await
+        .map_err(db)?
+        .and_then(|policy| policy.placement);
     facts_in(
         &state.store.pool,
         &Ledger {
             pool: &state.store.observation_pool,
             book: &book,
         },
-        policy(state, project_id).as_ref(),
+        placement.as_ref(),
         node_id,
         template.as_deref(),
         environment,
@@ -555,10 +547,18 @@ pub(crate) async fn fence_locked(
         book: &book,
     };
     let template = template(state, &mut *tx, &project.environment).await?;
+    let placement = super::config::effective::project(
+        state,
+        &mut *tx,
+        decision.inputs.project.lineage.project_id,
+    )
+    .await
+    .map_err(db)?
+    .and_then(|policy| policy.placement);
     let current = derive(
         tx,
         &ledger,
-        policy(state, decision.inputs.project.lineage.project_id).as_ref(),
+        placement.as_ref(),
         project.node_id,
         template.as_deref(),
         &project.environment,

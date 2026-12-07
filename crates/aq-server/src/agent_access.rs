@@ -712,9 +712,11 @@ async fn authenticate_locked(
         expires,
         grants: grant_check::narrow(
             state,
+            tx,
             id(&row.get::<Value, _>("binding"), "project_id")?,
             grant_check::sealed(row.get("grants"))?,
-        ),
+        )
+        .await?,
         ..Default::default()
     };
     if p.binding["generation"] != a.attempt.generation

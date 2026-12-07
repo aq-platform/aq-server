@@ -651,17 +651,19 @@ async fn offers(
         return Ok(page);
     }
     // Node/server holds end the poll; a project hold skips that project.
-    let config = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or_else(|| refused("profiled configuration missing"))?;
     let mut conn = state
         .store
         .pool
         .acquire()
         .await
         .map_err(|_| refused("staging limits connection"))?;
+    use super::super::config::effective;
+    let projects = effective::projects(state, &mut *conn).await.map_err(db)?;
+    let enabled_projects: Vec<_> = projects
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.project_id)
+        .collect();
     let staging = if state.source_retention.is_some() {
         let limits = crate::source_retention::limits(&mut conn).await;
         let limits = limits.map_err(|_| refused("source retention limits lookup"))?;
@@ -672,7 +674,7 @@ async fn offers(
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),
-        &config.enabled_projects(),
+        &enabled_projects,
         aq_history_caps::Snapshot::new(now(state)?, staging),
     )
     .await
@@ -683,15 +685,13 @@ async fn offers(
         tracing::info!(node_id = %auth.id(), "{}; no new offers", h.log_line());
         return Ok(page);
     }
-    if config
-        .projects
+    if projects
         .iter()
         .any(|p| p.enabled && gate.is_held(p.project_id))
     {
         diagnostics.record(None, "project_history_capacity_hold");
     }
-    let mut candidates = config
-        .projects
+    let mut candidates = projects
         .iter()
         .filter(|p| p.enabled && !gate.is_held(p.project_id))
         .map(|p| fairness::Candidate {
@@ -744,8 +744,7 @@ async fn offers(
             .into_iter()
             .take(MAX_PROJECTS_PER_POLL)
         {
-            let policy = config
-                .projects
+            let policy = projects
                 .iter()
                 .find(|p| p.project_id == candidate.project_id)
                 .ok_or_else(|| refused("project policy missing"))?;
@@ -1098,9 +1097,7 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
-        let policy_record = config
-            .project_policy_record(policy.project_id)
-            .map_err(|_| refused("project policy record"))?;
+        let policy_record = effective::record(state, &state.store.pool, policy.project_id).await?;
         let handoff = match &replacement {
             Some(r) => {
                 on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?
@@ -1173,7 +1170,7 @@ async fn offers(
                 let frozen = match (&handoff, &repin) {
                     (Some(base), _) => Some(base.oid.as_str()),
                     (None, Some(r)) => Some(r.base.hex.as_str()),
-                    (None, None) => frozen_commit(&policy.source, &observed),
+                    (None, None) => frozen_commit(&policy_record.source, &observed),
                 };
                 let operation = aq_delivery::offer_source::export_operation(
                     aq_delivery::offer_source::ExportScope {
@@ -1183,9 +1180,7 @@ async fn offers(
                         enrolled,
                     },
                     &task,
-                    config
-                        .project_policy_ref(policy.project_id)
-                        .map_err(|_| refused("project policy reference"))?,
+                    observed.admission.policy.clone(),
                     frozen,
                 )
                 .map_err(|_| AppError::Internal)?;
