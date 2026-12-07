@@ -496,7 +496,32 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
         panic!("fixture PR did not merge")
     };
     let observed = Uuid::new_v4();
-    c.record(observed, &merged).await.unwrap();
+    let input = json!({
+        "project": c.id.project_id, "task": c.id.task_id, "result_head": c.id.head,
+        "result_ready": {"project_id": c.id.project_id, "task_id": c.id.task_id,
+            "attempt_id": c.id.attempt_id, "result_id": c.id.report_id}
+    });
+    let late = aq_delivery::commands::FrozenCommand::new(Uuid::new_v4(), "branch.publish", &input);
+    let mut tx = c.pool.begin().await.unwrap();
+    merge::record(
+        &mut tx,
+        (&c.target, &c.id),
+        (observed, c.env.f.actor),
+        &merged,
+        NOW as i64,
+    )
+    .await
+    .unwrap();
+    let reserve = publication::reserve(&c.pool, late, &c.target);
+    tokio::pin!(reserve);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut reserve)
+            .await
+            .is_err(),
+        "publication must wait for the concurrent merge observation"
+    );
+    tx.commit().await.unwrap();
+    assert!(!reserve.await.unwrap());
     let status = publication::inspect(&c.pool, &c.id, None).await.unwrap();
     let request = &status["redispatches"][0];
     assert_eq!(request["operation_id"], json!(retry));
@@ -505,17 +530,6 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
     assert_eq!(request["merge_operation_id"], json!(observed));
     assert!(request["publication_operation_id"].is_null());
 
-    let input = json!({
-        "project": c.id.project_id, "task": c.id.task_id, "result_head": c.id.head,
-        "result_ready": {"project_id": c.id.project_id, "task_id": c.id.task_id,
-            "attempt_id": c.id.attempt_id, "result_id": c.id.report_id}
-    });
-    let late = aq_delivery::commands::FrozenCommand::new(Uuid::new_v4(), "branch.publish", &input);
-    assert!(
-        !publication::reserve(&c.pool, late, &c.target)
-            .await
-            .unwrap()
-    );
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM retained_publication_dispatches WHERE report_id=$1",
     )

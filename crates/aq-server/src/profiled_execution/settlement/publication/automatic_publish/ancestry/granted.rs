@@ -92,19 +92,24 @@ async fn recorded(
 
 /// A queued or authorized dispatch not yet sent, or a publication command of
 /// this result still running.
-async fn in_flight(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, report: Uuid) -> Result<bool> {
+async fn in_flight(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%'))
-         OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=$1
+         OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
                           WHERE d.authorization_id=q.operation_id)
            AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
                 SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id)))",
     )
     .bind(report)
+    .bind(superseded)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)
@@ -113,11 +118,13 @@ async fn in_flight(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, report: Uuid)
 /// Reads under the report lock. The fences of a delivery recorded later are
 /// checked again by [`record`].
 async fn fences(
+    state: &AppState,
+    scope: &Scope,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     r: &results::RecordedResult,
     s: &Subject<'_>,
     o: &Observation,
-) -> Result<()> {
+) -> Result<Option<(Uuid, Uuid)>> {
     if !bound(r, s, o) {
         return Err(refused(
             "not the exact current report, attempt and generation",
@@ -137,10 +144,34 @@ async fn fences(
     if head.as_deref() != Some(o.original_head.as_str()) {
         return Err(refused("original_head is not the retained result head"));
     }
-    if in_flight(tx, s.report).await? {
+    use aq_delivery::retained_publication::{lock_publication, superseded_first};
+
+    lock_publication(tx, s.report).await.map_err(db)?;
+    let mut retired = None;
+    if let Some((retry, merge)) = superseded_first(tx, s.report).await.map_err(db)? {
+        let git = GitTarget {
+            repository_id: scope.repository_id,
+            binding_generation: scope.binding_generation,
+        };
+        let target = aq_delivery::commands::onboarded_target(&state.store.pool, s.project, git)
+            .await
+            .map_err(db)?;
+        if let Some(target) = target
+            && scope.reference == format!("refs/heads/{}", target.default_branch)
+        {
+            let origin = (s.project, r.spec.task.task_id, o.attempt_id, s.report);
+            let proof = aq_delivery::external_merge::replay(tx, origin, &target)
+                .await
+                .map_err(|_| unavailable())?;
+            if proof.is_some_and(|p| p.operation_id == merge && p.result_head == o.original_head) {
+                retired = Some((retry, merge));
+            }
+        }
+    }
+    if in_flight(tx, s.report, retired.map(|(retry, _)| retry)).await? {
         return Err(refused(PUBLICATION_IN_FLIGHT));
     }
-    Ok(())
+    Ok(retired)
 }
 
 async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Freeze> {
@@ -155,7 +186,6 @@ async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Fr
         tx.rollback().await.map_err(db)?;
         return Ok(Freeze::Recorded(delivery));
     }
-    fences(&mut tx, &r, s, o).await?;
     let decided = decisions::decision(&mut tx, s.report)
         .await
         .map_err(|_| unavailable())?;
@@ -195,6 +225,7 @@ async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Fr
     };
     let target = target.ok_or_else(|| refused("no delivery target branch"))?;
     let scope = Scope::new(s.project, identity.0, identity.1, &target);
+    fences(state, &scope, &mut tx, &r, s, o).await?;
     let sync = latest(&mut tx, &scope).await?;
     if sync.head != o.published_head {
         return Err(refused("published_head is not the latest synced main"));
@@ -231,19 +262,23 @@ async fn record(
         tx.rollback().await.map_err(db)?;
         return Ok(delivery);
     }
-    fences(&mut tx, &r, s, o).await?;
+    let superseded = fences(state, &f.sync.scope(), &mut tx, &r, s, o).await?;
     if latest(&mut tx, &f.sync.scope()).await? != f.sync {
         return Err(refused(
             "published main moved; observe the latest synced main",
         ));
     }
     actor.fence(&mut tx).await?;
-    let evidence = json!({"kind":KIND,"operation_id":o.operation_id,"actor_id":actor.id(),
+    let mut evidence = json!({"kind":KIND,"operation_id":o.operation_id,"actor_id":actor.id(),
         "report_id":s.report,"revision":s.revision,"task_id":f.task,"attempt_id":o.attempt_id,
         "assignment_generation":o.assignment_generation,"original_head":o.original_head,
         "source_base":f.base,"published_head":o.published_head,"reference":f.sync.reference,
         "main_sync":{"retention_handle":f.sync.retention_handle,"synced_at_ms":f.sync.synced_at_ms},
         "commands":o.commands,"patches":patches});
+    if let Some((retry, merged)) = superseded {
+        evidence["superseded_first_publication"] =
+            json!({"request_id":retry,"verified_merge_id":merged});
+    }
     sqlx::query("INSERT INTO delivery_ancestry_receipts(report_id,operation_id,task_id,attempt_id,repository_id,original_head,published_head,evidence,recorded_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
         .bind(s.report).bind(o.operation_id).bind(f.task).bind(o.attempt_id).bind(f.git.repository_id)
         .bind(&o.original_head).bind(&o.published_head).bind(&evidence).bind(now(state)?)

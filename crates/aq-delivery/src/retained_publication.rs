@@ -116,6 +116,36 @@ fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
         "head":oid(&request["result_head"]),"diagnostic":diagnostic,
         "reason":reason,"rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."})
 }
+/// Immutable evidence that the queued first publication was superseded. A
+/// possible outgoing push, including one made before dispatch journaling,
+/// keeps its original fence.
+pub async fn superseded_first(
+    db: &mut PgConnection,
+    report: Uuid,
+) -> sqlx::Result<Option<(Uuid, Uuid)>> {
+    let proof = sqlx::query_as(
+        "SELECT q.operation_id,x.operation_id FROM retained_publication_redispatch_requests q
+         JOIN delivery_external_merges x USING(report_id)
+         WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
+         AND q.request->'identity'=x.receipt->'identity'",
+    )
+    .bind(report)
+    .fetch_optional(&mut *db)
+    .await?;
+    if proof.is_some() && dispatched(&mut *db, Uuid::nil(), report).await? {
+        return Ok(None);
+    }
+    Ok(proof)
+}
+
+pub async fn lock_publication(db: &mut PgConnection, report: Uuid) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,179))")
+        .bind(report.to_string())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// UUID keyset pagination preserves access to all original and subsequent identities.
 pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) -> Result<Value> {
     let rows = sqlx::query(
@@ -166,16 +196,21 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     .bind(identity.report_id)
     .fetch_all(pool)
     .await?;
+    let superseded = superseded_first(&mut *pool.acquire().await?, identity.report_id).await?;
     let redispatches: Vec<Value> = requests
         .into_iter()
         .map(|(operation, fence, dispatched, requested)| {
+            let merged = superseded.filter(|(retry, _)| *retry == operation);
             let state = if dispatched.is_some() {
                 json!("dispatched")
+            } else if merged.is_some() {
+                json!("superseded_by_external_merge")
             } else {
                 requested.clone()
             };
             json!({"operation_id":operation,"requested":requested,"state":state,
-                "fence_operation_id":fence,"publication_operation_id":dispatched})
+                "fence_operation_id":fence,"publication_operation_id":dispatched,
+                "merge_operation_id":merged.map(|(_, merge)| merge)})
         })
         .collect();
     Ok(
@@ -238,12 +273,17 @@ pub async fn reserve(
     frozen: FrozenCommand<'_>,
     target: &DeliveryTarget,
 ) -> Result<bool> {
-    let report = validate_target(pool, frozen, target).await?.report_id;
+    let id = validate_target(pool, frozen, target).await?;
+    let report = id.report_id;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,179))")
-        .bind(report.to_string())
-        .execute(&mut *tx)
-        .await?;
+    lock_publication(&mut tx, report).await?;
+    let origin = (id.project_id, id.task_id, id.attempt_id, report);
+    if crate::external_merge::replay(&mut tx, origin, target)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
     let prior = dispatched(&mut *tx, frozen.operation, report).await?;
     let inserted = if prior {
         false
@@ -400,6 +440,16 @@ pub async fn recover_step(
     let report = request["result_ready"]["result_id"]
         .as_str()
         .ok_or(DeliveryError::InvalidInput("result"))?;
+    let id = validate_target(pool, frozen, target).await?;
+    let origin = (id.project_id, id.task_id, id.attempt_id, id.report_id);
+    if let Some(merged) = crate::external_merge::replay(db, origin, target).await?
+        && !dispatched(&mut *db, frozen.operation, id.report_id).await?
+    {
+        return Ok(Completion::new(
+            "published",
+            json!({"head":merged.result_head}),
+        ));
+    }
     let receipt: Option<Value> = sqlx::query_scalar("SELECT evidence FROM retained_publication_recoveries WHERE report_id::text=$1 AND evidence#>>'{observation,state}'='published' ORDER BY recorded_at LIMIT 1")
         .bind(report).fetch_optional(&mut *db).await?;
     // The catalog's `published` output is exactly `{head}`; the receipt stays in its table.
@@ -532,10 +582,7 @@ async fn redispatch(
         "forge_head":forge,"lease":lease,"head":identity.head});
     // Committed before Git is called, under the same lock as the first dispatch.
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,179))")
-        .bind(identity.report_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+    lock_publication(&mut tx, identity.report_id).await?;
     if current_dispatch(&mut tx, identity.report_id).await? != Some(dispatch) {
         return Ok(None);
     }
@@ -686,10 +733,7 @@ pub async fn authorize_redispatch_for(
     .bind(identity.report_id)
     .fetch_optional(&mut *tx)
     .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,179))")
-        .bind(identity.report_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+    lock_publication(&mut tx, identity.report_id).await?;
     if let Some(stored) = sqlx::query_scalar::<_, Value>(
         "SELECT request FROM retained_publication_redispatch_requests WHERE operation_id=$1",
     )
@@ -723,6 +767,8 @@ pub async fn authorize_redispatch_for(
     let published: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
            AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
+           AND receipt#>>'{identity,head}'=$2)
          OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
            AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
     )
