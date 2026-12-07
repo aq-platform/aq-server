@@ -249,7 +249,7 @@ impl Delivery {
         source: &str,
     ) -> Value {
         self.git.inspect_publication(operation,&target.git,&task_branch(task),old,source).await
-            .unwrap_or_else(|_| json!({"state":"unavailable","required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+            .unwrap_or_else(|e| json!({"state":"unavailable","failure":failure_diagnostic(&e),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
     }
     /// Reconcile only pending dispatched/indeterminate records of the bound original journal.
     pub async fn reconcile_publication(
