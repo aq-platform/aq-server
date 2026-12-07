@@ -1,7 +1,7 @@
 # AQ playbook owner foundation
 
 An internal embedding of the exact aq-playbooks source pinned in
-`vendor/aq-playbooks-source-0.2.0-5a841a3.json`. By default, no domain commands or events
+`vendor/aq-playbooks-source-0.2.0-5788331.json`. By default, no domain commands or events
 are registered. Explicit AQ adapters remain the embedding owner's responsibility.
 The CLI and synthetic host are not dependencies. There is no automatic driver,
 production registration, worker launch, supervisor, notification dispatcher or
@@ -121,7 +121,7 @@ no-canonical-change boundary are tracked in
 
 The host consumes exact component source 5b86e0f (model, compiler, runner,
 postgres, simulation and CLI all 0.2.0). The current pin is
-`vendor/aq-playbooks-source-0.2.0-5a841a3.json` (see the next section). This engine drains a namespace an
+`vendor/aq-playbooks-source-0.2.0-5788331.json` (see the next section). This engine drains a namespace an
 older engine wrote, a bounded amount per commit. `Limits::engine_retention`
 (`[playbooks.engine_retention]`: `event_replay_ms`, `admission_replay_ms`,
 `replay_keep`, `history_keep`, `audit_ms`; the engine's defaults) is written
