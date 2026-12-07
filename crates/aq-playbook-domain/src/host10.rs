@@ -248,13 +248,63 @@ pub fn result_ready_due(
     now_ms: i64,
     repeat_ms: i64,
 ) -> bool {
+    result_ready_wake(e, result, facts, now_ms, repeat_ms).is_none()
+}
+
+/// Why a pending result is not announced now, and what makes it due again.
+/// Every result the dispatcher looks at and does not announce has one, so a
+/// pass with results waiting and none due always says what it waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The run of the last announcement is queued, fanning out or running:
+    /// due when it finishes (or, for an operator-queued publication, at the
+    /// run bound, see [`announcement_held`]).
+    RunFinishes,
+    /// Announced under the same facts: due again at `at_ms` (decision repeat).
+    Repeat { at_ms: i64 },
+    /// The latest publication of the same head and lease was rejected: due
+    /// again at `at_ms` (hold follow-up interval).
+    RejectionBackoff { at_ms: i64 },
+}
+
+impl Wake {
+    /// The reason, as diagnostics name it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Wake::RunFinishes => "run_unfinished",
+            Wake::Repeat { .. } => "repeat_interval",
+            Wake::RejectionBackoff { .. } => "publication_rejected",
+        }
+    }
+    /// When it is due again by the clock; `None` waits for the run's end.
+    pub fn at_ms(self) -> Option<i64> {
+        match self {
+            Wake::RunFinishes => None,
+            Wake::Repeat { at_ms } | Wake::RejectionBackoff { at_ms } => Some(at_ms),
+        }
+    }
+}
+
+/// [`result_ready_due`]'s reason: `None` when `result` is due now, else what
+/// it waits for.
+pub fn result_ready_wake(
+    e: &ResultEmission,
+    result: Uuid,
+    facts: &str,
+    now_ms: i64,
+    repeat_ms: i64,
+) -> Option<Wake> {
     if e.emitted_result != Some(result) {
-        return true;
+        return None;
     }
     if e.run_unfinished {
-        return false;
+        return Some(Wake::RunFinishes);
     }
-    e.emitted_facts.as_deref() != Some(facts) || now_ms - e.emitted_at_ms >= repeat_ms
+    if e.emitted_facts.as_deref() != Some(facts) {
+        return None;
+    }
+    let at_ms = e.emitted_at_ms.saturating_add(repeat_ms);
+    (now_ms < at_ms).then_some(Wake::Repeat { at_ms })
 }
 
 /// Whether the last `aq.work.result_ready` for a result, still outstanding on
@@ -451,6 +501,50 @@ mod tests {
             ..sent.clone()
         };
         assert!(result_ready_due(&busy, other, "a", 1_001, 120_000));
+    }
+
+    #[test]
+    fn a_result_not_due_always_has_a_wake_condition_in_the_future() {
+        let (result, other) = ids();
+        let repeat = 120_000;
+        for run_unfinished in [false, true] {
+            for emitted_result in [None, Some(result), Some(other)] {
+                for emitted_facts in [None, Some("a"), Some("b")] {
+                    for now in [0, 1_000, 120_999, 121_000, 10_000_000] {
+                        let e = ResultEmission {
+                            emitted_result,
+                            emitted_at_ms: 1_000,
+                            emitted_facts: emitted_facts.map(Into::into),
+                            run_unfinished,
+                        };
+                        let wake = result_ready_wake(&e, result, "a", now, repeat);
+                        assert_eq!(
+                            wake.is_none(),
+                            result_ready_due(&e, result, "a", now, repeat)
+                        );
+                        if let Some(at) = wake.and_then(Wake::at_ms) {
+                            assert!(at > now, "{e:?} at {now}: wakes at {at}");
+                        }
+                    }
+                }
+            }
+        }
+        let sent = ResultEmission {
+            emitted_result: Some(result),
+            emitted_at_ms: 1_000,
+            emitted_facts: Some("a".into()),
+            run_unfinished: false,
+        };
+        assert_eq!(
+            result_ready_wake(&sent, result, "a", 2_000, repeat),
+            Some(Wake::Repeat { at_ms: 121_000 })
+        );
+        let busy = ResultEmission {
+            run_unfinished: true,
+            ..sent
+        };
+        let wake = result_ready_wake(&busy, result, "a", 2_000, repeat).unwrap();
+        assert_eq!((wake.reason(), wake.at_ms()), ("run_unfinished", None));
     }
 
     #[test]

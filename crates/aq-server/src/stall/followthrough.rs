@@ -5,6 +5,7 @@ mod ancestry;
 mod commands;
 mod observe;
 
+use super::xact_lock::{self, GuardError};
 use crate::{AppState, agent_access::messaging::global::system_message_in};
 use aq_stall_ladder::followthrough::{
     self as engine, Actor, Effect, Ledger, Observation, Outcome, Policy,
@@ -20,6 +21,11 @@ const SCAN: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(15);
 const CHANNEL: &str = "supervisor_followthrough";
 const RECONCILER: i64 = 0x4151_4654;
+/// A sweep ends itself (and its lock transaction) before `run`'s [`SCAN`]
+/// timeout would cancel it.
+const SWEEP_BOUND: Duration = Duration::from_secs(45);
+/// One owner command's share of a sweep. A slower one is deferred.
+const COMMAND_BOUND: Duration = Duration::from_secs(15);
 
 pub(crate) async fn wake_for_admission(state: &AppState, conn: &mut sqlx::PgConnection, now: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -91,25 +97,36 @@ async fn load(pool: &PgPool) -> Result<Ledger> {
         .map(|ledger| ledger.unwrap_or_default())
 }
 
-/// Reconcile from the same sources after a notification, scheduled check or restart.
+/// Reconcile from the same sources after a notification, scheduled check or
+/// restart. One server reconciles at a time: the sweep runs under the
+/// reconciler's advisory lock ([`xact_lock::guarded`]), whose transaction
+/// ends on every path, and within `SWEEP_BOUND`.
 pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
     let Some(graph) = &state.agent_access else {
         return Ok(SCAN);
     };
     let pool = &state.store.pool;
-    let mut guard = pool.begin().await?;
-    // The guard connection is idle while the bounded sweep reads Graph and
-    // invokes owner handlers through other connections.
-    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
-        .execute(&mut *guard)
-        .await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(RECONCILER)
-        .fetch_one(&mut *guard)
-        .await?;
-    if !locked {
-        return Ok(RETRY);
+    match xact_lock::guarded(
+        pool,
+        RECONCILER,
+        SWEEP_BOUND,
+        Box::pin(reconcile(state, owner, graph)),
+    )
+    .await
+    {
+        Ok(Some(next)) => Ok(next),
+        Ok(None) => Ok(RETRY),
+        Err(GuardError::Body(error)) => Err(error),
+        Err(error) => Err(error.into()),
     }
+}
+
+async fn reconcile(
+    state: &AppState,
+    owner: &Router,
+    graph: &crate::agent_access::Runtime,
+) -> Result<Duration> {
+    let pool = &state.store.pool;
     let now = u64::try_from((state.clock)().timestamp_millis())?;
     let mut ledger = load(pool).await?;
     let actors = commands::authorities(pool).await?;
@@ -150,10 +167,18 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
                     .is_some_and(|f| matches!(f.status, engine::Status::Recovering)),
                 _ => false,
             };
-            match commands::run(state, owner, &effect, current, &ancestry).await {
-                Ok(outcome) => outcome,
-                Err(error) => {
+            // One slow owner command must not use up the whole sweep: the
+            // others and their settlement would never run.
+            let run = Box::pin(commands::run(state, owner, &effect, current, &ancestry));
+            match tokio::time::timeout(COMMAND_BOUND, run).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => {
                     tracing::warn!(action = %effect.id(), %error, "supervisor follow-through command deferred");
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(action = %effect.id(), bound = ?COMMAND_BOUND,
+                        "supervisor follow-through command exceeded its bound; deferred");
                     continue;
                 }
             }
@@ -173,7 +198,6 @@ pub async fn sweep(state: &AppState, owner: &Router) -> Result<Duration> {
     }
     let wake = ledger.next_wake_ms(&obs);
     let next = wake.map_or(SCAN, |at| Duration::from_millis(at.saturating_sub(now)));
-    guard.commit().await?;
     Ok(if ledger.outbox.is_empty() {
         if capacity_changed {
             Duration::from_secs(1)

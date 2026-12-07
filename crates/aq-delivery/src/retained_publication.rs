@@ -698,6 +698,58 @@ pub async fn recover_step(
 /// host's own retained completion of the exact result (no push).
 pub const HOST_RECEIPT: &str = "published_by_host_operation";
 
+pub enum PublicationRead<'a> {
+    AwaitingPullRequest,
+    AtTarget(&'a DeliveryTarget),
+}
+
+/// The publication of the held result, from its exact host completion or a
+/// recovered publisher receipt.
+pub async fn published_result(
+    db: &mut PgConnection,
+    report: Uuid,
+    read: PublicationRead<'_>,
+) -> sqlx::Result<Option<(Uuid, String)>> {
+    let target = match read {
+        PublicationRead::AwaitingPullRequest => None,
+        PublicationRead::AtTarget(target) => Some(json!(target)),
+    };
+    sqlx::query_as(
+        "SELECT publication.operation_id,p.head FROM delivery_pushed_results p
+         JOIN profiled_result_heads h USING (report_id,attempt_id)
+         JOIN execution_attempts a USING (attempt_id)
+         JOIN profiled_launches l USING (attempt_id)
+         CROSS JOIN LATERAL (
+           SELECT o.operation_id,to_timestamp(o.completed_at_ms::double precision/1000) AS recorded_at
+           FROM playbook_host_operations o
+           WHERE o.subject_id=a.task_id::text AND o.command_name='branch.publish' AND o.status='published'
+             AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+             AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+             AND o.request->>'result_head'=p.head AND o.output->>'head'=p.head
+             AND ($2::jsonb IS NULL OR o.request->'publication_target' IS NULL OR o.request->'publication_target'=$2)
+           UNION ALL
+           SELECT r.publication_operation_id,r.recorded_at FROM retained_publication_recoveries r
+           WHERE r.report_id=p.report_id AND r.evidence#>>'{identity,head}'=p.head
+             AND r.evidence#>>'{observation,state}'='published'
+             AND ($2 IS NULL OR r.request->'target'=$2)
+         ) publication
+         WHERE p.report_id=$1 AND a.holds_task
+           AND ($2 IS NULL OR (l.execution_spec#>>'{source,repository_id}'=$2#>>'{git,repository_id}'
+             AND l.execution_spec#>>'{source,repository_binding_generation}'=$2#>>'{git,binding_generation}'))
+           AND (NOT $3 OR (
+             NOT EXISTS(SELECT 1 FROM delivery_pull_requests r WHERE r.task_id=a.task_id)
+             AND NOT EXISTS(SELECT 1 FROM playbook_host_operations x WHERE x.subject_id=a.task_id::text
+               AND x.command_name='pull_request.open' AND x.status IN ('running','opened')
+               AND x.request#>>'{result_ready,result_id}'=p.report_id::text)))
+         ORDER BY publication.recorded_at,publication.operation_id LIMIT 1",
+    )
+    .bind(report)
+    .bind(target)
+    .bind(matches!(read, PublicationRead::AwaitingPullRequest))
+    .fetch_optional(db)
+    .await
+}
+
 /// The `branch.publish` operation the host itself completed as `published` for
 /// exactly this task, project, attempt, result and commit, at the same frozen
 /// publication target, if any. Its retained answer proves the commit is on the

@@ -2,8 +2,15 @@ use anyhow::{Context, Result, ensure};
 #[tokio::main(worker_threads = 2)]
 async fn main() {
     // Do not print nested IO/config/provider errors: they can contain placement.
-    if run().await.is_err() {
-        eprintln!("supervisor host refused or failed; retained state requires inspection");
+    if let Err(error) = run().await {
+        // AQ's refusal of a tool command names only the command and its
+        // code; print that, so the caller sees why (e.g. `owner_only`).
+        match error.downcast_ref::<aq_supervisor_host::tool::Refused>() {
+            Some(refused) => eprintln!("{refused}"),
+            None => {
+                eprintln!("supervisor host refused or failed; retained state requires inspection")
+            }
+        }
         std::process::exit(1);
     }
 }

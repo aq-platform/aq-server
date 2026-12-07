@@ -112,7 +112,14 @@ impl OfferAncestry {
                  UNION SELECT d.task_id,d.merge_sha FROM reviewed_revision_deliveries d \
                  JOIN profiled_auto_settlements s USING(report_id) \
                  WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
-                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) m \
+                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text \
+                 UNION SELECT a.task_id,d.original_head FROM profiled_delivery_landings d \
+                 JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                 JOIN execution_attempts a USING(attempt_id) \
+                 WHERE a.task_id=ANY($1) AND d.evidence#>>'{main_sync,repository_id}'=$2 \
+                   AND (d.evidence#>>'{main_sync,binding_generation}')::bigint=$3 \
+                   AND s.disposition='confirmed' \
+                   AND s.evidence#>>'{delivery,landing,operation_id}'=d.operation_id::text) m \
                  ORDER BY task_id, merge_sha",
             )
             .bind(blockers)
