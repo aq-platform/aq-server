@@ -3,7 +3,10 @@
 //! closed lists answered ones most recently answered first. Cursors are the
 //! shared opaque dashboard format, bound to the owner's current identity,
 //! state, project and page size. Graph titles are best-effort and bounded:
-//! an unavailable graph yields a null title, never a failed read.
+//! an unavailable graph yields a null title, never a failed read. Items carry
+//! a choice question's ordered options and chosen option, and the exact result
+//! revision a question is linked to; `result_id` with `result_revision` lists
+//! only the questions linked to exactly that revision.
 use crate::{
     AppState,
     agent_access::human::{self as graph, ReadRuntime},
@@ -11,7 +14,7 @@ use crate::{
     dashboard_api::{
         contract::{
             QuestionDelivery, QuestionInboxDetail, QuestionInboxPage, QuestionInboxVersion,
-            QuestionItem, QuestionKind, QuestionState,
+            QuestionItem, QuestionKind, QuestionOption, QuestionResultLink, QuestionState,
         },
         cursor::{Binding, CursorCodec, CursorError},
         errors::ApiError,
@@ -39,7 +42,10 @@ const DEFAULT_LIMIT: u16 = 25;
 const MAX_LIMIT: u16 = 50;
 const CURSOR_TTL_MS: u64 = 300_000;
 const BRIEF_TIMEOUT: Duration = Duration::from_secs(1);
-const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery";
+const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery,options,selected_option_id,result_id,result_revision";
+fn columns() -> String {
+    format!("{COLUMNS},{}", super::CHECKPOINT_JSON)
+}
 
 struct Runtime {
     codec: CursorCodec,
@@ -71,6 +77,23 @@ struct ListQuery {
     limit: Option<u16>,
     project_id: Option<Uuid>,
     cursor: Option<String>,
+    /// With `result_revision`: only questions linked to exactly this revision.
+    result_id: Option<Uuid>,
+    result_revision: Option<String>,
+}
+impl ListQuery {
+    /// Both result filter parameters, or neither.
+    fn result(&self) -> Result<Option<(Uuid, &str)>> {
+        match (self.result_id, self.result_revision.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(id), Some(revision))
+                if !id.is_nil() && aq_wait_engine::question::valid_result_revision(revision) =>
+            {
+                Ok(Some((id, revision)))
+            }
+            _ => Err(ApiError::invalid()),
+        }
+    }
 }
 
 fn now(state: &AppState) -> Result<u64> {
@@ -105,11 +128,15 @@ fn binding(user: &User, query: &ListQuery, limit: u16) -> Result<Binding> {
         InboxState::Open => ("open", "asked_asc_id_asc"),
         InboxState::Closed => ("closed", "answered_desc_id_desc"),
     };
+    let mut filters = json!({"state": state});
+    if let Some((id, revision)) = query.result()? {
+        filters["result"] = json!([id, revision]);
+    }
     Ok(Binding {
         principal: user.id,
         authorization_partition: partition,
         scope: json!({"project_id": query.project_id}),
-        filters: json!({"state": state}),
+        filters,
         sort: sort.into(),
         page_size: limit,
         resource: "questions".into(),
@@ -187,6 +214,25 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         .get::<Option<i64>, _>("answered_at_ms")
         .map(ms)
         .transpose()?;
+    let shape = super::shape(row);
+    let options = shape.options.map(|options| {
+        options
+            .into_iter()
+            .map(|o| QuestionOption {
+                option_id: o.option_id,
+                label: o.label,
+            })
+            .collect()
+    });
+    let result = shape.result.map(|r| QuestionResultLink {
+        result_id: r.result_id,
+        revision: r.revision,
+    });
+    let checkpoint = row
+        .get::<Option<Value>, _>("checkpoint")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ApiError::unavailable())?;
     Ok(QuestionItem {
         kind: QuestionKind::Question,
         decision_id: row.get("decision_id"),
@@ -202,6 +248,10 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         answer: row.get("answer"),
         answered_at_ms,
         delivery,
+        options,
+        selected_option_id: row.get("selected_option_id"),
+        result,
+        checkpoint,
     })
 }
 
@@ -225,13 +275,17 @@ impl ListQuery {
             ),
         };
         let sql = format!(
-            "SELECT {COLUMNS} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1) AND {filter} ORDER BY {order} LIMIT $4"
+            "SELECT {} FROM question_decisions WHERE ($1::uuid IS NULL OR project_id=$1) AND ($5::uuid IS NULL OR (result_id=$5 AND result_revision=$6)) AND {filter} ORDER BY {order} LIMIT $4",
+            columns()
         );
+        let result = self.result()?;
         let rows = sqlx::query(&sql)
             .bind(self.project_id)
             .bind(after.map(|(at, _)| at))
             .bind(after.map(|(_, id)| id))
             .bind(i64::from(limit) + 1)
+            .bind(result.map(|(id, _)| id))
+            .bind(result.map(|(_, revision)| revision))
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::unavailable())?;
@@ -249,6 +303,7 @@ async fn list(
     if !(1..=MAX_LIMIT).contains(&limit) || query.project_id.is_some_and(|p| p.is_nil()) {
         return Err(ApiError::invalid());
     }
+    query.result()?;
     let bind = binding(user, query, limit)?;
     let at = now(state)?;
     let (after, expires) = match &query.cursor {
@@ -297,7 +352,8 @@ async fn list(
 
 async fn detail(state: &AppState, user: &User, id: Uuid) -> Result<QuestionInboxDetail> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM question_decisions WHERE decision_id=$1"
+        "SELECT {} FROM question_decisions WHERE decision_id=$1",
+        columns()
     ))
     .bind(id)
     .fetch_optional(&state.store.pool)

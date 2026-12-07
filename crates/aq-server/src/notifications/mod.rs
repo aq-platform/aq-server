@@ -1,6 +1,7 @@
 //! Central notification service; isolated transport never holds control capacity.
 pub mod api;
 pub mod config;
+pub mod escalations;
 pub mod persistence;
 pub mod policy;
 pub mod runtime;

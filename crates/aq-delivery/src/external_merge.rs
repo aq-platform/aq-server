@@ -1,0 +1,299 @@
+//! Recovery of a retained result whose pull request was opened and merged
+//! outside AQ delivery (task d5ea8d9f). A supervisor or operator can restore
+//! the exact retained commit to the task branch and open its pull request
+//! after the original dispatch was lost; GitHub then merges it, but AQ holds
+//! no publication, pull request or merge for the result and its dependents
+//! wait. Live cases: aq-git PR 32 (merge 42c80caf, task 95e78df1) and
+//! aq-playbooks PR 22 (merge 20d1d2b7, task 2772df03).
+//!
+//! [`verify`] only reads. It finds the task branch's one merged pull request
+//! into the onboarded, protected base and checks it against the exact
+//! retained identity: repository and binding generation, base branch, task
+//! branch and retained head. A pull request at the retained head is GitHub's
+//! own evidence. One at a later head (the branch updated with main) is
+//! accepted only when central aq-git proves that the merge is on the synced
+//! main, that the retained head is an ancestor of the merged head and that
+//! every change of the retained result survived the update
+//! ([`crate::delivered_ancestry`]): a revert, an ambiguous later edit of the
+//! same file or a head without the retained commit is refused.
+//!
+//! [`record`] stores the merge once per result in `delivery_merge_evidence`,
+//! the same evidence the playbook's own merge records, with an immutable
+//! receipt. It pushes, merges, settles and approves nothing: the delivery
+//! playbook replays its publication, pull request, checks and merge against
+//! the recorded merge ([`replay`]) and still decides `work.complete` itself.
+use crate::{
+    DeliveryError, PullRequestState,
+    commands::{Completion, Delivery, DeliveryTarget, GitTarget, object_id, task_branch},
+    delivered_ancestry::{Survival, survival},
+    diff_patch::{self, CommitRange, MAX_PATCH_BYTES, Patch, PatchError},
+    retained_publication::Identity,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+mod record;
+pub use record::{Recorded, record, recorded, replay};
+
+type Result<T> = std::result::Result<T, DeliveryError>;
+
+/// The receipt kind of a recovered external merge.
+pub const KIND: &str = "aq.external-merge.v1";
+
+/// No merged pull request from the task branch into the protected base.
+pub const NO_MERGED_PULL_REQUEST: &str = "no_merged_pull_request";
+/// The caller named another pull request than the task branch's merged one.
+pub const PULL_REQUEST_DIFFERS: &str = "pull_request_differs";
+/// The base branch is not protected, so its merge proves no required checks.
+pub const BASE_NOT_PROTECTED: &str = "base_not_protected";
+/// The pull request's base or head branch is not the task's delivery target.
+pub const WRONG_TARGET: &str = "wrong_target";
+/// GitHub reported no merge commit for the merged pull request.
+pub const NO_MERGE_COMMIT: &str = "no_merge_commit";
+/// The merged head does not contain the exact retained commit.
+pub const WRONG_CHANGE: &str = "retained_head_not_merged";
+/// The merge is not on the synced main of the protected base yet.
+pub const NOT_IN_SYNCED_MAIN: &str = "merge_not_in_synced_main";
+/// A changed path of the retained result is back at its pre-change state.
+pub const REVERTED: &str = "delivered_change_reverted";
+/// The patches cannot prove that the retained change survived.
+pub const UNVERIFIABLE: &str = "delivery_unverifiable";
+
+/// What the caller asserts: the exact retained result and, optionally, the
+/// pull request it saw merged.
+pub struct Claim<'a> {
+    pub identity: &'a Identity,
+    /// The base the retained change was made on (its lineage base), if known.
+    pub source_base: Option<&'a str>,
+    /// The latest synced head of the protected base, if any.
+    pub synced_main: Option<&'a str>,
+    /// The pull request the caller names; `None`: the one the forge finds.
+    pub pull_request: Option<u64>,
+}
+
+/// Commit reads in central aq-git under the result's repository binding.
+#[async_trait::async_trait]
+pub trait Lineage: Send + Sync {
+    /// Whether `ancestor` is `descendant` or one of its ancestors.
+    async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool>;
+    /// The exact full-index patch from `base` to `target`.
+    async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError>;
+}
+
+/// [`Lineage`] over the aq-git socket.
+pub struct CentralLineage<'a> {
+    pub socket: &'a Path,
+    pub git: GitTarget,
+}
+#[async_trait::async_trait]
+impl Lineage for CentralLineage<'_> {
+    async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        crate::main_sync::commit_contains(self.socket, &self.git, ancestor, descendant).await
+    }
+    async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
+        let repository = diff_patch::Repository {
+            repository_id: self.git.repository_id,
+            binding_generation: self.git.binding_generation,
+        };
+        let range = CommitRange { base, target };
+        diff_patch::read(self.socket, repository, range, MAX_PATCH_BYTES).await
+    }
+}
+
+/// How the merged pull request carries the retained head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fit {
+    /// The merged head is the exact retained commit.
+    Exact,
+    /// The task branch was updated (with main) after the retained commit;
+    /// central aq-git proved the retained change survived.
+    Updated,
+}
+
+/// A verified external merge of the exact retained result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Merged {
+    pub pull_request: u64,
+    pub url: String,
+    /// The pull request's head when it merged.
+    pub pull_request_head: String,
+    pub merge_sha: String,
+    pub base_branch: String,
+    /// What the protected base requires before a merge.
+    pub required_checks: Vec<String>,
+    pub fit: Fit,
+    /// The sha256 of the original and later patches (`Updated` only).
+    pub patches: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    Merged(Merged),
+    Refused { reason: &'static str, detail: Value },
+}
+fn refused(reason: &'static str, detail: Value) -> Result<Verdict> {
+    Ok(Verdict::Refused { reason, detail })
+}
+fn forge(_: crate::github::GitHubApiError) -> DeliveryError {
+    DeliveryError::Transport
+}
+fn oid(sha: &str) -> bool {
+    sha.len() == 40 && object_id(sha) && sha.bytes().any(|b| b != b'0')
+}
+
+/// Reads only: the forge's merged pull request of the task branch and, for an
+/// updated branch, central aq-git's proof that the retained change survived.
+/// An unreadable forge or aq-git is an error, never a verdict.
+pub async fn verify(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    claim: &Claim<'_>,
+    lineage: &dyn Lineage,
+) -> Result<Verdict> {
+    let mut merged = match find(delivery, target, claim.identity, claim.pull_request).await? {
+        Verdict::Merged(found) => found,
+        refusal => return Ok(refusal),
+    };
+    if merged.pull_request_head == claim.identity.head {
+        return Ok(Verdict::Merged(merged));
+    }
+    match survived(lineage, claim, &merged).await? {
+        Ok(patches) => {
+            merged.fit = Fit::Updated;
+            merged.patches = Some(patches);
+            Ok(Verdict::Merged(merged))
+        }
+        Err((reason, detail)) => refused(reason, detail),
+    }
+}
+
+/// Observe the scoped protected merge. Callers must prove which change it delivered.
+pub(crate) async fn find(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    id: &Identity,
+    pull_request: Option<u64>,
+) -> Result<Verdict> {
+    if target.git.repository_id != id.repository_id
+        || target.git.binding_generation != id.binding_generation
+    {
+        return Err(DeliveryError::InvalidInput(
+            "the repository binding differs from the retained result's",
+        ));
+    }
+    let github = delivery.forge();
+    let protection = github
+        .base_protection(&target.github, &target.default_branch)
+        .await
+        .map_err(forge)?;
+    if !protection.protected {
+        return refused(BASE_NOT_PROTECTED, json!({"base":target.default_branch}));
+    }
+    let branch = task_branch(id.task_id);
+    let short = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+    let Some(found) = github
+        .merged_task_pull_request(&target.github, short, &target.default_branch)
+        .await
+        .map_err(forge)?
+    else {
+        return refused(NO_MERGED_PULL_REQUEST, json!({"head_branch":short}));
+    };
+    let pr = &found.pull_request;
+    if pull_request.is_some_and(|named| named != pr.number) {
+        return refused(PULL_REQUEST_DIFFERS, json!({"merged":pr.number}));
+    }
+    if found.head_branch != short || pr.base_branch != target.default_branch {
+        return refused(
+            WRONG_TARGET,
+            json!({"head_branch":found.head_branch,"base_branch":pr.base_branch}),
+        );
+    }
+    if pr.state != PullRequestState::Merged || !oid(&pr.head_sha) {
+        return refused(NO_MERGED_PULL_REQUEST, json!({"pull_request":pr.number}));
+    }
+    let Some(merge_sha) = found.merge_sha.clone().filter(|sha| oid(sha)) else {
+        return refused(NO_MERGE_COMMIT, json!({"pull_request":pr.number}));
+    };
+    Ok(Verdict::Merged(Merged {
+        pull_request: pr.number,
+        url: pr.url.clone(),
+        pull_request_head: pr.head_sha.clone(),
+        merge_sha,
+        base_branch: pr.base_branch.clone(),
+        required_checks: protection.required_checks,
+        fit: Fit::Exact,
+        patches: None,
+    }))
+}
+
+/// For a merged head other than the retained one: the merge is on the synced
+/// main, the merged head contains the retained commit and its changes.
+async fn survived(
+    lineage: &dyn Lineage,
+    claim: &Claim<'_>,
+    merged: &Merged,
+) -> Result<std::result::Result<Value, (&'static str, Value)>> {
+    let retained = claim.identity.head.as_str();
+    let head = merged.pull_request_head.as_str();
+    let Some(main) = claim.synced_main else {
+        return Ok(Err((NOT_IN_SYNCED_MAIN, json!({"synced_main":null}))));
+    };
+    // Central aq-git holds the merged commits once main is synced past them.
+    if !lineage.contains(&merged.merge_sha, main).await? {
+        let detail = json!({"merge_sha":merged.merge_sha,"synced_main":main});
+        return Ok(Err((NOT_IN_SYNCED_MAIN, detail)));
+    }
+    if !lineage.contains(head, &merged.merge_sha).await? {
+        // A squash or rebase merge leaves no merged head to judge.
+        let detail = json!({"why":"the merge commit does not contain the pull request head"});
+        return Ok(Err((UNVERIFIABLE, detail)));
+    }
+    if !lineage.contains(retained, head).await? {
+        return Ok(Err((WRONG_CHANGE, json!({"pull_request_head":head}))));
+    }
+    let Some(base) = claim.source_base else {
+        return Ok(Err((
+            UNVERIFIABLE,
+            json!({"why":"the retained change's base is unknown"}),
+        )));
+    };
+    let original = lineage.patch(base, retained).await;
+    let later = lineage.patch(retained, head).await;
+    let (original, later) = match (original, later) {
+        (Ok(original), Ok(later)) => (original, later),
+        (Err(PatchError::Unavailable), _) | (_, Err(PatchError::Unavailable)) => {
+            return Err(DeliveryError::Transport);
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            return Ok(Err((UNVERIFIABLE, json!({"why":e.to_string()}))));
+        }
+    };
+    Ok(match survival(&original.bytes, &later.bytes) {
+        Survival::Intact => Ok(json!({"original_sha256":original.sha256,
+            "later_sha256":later.sha256,"source_base":base})),
+        Survival::Reverted { path } => Err((REVERTED, json!({"path":path}))),
+        Survival::Unverifiable { path, why } => Err((UNVERIFIABLE, json!({"path":path,"why":why}))),
+    })
+}
+
+/// The delivery playbook's answer to `command` for a result whose external
+/// merge is recorded: the same outcomes the forge would give a delivery that
+/// AQ made itself, with no push, pull request, merge or forge read.
+/// `pull_request.merge` is answered by the caller's merge readiness.
+pub fn replay_completion(command: &str, recorded: &Recorded) -> Option<Completion> {
+    Some(match command {
+        "branch.publish" => Completion::new("published", json!({"head":recorded.result_head})),
+        "pull_request.open" => Completion::new(
+            "opened",
+            json!({"number":recorded.pull_request,"url":recorded.url}),
+        ),
+        // The protected base enforced its required checks before it merged.
+        "pull_request.await_checks" => Completion::new("passed", json!({})),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

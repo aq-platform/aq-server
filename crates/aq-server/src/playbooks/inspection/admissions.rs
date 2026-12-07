@@ -10,7 +10,9 @@ impl Service {
         }
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
-        self.namespace_locked(&mut tx).await?;
+        // A read: it never waits on the lock a host command holds while it
+        // reads the graph (task c7a1e3f0).
+        self.namespace_read(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }

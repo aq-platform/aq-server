@@ -43,6 +43,13 @@ pub(super) async fn attach(
     let row = lock_suspension(&mut tx, request.continuation_id)
         .await?
         .ok_or_else(|| AppError::NotFound("suspension not found".into()))?;
+    // Only the native successor that received the predecessor's task claim
+    // (bound in its publication transaction) gets the continuation identity.
+    if row.handoff_attempt_id != Some(request.successor.attempt_id) {
+        return Err(conflict(
+            "continuation is not handed off to this native successor",
+        ));
+    }
     if let Some(parking) = &row.parking {
         for receipt in &parking.central_receipts {
             let retained: Option<Value> = sqlx::query_scalar("SELECT receipt FROM retained_artifacts WHERE receipt_id=$1 AND state='retained' AND NOT released AND retained_until_ms>$2")

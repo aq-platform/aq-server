@@ -18,6 +18,10 @@ Before deploying a worker release or changing the accounting catalog, check
 that the catalog authorizes the worker's observation parsers; see
 [Worker parser drift and refused observations](operations/observation-parser-drift.md).
 
+To list tasks that were completed from a failed or unsourced result, or to
+find results the delivery playbook refused to complete, see
+[Undeliverable completions](operations/undeliverable-completions.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:

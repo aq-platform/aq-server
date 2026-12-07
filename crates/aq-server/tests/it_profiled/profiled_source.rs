@@ -112,7 +112,10 @@ async fn named_main_follows_remote_pushes_through_synced_retained_heads() {
     // The fixture remote's `main`, and the heads aq-git retained by handle.
     let (a, c) = ("a".repeat(40), "c".repeat(40));
     let repository = frozen.project.binding.repository_id;
-    let peer = MovingMain::serve(listener, repository, a.clone(), f.time.clone());
+    let remote_clock = f.time.clone();
+    let peer = MovingMain::serve(listener, repository, a.clone(), move || {
+        remote_clock.load(Ordering::SeqCst)
+    });
     let time = f.time.clone();
     let clock = move || time.load(Ordering::SeqCst) as u64;
     let scope = Scope::new(project_id, repository, 1, "refs/heads/main");
@@ -196,6 +199,48 @@ async fn named_main_follows_remote_pushes_through_synced_retained_heads() {
         "local admission refreshes even a warm cache"
     );
     assert_eq!(again.retention_handle, moved.retention_handle);
+    peer.task.abort();
+}
+#[tokio::test]
+async fn local_offer_renews_once_when_retention_finishes_after_ref_freshness_expires() {
+    use common::profiled::{NOW, fixture, insert};
+    let mut f = fixture().await;
+    insert(&f).await;
+    let pool = f.db.pool().await;
+    let mut frozen = frozen_binding(&pool, &f).await;
+    frozen.project.binding.publication = Some(aq_server::delivery::PublicationPolicy {
+        mode: aq_server::delivery::PublicationMode::FastForward,
+        target: "refs/heads/main".into(),
+        wait_for_checks: None,
+    });
+    let policy = configure_main(&mut f, Uuid::new_v4());
+    let (_dir, _socket, listener) = install_git(&mut f);
+    crate::common::set_source_limits(&pool, 1024 * 1024, 65536).await;
+
+    let stale = NOW as i64 - 140_000;
+    let mut times = [stale, NOW as i64, stale, stale].into_iter();
+    let peer = MovingMain::serve(
+        listener,
+        frozen.project.binding.repository_id,
+        "c".repeat(40),
+        move || {
+            times
+                .next()
+                .expect("at most two observations per local offer")
+        },
+    );
+    let source = source::observe(&f.state, &frozen, &policy, false)
+        .await
+        .unwrap();
+    assert_eq!(peer.syncs(), 2);
+    assert_eq!(source.admission.observed_at_ms, NOW);
+    assert_eq!(source.admission.resolved_object.hex, "c".repeat(40));
+    assert!(
+        source::observe(&f.state, &frozen, &policy, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(peer.syncs(), 4);
     peer.task.abort();
 }
 async fn frozen_binding(
@@ -292,7 +337,7 @@ impl MovingMain {
         listener: tokio::net::UnixListener,
         repository: Uuid,
         initial: String,
-        peer_time: Arc<std::sync::atomic::AtomicI64>,
+        mut peer_time: impl FnMut() -> i64 + Send + 'static,
     ) -> Self {
         use std::collections::BTreeMap;
         let remote = Arc::new(std::sync::Mutex::new(initial));
@@ -325,7 +370,7 @@ impl MovingMain {
                             .unwrap_or_else(Uuid::new_v4);
                         handles.insert(handle, head.clone());
                         json!({"ref":"refs/heads/main","head":{"algorithm":"sha1","hex":head},
-                        "retention_handle":handle,"synced_at_ms":peer_time.load(Ordering::SeqCst)})
+                        "retention_handle":handle,"synced_at_ms":peer_time()})
                     }
                     "inspect" => {
                         let oid = request["params"]["oid"].clone();

@@ -314,6 +314,11 @@ impl Delivery {
             .map_err(|_| ())
     }
 
+    /// The forge adapter, for reads outside the catalog commands.
+    pub(crate) fn forge(&self) -> &dyn GitHubAdapter {
+        self.github.as_ref()
+    }
+
     pub fn new(git: Arc<dyn GitPort>, github: Arc<dyn GitHubAdapter>) -> Self {
         Self {
             git,

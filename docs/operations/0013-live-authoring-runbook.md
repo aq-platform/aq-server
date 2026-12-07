@@ -65,7 +65,7 @@ runbook.
 
 | # | Action | Expected | Rollback |
 | --- | --- | --- | --- |
-| 1.1 | Confirm every plan task is merged: engine A1–A7 and C5, server B1 (final re-vendor at 0.2.0) to D4, dashboard E1 and E2, F1. `ls vendor \| grep aq-playbooks` in the tree to deploy. | One engine tree, pin `aq-playbooks-source-0.2.0-7e1d8b9.json`. No `aq-playbooks-e7df379`. `docs/status.md` no longer carries the "Do not deploy" banner. | None needed. |
+| 1.1 | Confirm every plan task is merged: engine A1–A7 and C5, server B1 (final re-vendor at 0.2.0) to D4, dashboard E1 and E2, F1. `ls vendor \| grep aq-playbooks` in the tree to deploy. | One engine tree, pin `aq-playbooks-source-0.2.0-5788331.json`. No `aq-playbooks-e7df379`. `docs/status.md` no longer carries the "Do not deploy" banner. | None needed. |
 | 1.2 | Build deploy branches the way the last rollout did: a local branch that merges the feature branch with what the live stack runs, for aq-server and aq-dashboard. Check the frozen migrations: `sha256sum crates/aq-server/migrations/0119_internal_work.sql crates/aq-server/migrations/0120_routing.sql`. | The two digests recorded in the 0119 runbook (`0f33f8ca…`, `f5678db5…`). A different digest: stop. | Delete the local deploy branch. |
 | 1.3 | Build the images from the deploy tree: the server image, and the internal-work host image (the supervisor host image with the engine CLI, Task C3). Build the dashboard bundle with `pnpm build && node scripts/bundle-manifest.mjs dist --official`. **(command to confirm: the exact image build commands and tags; the last rollout used per-rollout Dockerfiles described in its `PREPARATION-REPORT.md`)** | Two image ids, both labelled with the deploy commit. Put them in `SRV_IMG` and `SUP_IMG`. | Remove the new image tags. |
 | 1.4 | The stack is idle: `curl -fsS "$API/api/v1/swarm" \| python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["server"]["running_agents"])'` | `0`. If not, wait. | None. |
@@ -539,8 +539,25 @@ unrouted, is asked about again at once, up to `route_error_retries` times for
 the task's current version. After that the task waits as before and is raised
 to the owner after ten minutes. Only a delivery profile (host_v10 and later)
 runs this recovery. The host's refusal reason is logged as
-`playbook host rejected a command`; the engine's `operation_rejected` receipt
-carries no reason.
+`playbook host rejected a command`, and an answer it could not settle (storage
+or the graph gateway did not answer) as `playbook host could not settle a
+command`. Both carry the class (`timeout`, `stale_authority`, `unavailable` or
+`permanent`), a stable `code` and the `required_action`. The engine's
+`operation_rejected` receipt carries no reason.
+
+When a delivery command never settled before its deadline (an unknown answer,
+a refusal, or a dispatch the previous server boot never answered), delivery
+recovery closes it as `delivery_request_expired_before_admission`. The engine
+records that as a rejection. The server logs `playbook host closed a command
+that never settled before its deadline` with the original cause. It keeps the
+cause in the effect row, and run inspection shows it as the rejected effect's
+`rejection` (`class`, `code`, `required_action`). For a `timeout` or an
+`unavailable` cause, nothing is needed: the run is retired and delivery
+announces the result again after `decision_repeat_ms`. For `stale_authority`
+or `permanent`, a supervisor is told once per command and code for the task.
+Run inspection does not wait for the namespace lock that host commands hold.
+When the owner is busy with a quantum, inspection answers 429
+`playbook_capacity_exhausted` (retryable), not 503.
 
 ## 8. Rolling records
 

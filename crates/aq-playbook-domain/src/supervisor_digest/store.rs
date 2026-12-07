@@ -414,8 +414,21 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         })
         .fetch_all(&mut *db)
         .await?;
+    let nodes: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE revoked_at IS NULL ORDER BY id LIMIT $1")
+            .bind(ROWS)
+            .fetch_all(&mut *db)
+            .await?;
+    let mut worker_slots = Vec::new();
+    for node in nodes {
+        let view = aq_machine_control::slots::view_at(db, node, now.max(0) as u64)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        worker_slots.push((node, view.observation_key(), view.observation_detail()));
+    }
     tx.commit().await?;
     Ok(Sources {
+        worker_slots,
         default_branch_checks,
         active,
         failures,

@@ -132,7 +132,17 @@ async fn verify_answer_replay(q: &Asked) {
     )
     .await
     .unwrap_err();
-    assert_eq!(second.0, "id_conflict");
+    // Another answer won: the question is no longer at that revision.
+    assert_eq!(second.0, "stale_revision");
+    let changed = questions::answer(
+        &f.state,
+        f.actor,
+        questions::DecisionRevision::new(q.decision_id, 1),
+        questions::Submission::new(answer, "SQLite"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(changed.0, "id_conflict");
 }
 async fn verify_wait_wakes_once(q: &Asked, pool: &sqlx::PgPool) {
     let f = &q.env.f;
