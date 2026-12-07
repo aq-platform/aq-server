@@ -163,7 +163,9 @@ impl Error {
             Error::DeadlineExpired | Error::DeadlineElapsed => FailureClass::Timeout,
             Error::Forbidden | Error::Fenced => FailureClass::StaleAuthority,
             Error::Overloaded | Error::Unknown => FailureClass::Unavailable,
-            Error::Invalid | Error::Conflict => FailureClass::Permanent,
+            Error::Invalid | Error::Conflict | Error::RollbackUnavailable(_) => {
+                FailureClass::Permanent
+            }
         }
     }
 }
@@ -543,6 +545,10 @@ mod failure_class_tests {
             (Error::Unknown, FailureClass::Unavailable),
             (Error::Invalid, FailureClass::Permanent),
             (Error::Conflict, FailureClass::Permanent),
+            (
+                Error::RollbackUnavailable("digest".into()),
+                FailureClass::Permanent,
+            ),
         ];
         for (error, class) in cases {
             assert_eq!(error.class(), class, "{error}");
