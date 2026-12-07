@@ -432,7 +432,9 @@ async fn a_truncated_context_settles_blockers_from_graphs_aggregate() {
         task(many, w, "Many", "active"),
         task(waiting, w, "Waiting", "active"),
     );
-    let (context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    let (mut context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    // The first prerequisite completed between Context and readiness reads.
+    context["nodes"][0]["task_state"] = json!("active");
     x.put_context(many, context);
     x.put_readiness(many, aggregate);
     let open = task(Uuid::new_v4(), w, "Last one", "active");
