@@ -1193,6 +1193,66 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
 }
 
 #[test]
+fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("project.delete").unwrap();
+    assert_eq!(command.kind, Kind::Mutation);
+    assert_eq!(command.grant, Some("project.admin"));
+    assert!(command.owner_only());
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert_eq!(
+        available(command, Some(Principal::Supervisor), None).is_ok(),
+        cfg!(feature = "supervisor_full_access")
+    );
+    // An agent is refused; a project supervisor reaches the owner bridge,
+    // which refuses the path (aq-supervisor-control `names_only`).
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    assert!(command.agent.is_none());
+    let route = command.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/projects/{id}/delete")
+    );
+    if let Some(route) = command.supervisor {
+        assert_eq!(route.path, "/v1/supervisor/owner/api/projects/{id}/delete");
+    }
+    let schema = params_schema(&route, &BTreeMap::new(), command.name);
+    for key in ["project_id", "operation_id", "expected_revision", "reason"] {
+        assert!(
+            schema["required"].as_array().unwrap().contains(&json!(key)),
+            "{key}"
+        );
+    }
+    let project = Uuid::new_v4();
+    let params = json!({"project_id": project, "operation_id": Uuid::new_v4(),
+        "expected_revision": 2, "reason": "retired"});
+    let forwarded = command
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.uri, format!("/api/projects/{project}/delete"));
+    let mut body = params;
+    body.as_object_mut().unwrap().remove("project_id");
+    assert_eq!(forwarded.body, Some(body));
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        let generated = document(&registry, &BTreeMap::new());
+        let published: Value =
+            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
+                .unwrap();
+        let delete = |document: &Value| {
+            document["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|command| command["name"] == "project.delete")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(delete(&generated), delete(&published));
+    }
+}
+
+#[test]
 fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry

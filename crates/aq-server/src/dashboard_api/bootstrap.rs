@@ -233,6 +233,12 @@ impl CapabilitySources<'_> {
                 a.owner,
                 "Project inspection requires an owner account",
             ),
+            // `project.delete` through the command surface (Settings).
+            capability(
+                "project.delete",
+                a.owner,
+                "Deleting a project requires an owner account",
+            ),
             capability("status.read", true, ""),
             capability("workers.read", true, ""),
             capability(
