@@ -186,3 +186,31 @@ agents are retained. The next timer invocation loads the new receiver.
 
 Migration 112 stores diagnostic jobs and receiver observations. Report shapes
 and sizes are validated before storage; a worker can report only its own job.
+
+### Held-slot diagnosis
+
+A project or global supervisor can call `worker.hold_diagnosis.request` with a
+new `operation_id` and a `target` containing `machine_id`, `node_id`, the
+launch's `boot_id`, the runtime `slot`, `expected_attempt_id` and
+`expected_generation`. The server resolves the project's identity from the
+sealed launch and slot assignment. The current receiver boot can differ from
+the launch boot when a hold survives a restart. The slot must be held in a
+fresh report from the current boot.
+
+Repeat the operation ID with the same target to retry. Poll
+`worker.hold_diagnosis.show` with that operation ID. A completed diagnosis can
+include both an observed hold code and a precise evidence gap under
+`result.diagnosis`. Read `result.status` for a receiver refusal and `reason`
+for a server-side evidence gap, including an offline or older receiver. The
+server accepts evidence for 60 seconds after the request and fences it against
+changes in boot, hold and slot assignment. Request a new operation after the
+window expires.
+
+The worker uses the same diagnostic endpoint and empty v1 poll body, with
+`X-AQ-Receiver-Version: 2` and
+`X-AQ-Receiver-Features: held_slot_diagnosis_v1` on polls. The flat job carries
+only its kind, operation ID, node, historical boot, slot, expected attempt and
+generation. Acknowledgements use the existing envelope with phase
+`held_slot_diagnosis`. Readback is limited to the worker's enumerated codes and
+typed IDs, timestamps, receipt digest and journal flags. Diagnosis leaves the
+slot and node allocation unchanged.

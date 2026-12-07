@@ -5,6 +5,7 @@ pub(crate) use commands::action::TaskCreate;
 mod cursor;
 pub(crate) mod enqueue;
 pub(crate) mod graph_actions;
+pub mod offer_waits;
 mod overview;
 pub(crate) mod task_execution;
 pub mod task_termination;
