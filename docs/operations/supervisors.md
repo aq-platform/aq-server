@@ -308,6 +308,33 @@ initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
 
+### Reconcile obsolete merge queue runs
+
+When a queue rebuild leaves old runs waiting for runners, run
+`gh queue-cleanup OWNER/REPO` from the native supervisor. The selected GitHub
+profile needs repository Contents read and Actions write access. AQ checks
+GitHub's current advertised branches, including the default branch and queue
+refs, and reads the active workflow runs. It cancels only a `merge_group` run
+for the default branch's queue when the synthetic branch is absent and its SHA
+is neither advertised nor an ancestor of the default branch, main, or a live
+queue ref. AQ repeats the ref inventory and reads the exact run immediately
+before sending each cancellation.
+
+An HTTP 202 records GitHub's acceptance. The command reads the run attempt once
+and returns, including its audit ID and any terminal conclusion. Continue
+project work while a run is pending and run the same command at the next queue
+check to record its terminal conclusion. If an accepted normal cancellation
+still has work queued or running after five minutes, use
+`gh queue-cleanup OWNER/REPO --force` to repeat the safety checks before one
+force-cancellation request. Incomplete, stale, or unavailable inventories
+stop the sweep.
+
+The supervisor action log retains the pre-cancellation evidence, GitHub
+receipt, errors, and terminal status under the run's audit ID. A missing
+receipt after recorded intent means the request is uncertain. Later sweeps
+read its status without replaying that request. Runs and their logs remain
+available under the retained GitHub run URL.
+
 ## Manager recovery and release preflight
 
 A fresh controller heartbeat is not proof that the controller can read settings
