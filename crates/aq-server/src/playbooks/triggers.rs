@@ -209,6 +209,10 @@ impl Service {
         }
         let contract = self.registry().events["aq.work.result_ready"].clone();
         let (due, waiting) = (planned.due.len(), planned.waiting);
+        // Results waiting with none due always say what they wait for: the
+        // tick line (kept for `platform.diagnostics`) names the reasons and
+        // the earliest clock wake.
+        let (wakes, next_wake_ms) = (planned.wake_summary(), planned.next_wake_ms());
         let (mut count, mut skipped, mut failures) = (0, 0, planned.failed.len());
         for d in planned.due {
             let p = d.pending;
@@ -238,8 +242,9 @@ impl Service {
             }
         }
         tx.commit().await?;
-        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, due, waiting, announced = count,
-            skipped, failed = failures, "delivery dispatch tick: aq.work.result_ready");
+        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, due, waiting, %wakes,
+            next_wake_ms = ?next_wake_ms, announced = count, skipped, failed = failures,
+            "delivery dispatch tick: aq.work.result_ready");
         if failures > 0 {
             return Err(Error::Unknown);
         }

@@ -2313,6 +2313,31 @@
           {
             "type": "object",
             "properties": {
+              "code": { "enum": ["environment_workers_ineligible"] },
+              "environment": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "capacity": {
+                "type": "object",
+                "properties": {
+                  "reporting_nodes": { "type": "integer", "minimum": 1 },
+                  "draining_nodes": { "type": "integer", "minimum": 0 },
+                  "stopped_nodes": { "type": "integer", "minimum": 0 },
+                  "unauthorized_nodes": { "type": "integer", "minimum": 0 },
+                  "offer_held_nodes": { "type": "integer", "minimum": 0 },
+                  "eligible_nodes": { "const": 0 },
+                  "eligible_idle_slots": { "const": 0 }
+                },
+                "required": ["reporting_nodes", "draining_nodes", "stopped_nodes", "unauthorized_nodes", "offer_held_nodes", "eligible_nodes", "eligible_idle_slots"],
+                "additionalProperties": false
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "observed_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "environment", "capacity", "message", "observed_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "code": { "enum": ["slot_resources_short"] },
               "node_id": { "type": "string", "format": "uuid" },
               "required": { "$ref": "#/components/schemas/HumanSlotResources" },
