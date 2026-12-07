@@ -3,6 +3,7 @@ mod api;
 mod attempt;
 mod conversation;
 mod diagnostics;
+pub use diagnostics::held_slot as held_slot_diagnostics;
 mod history;
 mod host;
 pub mod intelligence;

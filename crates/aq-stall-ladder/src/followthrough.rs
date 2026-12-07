@@ -314,10 +314,43 @@ impl Ledger {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
-        let ledger: Self =
+        let mut ledger: Self =
             serde_json::from_slice(bytes).map_err(|_| "followthrough_ledger_invalid")?;
         if ledger.format != FORMAT {
             return Err("followthrough_ledger_format");
+        }
+        // Older ledgers wrote a past-tense claim when an action was only
+        // planned. Repair both the finding and any notice awaiting replay.
+        for f in ledger.findings.values_mut() {
+            for action in f.actions.iter().rev() {
+                let Some(path) = catalog::paths(f.cause.stage)
+                    .iter()
+                    .find(|p| p.command == action.command && p.mechanism == action.mechanism)
+                else {
+                    continue;
+                };
+                let old = format!(
+                    "{} ran {}: {}; check again",
+                    path_actor(action.actor),
+                    action.command,
+                    path.does
+                );
+                let suggestion = suggested_action(path);
+                if f.next_action == old {
+                    f.next_action = action_text(action, path);
+                }
+                for effect in &mut ledger.outbox {
+                    if let Effect::Notify { finding, body, .. } = effect
+                        && *finding == f.id
+                    {
+                        *body = body.replace(
+                            &format!("next action: {old};"),
+                            // Old notices have no operation ID to disambiguate retries.
+                            &format!("next action: {suggestion};"),
+                        );
+                    }
+                }
+            }
         }
         Ok(ledger)
     }
@@ -334,6 +367,7 @@ impl Ledger {
         let Some(f) = self.findings.get_mut(&finding) else {
             return;
         };
+        let latest = f.actions.last().is_some_and(|action| action.id == id);
         if let Some(record) = f.actions.iter_mut().find(|a| a.id == id) {
             match &outcome {
                 Outcome::Refused { .. } => {
@@ -344,6 +378,14 @@ impl Ledger {
                 _ => {}
             }
             record.outcome = outcome;
+            if latest
+                && let Some(path) = catalog::paths(f.cause.stage)
+                    .iter()
+                    .find(|p| p.command == record.command && p.mechanism == record.mechanism)
+                && f.next_action == suggested_action(path)
+            {
+                f.next_action = action_text(record, path);
+            }
         }
     }
 
@@ -694,12 +736,7 @@ fn recover(
             f.status = Status::Recovering;
             f.escalation = None;
             f.next_check_ms = now.saturating_add(policy.backoff(ordinal));
-            f.next_action = format!(
-                "{} ran {}: {}; check again",
-                path_actor(actor),
-                path.command,
-                path.does
-            );
+            f.next_action = suggested_action(path);
             out.push(Effect::Run {
                 id,
                 finding: f.id,
@@ -748,6 +785,24 @@ fn path_actor(actor: Actor) -> String {
         Actor::ProjectSupervisor(p) => format!("project supervisor {p}"),
         Actor::GlobalSupervisor => "global supervisor".into(),
         Actor::Owner => "owner".into(),
+    }
+}
+
+fn suggested_action(path: &catalog::Path) -> String {
+    format!("run {}: {}; check again", path.command, path.does)
+}
+
+fn action_text(action: &ActionRecord, path: &catalog::Path) -> String {
+    if action.outcome == Outcome::Done {
+        format!(
+            "{} ran {} (operation {}): {}; check again",
+            path_actor(action.actor),
+            action.command,
+            action.id,
+            path.does
+        )
+    } else {
+        suggested_action(path)
     }
 }
 
