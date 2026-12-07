@@ -264,7 +264,7 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
         .collect();
     Ok(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation; it never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and can recover publication from the forge when the task branch already contains the exact retained result. It never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -449,9 +449,16 @@ async fn observe(
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
         journal
     };
-    let observation = delivery
+    let mut observation = delivery
         .reconcile_publication(target, operation, original, &identity.head, &journal)
         .await;
+    if observation["state"] != "published"
+        && let Some(contained) = delivery
+            .observe_publication(target, identity.task_id, &identity.head)
+            .await
+    {
+        observation = contained;
+    }
     let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "identity":identity,"target_ref":task_branch(identity.task_id),
         "publisher":journal,
@@ -529,6 +536,15 @@ pub async fn recover_step(
         evidence,
     }) = observe_dispatch(pool, db, delivery, target, frozen).await?
     else {
+        let id = validate_target(pool, frozen, target).await?;
+        if let Some(receipt) = delivery
+            .observe_publication(target, id.task_id, &id.head)
+            .await
+        {
+            return Ok(Delivery::observed_publication_completion(
+                &id.head, &receipt,
+            ));
+        }
         return Ok(reconciliation_required());
     };
     if proves(&evidence, request) {

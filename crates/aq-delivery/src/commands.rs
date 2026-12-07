@@ -11,11 +11,13 @@
 //! it again with the same operation id, which aq-git and GitHub both treat as
 //! the same operation. Time is a parameter (`now_ms`), never read here.
 mod checks;
+mod head_ancestry;
 
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
 pub use checks::{CheckRequest, Refreshed};
+pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
 mod host;
@@ -122,6 +124,8 @@ pub struct Completion {
     /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
     /// Only on completions whose diagnostic no query matches exactly.
     pub detail: Option<String>,
+    /// Ancestry of the pull request head whose required checks passed.
+    pub head_evidence: Option<Box<HeadEvidence>>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -131,6 +135,7 @@ impl Completion {
             pull_request: None,
             diagnostic: None,
             detail: None,
+            head_evidence: None,
         }
     }
     fn behind_base() -> Self {
@@ -389,13 +394,9 @@ impl Delivery {
         // push may have landed before its answer was lost or its lease moved. Observe the
         // forge and recover that receipt instead of refusing, and never push again.
         if let Some(source) = expected_source
-            && let Ok(Some(observed)) = self
-                .github
-                .branch_head(&target.github, &task_branch(task))
-                .await
-            && observed == source
+            && let Some(receipt) = self.observe_publication(target, task, source).await
         {
-            return Step::Done(Completion::new("published", json!({"head": observed})));
+            return Step::Done(Self::observed_publication_completion(source, &receipt));
         }
         Step::Done(step)
     }
