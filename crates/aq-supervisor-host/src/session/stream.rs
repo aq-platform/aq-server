@@ -141,6 +141,15 @@ impl View {
         let generation = value["generation"]
             .as_u64()
             .context("terminal generation")?;
+        // A supervisor owns a dedicated tmux session. With no other client,
+        // even a read-only, ignore-size client controls its size. A status
+        // line would take a row from the advertised pane on every reattach.
+        tmux(
+            exe,
+            socket,
+            &["set-option", "-t", tmux::NAME, "status", "off"],
+        )
+        .await?;
         let state = pane(exe, socket).await?;
         let snapshot = if value["protocol"]
             .as_u64()
