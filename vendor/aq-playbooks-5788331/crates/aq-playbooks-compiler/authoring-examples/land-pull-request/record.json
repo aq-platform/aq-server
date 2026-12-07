@@ -1,0 +1,19 @@
+{
+  "id": "land-pull-request",
+  "binding": "aq.land_pull_request",
+  "scope": "project",
+  "purpose": "Open a pull request, wait for its checks and merge the published head",
+  "commands": [
+    "pull_request.await_checks",
+    "pull_request.merge",
+    "pull_request.open"
+  ],
+  "events": [],
+  "capabilities": [
+    "operation.get",
+    "pull_request.await_checks",
+    "pull_request.merge",
+    "pull_request.open"
+  ],
+  "facts_version": "settings-1"
+}

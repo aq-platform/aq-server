@@ -213,6 +213,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "project_id")],
     ))),
     read(
+        "project.admission.capacity",
+        "dashboard.read",
+        P,
+        "Live admission artifact pressure and settlement candidates for one project",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{id}/admission-capacity",
+        &[("id", "project_id")],
+    ))),
+    read(
         "project.revision.show",
         "dashboard.read",
         P,
@@ -244,6 +254,13 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
         "/api/status",
     ),
+    read(
+        "server.release_checks",
+        "dashboard.read",
+        TargetRule::Own,
+        "Whether a commit of the configured AQ Server release may be deployed: the exact repository, push event, branch, commit, workflow, run id and conclusion of each required GitHub Actions workflow (ci.yml and server-image.yml on main by default), read through the server's GitHub App with no credential exposed. state is qualified only when every required run succeeded, pending until each has finished, and failed, cancelled or superseded otherwise; runs for a pull request, another branch or another commit are listed as ignored and never qualify. rollout cross-checks the deployed commit and any open or last server.deploy; ready_to_deploy is true only when nothing blocks (not_ready says what does). Read-only: deploying stays server.deploy",
+    )
+    .with_owner(Some(Route::get("/api/server/release-checks/{commit}", &[]))),
     owner(
         "supervisor.list",
         "dashboard.read",

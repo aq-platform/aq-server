@@ -12,8 +12,9 @@ pub const OWNER: &str = "aq.d1.default-policy-publication@1";
 mod candidate;
 mod outcome;
 pub use candidate::{Candidate, SavedCheckpoint};
-pub use outcome::{PublicationStatus, Recorded};
+pub use outcome::{PublicationStatus, Recorded, moved_target};
 
+#[derive(Clone)]
 pub struct PublicationTarget {
     pub report_id: Uuid,
     project: Uuid,
@@ -39,6 +40,21 @@ impl PublicationTarget {
             publish_op: Uuid::new_v5(&report_id, b"aq.d1.default-policy.publish"),
         }
     }
+    /// The same publication re-applied on `observed`, the target head a definitive
+    /// `target_moved` refusal reported (nothing was pushed). Its operation IDs are
+    /// derived from the observed head, so a replay rebuilds the same chain from the
+    /// journal and each push is still sent at most once.
+    pub fn rebased(&self, observed: &ObjectId) -> Self {
+        let op = |kind: &str| {
+            let name = format!("aq.d1.default-policy.{kind}.rebased:{}", observed.hex);
+            Uuid::new_v5(&self.report_id, name.as_bytes())
+        };
+        Self {
+            candidate_op: op("candidate"),
+            publish_op: op("publish"),
+            ..self.clone()
+        }
+    }
     pub fn context(&self, operation_id: Uuid) -> OperationContext {
         OperationContext {
             operation_id,
@@ -58,13 +74,16 @@ impl PublicationTarget {
         }
     }
     /// Compare and advance the recorded head while the owner holds the target lock.
+    /// `recorded` is the head AQ had recorded when this publication started; `base`
+    /// is the commit the candidate was built on (the observed target after a
+    /// rebase, which AQ did not publish itself).
     pub fn advance(
         &self,
         current: Option<&SourceHead>,
-        base: &ObjectId,
+        (recorded, base): (&ObjectId, &ObjectId),
         oid: String,
     ) -> Result<Option<SourceHead>, crate::DeliveryError> {
-        if current.is_some_and(|head| head.oid != base.hex) {
+        if current.is_some_and(|head| head.oid != recorded.hex) {
             return Ok(None);
         }
         let head = SourceHead {

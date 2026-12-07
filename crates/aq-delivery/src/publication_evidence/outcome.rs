@@ -1,5 +1,18 @@
 use super::*;
-use crate::DeliveryOutcome;
+use crate::{DeliveryOutcome, PublicationRefusal, RefusalReason};
+/// The target head of a definitive `target_moved` refusal: nothing was pushed, and
+/// the target moved past the expected old head (for example a commit pushed to main
+/// outside AQ). The retained result is re-applied on it, never discarded.
+pub fn moved_target(outcome: &DeliveryOutcome) -> Option<&ObjectId> {
+    match outcome {
+        DeliveryOutcome::Refused(PublicationRefusal {
+            reason: RefusalReason::TargetMoved,
+            observed_target: Some(observed),
+            ..
+        }) => Some(observed),
+        _ => None,
+    }
+}
 pub enum Recorded {
     Published { outcome: Value, head: String },
     Unpublished(Value),

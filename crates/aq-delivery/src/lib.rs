@@ -4,12 +4,15 @@
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
 pub mod artifact_files;
 pub mod commands;
+pub mod delivered_ancestry;
 
 pub use commands::default_branch_checks;
 pub mod diff_patch;
+pub mod external_merge;
 pub mod git_grant;
 pub mod github;
 mod intent;
+pub mod local_integration;
 pub mod main_sync;
 pub mod migration_renumber;
 pub mod offer_source;
@@ -26,12 +29,13 @@ pub mod result_patch;
 pub mod result_work;
 pub mod retained_publication;
 mod retained_source;
+pub mod reviewed_revision;
 pub mod source_checks;
 pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
-    BranchDeletion, Checks, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequest, PullRequestState, QueueWait,
+    BaseProtection, BranchDeletion, Checks, GitHubRepository, MergeMethod, MergeOutcome,
+    MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,

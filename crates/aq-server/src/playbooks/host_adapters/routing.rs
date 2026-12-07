@@ -25,18 +25,25 @@ pub trait RoutingPort: Send + Sync {
     async fn environments(&self, project: Uuid) -> Result<host10::Environments>;
 }
 
+pub(super) async fn task_location(
+    db: impl PgExecutor<'_>,
+    task: Uuid,
+) -> Result<Option<(Uuid, Uuid)>> {
+    let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT workspace_id,project_id FROM route_needed_emissions WHERE task_id=$1",
+    )
+    .bind(task)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.and_then(|(workspace, project)| workspace.zip(project)))
+}
+
 /// Production port: the server's routing, bindings and attempt history.
 pub struct ServerRouting(pub crate::AppState);
 #[async_trait::async_trait]
 impl RoutingPort for ServerRouting {
     async fn located(&self, task: Uuid) -> Result<Option<(Uuid, Uuid)>> {
-        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-            "SELECT workspace_id,project_id FROM route_needed_emissions WHERE task_id=$1",
-        )
-        .bind(task)
-        .fetch_optional(&self.0.store.pool)
-        .await?;
-        Ok(row.and_then(|(workspace, project)| workspace.zip(project)))
+        task_location(&self.0.store.pool, task).await
     }
     async fn on_router(&self, project: Uuid) -> Result<bool> {
         // Every bound project's tasks are routed (spec 0014 §5.2).

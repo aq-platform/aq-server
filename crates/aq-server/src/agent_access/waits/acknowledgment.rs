@@ -36,6 +36,30 @@ pub async fn ack(
     if !same_lineage(&stored.snapshot.registration().binding, &ack.successor) {
         return Ok(refused(request, wire::RefusalCode::ScopeDenied));
     }
+    // A suspended wait can only consume the server-issued attachment. The
+    // generic H4 acknowledgment is not a second admission authority.
+    if let Some(row) = sqlx::query(
+        "SELECT attachment,attachment_digest FROM hibernation_suspensions WHERE continuation_id=$1",
+    )
+    .bind(ack.continuation.continuation_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        let attachment: Option<Value> = row.get("attachment");
+        let attachment = attachment
+            .map(serde_json::from_value::<wire::ContinuationAttachment>)
+            .transpose()?;
+        let digest: Option<String> = row.get("attachment_digest");
+        if attachment.as_ref().is_none_or(|a| {
+            a.admission_id != ack.admission_id
+                || a.continuation != ack.continuation
+                || a.successor != ack.successor
+                || a.outcome != ack.outcome
+        }) || digest.as_deref() != Some(ack.attachment_digest.as_str())
+        {
+            return Ok(refused(request, wire::RefusalCode::StaleGeneration));
+        }
+    }
 
     if let Some(response) = admission.replay(&mut tx).await? {
         return Ok(response);

@@ -68,6 +68,17 @@
       "format": "uint32",
       "minimum": 0
     },
+    "slot_availability": {
+      "description": "Complete journal snapshot for the authenticated node and its current boot.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SlotAvailabilityReport"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "source": {
       "$ref": "#/$defs/LoadSource"
     }
@@ -168,6 +179,66 @@
       "enum": [
         "local",
         "cloud"
+      ]
+    },
+    "SlotAvailabilityReport": {
+      "type": "object",
+      "properties": {
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "node_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "observed_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unavailable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnavailableSlot"
+          },
+          "maxItems": 1024
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "boot_id",
+        "observed_at_ms",
+        "unavailable"
+      ]
+    },
+    "UnavailableSlot": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "since_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "slot": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "slot",
+        "code",
+        "since_ms"
       ]
     }
   }

@@ -10,7 +10,7 @@ use aq_admission::{Digest, TaskRevision};
 /// The attempt's retained startup projection of its task, if it can be read.
 /// The caller rolls `tx` back after this read: a failed read only leaves the
 /// pinned revision.
-pub(super) async fn retained_context(
+pub(crate) async fn retained_context(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Option<Value> {

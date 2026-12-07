@@ -1,0 +1,4652 @@
+{
+  "continuation_request": {
+    "$defs": {
+      "Binding": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionIdentity"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "task_id",
+          "lineage_id",
+          "attempt_id",
+          "attempt_generation",
+          "session"
+        ],
+        "type": "object"
+      },
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "SessionIdentity": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "boot_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "remote",
+                "type": "string"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node_id",
+              "boot_id",
+              "attempt_id",
+              "assignment_generation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "central",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "authority_id",
+              "session_id",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "continuation_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "fresh_offer_digest": {
+        "$ref": "#/$defs/Digest"
+      },
+      "successor": {
+        "$ref": "#/$defs/Binding"
+      }
+    },
+    "required": [
+      "continuation_id",
+      "successor",
+      "fresh_offer_digest"
+    ],
+    "title": "ContinuationRequest",
+    "type": "object"
+  },
+  "directives": {
+    "$defs": {
+      "ArtifactRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "id": {
+            "$ref": "#/$defs/Text"
+          },
+          "version": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "ArtifactRole": {
+        "enum": [
+          "source",
+          "checkpoint",
+          "transcript",
+          "result"
+        ],
+        "type": "string"
+      },
+      "Binding": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionIdentity"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "task_id",
+          "lineage_id",
+          "attempt_id",
+          "attempt_generation",
+          "session"
+        ],
+        "type": "object"
+      },
+      "BootstrapAck": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledgment_receipt": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "admission_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "attachment_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "outcome": {
+            "$ref": "#/$defs/OutcomeRef"
+          },
+          "successor": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "required": [
+          "admission_id",
+          "continuation",
+          "successor",
+          "attachment_digest",
+          "outcome",
+          "acknowledgment_receipt"
+        ],
+        "type": "object"
+      },
+      "Capability": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/Text"
+          },
+          "version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "CategorySemantics": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "declared_disjoint",
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "policy"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "may_overlap",
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "policy"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Checkpoint": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "claim": {
+            "$ref": "#/$defs/CheckpointClaim"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "claim"
+        ],
+        "type": "object"
+      },
+      "CheckpointClaim": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "supplied",
+                "type": "string"
+              },
+              "summary": {
+                "$ref": "#/$defs/SummaryClaim"
+              },
+              "summary_digest": {
+                "$ref": "#/$defs/Digest"
+              }
+            },
+            "required": [
+              "kind",
+              "summary",
+              "summary_digest"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "missing",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Completeness": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reported_complete",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "partial",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "gap",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ContinuationAttachment": {
+        "additionalProperties": false,
+        "properties": {
+          "admission_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "fresh_offer_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "held_task_message_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "native_resume": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "$ref": "#/$defs/OutcomeRef"
+          },
+          "pending_operation_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "predecessor": {
+            "$ref": "#/$defs/Binding"
+          },
+          "remaining": {
+            "$ref": "#/$defs/RemainingBudgets"
+          },
+          "retained": {
+            "items": {
+              "$ref": "#/$defs/RetentionReceipt"
+            },
+            "type": "array"
+          },
+          "successor": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "required": [
+          "admission_id",
+          "continuation",
+          "predecessor",
+          "successor",
+          "fresh_offer_digest",
+          "outcome",
+          "retained",
+          "pending_operation_ids",
+          "held_task_message_ids",
+          "remaining"
+        ],
+        "type": "object"
+      },
+      "ContinuationRef": {
+        "additionalProperties": false,
+        "properties": {
+          "continuation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait": {
+            "$ref": "#/$defs/WaitRef"
+          }
+        },
+        "required": [
+          "continuation_id",
+          "generation",
+          "wait"
+        ],
+        "type": "object"
+      },
+      "Cost": {
+        "description": "An estimate is explicitly not an invoice. Reported charges still require\nprovenance/owner verification; no wire claim authorizes double-billing.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "amount_microunits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "currency": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "provider_reported",
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "amount_microunits",
+              "currency",
+              "receipt"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "allocation_policy": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "amount_microunits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "basis": {
+                "$ref": "#/$defs/EstimateBasis"
+              },
+              "currency": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "non_invoice_estimate",
+                "type": "string"
+              },
+              "rate_card": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "amount_microunits",
+              "currency",
+              "rate_card",
+              "basis",
+              "allocation_policy"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CostBudget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "not_configured",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "basis": {
+                "$ref": "#/$defs/EstimateBasis"
+              },
+              "currency": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "soft_estimate_remaining",
+                "type": "string"
+              },
+              "rate_card": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "remaining_microunits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "remaining_microunits",
+              "currency",
+              "rate_card",
+              "basis"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Counter": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "known",
+                "type": "string"
+              },
+              "value": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CounterBasis": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "per_call",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "counter_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "counter_id": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "cumulative",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "counter_id",
+              "counter_generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Counters": {
+        "additionalProperties": false,
+        "properties": {
+          "cache_read": {
+            "$ref": "#/$defs/Counter"
+          },
+          "cache_write": {
+            "$ref": "#/$defs/Counter"
+          },
+          "input": {
+            "$ref": "#/$defs/Counter"
+          },
+          "output": {
+            "$ref": "#/$defs/Counter"
+          },
+          "reasoning": {
+            "$ref": "#/$defs/Counter"
+          }
+        },
+        "required": [
+          "input",
+          "output",
+          "cache_read",
+          "cache_write",
+          "reasoning"
+        ],
+        "type": "object"
+      },
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "EffectsObservation": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "pending",
+                "type": "string"
+              },
+              "operation_ids": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "operation_ids"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reconciled",
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "receipt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EstimateBasis": {
+        "enum": [
+          "token_rates",
+          "subscription_allocation",
+          "local_model_allocation"
+        ],
+        "type": "string"
+      },
+      "EventRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "event_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "GapReason": {
+        "enum": [
+          "source_missing",
+          "rotated",
+          "truncated",
+          "malformed",
+          "unsupported_format",
+          "spool_overflow",
+          "redacted",
+          "replay_unavailable"
+        ],
+        "type": "string"
+      },
+      "Message": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/Observation"
+              },
+              "kind": {
+                "const": "observation",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ObservationBatch"
+              },
+              "kind": {
+                "const": "batch",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/Checkpoint"
+              },
+              "kind": {
+                "const": "checkpoint",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/SuspensionIntent"
+              },
+              "kind": {
+                "const": "suspend",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ParkingReport"
+              },
+              "kind": {
+                "const": "parking",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ContinuationAttachment"
+              },
+              "kind": {
+                "const": "continuation",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/BootstrapAck"
+              },
+              "kind": {
+                "const": "bootstrap_ack",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Observation": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "kind": {
+            "$ref": "#/$defs/ObservationKind"
+          },
+          "observed_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provenance": {
+            "$ref": "#/$defs/Provenance"
+          },
+          "sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "binding",
+          "provenance",
+          "sequence",
+          "observed_at_ms",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ObservationBatch": {
+        "additionalProperties": false,
+        "properties": {
+          "boot_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/$defs/ObservationRecord"
+            },
+            "type": "array"
+          },
+          "first_sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "boot_id",
+          "first_sequence",
+          "last_sequence",
+          "events"
+        ],
+        "type": "object"
+      },
+      "ObservationKind": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "in_turn": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "turn_boundary",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "in_turn"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "kind": {
+                "const": "text_reference",
+                "type": "string"
+              },
+              "role": {
+                "$ref": "#/$defs/TextRole"
+              },
+              "utf8_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "role",
+              "content",
+              "utf8_bytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "call_id": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "tool_started",
+                "type": "string"
+              },
+              "tool_name": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "call_id",
+              "tool_name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "call_id": {
+                "$ref": "#/$defs/Text"
+              },
+              "content": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "kind": {
+                "const": "tool_result",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "call_id",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "kind": {
+                "const": "question",
+                "type": "string"
+              },
+              "question_id": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "question_id",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "provider_error",
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "code",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "usage",
+                "type": "string"
+              },
+              "usage": {
+                "$ref": "#/$defs/Usage"
+              }
+            },
+            "required": [
+              "kind",
+              "usage"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "affected": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCursor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "const": "gap",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/GapReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ObservationRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/Observation"
+          },
+          "body_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "event_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "body",
+          "body_digest"
+        ],
+        "type": "object"
+      },
+      "OutcomeRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "outcome_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait": {
+            "$ref": "#/$defs/WaitRef"
+          }
+        },
+        "required": [
+          "outcome_id",
+          "wait",
+          "revision",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "Packet": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/PacketBody"
+          },
+          "body_digest": {
+            "$ref": "#/$defs/Digest"
+          }
+        },
+        "required": [
+          "body",
+          "body_digest"
+        ],
+        "type": "object"
+      },
+      "PacketBody": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "$ref": "#/$defs/Message"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "required_capabilities": {
+            "items": {
+              "$ref": "#/$defs/Capability"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "message_id",
+          "required_capabilities",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ParkingReport": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "central_receipts": {
+            "items": {
+              "$ref": "#/$defs/RetentionReceipt"
+            },
+            "type": "array"
+          },
+          "compute_released": {
+            "type": "boolean"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "disk_release_directive": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disposition": {
+            "$ref": "#/$defs/SuspensionDisposition"
+          },
+          "effects": {
+            "$ref": "#/$defs/EffectsObservation"
+          },
+          "local_retained_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protected_disk_released": {
+            "type": "boolean"
+          },
+          "stop": {
+            "$ref": "#/$defs/StopObservation"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "disposition",
+          "stop",
+          "local_retained_bytes",
+          "central_receipts",
+          "effects",
+          "compute_released",
+          "protected_disk_released"
+        ],
+        "type": "object"
+      },
+      "Provenance": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "$ref": "#/$defs/SourceCursor"
+          },
+          "native_session_key": {
+            "$ref": "#/$defs/Text"
+          },
+          "parser": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "raw_record": {
+            "$ref": "#/$defs/RawRecordEvidence"
+          },
+          "source_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source_kind": {
+            "$ref": "#/$defs/SourceKind"
+          }
+        },
+        "required": [
+          "source_id",
+          "source_generation",
+          "source_kind",
+          "native_session_key",
+          "cursor",
+          "parser",
+          "raw_record"
+        ],
+        "type": "object"
+      },
+      "ProviderCall": {
+        "additionalProperties": false,
+        "properties": {
+          "account_reference": {
+            "$ref": "#/$defs/Text"
+          },
+          "model": {
+            "$ref": "#/$defs/Text"
+          },
+          "native_call_id": {
+            "$ref": "#/$defs/Text"
+          },
+          "provider": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "required": [
+          "provider",
+          "account_reference",
+          "model",
+          "native_call_id"
+        ],
+        "type": "object"
+      },
+      "RawRecordEvidence": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "byte_length": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "kind": {
+                "const": "available",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "digest",
+              "byte_length"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unavailable",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/GapReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RemainingBudgets": {
+        "additionalProperties": false,
+        "properties": {
+          "cost": {
+            "$ref": "#/$defs/CostBudget"
+          },
+          "ledger_checkpoint": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "remaining_elapsed_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remaining_failure_retries": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lineage_id",
+          "policy",
+          "ledger_checkpoint",
+          "remaining_failure_retries",
+          "remaining_elapsed_ms",
+          "cost"
+        ],
+        "type": "object"
+      },
+      "RetentionReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "binding_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owner": {
+            "$ref": "#/$defs/Text"
+          },
+          "receipt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "retained_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retained_until_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "role": {
+            "$ref": "#/$defs/ArtifactRole"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "owner",
+          "binding_digest",
+          "artifact",
+          "role",
+          "bytes",
+          "retained_at_ms",
+          "retained_until_ms"
+        ],
+        "type": "object"
+      },
+      "SessionIdentity": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "boot_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "remote",
+                "type": "string"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node_id",
+              "boot_id",
+              "attempt_id",
+              "assignment_generation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "central",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "authority_id",
+              "session_id",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SourceCursor": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "bytes",
+                "type": "string"
+              },
+              "start": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "record",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SourceKind": {
+        "enum": [
+          "native_transcript",
+          "structured_provider_event",
+          "retained_replay"
+        ],
+        "type": "string"
+      },
+      "StopObservation": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "guardian_instance_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "reported_stopped",
+                "type": "string"
+              },
+              "observation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "observed_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "proof": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "writer_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "writer_set_digest": {
+                "$ref": "#/$defs/Digest"
+              }
+            },
+            "required": [
+              "kind",
+              "observation_id",
+              "guardian_instance_id",
+              "writer_set_digest",
+              "writer_count",
+              "observed_at_ms",
+              "proof"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SummaryClaim": {
+        "additionalProperties": false,
+        "properties": {
+          "context_references": {
+            "items": {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            "type": "array"
+          },
+          "pending_operation_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "$ref": "#/$defs/SummaryText"
+          }
+        },
+        "required": [
+          "text",
+          "context_references",
+          "pending_operation_ids"
+        ],
+        "type": "object"
+      },
+      "SummaryText": {
+        "maxLength": 16384,
+        "minLength": 1,
+        "type": "string"
+      },
+      "SuspensionDisposition": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "preparing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "held",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "stopped_retaining",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "retained_suspended",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SuspensionIntent": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "deadline_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issued_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_summary_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retention_policy": {
+            "$ref": "#/$defs/ArtifactRef"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "issued_at_ms",
+          "deadline_ms",
+          "max_summary_bytes",
+          "retention_policy"
+        ],
+        "type": "object"
+      },
+      "Text": {
+        "description": "Nonempty UTF-8 text, at most 512 bytes; no control characters.",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "TextRole": {
+        "enum": [
+          "assistant",
+          "user"
+        ],
+        "type": "string"
+      },
+      "UnknownReason": {
+        "enum": [
+          "not_reported",
+          "unsupported",
+          "source_gap",
+          "not_applicable",
+          "incomplete"
+        ],
+        "type": "string"
+      },
+      "Usage": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "$ref": "#/$defs/CounterBasis"
+          },
+          "call": {
+            "$ref": "#/$defs/ProviderCall"
+          },
+          "category_semantics": {
+            "$ref": "#/$defs/CategorySemantics"
+          },
+          "completeness": {
+            "$ref": "#/$defs/Completeness"
+          },
+          "correction_of": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EventRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cost": {
+            "$ref": "#/$defs/Cost"
+          },
+          "counters": {
+            "$ref": "#/$defs/Counters"
+          }
+        },
+        "required": [
+          "call",
+          "basis",
+          "counters",
+          "category_semantics",
+          "cost",
+          "completeness"
+        ],
+        "type": "object"
+      },
+      "WaitRef": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "predicate_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "wait_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "wait_id",
+          "generation",
+          "predicate_digest"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "continuation": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Packet"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "disk_release": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "suspend": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Packet"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "title": "Directives",
+    "type": "object"
+  },
+  "effects_request": {
+    "$defs": {
+      "Binding": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionIdentity"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "task_id",
+          "lineage_id",
+          "attempt_id",
+          "attempt_generation",
+          "session"
+        ],
+        "type": "object"
+      },
+      "ContinuationRef": {
+        "additionalProperties": false,
+        "properties": {
+          "continuation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait": {
+            "$ref": "#/$defs/WaitRef"
+          }
+        },
+        "required": [
+          "continuation_id",
+          "generation",
+          "wait"
+        ],
+        "type": "object"
+      },
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "InputFence": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "checkpoint_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "checkpoint_digest"
+        ],
+        "type": "object"
+      },
+      "SessionIdentity": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "boot_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "remote",
+                "type": "string"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node_id",
+              "boot_id",
+              "attempt_id",
+              "assignment_generation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "central",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "authority_id",
+              "session_id",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WaitRef": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "predicate_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "wait_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "wait_id",
+          "generation",
+          "predicate_digest"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "fence": {
+        "$ref": "#/$defs/InputFence"
+      },
+      "operation_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "fence",
+      "operation_ids"
+    ],
+    "title": "EffectsRequest",
+    "type": "object"
+  },
+  "effects_response": {
+    "$defs": {
+      "ArtifactRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "id": {
+            "$ref": "#/$defs/Text"
+          },
+          "version": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "Binding": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionIdentity"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "task_id",
+          "lineage_id",
+          "attempt_id",
+          "attempt_generation",
+          "session"
+        ],
+        "type": "object"
+      },
+      "ContinuationRef": {
+        "additionalProperties": false,
+        "properties": {
+          "continuation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait": {
+            "$ref": "#/$defs/WaitRef"
+          }
+        },
+        "required": [
+          "continuation_id",
+          "generation",
+          "wait"
+        ],
+        "type": "object"
+      },
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "EffectsObservation": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "pending",
+                "type": "string"
+              },
+              "operation_ids": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "operation_ids"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reconciled",
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "receipt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "InputFence": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "checkpoint_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "checkpoint_digest"
+        ],
+        "type": "object"
+      },
+      "SessionIdentity": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "boot_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "remote",
+                "type": "string"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node_id",
+              "boot_id",
+              "attempt_id",
+              "assignment_generation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "central",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "authority_id",
+              "session_id",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Text": {
+        "description": "Nonempty UTF-8 text, at most 512 bytes; no control characters.",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "WaitRef": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "predicate_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "wait_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "wait_id",
+          "generation",
+          "predicate_digest"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "fence": {
+        "$ref": "#/$defs/InputFence"
+      },
+      "observation": {
+        "$ref": "#/$defs/EffectsObservation"
+      }
+    },
+    "required": [
+      "fence",
+      "observation"
+    ],
+    "title": "EffectsResponse",
+    "type": "object"
+  },
+  "fetch_query": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "attempt_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "limit": {
+        "default": 262144,
+        "format": "uint",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "attempt_id"
+    ],
+    "title": "FetchQuery",
+    "type": "object"
+  },
+  "packet": {
+    "$defs": {
+      "ArtifactRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "id": {
+            "$ref": "#/$defs/Text"
+          },
+          "version": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "ArtifactRole": {
+        "enum": [
+          "source",
+          "checkpoint",
+          "transcript",
+          "result"
+        ],
+        "type": "string"
+      },
+      "Binding": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionIdentity"
+          },
+          "task_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "task_id",
+          "lineage_id",
+          "attempt_id",
+          "attempt_generation",
+          "session"
+        ],
+        "type": "object"
+      },
+      "BootstrapAck": {
+        "additionalProperties": false,
+        "properties": {
+          "acknowledgment_receipt": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "admission_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "attachment_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "outcome": {
+            "$ref": "#/$defs/OutcomeRef"
+          },
+          "successor": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "required": [
+          "admission_id",
+          "continuation",
+          "successor",
+          "attachment_digest",
+          "outcome",
+          "acknowledgment_receipt"
+        ],
+        "type": "object"
+      },
+      "Capability": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/Text"
+          },
+          "version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "CategorySemantics": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "declared_disjoint",
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "policy"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "may_overlap",
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "policy"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Checkpoint": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "claim": {
+            "$ref": "#/$defs/CheckpointClaim"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "claim"
+        ],
+        "type": "object"
+      },
+      "CheckpointClaim": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "supplied",
+                "type": "string"
+              },
+              "summary": {
+                "$ref": "#/$defs/SummaryClaim"
+              },
+              "summary_digest": {
+                "$ref": "#/$defs/Digest"
+              }
+            },
+            "required": [
+              "kind",
+              "summary",
+              "summary_digest"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "missing",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Completeness": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reported_complete",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "partial",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "gap",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ContinuationAttachment": {
+        "additionalProperties": false,
+        "properties": {
+          "admission_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "fresh_offer_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "held_task_message_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "native_resume": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "$ref": "#/$defs/OutcomeRef"
+          },
+          "pending_operation_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "predecessor": {
+            "$ref": "#/$defs/Binding"
+          },
+          "remaining": {
+            "$ref": "#/$defs/RemainingBudgets"
+          },
+          "retained": {
+            "items": {
+              "$ref": "#/$defs/RetentionReceipt"
+            },
+            "type": "array"
+          },
+          "successor": {
+            "$ref": "#/$defs/Binding"
+          }
+        },
+        "required": [
+          "admission_id",
+          "continuation",
+          "predecessor",
+          "successor",
+          "fresh_offer_digest",
+          "outcome",
+          "retained",
+          "pending_operation_ids",
+          "held_task_message_ids",
+          "remaining"
+        ],
+        "type": "object"
+      },
+      "ContinuationRef": {
+        "additionalProperties": false,
+        "properties": {
+          "continuation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait": {
+            "$ref": "#/$defs/WaitRef"
+          }
+        },
+        "required": [
+          "continuation_id",
+          "generation",
+          "wait"
+        ],
+        "type": "object"
+      },
+      "Cost": {
+        "description": "An estimate is explicitly not an invoice. Reported charges still require\nprovenance/owner verification; no wire claim authorizes double-billing.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "amount_microunits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "currency": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "provider_reported",
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "amount_microunits",
+              "currency",
+              "receipt"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "allocation_policy": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "amount_microunits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "basis": {
+                "$ref": "#/$defs/EstimateBasis"
+              },
+              "currency": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "non_invoice_estimate",
+                "type": "string"
+              },
+              "rate_card": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "amount_microunits",
+              "currency",
+              "rate_card",
+              "basis",
+              "allocation_policy"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CostBudget": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "not_configured",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "basis": {
+                "$ref": "#/$defs/EstimateBasis"
+              },
+              "currency": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "soft_estimate_remaining",
+                "type": "string"
+              },
+              "rate_card": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "remaining_microunits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "remaining_microunits",
+              "currency",
+              "rate_card",
+              "basis"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Counter": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "known",
+                "type": "string"
+              },
+              "value": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/UnknownReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CounterBasis": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "per_call",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "counter_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "counter_id": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "cumulative",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "counter_id",
+              "counter_generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Counters": {
+        "additionalProperties": false,
+        "properties": {
+          "cache_read": {
+            "$ref": "#/$defs/Counter"
+          },
+          "cache_write": {
+            "$ref": "#/$defs/Counter"
+          },
+          "input": {
+            "$ref": "#/$defs/Counter"
+          },
+          "output": {
+            "$ref": "#/$defs/Counter"
+          },
+          "reasoning": {
+            "$ref": "#/$defs/Counter"
+          }
+        },
+        "required": [
+          "input",
+          "output",
+          "cache_read",
+          "cache_write",
+          "reasoning"
+        ],
+        "type": "object"
+      },
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "EffectsObservation": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "pending",
+                "type": "string"
+              },
+              "operation_ids": {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "operation_ids"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reconciled",
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
+            },
+            "required": [
+              "kind",
+              "receipt"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EstimateBasis": {
+        "enum": [
+          "token_rates",
+          "subscription_allocation",
+          "local_model_allocation"
+        ],
+        "type": "string"
+      },
+      "EventRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "event_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "GapReason": {
+        "enum": [
+          "source_missing",
+          "rotated",
+          "truncated",
+          "malformed",
+          "unsupported_format",
+          "spool_overflow",
+          "redacted",
+          "replay_unavailable"
+        ],
+        "type": "string"
+      },
+      "Message": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/Observation"
+              },
+              "kind": {
+                "const": "observation",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ObservationBatch"
+              },
+              "kind": {
+                "const": "batch",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/Checkpoint"
+              },
+              "kind": {
+                "const": "checkpoint",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/SuspensionIntent"
+              },
+              "kind": {
+                "const": "suspend",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ParkingReport"
+              },
+              "kind": {
+                "const": "parking",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ContinuationAttachment"
+              },
+              "kind": {
+                "const": "continuation",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/BootstrapAck"
+              },
+              "kind": {
+                "const": "bootstrap_ack",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Observation": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "kind": {
+            "$ref": "#/$defs/ObservationKind"
+          },
+          "observed_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provenance": {
+            "$ref": "#/$defs/Provenance"
+          },
+          "sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "binding",
+          "provenance",
+          "sequence",
+          "observed_at_ms",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ObservationBatch": {
+        "additionalProperties": false,
+        "properties": {
+          "boot_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/$defs/ObservationRecord"
+            },
+            "type": "array"
+          },
+          "first_sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "boot_id",
+          "first_sequence",
+          "last_sequence",
+          "events"
+        ],
+        "type": "object"
+      },
+      "ObservationKind": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "in_turn": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "turn_boundary",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "in_turn"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "kind": {
+                "const": "text_reference",
+                "type": "string"
+              },
+              "role": {
+                "$ref": "#/$defs/TextRole"
+              },
+              "utf8_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "role",
+              "content",
+              "utf8_bytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "call_id": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "tool_started",
+                "type": "string"
+              },
+              "tool_name": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "call_id",
+              "tool_name"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "call_id": {
+                "$ref": "#/$defs/Text"
+              },
+              "content": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "kind": {
+                "const": "tool_result",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "call_id",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "kind": {
+                "const": "question",
+                "type": "string"
+              },
+              "question_id": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "question_id",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "provider_error",
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "code",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "usage",
+                "type": "string"
+              },
+              "usage": {
+                "$ref": "#/$defs/Usage"
+              }
+            },
+            "required": [
+              "kind",
+              "usage"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "affected": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SourceCursor"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "const": "gap",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/GapReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ObservationRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/Observation"
+          },
+          "body_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "event_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "body",
+          "body_digest"
+        ],
+        "type": "object"
+      },
+      "OutcomeRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "outcome_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wait": {
+            "$ref": "#/$defs/WaitRef"
+          }
+        },
+        "required": [
+          "outcome_id",
+          "wait",
+          "revision",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "PacketBody": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "$ref": "#/$defs/Message"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "required_capabilities": {
+            "items": {
+              "$ref": "#/$defs/Capability"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "message_id",
+          "required_capabilities",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ParkingReport": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "central_receipts": {
+            "items": {
+              "$ref": "#/$defs/RetentionReceipt"
+            },
+            "type": "array"
+          },
+          "compute_released": {
+            "type": "boolean"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "disk_release_directive": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disposition": {
+            "$ref": "#/$defs/SuspensionDisposition"
+          },
+          "effects": {
+            "$ref": "#/$defs/EffectsObservation"
+          },
+          "local_retained_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protected_disk_released": {
+            "type": "boolean"
+          },
+          "stop": {
+            "$ref": "#/$defs/StopObservation"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "disposition",
+          "stop",
+          "local_retained_bytes",
+          "central_receipts",
+          "effects",
+          "compute_released",
+          "protected_disk_released"
+        ],
+        "type": "object"
+      },
+      "Provenance": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "$ref": "#/$defs/SourceCursor"
+          },
+          "native_session_key": {
+            "$ref": "#/$defs/Text"
+          },
+          "parser": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "raw_record": {
+            "$ref": "#/$defs/RawRecordEvidence"
+          },
+          "source_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source_kind": {
+            "$ref": "#/$defs/SourceKind"
+          }
+        },
+        "required": [
+          "source_id",
+          "source_generation",
+          "source_kind",
+          "native_session_key",
+          "cursor",
+          "parser",
+          "raw_record"
+        ],
+        "type": "object"
+      },
+      "ProviderCall": {
+        "additionalProperties": false,
+        "properties": {
+          "account_reference": {
+            "$ref": "#/$defs/Text"
+          },
+          "model": {
+            "$ref": "#/$defs/Text"
+          },
+          "native_call_id": {
+            "$ref": "#/$defs/Text"
+          },
+          "provider": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "required": [
+          "provider",
+          "account_reference",
+          "model",
+          "native_call_id"
+        ],
+        "type": "object"
+      },
+      "RawRecordEvidence": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "byte_length": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "kind": {
+                "const": "available",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "digest",
+              "byte_length"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unavailable",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/GapReason"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RemainingBudgets": {
+        "additionalProperties": false,
+        "properties": {
+          "cost": {
+            "$ref": "#/$defs/CostBudget"
+          },
+          "ledger_checkpoint": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "remaining_elapsed_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remaining_failure_retries": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lineage_id",
+          "policy",
+          "ledger_checkpoint",
+          "remaining_failure_retries",
+          "remaining_elapsed_ms",
+          "cost"
+        ],
+        "type": "object"
+      },
+      "RetentionReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "binding_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "owner": {
+            "$ref": "#/$defs/Text"
+          },
+          "receipt_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "retained_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retained_until_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "role": {
+            "$ref": "#/$defs/ArtifactRole"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "owner",
+          "binding_digest",
+          "artifact",
+          "role",
+          "bytes",
+          "retained_at_ms",
+          "retained_until_ms"
+        ],
+        "type": "object"
+      },
+      "SessionIdentity": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "boot_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "remote",
+                "type": "string"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node_id",
+              "boot_id",
+              "attempt_id",
+              "assignment_generation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "central",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "authority_id",
+              "session_id",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SourceCursor": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "bytes",
+                "type": "string"
+              },
+              "start": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Text"
+              },
+              "kind": {
+                "const": "record",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SourceKind": {
+        "enum": [
+          "native_transcript",
+          "structured_provider_event",
+          "retained_replay"
+        ],
+        "type": "string"
+      },
+      "StopObservation": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "guardian_instance_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "reported_stopped",
+                "type": "string"
+              },
+              "observation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "observed_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "proof": {
+                "$ref": "#/$defs/ArtifactRef"
+              },
+              "writer_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "writer_set_digest": {
+                "$ref": "#/$defs/Digest"
+              }
+            },
+            "required": [
+              "kind",
+              "observation_id",
+              "guardian_instance_id",
+              "writer_set_digest",
+              "writer_count",
+              "observed_at_ms",
+              "proof"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SummaryClaim": {
+        "additionalProperties": false,
+        "properties": {
+          "context_references": {
+            "items": {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            "type": "array"
+          },
+          "pending_operation_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "$ref": "#/$defs/SummaryText"
+          }
+        },
+        "required": [
+          "text",
+          "context_references",
+          "pending_operation_ids"
+        ],
+        "type": "object"
+      },
+      "SummaryText": {
+        "maxLength": 16384,
+        "minLength": 1,
+        "type": "string"
+      },
+      "SuspensionDisposition": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "preparing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "held",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/$defs/Text"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "stopped_retaining",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "retained_suspended",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SuspensionIntent": {
+        "additionalProperties": false,
+        "properties": {
+          "binding": {
+            "$ref": "#/$defs/Binding"
+          },
+          "continuation": {
+            "$ref": "#/$defs/ContinuationRef"
+          },
+          "deadline_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issued_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_summary_bytes": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retention_policy": {
+            "$ref": "#/$defs/ArtifactRef"
+          }
+        },
+        "required": [
+          "binding",
+          "continuation",
+          "issued_at_ms",
+          "deadline_ms",
+          "max_summary_bytes",
+          "retention_policy"
+        ],
+        "type": "object"
+      },
+      "Text": {
+        "description": "Nonempty UTF-8 text, at most 512 bytes; no control characters.",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "TextRole": {
+        "enum": [
+          "assistant",
+          "user"
+        ],
+        "type": "string"
+      },
+      "UnknownReason": {
+        "enum": [
+          "not_reported",
+          "unsupported",
+          "source_gap",
+          "not_applicable",
+          "incomplete"
+        ],
+        "type": "string"
+      },
+      "Usage": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "$ref": "#/$defs/CounterBasis"
+          },
+          "call": {
+            "$ref": "#/$defs/ProviderCall"
+          },
+          "category_semantics": {
+            "$ref": "#/$defs/CategorySemantics"
+          },
+          "completeness": {
+            "$ref": "#/$defs/Completeness"
+          },
+          "correction_of": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EventRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cost": {
+            "$ref": "#/$defs/Cost"
+          },
+          "counters": {
+            "$ref": "#/$defs/Counters"
+          }
+        },
+        "required": [
+          "call",
+          "basis",
+          "counters",
+          "category_semantics",
+          "cost",
+          "completeness"
+        ],
+        "type": "object"
+      },
+      "WaitRef": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "predicate_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "wait_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "wait_id",
+          "generation",
+          "predicate_digest"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "$ref": "#/$defs/PacketBody"
+      },
+      "body_digest": {
+        "$ref": "#/$defs/Digest"
+      }
+    },
+    "required": [
+      "body",
+      "body_digest"
+    ],
+    "title": "Packet",
+    "type": "object"
+  },
+  "permit_issued": {
+    "$defs": {
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "ExecutionPermit": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_boot_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issued_boot_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "manifest_digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionIdentity"
+          }
+        },
+        "required": [
+          "session",
+          "manifest_digest",
+          "sequence",
+          "issued_boot_ms",
+          "expires_boot_ms"
+        ],
+        "type": "object"
+      },
+      "SessionIdentity": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "assignment_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "boot_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "remote",
+                "type": "string"
+              },
+              "node_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "node_id",
+              "boot_id",
+              "attempt_id",
+              "assignment_generation",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "authority_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "central",
+                "type": "string"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "authority_id",
+              "session_id",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "permit": {
+        "$ref": "#/$defs/ExecutionPermit"
+      },
+      "permit_id": {
+        "format": "uuid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "permit_id",
+      "permit"
+    ],
+    "title": "PermitIssued",
+    "type": "object"
+  },
+  "permit_request": {
+    "$defs": {
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "attempt_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "machine_boot_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "manifest_digest": {
+        "$ref": "#/$defs/Digest"
+      },
+      "now_boot_ms": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "operation_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "span_ms": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "operation_id",
+      "attempt_id",
+      "manifest_digest",
+      "machine_boot_id",
+      "now_boot_ms",
+      "span_ms"
+    ],
+    "title": "PermitRequest",
+    "type": "object"
+  },
+  "receipt": {
+    "$defs": {
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "ReceiptDisposition": {
+        "enum": [
+          "observation_recorded",
+          "suspension_recorded",
+          "checkpoint_recorded",
+          "parking_recorded",
+          "continuation_received",
+          "bootstrap_acknowledgment_recorded"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "body_digest": {
+        "$ref": "#/$defs/Digest"
+      },
+      "disposition": {
+        "$ref": "#/$defs/ReceiptDisposition"
+      },
+      "message_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "schema_version": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "through_sequence": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "schema_version",
+      "message_id",
+      "body_digest",
+      "disposition"
+    ],
+    "title": "Receipt",
+    "type": "object"
+  },
+  "retention_receipt": {
+    "$defs": {
+      "ArtifactRef": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "id": {
+            "$ref": "#/$defs/Text"
+          },
+          "version": {
+            "$ref": "#/$defs/Text"
+          }
+        },
+        "required": [
+          "id",
+          "version",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "ArtifactRole": {
+        "enum": [
+          "source",
+          "checkpoint",
+          "transcript",
+          "result"
+        ],
+        "type": "string"
+      },
+      "Digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "Text": {
+        "description": "Nonempty UTF-8 text, at most 512 bytes; no control characters.",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "artifact": {
+        "$ref": "#/$defs/ArtifactRef"
+      },
+      "binding_digest": {
+        "$ref": "#/$defs/Digest"
+      },
+      "bytes": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "owner": {
+        "$ref": "#/$defs/Text"
+      },
+      "receipt_id": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "retained_at_ms": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "retained_until_ms": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "role": {
+        "$ref": "#/$defs/ArtifactRole"
+      }
+    },
+    "required": [
+      "receipt_id",
+      "owner",
+      "binding_digest",
+      "artifact",
+      "role",
+      "bytes",
+      "retained_at_ms",
+      "retained_until_ms"
+    ],
+    "title": "RetentionReceipt",
+    "type": "object"
+  }
+}

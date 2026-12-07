@@ -45,6 +45,9 @@ pub fn action_summary(kind: &str) -> Option<&'static str> {
         "playbook.run.cancel" => "Request cancellation of a playbook run",
         "playbook.run.start" => "Start a run of the active playbook on a binding",
         "question.answer" => "Answer an agent's question to the owner",
+        "question.comment_decide" => {
+            "Approve a checkpoint question, record requested changes or ask one clarifying question from the owner's exact Results comment revision"
+        }
         "result.comment" => "Comment on a result revision",
         "result.evidence_waive" => "Waive a result's missing evidence, with a reason",
         "result.follow" => "Follow or unfollow a result",
@@ -75,7 +78,7 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
         "task.retry" => {
-            "Release a task whose attempt has settled for a replacement attempt; overrides a budget hold and records the reason; with fresh, starts a task held by a changed project binding from the current source"
+            "Release a settled attempt for replacement; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }
         "task.needs.set" => {
             "Set or clear a task’s environment capabilities before admission or after stopped work is reconciled"

@@ -205,15 +205,34 @@ subject revision and the single `expected_versions` entry (`task` or
   `schema.json`, which is the feature-off build's) sets what the task needs
   from its environment (Graph metadata `aq:needs`, a list of at most 32
   distinct capability labels) or clears it when `needs` is null, absent or
-  empty. It preserves other metadata keys. After a grant, only a direct owner
-  can change the needs of a successor. AQ requires current stopped-result
-  evidence and reconciled effects before the edit. The previous grant and
-  result keep their original environment. The same
-  build accepts `needs` on `task.create` and on each task of
+  empty. It accepts `{"service":"postgres"}` as an alias for the `"postgres"`
+  label and preserves other metadata keys. After a grant, AQ requires owner
+  authority, current stopped-result evidence and reconciled effects to edit
+  the needs of a successor. The previous grant and result keep their original
+  environment. The same build accepts `needs` on `task.create` and on each task of
   `task.graph.create`; a malformed list is `422`.
+
+  A project supervisor with the owner scope can describe `task.needs.set`
+  and send this command request for a task in its project. Include any
+  existing needs to keep them in the replacement list. Use the task's current
+  version and a fresh operation UUID.
+
+  ```json
+  {
+    "operation_id": "00000000-0000-4000-8000-000000000001",
+    "params": {
+      "project_id": "00000000-0000-4000-8000-000000000002",
+      "task_id": "00000000-0000-4000-8000-000000000003",
+      "expected_version": "4",
+      "needs": [{"service": "postgres"}]
+    }
+  }
+  ```
+
 - `task.route.set` puts an owner route on the task: `class` is
   `<parent>-<effort>` (for example `standard-high`), with optional `harnesses`
-  and `providers` limits. It is refused (`422`) when Settings assigns no profile
+  and `providers` limits: selection admits only a candidate on a listed
+  harness and provider, on every attempt. It is refused (`422`) when Settings assigns no profile
   to the class. `task.route.clear` removes the route and has no fields beyond
   the common ones. Both write Graph metadata `aq:route` against the expected
   task version and record the change in the route history; a stale version

@@ -1,11 +1,11 @@
 use crate::{
     Result, actions,
     cli::{Chat, History},
-    client::{read, submit},
-    error, unsupported,
+    client::{http_error, read, response, submit},
+    error, unsupported, with_operation,
 };
 use aq_human_http::Client;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 async fn discovery(http: &Client) -> Result<(Uuid, String)> {
@@ -55,6 +55,30 @@ pub async fn send(http: &Client, text: &str) -> Result<Value> {
     submit(http, &actions::message(id, revision, text)).await
 }
 pub async fn chat(http: &Client, args: &Chat) -> Result<Value> {
+    if args.decisions {
+        let (id, _) = discovery(http).await?;
+        return read(
+            http,
+            &format!("/api/human/conversations/{id}/decisions"),
+            &[],
+        )
+        .await;
+    }
+    if let (Some(decision), Some(revision), Some(text)) =
+        (args.decision, args.decision_revision, &args.once)
+    {
+        let (id, _) = discovery(http).await?;
+        let operation = args.operation_id.unwrap_or_else(Uuid::new_v4);
+        let path = format!("/api/human/conversations/{id}/decisions/{decision}/reply");
+        let body = json!({"operation_id":operation,"expected_revision":revision,"text":text});
+        let reply = http
+            .post_json_response(&path, &body)
+            .await
+            .map_err(|error| with_operation(http_error(error), operation))?;
+        let mut receipt = response(reply).map_err(|error| with_operation(error, operation))?;
+        receipt["operation_id"] = json!(operation);
+        return Ok(receipt);
+    }
     if args.once.is_none() {
         return history(http, &args.history).await;
     }

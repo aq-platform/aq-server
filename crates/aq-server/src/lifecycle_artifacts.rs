@@ -99,15 +99,7 @@ impl ChunkQuery {
         Ok(())
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FetchQuery {
-    attempt_id: Uuid,
-    #[serde(default)]
-    offset: u64,
-    #[serde(default = "chunk_size")]
-    limit: usize,
-}
+use aq_lifecycle_api::server::FetchQuery;
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/execution/artifacts/begin", post(begin))
@@ -368,7 +360,7 @@ async fn status(
 }
 /// Fetch a range of a retained artifact. The caller proves an attempt on the
 /// same (project, task, lineage) as the retaining attempt: the predecessor
-/// itself or any successor in its lineage. No other node or lineage may read.
+/// itself or any successor in its lineage, including on another node.
 async fn fetch(
     State(s): State<AppState>,
     headers: HeaderMap,

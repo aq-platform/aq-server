@@ -215,6 +215,7 @@ pub(super) async fn publish(
         _ => return Err(refused("launch session must be remote")),
     };
     sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state) VALUES($1,$2,$3,$4,$5,'profiled_v1',$6)").bind(binding.attempt_id).bind(built.spec.task.task_id).bind(node).bind(binding.offer_id).bind(session_id).bind(serde_json::to_value(&built.state).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
+    super::super::local_integration::bind(&mut tx, task, binding.attempt_id).await?;
     crate::task_workspace_resume::freeze(&mut tx, binding.attempt_id, scope).await?;
     if let Some(git) = &built.git {
         let record = aq_delivery::git_grant::record_locked(&mut tx, binding.attempt_id, git);
@@ -310,6 +311,17 @@ pub(super) async fn publish(
     aq_machine_control::slots::assign(&mut tx, binding.attempt_id, node, slot)
         .await
         .map_err(crate::machine_api::mapped)?;
+    // H5: the successor of a released suspended predecessor is the only one
+    // that can receive its continuation.
+    if let Some(replacement) = &built.decision.inputs.replacement {
+        crate::hibernation::bind_successor_locked(
+            &mut tx,
+            replacement.predecessor_attempt_id,
+            binding.attempt_id,
+            end,
+        )
+        .await?;
+    }
     // At this point the task and compatible slot passed publication's gates.
     // Keep the episode local to the transaction so a rollback cannot qualify.
     let capture = state.store.scheduling_diagnostics.as_ref();

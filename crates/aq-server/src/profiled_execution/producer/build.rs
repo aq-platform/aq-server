@@ -513,6 +513,22 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         attempt_generation: generation,
         session: session.clone(),
     };
+    let required_checks = if let Some(plan) = &compiled.integration {
+        let validator = aq_delivery::local_integration::required_check().validator;
+        set.retain(
+            state,
+            OwnerKind::Composition,
+            ArtifactBody::new(
+                ArtifactKind::Definition,
+                validator,
+                aq_delivery::local_integration::VALIDATOR,
+            ),
+        )
+        .await?;
+        plan.checks()
+    } else {
+        vec![]
+    };
     let outcome = ExpectedOutcomeDefinition {
         schema_version: 1,
         kind: OutcomeKind::SourceChangeReviewed,
@@ -531,7 +547,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         acceptance_criteria: criteria(&compiled.projection.context, task.task_id)?,
         validation_policy: validation,
         review,
-        required_checks: vec![],
+        required_checks,
     };
     outcome
         .validate()

@@ -11,6 +11,7 @@ use aq_profiles::{
     GraphAccessPolicy, GraphAccessPolicyKind,
     roles::{self, Snapshot, StartupInput, StartupText},
 };
+#[cfg(feature = "project_environments")]
 use aq_role_settings::refusals;
 use aq_selection::{CapabilitySnapshot, PreparedLaunch};
 use aq_session_api::Permission;
@@ -41,6 +42,7 @@ pub struct Compiled {
     /// A routed task's harness and provider limits (spec 0011 §4).
     pub route: Option<aq_routing::RouteLimits>,
     pub workspace_alternative: bool,
+    pub integration: Option<aq_delivery::local_integration::Plan>,
 }
 impl Compiled {
     pub fn launch(&self) -> Result<roles::Launch<'_>, AppError> {
@@ -152,6 +154,29 @@ pub async fn compile(
         let repo = (repository, binding.repository_binding_generation);
         aq_playbook_domain::retry_check::read(&state.store.pool, scope, repo, predecessor).await
     };
+    let integration = {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        super::super::local_integration::active(&mut conn, context.revision.task_id).await?
+    };
+    if let Some(plan) = &integration {
+        let raw = &context.context;
+        let content = aq_profiled_state::task_content::of(
+            &context.revision.task_id.to_string(),
+            &raw["node"],
+            raw["edges"]
+                .as_array()
+                .ok_or_else(|| refused("integration task edges unavailable"))?,
+        );
+        if context.truncated
+            || plan.project != project
+            || plan.repository != repository
+            || plan.generation != binding.repository_binding_generation
+            || plan.task.workspace_id != context.revision.workspace_id
+            || content.as_ref() != Some(&plan.original_content)
+        {
+            return Err(refused("integration task or repository content changed"));
+        }
+    }
     let requested = roles::requested_permissions(launch.role, project, repository);
     let effective = requested.effective(&ceilings, &ceilings);
     let requested = requested.into_permissions();
@@ -242,7 +267,20 @@ pub async fn compile(
     let mut prepared = Vec::new();
     for harness in harnesses {
         let reporting = super::result_startup::for_adapter(state, &harness.adapter)?;
-        let assembled = roles::assemble_startup(
+        let gate = crate::owner_gates::StartupGate {
+            task: &context.revision,
+            project,
+            project_revision: record.revision,
+            predecessor,
+            environment: &environment,
+            harness: &harness.harness,
+            execution_profile: &execution.id,
+            profile_limit: execution.limits.startup_context_bytes,
+            ceiling: startup_limits.ceiling_bytes,
+        };
+        let startup = crate::owner_gates::resolve_startup(
+            state,
+            gate,
             &StartupInput {
                 platform,
                 role: launch.role,
@@ -253,24 +291,19 @@ pub async fn compile(
                 task_thread: thread.as_deref(),
                 reporting: reporting.as_ref().map(|r| r.text.as_str()),
             },
+            execution,
             limit,
-        );
-        let startup = match assembled {
-            Ok(startup) => startup,
-            Err(error) => {
-                let ceiling = startup_limits.ceiling_bytes;
-                let Some(refusal) = refusals::of_startup(&error, execution, ceiling, &environment)
-                else {
-                    return Err(refused("startup admission refused"));
-                };
-                let task = context.revision.task_id;
-                return Err(
-                    crate::role_settings::offer_refused(state, task, project, &refusal).await,
-                );
-            }
+        )
+        .await?;
+        let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
+        let startup = if let Some(plan) = &integration {
+            let text = plan
+                .startup(limit, startup.rendered.len())
+                .ok_or_else(|| refused("retained integration input exceeds startup budget"))?;
+            startup.with_retry_evidence(|_| Some(text))
+        } else {
+            startup.with_retry_evidence(|used| retry_check.as_ref()?.startup(limit, used))
         };
-        let startup =
-            startup.with_retry_evidence(|used| retry_check.as_ref()?.startup(limit, used));
         let policy = GraphAccessPolicy {
             schema_version: 1,
             kind: GraphAccessPolicyKind::PreselectionGraphAccessPolicyV1,
@@ -301,7 +334,7 @@ pub async fn compile(
                 harness: harness.harness.clone(),
                 environment: environment.clone(),
                 startup_bytes: startup.rendered.len() as u64,
-                startup_limit_bytes: limit,
+                startup_limit_bytes: admitted_startup_limit,
             },
             startup,
             policy,
@@ -321,6 +354,7 @@ pub async fn compile(
         route: route.map(aq_routing::CompactRoute::limits),
         workspace_alternative,
         snapshot: active,
+        integration,
     })
 }
 /// This node does not list `environment`: another node may take the task, or,

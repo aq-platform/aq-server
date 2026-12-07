@@ -1,0 +1,174 @@
+# Recover an unpublished local fast-forward result
+
+For a project with a named main source and `fast_forward` publication, a fresh
+worker admission retains the current remote ref. AQ's earlier publication head
+and a warm follower cache cannot replace it. Fixed-source policies and retained
+continuations keep their existing meaning.
+
+After a definitive publication refusal, the project supervisor can use the
+existing `task.retry` command with `fresh: true`, its current task version and
+a stable operation UUID. Stop, source retention, quiescent effects and the
+existing retry authorization must already hold. An uncertain publication still
+requires observation/reconciliation; it cannot authorize an integration retry.
+
+Before releasing the original attempt, AQ verifies and stores its exact binary
+patch, base, head, source receipt, report revision, conclusion and original
+criteria. The new attempt is a scoped integration of that retained implementation
+on current main. It is the same Graph task, with one new attempt, rather than
+another implementation task. Its required startup context includes the complete
+base64 patch and its SHA-256. A changed task, missing patch, incompatible repository
+or startup budget that cannot contain the input refuses admission. No patch is
+silently truncated. A substantive conflict is reported as blocked by this one
+integration attempt with its paths and original evidence.
+
+Migration 0217 keeps the input immutable and permits one attempt binding for a
+recovery operation. Replaying `task.retry` uses the existing owner journal and
+release receipt. An integration that fails cannot automatically start another
+attempt. The original report, source admission, source receipts and settlement
+remain unchanged. Normal task completion still compares Graph's current content.
+
+The integration result waits for an explicit CI receipt on its exact retained
+head. The owner or project supervisor runs the applicable repository CI commands
+against that head, then records the executed commands and exit codes:
+
+```json
+{
+  "command": "result.integration.check",
+  "params": {
+    "project_id": "PROJECT_UUID",
+    "report_id": "INTEGRATION_RESULT_UUID",
+    "revision": "INTEGRATION_REPORT_DIGEST",
+    "operation_id": "STABLE_CHECK_UUID",
+    "head": "EXACT_RETAINED_INTEGRATION_COMMIT",
+    "commands": [{"command": "repository CI command", "exit_code": 0}]
+  }
+}
+```
+
+This is an authenticated supervisor/owner attestation of executed CI, not a
+worker claim or an automatic CI runner. Empty command lists are refused. Any
+nonzero exit records a failed check; it cannot publish. The original required
+checks are also retained. Replaying the identical receipt is idempotent; changing
+its bytes conflicts. Keep the UUID and bytes on transport uncertainty.
+
+After passed checks, the existing delivery owner publishes with the admitted
+main commit as its compare-and-set lease and Git's fast-forward policy. If main
+moves again, publication refuses. A lost acknowledgment remains indeterminate
+under the existing dispatch fence; recovery never force-pushes or resends an
+uncertain publication. The ordinary settlement path produces one completion
+receipt. A CI receipt grants no independent human review or phase approval;
+human-owned policies remain with their separate decision owner.
+
+## Settle an indeterminate publication already on main
+
+A publication can end `indeterminate` (a lost acknowledgment, or AQ's recorded
+head moved during the compare-and-set) although the exact retained commit did
+reach main. Such a result is held as `delivery_indeterminate`, its replacement
+is refused as `replacement_effects_unreconciled`, and `task.retry` cannot
+recover it. When main has moved on and still contains that commit, the owner or
+project supervisor runs the applicable repository CI on the exact latest synced
+main commit and records it:
+
+```json
+{
+  "command": "result.delivery.ancestry",
+  "params": {
+    "project_id": "PROJECT_UUID",
+    "report_id": "ORIGINAL_RESULT_UUID",
+    "revision": "ORIGINAL_REPORT_DIGEST",
+    "operation_id": "STABLE_OBSERVATION_UUID",
+    "attempt_id": "ORIGINAL_ATTEMPT_UUID",
+    "assignment_generation": 1,
+    "original_head": "EXACT_RETAINED_COMMIT",
+    "published_head": "LATEST_SYNCED_MAIN_COMMIT",
+    "commands": [{"command": "repository CI command", "exit_code": 0}]
+  }
+}
+```
+
+AQ binds the receipt to the original report revision, attempt, assignment
+generation and retained head, and to the project's `fast_forward` target as
+last recorded by main sync; any other head or a moved main is refused with
+409. It then reads, through aq-git only: the commit ancestry of the retained
+head in that main commit, the original patch (lineage base to retained head)
+and the later patch (retained head to main). Both are read per path, with
+each file's existence, blob and mode (creations, deletions, renames, copies
+and mode-only changes included). Only the paths the original changed are
+judged, and only on what it changed there: a later change to another file, or
+to an attribute the original left alone, is kept as unrelated. A changed path,
+blob or mode back at its exact pre-change value is a revert
+(`delivered_change_reverted`). Any other later change of the same attribute
+(an edit after a revert, a deletion or move of a changed file, a blob Git did
+not print, a patch this reader does not parse exactly) cannot be proven and
+holds the result as `delivery_ancestry_unverifiable`, with the path and cause
+in the observation's `detail`. Only an ancestor with passing commands and an
+intact change records `published` delivery evidence (kind
+`aq.delivered-by-ancestry.v1`, keeping the earlier indeterminate evidence under
+`previous`); the default completion policy then re-evaluates and completes the
+task through the ordinary Graph compare-and-set. Otherwise the result stays held
+and the reason (`delivered_change_reverted`, `published_head_ci_failed`,
+`original_head_not_in_published_main` or `delivery_ancestry_unverifiable`) is
+returned and kept as `ancestry_observation` beside the indeterminate evidence.
+Repeating the request after delivery changes nothing and sends nothing. A result
+under a human review policy records the delivery fact only; its approval stays
+with the owner. Limits: work built on later in the same file is held as
+unverifiable, never delivered, until an owner decides; and a later patch above
+aq-git's `diff.patch` bound (4 MiB) leaves the result held as unverifiable.
+
+## Record external delivery of a Git-granted result
+
+A result of a delivery-enrolled (Git-granted) attempt is delivered by the
+delivery playbook: publish the task branch, open the pull request, wait for
+checks, merge, `work.complete`. When the playbook could not dispatch (the
+result is held `result_ready` with no publication operations) and the owner
+merged the exact retained result head outside AQ, the same
+`result.delivery.ancestry` request records that delivery. Use it instead of
+`attempt.abandon` followed by `task.complete`, which loses the link from the
+result to its delivery. `original_head` is the retained result head (the
+pushed task branch head that `result.show` and `result.publication.show`
+report), and `published_head` is the latest synced main commit of the
+project's delivery branch (the publication target, else the onboarded default
+branch), on which CI ran.
+
+AQ checks the receipt against the exact current report, attempt, assignment
+generation and retained head, runs the same ancestry and revert reads as above,
+and then:
+
+- records the delivery once in `delivery_ancestry_receipts` (kind
+  `aq.delivered-by-ancestry.v1`, returned as `delivery`);
+- settles the result as the playbook settles a merged one: `work.complete`'s
+  settlement completes the task through Graph and releases the attempt's claim
+  on the validated receipt, and the result's delivery decision becomes
+  `completed` (`settlement` in the answer: `settled` is `completed`, `pending`
+  while Graph has not answered, or `stale` when the attempt no longer holds the
+  task; repeat the same request to continue a `pending` one);
+- counts the recorded head as the task's landed delivery for the tasks that
+  depend on it.
+
+The same operation ID returns the same answer. Another operation ID, or another
+main that also contains the head, records nothing more and returns the delivery
+already recorded. Reusing an operation ID for a different observation is
+refused.
+
+Unlike the path above, nothing is held beside the result: every negative
+answer is a 409 `delivery ancestry observation refused: <reason>` that records
+nothing, and the result stays with its playbook. The reasons are
+`original_head_not_in_published_main`, `delivered_change_reverted`,
+`delivery_ancestry_unverifiable` (with the path and cause),
+`published_head_ci_failed`, and `publication_in_flight` while the playbook has
+a live publication operation for the result (a running `branch.publish`,
+`branch.renumber_migrations` or `pull_request.*` command, or a queued or
+authorized `result.publication.redispatch` not yet sent). Wait for that
+operation to finish, or inspect it with `result.publication.show`.
+
+A verified external merge can supersede a queued first publication. Record the
+merge with `result.delivery.merged`, then attest CI on the latest synced main
+with `result.delivery.ancestry`. For the same result and destination, the
+server checks the queued request, the immutable merge receipt and the absence
+of a possible outgoing push. The delivery receipt identifies both operation
+IDs. Inspect the settlement and Graph task state to confirm release. An issued
+or ambiguous push retains its existing publication fence. A result that
+already has a `completed` or `returned` delivery decision, or a task with a
+multi-repository workspace, is refused too. The request never pushes, forces,
+merges or approves a human phase: a result that still needs a human checkpoint
+records its delivery and stays `stale` until that decision is made.

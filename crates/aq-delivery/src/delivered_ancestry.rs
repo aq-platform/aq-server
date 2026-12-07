@@ -1,0 +1,484 @@
+//! Whether a retained change that is already in the published main's ancestry
+//! is still present there. Ancestry alone is not delivery: a later commit can
+//! revert the change while its commit stays an ancestor. This module only reads
+//! aq-git's full-index patches (`diff.patch`); it publishes, settles and
+//! approves nothing.
+//!
+//! The original change is the patch `source_base..original_head`; the later
+//! history is the patch `original_head..published_head`. Each patch is read as
+//! per-path transitions: whether the path exists, its blob and its mode, before
+//! and after (creations, deletions, renames and copies included). Only the
+//! paths the original changed are judged, and each only on what the original
+//! changed there:
+//! - a path the later patch does not touch still holds the original's result;
+//! - a later change to a path or attribute the original did not change is
+//!   unrelated and kept (another file, or a mode change after a content edit);
+//! - a later change that puts a changed attribute back to its exact pre-change
+//!   value is a revert;
+//! - disjoint text edits in the same regular file retain the original change;
+//! - any other later change of a changed attribute (a different edit of the
+//!   same file, a deletion or move, a value Git did not print) is ambiguous,
+//!   and so is a patch this reader cannot parse exactly: unverifiable, never
+//!   delivered.
+
+mod text_edits;
+use std::collections::BTreeMap;
+use text_edits::TextEdits;
+
+/// The evidence kind recorded when delivery is proven by observed ancestry.
+pub const KIND: &str = "aq.delivered-by-ancestry.v1";
+
+/// Whether the original change survives on the published main.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Survival {
+    /// Every path the original changed still holds what the original made.
+    Intact,
+    /// A changed path (or its mode) is back at its exact pre-change state.
+    Reverted { path: String },
+    /// The patches cannot prove either: a later different change of the same
+    /// path, or evidence this reader does not take as exact.
+    Unverifiable {
+        path: Option<String>,
+        why: &'static str,
+    },
+}
+
+/// One side of a path's transition. `None` blob or mode: Git did not print it
+/// because this transition does not change it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Side {
+    present: bool,
+    blob: Option<String>,
+    mode: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Transition {
+    pre: Side,
+    post: Side,
+    /// The path is a rename source or a rename/copy destination.
+    moved: bool,
+    edits: Option<TextEdits>,
+}
+/// One path as two sections, `away` (a deletion or rename away) then `into`
+/// (a creation there): a type change, or a new file at a moved path.
+fn compose(away: Transition, into: Transition) -> Option<Transition> {
+    let fits = away.pre.present && !away.post.present && !into.pre.present && into.post.present;
+    fits.then_some(Transition {
+        pre: away.pre,
+        post: into.post,
+        moved: away.moved || into.moved,
+        edits: None,
+    })
+}
+type Paths = BTreeMap<Vec<u8>, Transition>;
+
+/// Why a patch was not taken as exact evidence.
+type Refusal = (&'static str, Option<Vec<u8>>);
+
+fn oid(hex: &str) -> bool {
+    matches!(hex.len(), 40 | 64) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn mode(text: &str) -> Option<String> {
+    (text.len() == 6 && text.bytes().all(|b| (b'0'..=b'7').contains(&b))).then(|| text.into())
+}
+
+/// A Git C-quoted path (`"..."` with backslash escapes) or a bare one.
+fn unquote(text: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut rest = text.strip_prefix(b"\"")?;
+    let mut out = Vec::new();
+    loop {
+        let (&b, tail) = rest.split_first()?;
+        rest = tail;
+        match b {
+            b'"' => return Some((out, rest)),
+            b'\\' => {
+                let (&e, tail) = rest.split_first()?;
+                rest = tail;
+                out.push(match e {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => b'\r',
+                    b'"' | b'\\' => e,
+                    b'0'..=b'3' => {
+                        let digits = rest.get(..2)?;
+                        if !digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                            return None;
+                        }
+                        rest = &rest[2..];
+                        (e - b'0') * 64 + (digits[0] - b'0') * 8 + (digits[1] - b'0')
+                    }
+                    _ => return None,
+                });
+            }
+            _ => out.push(b),
+        }
+    }
+}
+/// The path of a `rename from`-style line: quoted or the whole rest.
+fn path_value(text: &[u8]) -> Option<Vec<u8>> {
+    if text.starts_with(b"\"") {
+        let (path, rest) = unquote(text)?;
+        rest.is_empty().then_some(path)
+    } else {
+        (!text.is_empty()).then(|| text.to_vec())
+    }
+}
+/// `a/<old> b/<new>` of a `diff --git` line, for a section without a rename or
+/// copy (its two paths are then the same).
+fn header_paths(text: &[u8]) -> Option<Vec<u8>> {
+    if text.starts_with(b"\"") {
+        let (old, rest) = unquote(text)?;
+        let (new, rest) = unquote(rest.strip_prefix(b" ")?)?;
+        let old = old.strip_prefix(b"a/")?;
+        return (rest.is_empty() && new.strip_prefix(b"b/") == Some(old)).then(|| old.to_vec());
+    }
+    // Unquoted: `a/P b/P`, so P is (len - 5) / 2 bytes long.
+    let len = text.len().checked_sub(5)?;
+    if len % 2 != 0 || len == 0 {
+        return None;
+    }
+    let path = text.strip_prefix(b"a/")?.get(..len / 2)?;
+    let rest = &text[2 + len / 2..];
+    (rest.strip_prefix(b" b/") == Some(path)).then(|| path.to_vec())
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str, &'static str> {
+    std::str::from_utf8(bytes).map_err(|_| "header not UTF-8")
+}
+
+/// One `diff --git` section's extended header.
+#[derive(Default)]
+struct Section<'a> {
+    body: Vec<&'a [u8]>,
+    path: Option<Vec<u8>>,
+    from: Option<(bool, Vec<u8>)>,
+    to: Option<(bool, Vec<u8>)>,
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    created: bool,
+    deleted: bool,
+    index: Option<(String, String, Option<String>)>,
+}
+impl Section<'_> {
+    fn start(rest: &[u8]) -> Self {
+        Self {
+            path: header_paths(rest),
+            ..Self::default()
+        }
+    }
+    /// Reads one extended header line; `Ok(false)` when the line ends it.
+    fn line(&mut self, line: &[u8]) -> Result<bool, &'static str> {
+        const ENDS: [&[u8]; 5] = [
+            b"--- ",
+            b"+++ ",
+            b"@@",
+            b"GIT binary patch",
+            b"Binary files ",
+        ];
+        if ENDS.iter().any(|e| line.starts_with(e)) {
+            return Ok(false);
+        }
+        let text = |prefix: &[u8]| line.strip_prefix(prefix);
+        let bad = "malformed extended header";
+        if let Some(v) = text(b"old mode ") {
+            self.old_mode = Some(mode(utf8(v)?).ok_or(bad)?);
+        } else if let Some(v) = text(b"new mode ") {
+            self.new_mode = Some(mode(utf8(v)?).ok_or(bad)?);
+        } else if let Some(v) = text(b"new file mode ") {
+            self.created = true;
+            self.new_mode = Some(mode(utf8(v)?).ok_or(bad)?);
+        } else if let Some(v) = text(b"deleted file mode ") {
+            self.deleted = true;
+            self.old_mode = Some(mode(utf8(v)?).ok_or(bad)?);
+        } else if let Some(v) = text(b"rename from ") {
+            self.from = Some((true, path_value(v).ok_or(bad)?));
+        } else if let Some(v) = text(b"rename to ") {
+            self.to = Some((true, path_value(v).ok_or(bad)?));
+        } else if let Some(v) = text(b"copy from ") {
+            self.from = Some((false, path_value(v).ok_or(bad)?));
+        } else if let Some(v) = text(b"copy to ") {
+            self.to = Some((false, path_value(v).ok_or(bad)?));
+        } else if text(b"similarity index ").is_some() || text(b"dissimilarity index ").is_some() {
+        } else if let Some(v) = text(b"index ") {
+            let mut parts = utf8(v)?.split(' ');
+            let (pre, post) = parts.next().and_then(|r| r.split_once("..")).ok_or(bad)?;
+            let suffix = match parts.next() {
+                Some(m) => Some(mode(m).ok_or(bad)?),
+                None => None,
+            };
+            if !oid(pre) || !oid(post) || parts.next().is_some() {
+                return Err("index line without full object names");
+            }
+            let (pre, post) = (pre.to_ascii_lowercase(), post.to_ascii_lowercase());
+            self.index = Some((pre, post, suffix));
+        } else {
+            return Err("unknown extended header line");
+        }
+        Ok(true)
+    }
+    /// The section as per-path transitions.
+    fn finish(self, paths: &mut Paths, complete: bool) -> Result<(), Refusal> {
+        let (pre_blob, post_blob, same_mode) = match self.index {
+            Some((pre, post, mode)) => (Some(pre), Some(post), mode),
+            None => (None, None, None),
+        };
+        let old_mode = self.old_mode.or_else(|| same_mode.clone());
+        let new_mode = self.new_mode.or(same_mode);
+        let side = |blob: Option<String>, mode: Option<String>| Side {
+            present: true,
+            blob,
+            mode,
+        };
+        let mut put = |path: Vec<u8>, t: Transition| {
+            let t = match paths.remove(&path) {
+                None => Some(t),
+                Some(first) if first.post.present => compose(t, first),
+                Some(first) => compose(first, t),
+            };
+            let t = t.ok_or(("a path appears twice in one patch", Some(path.clone())))?;
+            paths.insert(path, t);
+            Ok(())
+        };
+        match (self.from, self.to) {
+            (Some((rename, from)), Some((same, to)))
+                if rename == same && !self.created && !self.deleted =>
+            {
+                if rename {
+                    let pre = side(pre_blob.clone(), old_mode.clone());
+                    put(
+                        from,
+                        Transition {
+                            pre,
+                            post: Side::default(),
+                            moved: true,
+                            edits: None,
+                        },
+                    )?;
+                }
+                let post = side(post_blob, new_mode);
+                put(
+                    to,
+                    Transition {
+                        pre: Side::default(),
+                        post,
+                        moved: true,
+                        edits: None,
+                    },
+                )
+            }
+            (None, None) => {
+                let path = self.path.ok_or(("unparsed diff --git paths", None))?;
+                let absent = |blob: &Option<String>| {
+                    blob.as_deref()
+                        .is_some_and(|b| b.bytes().all(|c| c == b'0'))
+                };
+                let t = match (self.created, self.deleted) {
+                    (true, false) if absent(&pre_blob) || pre_blob.is_none() => Transition {
+                        pre: Side::default(),
+                        post: side(post_blob, new_mode),
+                        moved: false,
+                        edits: None,
+                    },
+                    (false, true) if absent(&post_blob) || post_blob.is_none() => Transition {
+                        pre: side(pre_blob, old_mode),
+                        post: Side::default(),
+                        moved: false,
+                        edits: None,
+                    },
+                    (false, false) if old_mode.is_some() && new_mode.is_some() => Transition {
+                        edits: if complete
+                            && old_mode == new_mode
+                            && matches!(old_mode.as_deref(), Some("100644" | "100755"))
+                        {
+                            TextEdits::parse(&path, &self.body)
+                        } else {
+                            None
+                        },
+                        pre: side(pre_blob, old_mode),
+                        post: side(post_blob, new_mode),
+                        moved: false,
+                    },
+                    _ => return Err(("inconsistent file section", Some(path))),
+                };
+                put(path, t)
+            }
+            _ => Err(("incomplete rename or copy header", self.path)),
+        }
+    }
+}
+
+/// A full-index patch as per-path transitions.
+fn transitions(patch: &[u8]) -> Result<Paths, Refusal> {
+    let mut paths = Paths::new();
+    let mut section: Option<Section> = None;
+    let mut in_header = false;
+    let complete = patch.ends_with(b"\n");
+    let patch = patch.strip_suffix(b"\n").unwrap_or(patch);
+    for line in patch.split(|b| *b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
+            if let Some(done) = section.replace(Section::start(rest)) {
+                done.finish(&mut paths, complete)?;
+            }
+            in_header = true;
+            continue;
+        }
+        if !in_header {
+            if let Some(current) = section.as_mut() {
+                current.body.push(line);
+            } else if !line.is_empty() {
+                return Err(("text outside a file section", None));
+            }
+            continue;
+        }
+        let current = section.as_mut().expect("a header belongs to a section");
+        in_header = current
+            .line(line)
+            .map_err(|why| (why, current.path.clone()))?;
+        if !in_header {
+            current.body.push(line);
+        }
+    }
+    if let Some(done) = section {
+        done.finish(&mut paths, complete)?;
+    }
+    Ok(paths)
+}
+
+/// Require a shared changed path between the retained and amended task patches.
+pub(crate) fn related(original: &[u8], amended: &[u8]) -> bool {
+    match (transitions(original), transitions(amended)) {
+        (Ok(original), Ok(amended)) => original.keys().any(|path| amended.contains_key(path)),
+        _ => false,
+    }
+}
+
+/// Two known values that differ; an unprinted value is unchanged.
+fn changed(pre: &Option<String>, post: &Option<String>) -> bool {
+    matches!((pre, post), (Some(a), Some(b)) if a != b)
+}
+/// One attribute the original changed (`then`), judged by the later one.
+fn attribute(
+    then: (&Option<String>, &Option<String>),
+    later: (&Option<String>, &Option<String>),
+) -> Judged {
+    if !changed(then.0, then.1) || !changed(later.0, later.1) {
+        // Not the original's change, or untouched since.
+        return Judged::Intact;
+    }
+    if later.1 == then.0 {
+        Judged::Reverted
+    } else {
+        Judged::Ambiguous("the same file changed again later")
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    Intact,
+    Ambiguous(&'static str),
+    Reverted,
+}
+impl Judged {
+    /// An exact revert outranks an ambiguity, which outranks intact.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Intact => 0,
+            Self::Ambiguous(_) => 1,
+            Self::Reverted => 2,
+        }
+    }
+}
+
+/// One path the original changed, against the later patch's transition of it.
+fn judge(then: &Transition, later: &Transition) -> Result<Judged, &'static str> {
+    let (at_head, now) = (&then.post, &later.post);
+    let agree = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
+    if at_head.present != later.pre.present
+        || !agree(&at_head.blob, &later.pre.blob)
+        || !agree(&at_head.mode, &later.pre.mode)
+    {
+        return Err("the patches disagree on the original head");
+    }
+    Ok(match (then.pre.present, at_head.present) {
+        // A creation: undone only by deleting the path (not by moving it).
+        (false, true) if !now.present && !later.moved => Judged::Reverted,
+        (false, true) if !now.present => Judged::Ambiguous("a created file moved later"),
+        (false, true) => Judged::Ambiguous("a created file changed later"),
+        // A deletion: undone by the exact pre-change file at the path.
+        (true, false) => {
+            let exact = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+            if exact(&then.pre.blob, &now.blob) && exact(&then.pre.mode, &now.mode) {
+                Judged::Reverted
+            } else {
+                Judged::Ambiguous("a deleted path exists again")
+            }
+        }
+        (true, true) if !now.present => {
+            Judged::Ambiguous("a changed file was deleted or moved later")
+        }
+        (true, true) => {
+            let content = attribute(
+                (&then.pre.blob, &at_head.blob),
+                (&later.pre.blob, &now.blob),
+            );
+            let content = match (&content, &then.edits, &later.edits) {
+                (Judged::Ambiguous(_), Some(first), Some(next)) if first.disjoint_from(next) => {
+                    Judged::Intact
+                }
+                _ => content,
+            };
+            let mode = attribute(
+                (&then.pre.mode, &at_head.mode),
+                (&later.pre.mode, &now.mode),
+            );
+            if content.rank() >= mode.rank() {
+                content
+            } else {
+                mode
+            }
+        }
+        (false, false) => Judged::Intact,
+    })
+}
+
+/// Whether the change `original` (source base to original head) survives on
+/// the published main, judged from `later` (original head to published main).
+/// Both are `git_diff_binary_full_index_v1` patches; `later` is empty when the
+/// original head is the published main.
+pub fn survival(original: &[u8], later: &[u8]) -> Survival {
+    let unverifiable = |(why, path): Refusal| Survival::Unverifiable {
+        path: path.map(|p| String::from_utf8_lossy(&p).into_owned()),
+        why,
+    };
+    let (original, later) = match (transitions(original), transitions(later)) {
+        (Ok(o), Ok(l)) => (o, l),
+        (Err(e), _) | (_, Err(e)) => return unverifiable(e),
+    };
+    let mut worst = (Judged::Intact, None);
+    for (path, then) in &original {
+        let Some(after) = later.get(path) else {
+            continue;
+        };
+        let judged = match judge(then, after) {
+            Ok(j) => j,
+            Err(why) => return unverifiable((why, Some(path.clone()))),
+        };
+        if judged.rank() > worst.0.rank() {
+            worst = (judged, Some(path));
+        }
+    }
+    let path = worst.1.map(|p| String::from_utf8_lossy(p).into_owned());
+    match worst.0 {
+        Judged::Intact => Survival::Intact,
+        Judged::Reverted => Survival::Reverted {
+            path: path.unwrap_or_default(),
+        },
+        Judged::Ambiguous(why) => Survival::Unverifiable { path, why },
+    }
+}
+
+#[cfg(test)]
+mod git_tests;

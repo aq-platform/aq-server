@@ -553,15 +553,18 @@ async fn owner_completes_a_task_by_hand_only_when_nothing_else_owns_its_outcome(
     let (managed, _) = put("active", json!({"aq:playbook_namespace":"ns"}));
     let held = x.f.selection.lineage.task_id;
     x.put(node(held, x.workspace(), "task", 3));
-    for (what, id) in [
-        ("draft", draft),
-        ("completed", done),
-        ("playbook", managed),
-        ("held", held),
+    // Each rejection names its reason code (11ea08ad: a held task was refused
+    // three times with no reason).
+    for (what, id, reason) in [
+        ("draft", draft, "task_not_active"),
+        ("completed", done, "task_not_active"),
+        ("playbook", managed, "task_managed_by_playbook"),
+        ("held", held, "task_held_by_attempt"),
     ] {
         let posts = x.posts().len();
         let (_, body) = x.act(&request(id, Some("Done by hand"))).await;
         assert_eq!(body["data"]["disposition"], "rejected", "{what}: {body}");
+        assert_eq!(body["data"]["reason"], reason, "{what}: {body}");
         assert_eq!(x.posts().len(), posts, "{what}");
     }
     // Graph refuses a parent with an open child as a conflict at the same
@@ -573,6 +576,7 @@ async fn owner_completes_a_task_by_hand_only_when_nothing_else_owns_its_outcome(
     );
     let (_, body) = x.act(&request(parent, Some("Done by hand"))).await;
     assert_eq!(body["data"]["disposition"], "rejected", "{body}");
+    assert_eq!(body["data"]["reason"], "graph_rejected", "{body}");
 }
 
 #[tokio::test]

@@ -35,6 +35,7 @@ pub(crate) async fn has_delivery_grant<'e>(
 
 pub mod handoff;
 pub mod journal;
+pub(crate) mod local_integration;
 pub mod login_refresh;
 pub mod lost;
 pub mod material;
@@ -51,6 +52,7 @@ pub mod started;
 
 pub mod disposition;
 pub mod stopped;
+pub mod terminal_retention;
 
 pub mod human_results;
 pub mod results;

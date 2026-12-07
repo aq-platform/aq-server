@@ -3,11 +3,11 @@ use aq_dashboard_contract::{HoldCode, HoldReason, Swarm};
 use aq_machine_control::management;
 use sqlx::PgPool;
 
-pub async fn apply(pool: &PgPool, mut swarm: Swarm) -> Result<Swarm, sqlx::Error> {
+pub async fn apply(pool: &PgPool, mut swarm: Swarm, now: u64) -> Result<Swarm, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     let settings = management::settings(&mut conn).await.map_err(db)?;
     for machine in &mut swarm.machines {
-        apply_machine(&mut conn, machine, &settings).await?;
+        apply_machine(&mut conn, machine, &settings, now).await?;
     }
     swarm
         .machines
@@ -19,6 +19,7 @@ async fn apply_machine(
     conn: &mut sqlx::PgConnection,
     machine: &mut aq_dashboard_contract::SwarmMachine,
     settings: &[management::Setting],
+    now: u64,
 ) -> sqlx::Result<()> {
     let setting = settings
         .iter()
@@ -33,7 +34,7 @@ async fn apply_machine(
     });
     for node in &mut machine.nodes {
         configure_node(node, settings);
-        refresh_slots(conn, node).await?;
+        refresh_slots(conn, node, now).await?;
     }
     let total: Option<u32> = machine
         .nodes
@@ -62,14 +63,16 @@ fn configure_node(node: &mut aq_dashboard_contract::SwarmNode, settings: &[manag
 async fn refresh_slots(
     conn: &mut sqlx::PgConnection,
     node: &mut aq_dashboard_contract::SwarmNode,
+    now: u64,
 ) -> sqlx::Result<()> {
     if aq_machine_control::slots::available(conn)
         .await
         .map_err(db)?
     {
-        let slots = aq_machine_control::slots::view(conn, node.node.id)
+        let slots = aq_machine_control::slots::view_at(conn, node.node.id, now)
             .await
             .map_err(db)?;
+        node.slots.availability = slots.availability;
         node.slots.total = Some(slots.total);
         node.slots.occupied = slots.occupied;
         node.slots.idle = Some(slots.idle);

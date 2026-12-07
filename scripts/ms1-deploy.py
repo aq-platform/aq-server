@@ -47,6 +47,8 @@ DATABASE = "agent_q"
 DEFERRED = 75
 REVISION = "org.opencontainers.image.revision"
 STATE_FORMAT = "io.agent-q.state-format"
+# The Compose server image exposes its worker HTTP listener here.
+WORKER_PORT = "8081/tcp"
 PG_ENV = 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec "$@"'
 
 
@@ -166,6 +168,11 @@ def backups_to_prune(paths, keep, protected):
     return [p for p in ordered[keep:] if str(p) not in protected]
 
 
+def timestamp(value):
+    """Compare Docker and swarm RFC3339 timestamps, including differing offsets/precision."""
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 class Host:
     """Every side effect: docker, compose, the aq CLI and the server's HTTP API."""
 
@@ -223,6 +230,37 @@ class Host:
         out = self.run(["docker", "exec", self.cfg.container, "aq-server", "readiness"], read=True)
         deps = self.run(["docker", "exec", self.cfg.container, "aq-server", "dependency-readiness"], read=True)
         return {**json.loads(out), "dependencies": json.loads(deps).get("status")}
+
+    def started_at(self):
+        return self.run(["docker", "inspect", "--format", "{{.State.StartedAt}}", self.cfg.container], read=True).strip()
+
+    def worker_listener_ready(self, rendered):
+        """Check actual publication and HTTP health from the host, not HostConfig's intent."""
+        ports = [p for p in rendered["services"][SERVICE].get("ports", [])
+                 if f"{p['target']}/{p.get('protocol', 'tcp')}" == WORKER_PORT]
+        if not ports:  # Private/container-network worker layouts need no host publication.
+            return True
+        out = self.run(["docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", self.cfg.container], read=True)
+        bindings = (json.loads(out) or {}).get(WORKER_PORT) or []
+        for port in ports:
+            expected_ip = port.get("host_ip") or ""
+            published = str(port.get("published") or "0")
+            low, _, high = published.partition("-")
+            matching = [b for b in bindings if b.get("HostPort")
+                        and (b.get("HostIp") == expected_ip if expected_ip else b.get("HostIp") in ("", "0.0.0.0", "::"))
+                        and (published == "0" or int(low) <= int(b["HostPort"]) <= int(high or low))]
+            if not matching:
+                raise Failure(f"worker listener {WORKER_PORT} has no published binding for {expected_ip or '*'}:{published}")
+            for binding in matching:
+                address = binding["HostIp"] or "127.0.0.1"
+                address = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(address, address)
+                if ":" in address:
+                    address = f"[{address}]"
+                url = f"http://{address}:{binding['HostPort']}/healthz"
+                health = self.run(["curl", "-fsS", "--noproxy", "*", "--max-time", "5", url], read=True)
+                if json.loads(health).get("status") != "ok":
+                    raise Failure(f"worker listener health failed at {url}")
+        return True
 
     def write_release(self, image):
         staged = self.cfg.release_env.with_suffix(".next")
@@ -384,13 +422,30 @@ class Deployer:
         return (r.get("source_revision") == rel["revision"] and r.get("state_format") == rel["state_format"]
                 and r.get("database") == "ok" and r.get("dependencies") == "ready")
 
-    def verify(self, rel, workers):
-        eventually(self.host, self.cfg.ready_timeout_secs, lambda: self.ready(rel), f"readiness of {rel['revision'][:12]}")
-        log(f"server ready at {rel['revision'][:12]}, state format {rel['state_format']}")
+    def verify(self, state, flight):
+        rel, workers = flight["target"], flight.get("workers", {})
+        rendered = self.host.rendered(rel["image"])
+        while True:
+            eventually(self.host, self.cfg.ready_timeout_secs, lambda: self.ready(rel), f"readiness of {rel['revision'][:12]}")
+            log(f"server ready at {rel['revision'][:12]}, state format {rel['state_format']}")
+            try:
+                eventually(self.host, self.cfg.ready_timeout_secs,
+                           lambda: self.host.worker_listener_ready(rendered), "host-published worker listener")
+                break
+            except Failure:
+                if flight.get("listener_retries", 0) >= 1:
+                    raise
+                # Persist before starting: interruption must not grant another recreation.
+                flight["listener_retries"] = 1
+                self.save(state)
+                log("host-published worker listener failed; same-image server-only recreation (retry 1/1)")
+                self.host.start(rel["image"])
+        started = timestamp(self.host.started_at())
 
         def back():
             now = self.online_workers()
-            return {node for node, seen in workers.items() if node in now and now[node] > seen}
+            return {node for node, seen in workers.items() if node in now
+                    and timestamp(now[node]) > max(started, timestamp(seen))}
         try:
             eventually(self.host, self.cfg.reconnect_timeout_secs, lambda: back() == set(workers), "worker reconnection")
             log(f"all {len(workers)} workers reconnected")
@@ -438,8 +493,7 @@ class Deployer:
         flight = state["in_flight"]
         log(f"finishing the interrupted deploy of {flight['target']['revision'][:12]}")
         try:
-            eventually(self.host, self.cfg.ready_timeout_secs, lambda: self.ready(flight["target"]),
-                       "readiness of the interrupted deploy")
+            self.verify(state, flight)
         except Failure as error:
             self.roll_back(state, flight, str(error))
             return
@@ -506,12 +560,13 @@ class Deployer:
             backup.unlink(missing_ok=True)
             self.resume(state)
             raise
-        flight = {"target": target, "previous": current, "backup": str(backup)}
+        flight = {"target": target, "previous": current, "backup": str(backup), "workers": workers,
+                  "listener_retries": 0}
         state["in_flight"] = flight
         self.save(state)
         try:
             self.host.start(target["image"])
-            self.verify(target, workers)
+            self.verify(state, flight)
         except Failure as error:
             self.roll_back(state, flight, str(error))
             raise Failure(f"deploy of {target['revision'][:12]} failed and was rolled back: {error}") from None
