@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checks;
+pub use checks::ProtectedChecks;
 mod merge;
 mod queue;
 
@@ -28,8 +29,14 @@ const GITHUB_MAX_PER_PAGE: usize = 100;
 #[derive(Deserialize)]
 struct WireRef {
     sha: String,
+    #[serde(default)]
+    repo: Option<PullRepository>,
     #[serde(rename = "ref")]
     name: String,
+}
+#[derive(Deserialize)]
+struct PullRepository {
+    full_name: String,
 }
 #[derive(Deserialize)]
 struct WireGitRef {
@@ -219,6 +226,15 @@ impl GitHubAdapter for GitHubApp {
             failing,
         })
     }
+    async fn protected_branch_checks(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        let s = Session::new(self, repo).await?;
+        s.protected_branch_checks(short_branch(branch)?).await
+    }
+
     async fn open_or_find(
         &self,
         repo: &GitHubRepository,
@@ -289,6 +305,7 @@ impl GitHubAdapter for GitHubApp {
                 "too many pull requests for one task branch".into(),
             ));
         }
+        let full_name = format!("{}/{}", repo.owner, repo.name);
         let mut merged = None;
         for listed in found
             .iter()
@@ -296,7 +313,15 @@ impl GitHubAdapter for GitHubApp {
         {
             // The detail endpoint distinguishes closed from merged.
             let detail = s.pull(listed.number).await?;
-            if detail.head.name != head || detail.base.name != base {
+            if detail.head.name != head
+                || detail.base.name != base
+                || [&detail.head, &detail.base].iter().any(|endpoint| {
+                    endpoint
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(&full_name))
+                })
+            {
                 continue;
             }
             let pull_request = detail.pull()?;

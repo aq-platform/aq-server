@@ -210,6 +210,15 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
         Err(GitHubApiError::Unconfigured)
     }
+    /// All reported checks, including the required App-pinned checks, on the
+    /// current protected base. Used when reviewing an integrated revision.
+    async fn protected_branch_checks(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Check the PR head against base branch protection, rulesets, and any
     /// additional names supplied by the project.
     async fn checks(

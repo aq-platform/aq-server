@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod record;
-pub use record::{Recorded, record, recorded, replay};
+pub use record::{Exact, Recorded, exact, record, recorded, replay};
 
 type Result<T> = std::result::Result<T, DeliveryError>;
 
@@ -152,7 +152,30 @@ pub async fn verify(
     claim: &Claim<'_>,
     lineage: &dyn Lineage,
 ) -> Result<Verdict> {
-    let id = claim.identity;
+    let mut merged = match find(delivery, target, claim.identity, claim.pull_request).await? {
+        Verdict::Merged(found) => found,
+        refusal => return Ok(refusal),
+    };
+    if merged.pull_request_head == claim.identity.head {
+        return Ok(Verdict::Merged(merged));
+    }
+    match survived(lineage, claim, &merged).await? {
+        Ok(patches) => {
+            merged.fit = Fit::Updated;
+            merged.patches = Some(patches);
+            Ok(Verdict::Merged(merged))
+        }
+        Err((reason, detail)) => refused(reason, detail),
+    }
+}
+
+/// Observe the scoped protected merge. Callers must prove which change it delivered.
+pub(crate) async fn find(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    id: &Identity,
+    pull_request: Option<u64>,
+) -> Result<Verdict> {
     if target.git.repository_id != id.repository_id
         || target.git.binding_generation != id.binding_generation
     {
@@ -178,7 +201,7 @@ pub async fn verify(
         return refused(NO_MERGED_PULL_REQUEST, json!({"head_branch":short}));
     };
     let pr = &found.pull_request;
-    if claim.pull_request.is_some_and(|named| named != pr.number) {
+    if pull_request.is_some_and(|named| named != pr.number) {
         return refused(PULL_REQUEST_DIFFERS, json!({"merged":pr.number}));
     }
     if found.head_branch != short || pr.base_branch != target.default_branch {
@@ -193,7 +216,7 @@ pub async fn verify(
     let Some(merge_sha) = found.merge_sha.clone().filter(|sha| oid(sha)) else {
         return refused(NO_MERGE_COMMIT, json!({"pull_request":pr.number}));
     };
-    let mut merged = Merged {
+    Ok(Verdict::Merged(Merged {
         pull_request: pr.number,
         url: pr.url.clone(),
         pull_request_head: pr.head_sha.clone(),
@@ -202,18 +225,7 @@ pub async fn verify(
         required_checks: protection.required_checks,
         fit: Fit::Exact,
         patches: None,
-    };
-    if pr.head_sha == id.head {
-        return Ok(Verdict::Merged(merged));
-    }
-    match survived(lineage, claim, &merged).await? {
-        Ok(patches) => {
-            merged.fit = Fit::Updated;
-            merged.patches = Some(patches);
-            Ok(Verdict::Merged(merged))
-        }
-        Err((reason, detail)) => refused(reason, detail),
-    }
+    }))
 }
 
 /// For a merged head other than the retained one: the merge is on the synced

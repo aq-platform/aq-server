@@ -213,6 +213,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "project_id")],
     ))),
     read(
+        "project.admission.capacity",
+        "dashboard.read",
+        P,
+        "Live admission artifact pressure and settlement candidates for one project",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{id}/admission-capacity",
+        &[("id", "project_id")],
+    ))),
+    read(
         "project.revision.show",
         "dashboard.read",
         P,

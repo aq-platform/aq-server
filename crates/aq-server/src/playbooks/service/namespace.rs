@@ -75,9 +75,12 @@ impl Service {
         }
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
-        aq_playbook_domain::host_operations::Operations(&self.namespace)
-            .require_project_workspace(&mut *tx)
-            .await?;
+        let scope = aq_playbook_domain::host_operations::Operations(&self.namespace);
+        if self.installation_routing {
+            scope.require_installation_workspace(&mut *tx).await?;
+        } else {
+            scope.require_project_workspace(&mut *tx).await?;
+        }
         NamespaceRecord::new(&self.namespace, self.profile, SOURCE)
             .initialize(&mut tx, actor)
             .await?;

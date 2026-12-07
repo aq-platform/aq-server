@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Refusal {
     pub owner: String,
     pub detail: String,
+    #[cfg(feature = "playbook_calls")]
+    pub code: Option<&'static str>,
     /// Set when a case the previous artifact proved no longer passes: the
     /// run is not refused but ends as a question to the owner, whose `owner`
     /// text names the cases.
@@ -26,6 +28,17 @@ impl Refusal {
         Self {
             owner: owner.to_owned(),
             detail: detail.into(),
+            #[cfg(feature = "playbook_calls")]
+            code: None,
+            regressed: vec![],
+        }
+    }
+    #[cfg(feature = "playbook_calls")]
+    pub(crate) fn coded(code: &'static str, message: String) -> Self {
+        Self {
+            owner: message.clone(),
+            detail: message,
+            code: Some(code),
             regressed: vec![],
         }
     }
@@ -65,7 +78,11 @@ pub struct Saved {
 
 const DOES_NOT_CHECK: &str = "The playbook the agent saved does not pass the server's check of it.";
 
-fn seal(draft: &Value, inputs: &Inputs) -> Result<Artifact, Refusal> {
+fn seal(
+    draft: &Value,
+    inputs: &Inputs,
+    #[cfg(feature = "playbook_calls")] calls: &crate::calls::Context,
+) -> Result<Artifact, Refusal> {
     let record = &inputs.record;
     let catalog = request::catalog_for(record, &inputs.catalog).map_err(|e| {
         Refusal::new(
@@ -73,9 +90,16 @@ fn seal(draft: &Value, inputs: &Inputs) -> Result<Artifact, Refusal> {
             e.to_string(),
         )
     })?;
+    #[cfg(feature = "playbook_calls")]
+    let engine_record = {
+        calls.verify_callees(record)?;
+        request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
+    };
+    #[cfg(not(feature = "playbook_calls"))]
+    let engine_record = request::engine_record(record, &inputs.facts_version);
     let ws = draft::Workspace {
         markdown: inputs.markdown.clone(),
-        record: request::engine_record(record, &inputs.facts_version),
+        record: engine_record,
         catalog: catalog.clone(),
         facts: inputs.facts.clone(),
         draft: draft.clone(),
@@ -86,6 +110,8 @@ fn seal(draft: &Value, inputs: &Inputs) -> Result<Artifact, Refusal> {
         .verify()
         .map_err(|e| Refusal::new(DOES_NOT_CHECK, e.to_string()))?;
     verify_contract(&artifact, &catalog, inputs)?;
+    #[cfg(feature = "playbook_calls")]
+    calls.verify_interfaces(record, &artifact)?;
     Ok(artifact)
 }
 
@@ -107,8 +133,11 @@ fn verify_contract(
     }
     let identity_matches =
         content.playbook.id == record.binding && content.source.header.id == record.binding;
-    let scope_matches = content.playbook.scope == record.scope && content.dependencies.is_empty();
-    if !identity_matches || !scope_matches {
+    let scope_matches = content.playbook.scope == record.scope;
+    if !identity_matches
+        || !scope_matches
+        || (!cfg!(feature = "playbook_calls") && !content.dependencies.is_empty())
+    {
         return Err(Refusal::new(
             DOES_NOT_CHECK,
             "identity, scope or dependencies differ from the record",
@@ -188,6 +217,8 @@ fn regressed(failed: &[&CaseReport]) -> Refusal {
     Refusal {
         owner,
         detail,
+        #[cfg(feature = "playbook_calls")]
+        code: None,
         regressed: failed.iter().map(|r| r.name.clone()).collect(),
     }
 }
@@ -233,7 +264,29 @@ pub fn check_saved(
     inputs: &Inputs,
     config: &Config,
 ) -> Result<Saved, Refusal> {
-    let artifact = seal(draft, inputs)?;
+    check_saved_inner(
+        draft,
+        cases,
+        inputs,
+        config,
+        #[cfg(feature = "playbook_calls")]
+        &crate::calls::Context::default(),
+    )
+}
+
+pub(crate) fn check_saved_inner(
+    draft: &Value,
+    cases: &[Case],
+    inputs: &Inputs,
+    config: &Config,
+    #[cfg(feature = "playbook_calls")] calls: &crate::calls::Context,
+) -> Result<Saved, Refusal> {
+    let artifact = seal(
+        draft,
+        inputs,
+        #[cfg(feature = "playbook_calls")]
+        calls,
+    )?;
     let previous_cases: &[Case] = match &inputs.previous {
         Some(_) => &inputs.previous_cases,
         None => &[],
@@ -414,6 +467,8 @@ pub(crate) mod tests {
                 events: record.events,
                 capabilities: capabilities.clone(),
                 facts: vec![],
+                #[cfg(feature = "playbook_calls")]
+                callees: vec![],
                 revision: 1,
             },
             markdown: example("source.md").to_owned(),

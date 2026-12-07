@@ -24,6 +24,8 @@ mod external;
 mod granted;
 pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
+#[cfg(feature = "supervisor_full_access")]
+pub(crate) use granted::{fence_recovery_settlement, recovery_candidate};
 
 /// The owner's receipt: the exact original result it binds, the published main
 /// SHA it observed and the CI commands executed on that tree.
@@ -48,6 +50,8 @@ pub const NOT_IN_MAIN: &str = "original_head_not_in_published_main";
 pub const CI_FAILED: &str = "published_head_ci_failed";
 pub const REVERTED: &str = "delivered_change_reverted";
 pub const UNVERIFIABLE: &str = "delivery_ancestry_unverifiable";
+pub(crate) const PUBLISHED_HEAD_CHANGED: &str = "published_head is not the latest synced main";
+pub(crate) const SYNC_CHANGED: &str = "published main moved; observe the latest synced main";
 
 fn refused(why: &str) -> AppError {
     AppError::Conflict(format!("delivery ancestry observation refused: {why}"))
@@ -78,6 +82,15 @@ pub(crate) async fn observe(
     {
         return Err(AppError::BadRequest(
             "operation ID, exact heads and executed CI commands required".into(),
+        ));
+    }
+    #[cfg(feature = "supervisor_full_access")]
+    if crate::stall::followthrough::RECOVERY
+        .try_with(|r| r.operation != o.operation_id || r.attempt != o.attempt_id)
+        .unwrap_or(false)
+    {
+        return Err(refused(
+            "the observation does not match the supervisor intent",
         ));
     }
     // One owner per report in this process, as for the D1 publication itself.
@@ -187,7 +200,7 @@ async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Op
     let scope = Scope::new(s.project, identity.0, identity.1, &target);
     let sync = latest(&mut tx, &scope).await?;
     if sync.head != o.published_head {
-        return Err(refused("published_head is not the latest synced main"));
+        return Err(refused(PUBLISHED_HEAD_CHANGED));
     }
     let base = aq_machine_control::lineage_base(
         &mut tx,
@@ -214,6 +227,7 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
     if !ci::passed(&o.commands) {
         return Ok(Verdict::Held(CI_FAILED, Value::Null));
     }
+<<<<<<< HEAD
     verify_history(state, base, git, &o.original_head, &o.published_head).await
 }
 
@@ -223,19 +237,44 @@ async fn verify_history(
     git: &GitTarget,
     original_head: &str,
     published_head: &str,
+=======
+    verify_change(state, base, git, o).await
+}
+
+async fn verify_change(
+    state: &AppState,
+    base: &str,
+    git: &GitTarget,
+    o: &Observation,
+>>>>>>> refs/remotes/central/main
 ) -> Result<Verdict> {
     let socket = &state
         .source_retention
         .as_ref()
-        .ok_or_else(unavailable)?
+        .ok_or_else(|| AppError::UpdatesUnavailable("central Git is not configured".into()))?
         .config
         .git_socket;
     let contained = main_sync::commit_contains(socket, git, original_head, published_head).await;
     match contained {
         Ok(true) => {}
         Ok(false) => return Ok(Verdict::Held(NOT_IN_MAIN, Value::Null)),
-        Err(_) => return Err(unavailable()),
+        Err(_) => {
+            return Err(AppError::UpdatesUnavailable(
+                "central Git could not verify the retained head's ancestry".into(),
+            ));
+        }
     }
+    verify_survival(socket, git, base, o, &o.original_head).await
+}
+
+/// Judge the original patch against the edits since its integration commit.
+async fn verify_survival(
+    socket: &std::path::Path,
+    git: &GitTarget,
+    base: &str,
+    o: &Observation,
+    integrated_head: &str,
+) -> Result<Verdict> {
     let repository = diff_patch::Repository {
         repository_id: git.repository_id,
         binding_generation: git.binding_generation,
@@ -250,11 +289,19 @@ async fn verify_history(
             diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
         }
     };
+<<<<<<< HEAD
     let original = read(base, original_head).await;
     let later = if original_head == published_head {
         Ok(None)
     } else {
         read(original_head, published_head).await.map(Some)
+=======
+    let original = read(base, &o.original_head).await;
+    let later = if integrated_head == o.published_head {
+        Ok(None)
+    } else {
+        read(integrated_head, &o.published_head).await.map(Some)
+>>>>>>> refs/remotes/central/main
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),
@@ -265,7 +312,9 @@ async fn verify_history(
                 Ok(Some(proof)) => Ok(Verdict::Delivered {
                     patches: json!({"original_sha256":original.sha256,"later_path_proof":proof}),
                 }),
-                Err(PatchError::Unavailable) => Err(unavailable()),
+                Err(PatchError::Unavailable) => Err(AppError::UpdatesUnavailable(
+                    "central Git could not verify the changed paths on published main".into(),
+                )),
                 Ok(None) => Ok(Verdict::Held(
                     UNVERIFIABLE,
                     json!("an original path changed on published main"),
@@ -274,7 +323,9 @@ async fn verify_history(
             };
         }
         (Err(PatchError::Unavailable), _) | (_, Err(PatchError::Unavailable)) => {
-            return Err(unavailable());
+            return Err(AppError::UpdatesUnavailable(
+                "central Git could not read the original or later patch".into(),
+            ));
         }
         (Err(e), _) | (_, Err(e)) => {
             return Ok(Verdict::Held(UNVERIFIABLE, json!(e.to_string())));
@@ -323,9 +374,7 @@ async fn record(
         return Ok(());
     }
     if latest(&mut tx, &f.sync.scope()).await? != f.sync {
-        return Err(refused(
-            "published main moved; observe the latest synced main",
-        ));
+        return Err(refused(SYNC_CHANGED));
     }
     actor.fence(&mut tx).await?;
     let observation = json!({"kind":KIND,"operation_id":o.operation_id,"actor_id":actor.id(),

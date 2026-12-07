@@ -146,6 +146,42 @@ pub async fn lock_publication(db: &mut PgConnection, report: Uuid) -> sqlx::Resu
     Ok(())
 }
 
+/// A queued or authorized dispatch not yet sent, or a publication command of
+/// this result still running.
+pub async fn in_flight(
+    db: &mut PgConnection,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> sqlx::Result<bool> {
+    Ok(in_flight_operation(db, report, superseded).await?.is_some())
+}
+
+/// The operation holding publication authority, used to identify the recovery blocker.
+pub async fn in_flight_operation(
+    db: &mut PgConnection,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT operation_id FROM (
+         SELECT o.operation_id FROM playbook_host_operations o
+           WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
+           AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
+                OR o.command_name LIKE 'pull_request.%')
+         UNION ALL
+         SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
+                          WHERE d.authorization_id=q.operation_id)
+           AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
+                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id))
+         ) active ORDER BY operation_id LIMIT 1",
+    )
+    .bind(report)
+    .bind(superseded)
+    .fetch_optional(db)
+    .await
+}
+
 /// UUID keyset pagination preserves access to all original and subsequent identities.
 pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) -> Result<Value> {
     let rows = sqlx::query(
@@ -196,15 +232,22 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     .bind(identity.report_id)
     .fetch_all(pool)
     .await?;
-    let superseded = superseded_first(&mut *pool.acquire().await?, identity.report_id).await?;
+    let mut conn = pool.acquire().await?;
+    let superseded = superseded_first(&mut conn, identity.report_id).await?;
+    let correction = crate::reviewed_revision::receipt(&mut conn, identity.report_id).await?;
     let redispatches: Vec<Value> = requests
         .into_iter()
         .map(|(operation, fence, dispatched, requested)| {
             let merged = superseded.filter(|(retry, _)| *retry == operation);
+            let reviewed = correction
+                .as_ref()
+                .filter(|r| r["superseded_first_publication"] == json!(operation));
             let state = if dispatched.is_some() {
                 json!("dispatched")
             } else if merged.is_some() {
                 json!("superseded_by_external_merge")
+            } else if reviewed.is_some() {
+                json!("superseded_by_reviewed_revision")
             } else {
                 requested.clone()
             };
@@ -212,6 +255,9 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
                 "fence_operation_id":fence,"publication_operation_id":dispatched});
             if let Some((_, merge)) = merged {
                 row["merge_operation_id"] = json!(merge);
+            }
+            if let Some(review) = reviewed {
+                row["review_operation_id"] = review["operation_id"].clone();
             }
             row
         })
@@ -281,9 +327,12 @@ pub async fn reserve(
     let mut tx = pool.begin().await?;
     lock_publication(&mut tx, report).await?;
     let origin = (id.project_id, id.task_id, id.attempt_id, report);
-    if crate::external_merge::replay(&mut tx, origin, target)
+    if crate::reviewed_revision::receipt(&mut tx, report)
         .await?
         .is_some()
+        || crate::external_merge::replay(&mut tx, origin, target)
+            .await?
+            .is_some()
     {
         return Ok(false);
     }
@@ -804,6 +853,14 @@ pub async fn authorize_redispatch_for(
     if eligible != Some(true) {
         return Err(DeliveryError::InvalidInput(
             "result is no longer held and eligible",
+        ));
+    }
+    if crate::reviewed_revision::receipt(&mut tx, identity.report_id)
+        .await?
+        .is_some()
+    {
+        return Err(DeliveryError::InvalidInput(
+            "a reviewed correction already delivered this task",
         ));
     }
     let dispatch = current_dispatch(&mut tx, identity.report_id).await?;
