@@ -185,11 +185,6 @@ impl MailHost {
         let Ok((id, revision)) = grant_actor(&intent.authority) else {
             return (grant_refused(), DispatchPath::GrantBinding);
         };
-<<<<<<< HEAD
-        // The host's own clock when it took the command: the engine stamps
-        // dispatch and answer with the one time it read before dispatch.
-        let received_ms = self.service.current_time();
-=======
         if self.host_command(intent) {
             let result = self.dispatch_adapter(intent, (id, revision), true);
             return (result, DispatchPath::HostAdapter);
@@ -234,7 +229,6 @@ impl MailHost {
         (id, revision): (Uuid, i64),
         plugin_available: bool,
     ) -> DispatchResult {
->>>>>>> refs/remotes/central/main
         let result = self.handle.block_on(async {
             if plugin_available {
                 self.service
@@ -265,32 +259,6 @@ impl MailHost {
             Err(Error::Unknown) => DispatchResult::Unknown {
                 reason: aq_playbook_domain::host_rejection::HOST_OUTCOME_UNKNOWN.into(),
             },
-<<<<<<< HEAD
-            Err(error) => {
-                // The engine's receipt of this answer (`operation_rejected`)
-                // carries no reason, so the host's own reason is recorded
-                // here with the command and run it belongs to, its class
-                // and both clocks: the deadline the engine set and the
-                // host's time when it took and answered the command. No
-                // input, output or session data.
-                let reason = error.to_string();
-                let now_ms = self.service.current_time();
-                tracing::warn!(
-                    command = %intent.command.name,
-                    intent = %intent.id,
-                    run = %intent.run,
-                    class = error.class().as_str(),
-                    deadline_at_ms = intent.deadline_at_ms,
-                    received_ms,
-                    remaining_at_receipt_ms = intent.deadline_at_ms.saturating_sub(received_ms),
-                    now_ms,
-                    host_ms = now_ms.saturating_sub(received_ms),
-                    %reason,
-                    "playbook host rejected a command"
-                );
-                DispatchResult::Rejected { reason }
-            }
-=======
             Err(error) => DispatchResult::Rejected {
                 reason: error.to_string(),
             },
@@ -307,7 +275,6 @@ impl MailHost {
         let answered_ms = self.service.current_time();
         if let Some(refusal) = DispatchRefusal::of(intent, result, path, (at, answered_ms)) {
             refusal.emit();
->>>>>>> refs/remotes/central/main
         }
     }
     #[cfg(feature = "test-support")]

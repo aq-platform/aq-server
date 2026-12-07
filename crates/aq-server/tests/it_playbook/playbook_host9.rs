@@ -265,16 +265,11 @@ mod adapters {
         #[cfg(feature = "project_environments")]
         pub environments: Mutex<aq_server::playbooks::domain::host10::Environments>,
         /// Storage latency inside a command: each attempt-count read moves
-<<<<<<< HEAD
-        /// this clock by that many ms (task 3132fa68).
-        pub read_cost: Mutex<Option<(Arc<AtomicI64>, i64)>>,
-=======
         /// this clock by that many ms.
         pub read_cost: Mutex<Option<(Arc<AtomicI64>, i64)>>,
         /// While set, the attempt-count read inside a command does not answer
         /// (the transient `playbook_capacity_exhausted` of a busy store).
         pub unavailable: Mutex<bool>,
->>>>>>> refs/remotes/central/main
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -294,12 +289,9 @@ mod adapters {
             if let Some((clock, ms)) = self.read_cost.lock().unwrap().as_ref() {
                 clock.fetch_add(*ms, Ordering::SeqCst);
             }
-<<<<<<< HEAD
-=======
             if *self.unavailable.lock().unwrap() {
                 return Err(Error::Overloaded);
             }
->>>>>>> refs/remotes/central/main
             Ok(*self.attempts.lock().unwrap())
         }
         async fn options(&self) -> Result<Options> {
@@ -416,10 +408,7 @@ mod adapters {
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
             read_cost: Mutex::default(),
-<<<<<<< HEAD
-=======
             unavailable: Mutex::default(),
->>>>>>> refs/remotes/central/main
         });
         let service = Service::new_host2(
             &f.state,
@@ -610,11 +599,7 @@ mod adapters {
         .unwrap()
     }
 
-<<<<<<< HEAD
-    /// Task 3132fa68: the host took a `work.read` in time, but its storage
-=======
     /// The host took a `work.read` in time, but its storage
->>>>>>> refs/remotes/central/main
     /// reads outlast the command's 5 s deadline. The host used to refuse it
     /// at commit as `playbook_scope_refused` (the stale-authority class)
     /// and the run that asked failed. A read changes nothing: it settles
@@ -2096,10 +2081,7 @@ mod delivery {
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
             read_cost: Mutex::default(),
-<<<<<<< HEAD
-=======
             unavailable: Mutex::default(),
->>>>>>> refs/remotes/central/main
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2369,13 +2351,7 @@ mod delivery {
     }
 
     // `work.complete`, `work.return`, `work.hold` and `supervisor.notify`.
-<<<<<<< HEAD
-    /// Task 3132fa68 on the delivery path, as AQ Worker task e7068341 met
-    /// it: the result's `work.read` was rejected twice and delivery never
-    /// decided. A read whose storage reads outlast its deadline settles once
-=======
     /// A delivery read whose storage reads outlast its deadline settles once
->>>>>>> refs/remotes/central/main
     /// and replays. Authority is unchanged: a read taken after its deadline
     /// (a delayed driver) is refused as a timeout before it reads, and a
     /// grant that expires while it reads refuses it as stale authority.
@@ -2424,8 +2400,6 @@ mod delivery {
         assert_eq!(rows.await, 0);
     }
 
-<<<<<<< HEAD
-=======
     /// The supervisor notices raised for `task` by refused playbook commands.
     async fn refusal_notices(pool: &sqlx::PgPool, task: Uuid) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM internal_tasks WHERE purpose='playbook_call' AND affected_kind='task' AND affected_id=$1 AND escalate")
@@ -2565,7 +2539,6 @@ mod delivery {
         assert_eq!(refusal_notices(&pool, task).await, 2);
     }
 
->>>>>>> refs/remotes/central/main
     mod decisions;
     mod publication_fixture;
 
