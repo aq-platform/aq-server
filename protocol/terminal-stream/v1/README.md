@@ -82,6 +82,11 @@ Unchanged: the 16 connection id bytes followed by 1..=16384 pane bytes.
 
 ## Server → viewer
 
+A viewer that understands snapshot frames sets `snapshots=true` on the live
+WebSocket URL. If omitted or false, the relay sends ready frames and live
+binary output only. Existing dashboard versions treat every text frame as
+ready and disconnect on unknown text frames.
+
 ### `ready`
 
 ```json

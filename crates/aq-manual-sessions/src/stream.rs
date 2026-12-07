@@ -34,6 +34,7 @@ pub(super) struct Viewer {
     versioned: bool,
     /// A snapshot may still follow the last `ready` (no live bytes yet).
     snapshot_open: bool,
+    accepts_snapshots: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +45,8 @@ pub(super) struct Attach {
     rows: Option<u16>,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    snapshots: bool,
 }
 struct Browser {
     s: Service,
@@ -141,6 +144,7 @@ pub(super) async fn browser(
         a.generation,
         tx,
         a.columns.zip(a.rows),
+        a.snapshots,
     ));
     drop(rt);
     if !a.read_only {
@@ -220,6 +224,7 @@ impl Viewer {
         generation: u64,
         tx: mpsc::Sender<Message>,
         requested: Option<(u16, u16)>,
+        accepts_snapshots: bool,
     ) -> Self {
         Self {
             connection,
@@ -229,6 +234,7 @@ impl Viewer {
             requested,
             versioned: false,
             snapshot_open: false,
+            accepts_snapshots,
         }
     }
     /// A producer text frame for this viewer: `ready` or a watch-start
@@ -263,7 +269,7 @@ impl Viewer {
             Some(_) => "repaint",
         };
         self.shown = Some(size);
-        self.snapshot_open = true;
+        self.snapshot_open = self.accepts_snapshots;
         let (columns, rows) = size;
         Message::Text(
             json!({"kind":"ready","version":VERSION,"server_time_ms":now(),
@@ -358,7 +364,7 @@ mod tests {
 
     fn viewer(requested: Option<(u16, u16)>) -> (Viewer, mpsc::Receiver<Message>) {
         let (tx, rx) = mpsc::channel(4);
-        (Viewer::new(Uuid::from_u128(1), 3, tx, requested), rx)
+        (Viewer::new(Uuid::from_u128(1), 3, tx, requested, true), rx)
     }
 
     fn producer(viewer: &mut Viewer, frame: Value, fixed: bool) -> Option<Value> {
@@ -478,6 +484,18 @@ mod tests {
             alternate_screen: false,
         };
         let snapshot = snapshot_frame(Uuid::from_u128(1), &pane, b"one\ntwo\n");
+        // The deployed dashboard accepts only ready text and binary output.
+        let attach: Attach =
+            serde_json::from_value(json!({"client_id":Uuid::nil(),"generation":3})).unwrap();
+        let (tx, _legacy_rx) = mpsc::channel(4);
+        let mut legacy = Viewer::new(Uuid::from_u128(1), 3, tx, None, attach.snapshots);
+        assert!(producer(&mut legacy, ready(120, 40, Some(1)), true).is_some());
+        assert!(producer(&mut legacy, snapshot.clone(), true).is_none());
+        let live = [Uuid::from_u128(1).as_bytes().as_slice(), b"x"].concat();
+        assert_eq!(
+            legacy.output(Message::Binary(live.clone().into()), true),
+            Some(Message::Binary(b"x".as_slice().into()))
+        );
         let (mut v, _rx) = viewer(None);
         assert!(
             producer(&mut v, snapshot.clone(), true).is_none(),
@@ -492,7 +510,6 @@ mod tests {
             "only once"
         );
         producer(&mut v, ready(120, 40, Some(1)), true).unwrap();
-        let live = [Uuid::from_u128(1).as_bytes().as_slice(), b"x"].concat();
         assert!(v.output(Message::Binary(live.into()), true).is_some());
         assert!(
             producer(&mut v, snapshot.clone(), true).is_none(),
