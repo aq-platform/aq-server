@@ -377,12 +377,38 @@ macro_rules! mutation {
     };
 }
 mutation!(follow, Follow);
-mutation!(correction, Correction);
 mutation!(resolve, Resolve);
+/// Comment writes record how the request was authenticated, then deliver any
+/// checkpoint feedback they queued (best effort; the queue survives restarts).
+async fn with_origin<T>(
+    state: &AppState,
+    origin: crate::checkpoint_feedback::Origin,
+    write: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let written = crate::checkpoint_feedback::with_origin(origin, write).await;
+    if written.is_ok()
+        && let Err(error) = crate::checkpoint_feedback::deliver_pending(state, 16).await
+    {
+        tracing::warn!(?error, "checkpoint feedback stays queued");
+    }
+    written
+}
+async fn correction(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    crate::checkpoint_feedback::CommentOrigin(origin): crate::checkpoint_feedback::CommentOrigin,
+    path: std::result::Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+    body: Body,
+) -> Result<(StatusCode, Json<actions::OperationResponse>)> {
+    let Path(id) = path.map_err(|_| store::invalid())?;
+    let p = parse::<Correction>(body)?;
+    with_origin(&state, origin, submit(&state, &user, id, p)).await
+}
 mutation!(waiver, Waiver);
 async fn comment(
     State(state): State<AppState>,
     RequireOwner(user): RequireOwner,
+    crate::checkpoint_feedback::CommentOrigin(origin): crate::checkpoint_feedback::CommentOrigin,
     path: std::result::Result<Path<(Uuid, String)>, axum::extract::rejection::PathRejection>,
     body: Body,
 ) -> Result<(StatusCode, Json<actions::OperationResponse>)> {
@@ -396,7 +422,7 @@ async fn comment(
     object.insert("result_id".into(), json!(id));
     object.insert("revision".into(), json!(rev));
     let p: Comment = serde_json::from_value(raw).map_err(|_| store::invalid())?;
-    submit(&state, &user, id, p).await
+    with_origin(&state, origin, submit(&state, &user, id, p)).await
 }
 async fn draft(
     State(state): State<AppState>,

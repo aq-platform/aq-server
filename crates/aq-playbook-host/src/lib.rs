@@ -2,8 +2,8 @@
 //! are registered. Synchronous engine work runs only on one dedicated OS thread.
 use aq_playbooks_model::{Artifact, CommandContract, EventEnvelope, Registry};
 use aq_playbooks_runner::{
-    Authority, CancellationResult, DispatchResult, Engine, EngineConfig, Host, IndexQuery, Intent,
-    IntentStatus, KeyedAdmissionRequest, Storage,
+    Authority, CancellationResult, DispatchResult, EffectQueueKind, Engine, EngineConfig, Host,
+    IndexQuery, Intent, IntentStatus, KeyedAdmissionRequest, Storage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,7 +48,34 @@ pub struct AcquiredOwner {
     pub incarnation: String,
 }
 
+/// A catalog lookup that prevented a plugin dispatch from reaching its adapter.
+#[derive(Clone, Copy, Debug)]
+pub enum PluginLookupFailure {
+    ArtifactPins,
+    Run,
+}
+
+impl PluginLookupFailure {
+    pub fn outcome(self) -> DispatchResult {
+        DispatchResult::Unknown {
+            reason: match self {
+                Self::ArtifactPins => "cannot read plugin artifact pins",
+                Self::Run => "cannot read plugin run",
+            }
+            .into(),
+        }
+    }
+}
+
 pub trait DomainHost: Host {
+    fn plugin_lookup_failed(
+        &self,
+        _intent: &Intent,
+        failure: PluginLookupFailure,
+        _at: i64,
+    ) -> DispatchResult {
+        failure.outcome()
+    }
     fn set_mode(&mut self, mode: HostMode);
     /// Use the caller's logical time unless this host owns a live clock.
     fn transition_time(&self, now_ms: i64) -> i64 {
@@ -275,6 +302,11 @@ enum Envelope {
         request: Request,
         reply: oneshot::Sender<Result<Value, Error>>,
     },
+    #[cfg(feature = "playbook_calls")]
+    ActiveArtifacts {
+        bindings: Vec<String>,
+        reply: oneshot::Sender<Result<std::collections::BTreeMap<String, Artifact>, Error>>,
+    },
     Catalog {
         query: runner::CatalogQuery,
         reply: oneshot::Sender<Result<runner::CatalogPage, CatalogCallError>>,
@@ -428,9 +460,17 @@ impl Owner {
             shared: shared.clone(),
         };
         let (ready_tx, ready_rx) = oneshot::channel();
+        // The host logs on this thread. Without a subscriber of its own it
+        // uses the process's global one (the server's); a subscriber scoped
+        // to the starting thread, as a test sets, is carried over so the
+        // host's diagnostics reach it too.
+        let trace = tracing::dispatcher::get_default(|current| {
+            (!current.is::<tracing::subscriber::NoSubscriber>()).then(|| current.clone())
+        });
         std::thread::Builder::new()
             .name("aq-playbook-owner".into())
             .spawn(move || {
+                let _trace = trace.as_ref().map(tracing::dispatcher::set_default);
                 let _exit = ThreadExit(shared.clone());
                 let result = factory().and_then(|store| worker::open(&shared, namespace, store));
                 let engine = match result {
@@ -503,6 +543,37 @@ impl Owner {
             .map_err(|_| Error::Unknown)?
             .map_err(|_| Error::Stopped)?
     }
+    /// Reads the artifacts selected by the requested bindings in one engine snapshot.
+    #[cfg(feature = "playbook_calls")]
+    pub async fn active_artifacts(
+        &self,
+        bindings: &[String],
+        deadline: Duration,
+    ) -> Result<std::collections::BTreeMap<String, Artifact>, Error> {
+        if !bounded_json(&bindings, self.shared.limits.request_bytes) {
+            return Err(Error::Invalid);
+        }
+        let (reply, receiver) = oneshot::channel();
+        {
+            let mut q = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closing {
+                return Err(Error::Stopped);
+            }
+            if q.work.len() >= self.shared.limits.work_queue {
+                return Err(Error::Overloaded);
+            }
+            q.work.push_back(Envelope::ActiveArtifacts {
+                bindings: bindings.to_vec(),
+                reply,
+            });
+            self.shared.wake.notify_one();
+        }
+        tokio::time::timeout(deadline, receiver)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .map_err(|_| Error::Stopped)?
+    }
+
     /// Interface support established once by an actual acquired bounded query.
     /// It does not cache metadata or promise later profile/ownership availability.
     pub fn catalog_supported(&self) -> bool {
@@ -668,6 +739,12 @@ pub const DELIVERY_ADMISSION_EXPIRED: &str = "delivery_request_expired_before_ad
 /// routing run blocked by this answer is retired like one the engine expired.
 pub const HOST_DEADLINE_EXPIRED: &str = "command deadline expired before host dispatch";
 
+/// The reason a host gives when a mutation's deadline passed while the host
+/// was carrying it out, before its final row committed. Unlike
+/// [`HOST_DEADLINE_EXPIRED`] the host had started: a change outside its own
+/// transaction may have been made, so nothing may be retired on this reason.
+pub const HOST_DEADLINE_ELAPSED: &str = "command deadline elapsed during host dispatch";
+
 fn delivery_recovery_page(
     state: &runner::State,
     ids: &[String],
@@ -709,6 +786,82 @@ pub const ASYNC_DELIVERY_COMMANDS: [&str; 7] = [
 ];
 /// Catalog 2.10.0's renumbering of a result's migrations after main's newest.
 pub const RENUMBER_MIGRATIONS: &str = "branch.renumber_migrations";
+
+/// Catalog 2.11.0 (epic research-loops): starts a batch of tasks; long-running.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_BATCH_START: &str = "research.batch.start";
+/// Catalog 2.11.0: starts the loop's next round and sends [`RESEARCH_ROUND_STARTED`].
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_ROUND_START: &str = "research.round.start";
+/// Catalog 2.11.0: stops a research loop.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_LOOP_STOP: &str = "research.loop.stop";
+/// Catalog 2.11.0: submits a revised policy document from a review task.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_POLICY_REVISE: &str = "research.policy.revise";
+/// The commands catalog 2.11.0 adds to 2.10.0.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_COMMANDS: [&str; 4] = [
+    RESEARCH_BATCH_START,
+    RESEARCH_ROUND_START,
+    RESEARCH_LOOP_STOP,
+    RESEARCH_POLICY_REVISE,
+];
+/// The research commands that answer `accepted {handle}` and complete later
+/// on [`RESEARCH_BATCH_COMPLETED`], as [`ASYNC_DELIVERY_COMMANDS`] do on
+/// `aq.delivery.completed`: one handle stands for the whole batch.
+#[cfg(feature = "research_loops")]
+pub const ASYNC_RESEARCH_COMMANDS: [&str; 1] = [RESEARCH_BATCH_START];
+/// Catalog 2.11.0's trigger of a research policy: one run is one round.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_ROUND_STARTED: &str = "aq.research.round_started";
+/// Catalog 2.11.0's completion event of `research.batch.start`.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_BATCH_COMPLETED: &str = "aq.research.batch_completed";
+/// The events catalog 2.11.0 adds to 2.10.0.
+#[cfg(feature = "research_loops")]
+pub const RESEARCH_EVENTS: [&str; 2] = [RESEARCH_ROUND_STARTED, RESEARCH_BATCH_COMPLETED];
+
+/// Host catalog 2.11.0, vendored (epic research-loops).
+#[cfg(feature = "research_loops")]
+pub fn catalog_2_11() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.11.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// A namespace pinned to a catalog older than 2.11.0 takes its research
+/// commands and events when it can reconcile an asynchronous operation:
+/// it has `operation.get`, as every host catalog does (not the mail and
+/// review profiles).
+#[cfg(feature = "research_loops")]
+fn research_namespace(registry: &Registry) -> bool {
+    registry.commands.contains_key("operation.get")
+}
+
+/// Catalog 2.11.0's research command `name`, when `registry`'s namespace
+/// takes it ([`accepts_command`]).
+#[cfg(feature = "research_loops")]
+pub fn research_command(registry: &Registry, name: &str) -> Option<&'static CommandContract> {
+    if !RESEARCH_COMMANDS.contains(&name) || !research_namespace(registry) {
+        return None;
+    }
+    catalog_2_11().commands.get(name)
+}
+
+/// Catalog 2.11.0's research event `name`, when `registry`'s namespace takes
+/// it: the trigger `aq.research.round_started` and the batch completion.
+#[cfg(feature = "research_loops")]
+pub fn research_event(registry: &Registry, name: &str) -> Option<&'static model::EventContract> {
+    if !RESEARCH_EVENTS.contains(&name) || !research_namespace(registry) {
+        return None;
+    }
+    catalog_2_11().events.get(name)
+}
 
 /// The async delivery operations and the locally fenced delivery effects.
 /// A receipt or pending record commits before any change outside that transaction.
@@ -810,15 +963,18 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
         if let Some(stale) = self.stale_artifacts
             && plugins::command_plugin(&intent.command.name).is_some()
         {
+            let at = self.host.transition_time(0);
             let Ok(state) = self.engine.snapshot() else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin artifact pins".into(),
-                };
+                return self.host.plugin_lookup_failed(
+                    intent,
+                    PluginLookupFailure::ArtifactPins,
+                    at,
+                );
             };
             let Some(run) = state.runs.get(&intent.run) else {
-                return DispatchResult::Unknown {
-                    reason: "cannot read plugin run".into(),
-                };
+                return self
+                    .host
+                    .plugin_lookup_failed(intent, PluginLookupFailure::Run, at);
             };
             if stale.contains(&run.artifact)
                 || state
@@ -890,8 +1046,23 @@ fn accepts_base(registry: &Registry, artifact: &Registry) -> bool {
     artifact.commands.iter().all(|(name, contract)| {
         plugins::extension_command(name, contract) || accepts_command(registry, contract)
     }) && artifact.events.iter().all(|(name, contract)| {
-        plugins::command_plugin(name).is_some() || registry.events.get(name) == Some(contract)
+        plugins::command_plugin(name).is_some() || accepts_event(registry, contract)
     })
+}
+
+/// Exact host events: the namespace's catalog's, and (with the feature
+/// `research_loops`) on a namespace pinned to an older catalog, catalog
+/// 2.11.0's `aq.research.round_started` and `aq.research.batch_completed`.
+pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bool {
+    let current = registry.events.get(&contract.name);
+    if current == Some(contract) {
+        return true;
+    }
+    #[cfg(feature = "research_loops")]
+    if current.is_none() {
+        return research_event(registry, &contract.name) == Some(contract);
+    }
+    false
 }
 
 /// The contract a namespace on `registry` serves under the command `name`:
@@ -931,7 +1102,9 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
 /// the catalog 2.9.0 work.read the delivery source is authored against (and
 /// 2.8.0's, 2.7.0's and 2.6.0's, which artifacts sealed before 2.9.0 keep).
 /// A delivery namespace (2.3.0, or 2.5.0 with environments) also takes catalog
-/// 2.10.0's `branch.renumber_migrations`, the one command 2.10.0 adds.
+/// 2.10.0's `branch.renumber_migrations`, the one command 2.10.0 adds. With
+/// the feature `research_loops`, a namespace that has `operation.get` takes
+/// catalog 2.11.0's research commands ([`research_command`]).
 pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool {
     let current = registry.commands.get(&contract.name);
     if current == Some(contract) {
@@ -939,6 +1112,10 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     }
     if contract.name == RENUMBER_MIGRATIONS {
         return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if RESEARCH_COMMANDS.contains(&contract.name.as_str()) {
+        return research_command(registry, &contract.name) == Some(contract);
     }
     if contract.name == "work.read" {
         let pinned = |catalog: &'static OnceLock<Registry>, json: &str| {
@@ -984,19 +1161,23 @@ pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {
     })
 }
 
+fn effect_queued<S: Storage>(engine: &Engine<S>, kind: EffectQueueKind) -> Result<bool, Error> {
+    let page = engine
+        .query(&IndexQuery::Effects {
+            kind,
+            scope_after: None,
+            limit: 1,
+        })
+        .map_err(engine_error)?;
+    Ok(!page.items.is_empty())
+}
+
 fn cancel_effect<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
     now_ms: i64,
 ) -> Result<bool, Error> {
-    let page = engine
-        .query(&IndexQuery::Effects {
-            kind: runner::EffectQueueKind::Cancel,
-            scope_after: None,
-            limit: 1,
-        })
-        .map_err(engine_error)?;
-    if page.items.is_empty() {
+    if !effect_queued(engine, EffectQueueKind::Cancel)? {
         return Ok(false);
     }
     // This owner serializes all engine calls. Do not invoke dispatch_next in

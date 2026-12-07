@@ -1,7 +1,7 @@
 //! The read side of internal work: runs as the dashboard shows them (spec
 //! 0012 §7). A run is a stored task; nothing here reads credentials or config.
 use crate::store::{self, Filter, Row};
-use crate::{Affected, Attempt, Error, Outcome, Purpose, Result, Usage, Way};
+use crate::{Affected, Attempt, Diagnostic, Error, Outcome, Purpose, Result, Usage, Way};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -36,7 +36,11 @@ struct Run {
     reason: Option<crate::Reason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    attempts: Vec<Attempt>,
+    /// What happened to a failed run: a candidate timed out, could not be
+    /// launched, no candidate was eligible, or the server recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<Diagnostic>,
+    attempts: Vec<RunAttempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +64,15 @@ struct Run {
     transcripts: Vec<Transcript>,
 }
 
+/// One candidate's attempt, with what happened to it.
+#[derive(Serialize)]
+struct RunAttempt {
+    #[serde(flatten)]
+    attempt: Attempt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<Diagnostic>,
+}
+
 #[derive(Serialize)]
 struct Transcript {
     candidate_index: u32,
@@ -70,6 +83,13 @@ struct Transcript {
 /// candidates (none in a list).
 fn run(row: Row, transcripts: Vec<(u32, Value)>) -> Value {
     let outcome = row.outcome();
+    let diagnostic = row.diagnostic();
+    let attempts = (row.attempts.into_iter())
+        .map(|attempt| RunAttempt {
+            diagnostic: attempt.diagnostic(),
+            attempt,
+        })
+        .collect();
     let mut run = Run {
         id: row.id,
         purpose: row.purpose,
@@ -84,7 +104,8 @@ fn run(row: Row, transcripts: Vec<(u32, Value)>) -> Value {
         answer: None,
         reason: row.reason,
         detail: row.detail,
-        attempts: row.attempts,
+        diagnostic,
+        attempts,
         provider: None,
         model: None,
         way: None,

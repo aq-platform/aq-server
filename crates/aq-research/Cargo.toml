@@ -1,0 +1,18 @@
+[package]
+name = "aq-research"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Research loops: the pure batch planner, the task output file parser and the round summary (aq-server's `research_loops`)"
+
+[features]
+# aq-server's `research_loops` (epic research-loops, Part B), off by default.
+# The planner, the output parser and the summary are pure and always built;
+# the feature gates what the server adds on top of them.
+research_loops = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v5"] }

@@ -72,7 +72,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         read(
             "task.workspace.targets",
             op::WORKSPACE_REQUEST,
-            TargetRule::OwnTask,
+            TargetRule::AttemptTask,
             "List projects and access modes this task may request with task.workspace.request",
         ),
         Route::post(
@@ -85,7 +85,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         mutation(
             "task.workspace.request",
             op::WORKSPACE_REQUEST,
-            TargetRule::OwnTask,
+            TargetRule::AttemptTask,
             "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
         )
         .with_owner(Some(post_route(OWNER_WORKSPACE_PATH, HOME_TASK, OWNER_WORKSPACE_REQUEST))),

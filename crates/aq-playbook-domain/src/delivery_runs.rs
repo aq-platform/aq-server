@@ -96,7 +96,9 @@ pub trait DeliveryOps: Send + Sync {
     /// Operations over the forge and central aq-git, if configured.
     async fn commands(&self) -> Option<Delivery>;
     /// An already delivered Home revision can reuse its publication even
-    /// when the other repositories in the same task are retried.
+    /// when the other repositories in the same task are retried, and a
+    /// result whose pull request merged outside delivery replays that merge
+    /// (`branch.publish`, `pull_request.open`, `pull_request.await_checks`).
     async fn replay_publication(
         &self,
         _tx: &mut Transaction<'_, Postgres>,
@@ -344,7 +346,10 @@ impl DeliveryRuns<'_> {
             };
             // The workspace port loads retained owner facts under the common
             // node→attempt lock order. Fence below before exposing any answer.
-            let replay = if matches!(command, "branch.publish" | "pull_request.open") {
+            let replay = if matches!(
+                command,
+                "branch.publish" | "pull_request.open" | "pull_request.await_checks"
+            ) {
                 self.operations
                     .replay_publication(db, &origin, command)
                     .await?

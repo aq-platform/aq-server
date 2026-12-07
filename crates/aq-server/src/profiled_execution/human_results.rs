@@ -10,7 +10,10 @@ use axum::{
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+mod ancestry;
+mod correction;
 mod integration;
+mod merged;
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -162,6 +165,9 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(publication::routes())
         .merge(integration::routes())
+        .merge(ancestry::routes())
+        .merge(merged::routes())
+        .merge(correction::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))
