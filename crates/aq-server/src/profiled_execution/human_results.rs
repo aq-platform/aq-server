@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod ancestry;
 mod integration;
+mod merged;
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -164,6 +165,7 @@ pub fn routes() -> Router<AppState> {
         .merge(publication::routes())
         .merge(integration::routes())
         .merge(ancestry::routes())
+        .merge(merged::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))

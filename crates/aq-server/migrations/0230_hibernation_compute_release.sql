@@ -120,4 +120,4 @@ END $$;
 CREATE TRIGGER hibernation_handoff_immutable BEFORE UPDATE ON hibernation_suspensions
  FOR EACH ROW EXECUTE FUNCTION hibernation_handoff_immutable();
 
-UPDATE meta SET value='220' WHERE key='state_format_version';
+UPDATE meta SET value='230' WHERE key='state_format_version';

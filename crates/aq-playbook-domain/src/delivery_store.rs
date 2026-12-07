@@ -1130,8 +1130,27 @@ async fn due(
     {
         let emission = emission(db, namespace, &p, (now_ms, timing.run_bound_ms)).await?;
         let moving = result_facts(db, p.task_id, p.project_id, None).await?;
-        let facts = facts_digest(&moving.main_head, moving.pull_request.as_ref());
-        let due = result_ready_due(&emission, p.result_id, &facts, now_ms, timing.repeat_ms);
+        let mut facts = facts_digest(&moving.main_head, moving.pull_request.as_ref());
+        let first_request: Option<Uuid> = sqlx::query_scalar(
+            "SELECT operation_id FROM retained_publication_redispatch_requests
+             WHERE report_id=$1 AND publication_operation_id IS NULL",
+        )
+        .bind(p.result_id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let mut requeued = false;
+        if let Some(operation) = first_request {
+            // One fresh event even if the old run stalled before creating a
+            // publication operation. The normal dispatch fence still owns the push.
+            let suffix = format!("/{operation}");
+            requeued = !emission
+                .emitted_facts
+                .as_deref()
+                .is_some_and(|f| f.ends_with(&suffix));
+            facts.push_str(&suffix);
+        }
+        let due =
+            requeued || result_ready_due(&emission, p.result_id, &facts, now_ms, timing.repeat_ms);
         let timer_repeat = emission.emitted_result == Some(p.result_id)
             && emission.emitted_facts.as_deref() == Some(facts.as_str());
         if due
@@ -1244,12 +1263,13 @@ async fn emission(
 }
 
 /// Records that `aq.work.result_ready` was sent for `due` at `now_ms`.
-pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64) -> Result<()> {
-    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts) VALUES($1,$2,$3,$4) ON CONFLICT(task_id) DO UPDATE SET emitted_result_id=$2,emitted_at_ms=$3,emitted_facts=$4,checked_at_ms=0")
+pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64, event: Uuid) -> Result<()> {
+    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts,emitted_event_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(task_id) DO UPDATE SET emitted_result_id=$2,emitted_at_ms=$3,emitted_facts=$4,emitted_event_id=$5,checked_at_ms=0")
         .bind(due.pending.task_id)
         .bind(due.pending.result_id)
         .bind(now_ms)
         .bind(&due.facts)
+        .bind(event)
         .execute(db)
         .await?;
     Ok(())

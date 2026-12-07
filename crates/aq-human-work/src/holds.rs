@@ -200,7 +200,7 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_publication_redispatch");
         shown["message"] = json!(format!(
-            "Delivery stopped retrying the publication of result {result}: its dispatch was refused as reconciliation_required the Settings-bounded number of times (delivery-limits.publication_refusal_limit) and AQ could not prove the push never landed. Inspect it with result.publication.show; the owner or the global supervisor can run result.publication.redispatch for this result to push the same commit once more under the recorded lease."
+            "Delivery stopped retrying the publication of result {result}: its dispatch was refused as reconciliation_required the Settings-bounded number of times (delivery-limits.publication_refusal_limit) and AQ could not prove the push never landed. Inspect it with result.publication.show. The owner, global supervisor or project supervisor can run result.publication.redispatch for this result to publish the same commit once more under the recorded lease."
         ));
     } else if reason == "publish_conflict" {
         shown["blocker_owner"] = json!("repository_maintainer");

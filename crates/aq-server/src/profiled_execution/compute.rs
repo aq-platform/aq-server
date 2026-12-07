@@ -139,7 +139,7 @@ async fn occupancy_locked(
         return Ok(Occupancy::LostRelease);
     }
     // H5: a retained parked predecessor with its own stopped-writer proof keeps
-    // its task claim and open wait but no compute (0220, SQL-only proof).
+    // its task claim and open wait but no compute (0230, SQL-only proof).
     if crate::hibernation::parked_stopped_locked(tx, id, node).await? {
         return Ok(Occupancy::LostRelease);
     }

@@ -481,7 +481,7 @@ async fn retained_parking_without_stopped_writer_proof_releases_no_compute() {
 }
 
 /// Criterion 2 (negative): an actual stop without retained parking keeps the
-/// claim holder's compute, as before 0220.
+/// claim holder's compute, as before 0230.
 #[tokio::test]
 async fn stopped_writer_proof_without_retained_parking_releases_no_compute() {
     let (mut c, first) = native_offer::published().await;

@@ -24,7 +24,35 @@ pub struct ReadOwner {
 pub struct Permit {
     pub owner: ReadOwner,
     pub project: Option<Uuid>,
+    /// The authenticated supervisor acting as `owner`.
+    pub supervisor: DelegatedSupervisor,
     pub guard: Transaction<'static, Postgres>,
+}
+/// The supervisor behind a delegated request: its actor, and its project when
+/// it is a project supervisor. Set beside [`ReadOwner`] by the in-process
+/// bridges, never from HTTP input, so an owner handler can tell a supervisor
+/// acting as the owner from the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DelegatedSupervisor {
+    pub actor_id: Uuid,
+    pub project_id: Option<Uuid>,
+}
+tokio::task_local! {
+    /// The supervisor while a bridged owner request runs, for owner code that
+    /// sees neither the request nor its extensions (action adapters).
+    pub static DELEGATED_SUPERVISOR: DelegatedSupervisor;
+}
+/// The supervisor a delegated request acts for: the request extension, or a
+/// bridged request's [`DELEGATED_SUPERVISOR`].
+pub fn delegated_supervisor(extensions: &axum::http::Extensions) -> Option<DelegatedSupervisor> {
+    extensions
+        .get::<DelegatedSupervisor>()
+        .copied()
+        .or_else(acting_supervisor)
+}
+/// The supervisor the running bridged request acts for, if any.
+pub fn acting_supervisor() -> Option<DelegatedSupervisor> {
+    DELEGATED_SUPERVISOR.try_with(|s| *s).ok()
 }
 /// Passed only to handlers that have cleared the project ownership gate.
 #[derive(Clone)]
@@ -241,6 +269,7 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
         request.extensions_mut().insert(ProjectScope);
     }
     request.extensions_mut().insert(permit.owner);
+    request.extensions_mut().insert(permit.supervisor);
     let response = next.run(request).await;
     // Dropping releases the same actor/credential fence held by authentication.
     drop(permit.guard);
@@ -276,6 +305,10 @@ pub(crate) fn bearer(pool: sqlx::PgPool, clock: Clock, scope: &'static str) -> A
             Ok(Permit {
                 owner,
                 project: principal.project_id,
+                supervisor: DelegatedSupervisor {
+                    actor_id: principal.actor_id,
+                    project_id: principal.project_id,
+                },
                 guard: tx,
             })
         })

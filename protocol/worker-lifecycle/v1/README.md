@@ -144,7 +144,7 @@ the stored packet without refreshing budgets; another tuple is 409.
 
 ### Compute release, drain, claim release and successor creation
 
-This is a server-owned contract (migration 0220,
+This is a server-owned contract (migration 0230,
 `crates/aq-server/src/hibernation/handoff.rs`). Its steps are:
 
 1. **Compute release.** A RetainedSuspended parking report recorded on

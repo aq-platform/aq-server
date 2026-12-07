@@ -519,7 +519,32 @@ pub async fn comment(ctx: &Ctx, c: &Comment) -> Result<Value> {
 pub enum Question {
     /// Ask the owner a question (`-` reads it from stdin). It returns at once;
     /// use `question wait` for the answer.
-    Ask { text: String },
+    Ask {
+        text: String,
+        /// One choice the owner picks from, as `ID=LABEL` (ID matches
+        /// `^[a-z0-9][a-z0-9_-]{0,63}$`, LABEL is at most 200 bytes). Give it
+        /// 2 to 10 times, in display order; without it the question is free text.
+        /// The answer's `selected_option_id` names the chosen ID.
+        #[arg(long = "option", value_name = "ID=LABEL")]
+        options: Vec<String>,
+        /// Link the question to this result (with `--result-revision`).
+        #[arg(long, requires = "result_revision")]
+        result_id: Option<Uuid>,
+        /// The exact 64-hex result revision the question is about.
+        #[arg(long, requires = "result_id")]
+        result_revision: Option<String>,
+        /// Make it a checkpoint: bind it to this result (or report) ID, the
+        /// result the owner is asked to review. Needs `--checkpoint-revision`.
+        #[arg(long, requires = "checkpoint_revision")]
+        checkpoint_result: Option<Uuid>,
+        /// The reviewed result revision (64 hex characters).
+        #[arg(long, requires = "checkpoint_result")]
+        checkpoint_revision: Option<String>,
+        /// Only the owner's own answer approves the checkpoint, never a
+        /// supervisor reading the owner's Results comment.
+        #[arg(long, requires = "checkpoint_result")]
+        explicit_signoff: bool,
+    },
     /// Show one of your questions, with its answer once given.
     Show { id: Uuid },
     /// Wait, bounded, until the question is answered (exit 16 if it is not).
@@ -546,13 +571,48 @@ fn state(value: &Value) -> Option<&str> {
             .find_map(|k| value[*k]["state"].as_str())
     })
 }
+/// `ID=LABEL` choices, in the order given.
+fn choices(options: &[String]) -> Result<Option<Value>> {
+    if options.is_empty() {
+        return Ok(None);
+    }
+    let parsed = options
+        .iter()
+        .map(|o| {
+            o.split_once('=')
+                .map(|(id, label)| json!({"option_id":id,"label":label}))
+                .ok_or_else(|| invalid(&format!("--option {o:?}: expected ID=LABEL")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(Value::Array(parsed)))
+}
 pub fn question_invocation(c: &Question) -> Result<Option<Invocation>> {
     Ok(match c {
-        Question::Ask { text } => Some(Invocation::mutation(
-            "question.ask",
-            obj(json!({"question":input::text(text)?})),
-            true,
-        )),
+        Question::Ask {
+            text,
+            options,
+            result_id,
+            result_revision,
+            checkpoint_result,
+            checkpoint_revision,
+            explicit_signoff,
+        } => {
+            let mut p = obj(json!({"question":input::text(text)?}));
+            put(&mut p, "options", choices(options)?);
+            if let (Some(id), Some(revision)) = (result_id, result_revision) {
+                p.insert("result".into(), json!({"result_id":id,"revision":revision}));
+            }
+            if let (Some(result), Some(revision)) = (checkpoint_result, checkpoint_revision) {
+                let signoff = if *explicit_signoff {
+                    "explicit"
+                } else {
+                    "comment"
+                };
+                let checkpoint = json!({"result_id":result,"revision":revision,"signoff":signoff});
+                p.insert("checkpoint".into(), checkpoint);
+            }
+            Some(Invocation::mutation("question.ask", p, true))
+        }
         Question::Show { id } => Some(show(*id)),
         _ => None,
     })

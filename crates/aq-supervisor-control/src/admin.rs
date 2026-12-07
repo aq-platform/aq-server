@@ -75,6 +75,7 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
         Err(e) => return e.into_response(),
     };
     request.extensions_mut().insert(permit.owner);
+    request.extensions_mut().insert(permit.supervisor);
     let response = next.run(request).await;
     // Held through the handler, as for reads: the credential stays live for the write.
     drop(permit.guard);

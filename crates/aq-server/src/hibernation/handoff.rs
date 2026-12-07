@@ -3,7 +3,7 @@
 //! A RetainedSuspended parking report AQ recorded, together with the
 //! predecessor's own recorded stopped-writer proof, releases its compute: the
 //! slot can be reused and the machine counts it as drained (SQL proof
-//! `hibernation_parked_stopped`, migration 0220). Neither fact alone releases
+//! `hibernation_parked_stopped`, migration 0230). Neither fact alone releases
 //! anything. The predecessor keeps its task claim and its open wait (question)
 //! until the wait has a ready outcome. Only then may B4 release the claim and
 //! the native poll publish one successor, which this module records in the
@@ -14,7 +14,7 @@ use super::*;
 /// Why a task whose claim holder is suspended is not offered yet.
 pub const SUSPENDED: &str = "hibernation_suspended";
 
-/// Whether the store has the 0220 proof (fixture profiles of older formats do not).
+/// Whether the store has the 0230 proof (fixture profiles of older formats do not).
 async fn proof_installed(conn: &mut sqlx::PgConnection) -> Result<bool> {
     sqlx::query_scalar(
         "SELECT to_regprocedure('hibernation_parked_stopped(uuid,uuid)') IS NOT NULL",
@@ -24,7 +24,7 @@ async fn proof_installed(conn: &mut sqlx::PgConnection) -> Result<bool> {
     .map_err(db)
 }
 
-/// The 0220 proof, false on a schema without it.
+/// The 0230 proof, false on a schema without it.
 pub(crate) async fn parked_stopped_locked(
     conn: &mut sqlx::PgConnection,
     attempt: Uuid,
@@ -139,7 +139,7 @@ pub struct ParkingRelease {
     pub continuation_id: Uuid,
     pub predecessor_attempt_id: Uuid,
     pub phase: String,
-    /// The 0220 proof: retained parking plus recorded stopped-writer proof.
+    /// The 0230 proof: retained parking plus recorded stopped-writer proof.
     pub compute_released: bool,
     /// The predecessor's slot can be assigned again (the publication gate).
     pub slot_free: bool,

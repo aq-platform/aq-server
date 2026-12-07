@@ -227,6 +227,14 @@ const QUESTIONS: &[QueryParam] = &[
     ),
     PROJECT,
     opt("cursor", CURSOR),
+    opt(
+        "result_id",
+        r#"{"type":"string","format":"uuid","description":"With result_revision: only questions linked to exactly this result revision"}"#,
+    ),
+    opt(
+        "result_revision",
+        r#"{"type":"string","pattern":"^[0-9a-f]{64}$","description":"With result_id"}"#,
+    ),
 ];
 
 const REVIEW_DECISIONS: &[QueryParam] = &[
@@ -360,6 +368,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // notifications/api.rs::inbox (`Page`), ::inspect
         "/api/notifications" => NOTIFICATION_INBOX,
         "/api/notifications/{message}" => NONE,
+        // notifications/escalations.rs::show
+        "/api/owner-escalations/{decision_id}/revisions/{revision}" => NONE,
         // playbooks/inspection/catalog.rs::activations, ::definitions
         "/api/playbooks/inspection/catalog/activations"
         | "/api/playbooks/inspection/catalog/definitions" => PLAYBOOK_CATALOG,
