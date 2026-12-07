@@ -319,7 +319,7 @@ impl<'a> Observer<'a> {
         let scope = synced.scope();
         let follower = self.follower()?;
         let verified = async {
-            selection::offer_ancestry(self.state, (&scope).into(), context)
+            selection::offer_ancestry(self.state, (&scope).into(), context, true)
                 .await?
                 .verify_or_refresh(&follower, &synced.head, None)
                 .await
