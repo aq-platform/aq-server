@@ -1219,6 +1219,52 @@ fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
 }
 
 #[test]
+fn source_export_pressure_commands_name_one_project_and_one_exact_operation() {
+    let registry = Registry::new(&actions()).unwrap();
+    let (project, operation) = (Uuid::from_u128(7), Uuid::from_u128(8));
+    let show = registry.get("source.exports.show").unwrap();
+    assert_eq!(show.kind, Kind::Read);
+    let reconcile = registry.get("source.export.reconcile").unwrap();
+    assert_eq!(reconcile.kind, Kind::Mutation);
+    for command in [show, reconcile] {
+        assert!(available(command, Some(Principal::Owner), None).is_ok());
+        assert!(available(command, Some(Principal::Agent), None).is_err());
+        assert!(command.agent.is_none(), "{}", command.name);
+    }
+    let params = json!({"project_id": project, "operation_id": operation});
+    let route = show.owner.unwrap();
+    let forwarded = show
+        .forward(&route, &request(json!({"project_id": project})), None)
+        .unwrap();
+    assert_eq!(
+        (forwarded.method, forwarded.uri.as_str()),
+        (
+            "GET",
+            format!("/api/projects/{project}/source-exports").as_str()
+        )
+    );
+    assert!(
+        show.forward(&route, &request(params.clone()), None)
+            .is_err()
+    );
+    let route = reconcile.owner.unwrap();
+    let forwarded = reconcile.forward(&route, &request(params), None).unwrap();
+    assert_eq!(
+        (forwarded.method, forwarded.uri.as_str()),
+        (
+            "POST",
+            format!("/api/projects/{project}/source-exports/{operation}/reconcile").as_str()
+        )
+    );
+    assert!(
+        reconcile
+            .forward(&route, &request(json!({"project_id": project})), None)
+            .is_err(),
+        "the exact operation is required"
+    );
+}
+
+#[test]
 fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operation_id() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry.get("provider.credential.reload").unwrap();

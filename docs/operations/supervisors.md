@@ -239,6 +239,40 @@ global supervisor can look up an abandonment receipt using
 `attempt.disposition.show` with the attempt ID from the transfer. Successful
 execution requires its own evidence.
 
+### Recovering a project held by pending source exports
+
+When worker polls skip a project with `project_history_capacity_hold`, use
+`source.exports.show` with `project_id`. It lists the project's holds (kind,
+scope, used and limit; `project.admission.capacity` reports admission
+artifacts only), its source-export usage and staging, the orphan age, and up
+to 64 pending exports, oldest first. Each export shows its age, reserved and
+metadata bytes, base commit, binding generation, whether a launch links it,
+whether a live owner holds it, its central Git journal status
+(`operation.show`) and an `action`.
+
+For an export whose action is `reconcile`, invoke `source.export.reconcile`
+with `project_id` and `operation_id`. The Server takes the operation's owner
+lock without waiting and replays the original `artifact.export` under the same
+operation ID. Git returns the journaled export, completes the recorded intent,
+or performs the export once. The Server then records the export through
+normal verified finalization. A verified export charges its small verified
+record instead of a full pending reservation, so one recovery can clear the
+hold. The command never releases a reservation, allocates another operation,
+or changes a quota or the orphan age. These exports are left pending and are
+reported:
+
+- `preserved_live_owner`: a live owner holds it.
+- `preserved_linked`: a launch links it.
+- `preserved`: Git reports it indeterminate, failed, foreign or under a
+  changed binding, or Git cannot be reached.
+- `preserved_export_pending`: the replay did not finish.
+
+A Git journal that is missing is reported as `not_journaled`. That alone is
+never a reason to release the export. While a live owner exports a source, the
+Server does not reserve another export of the same project, repository,
+binding generation and commit. It also makes no fresh reservation while every
+bulk Git slot is busy.
+
 ## Cutover and rollback
 
 Deploy the server and supervisor images from the same source and feature set:

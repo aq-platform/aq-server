@@ -1284,6 +1284,15 @@ async fn offers(
             }
             .await;
             match fresh {
+                // Another live owner exports exactly this source: no second
+                // reservation; the task waits for a later poll.
+                Err(AppError::Conflict(reason))
+                    if reason.starts_with(source_exports::IN_FLIGHT) =>
+                {
+                    diagnostics.record(Some(task.task_id), "source_export_in_flight");
+                    skipped.insert(task.task_id);
+                    continue;
+                }
                 Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                     diagnostics.record(Some(task.task_id), "source_refused");
                     skipped.insert(task.task_id);

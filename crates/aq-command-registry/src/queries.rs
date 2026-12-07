@@ -417,6 +417,9 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
         "/api/projects/{project}/source-transfers/{transfer}"
         | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // profiled_execution/source_exports/pressure.rs::show, ::reconcile
+        "/api/projects/{project}/source-exports"
+        | "/api/projects/{project}/source-exports/{operation}/reconcile" => NONE,
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
         | "/api/projects/{id}/admission-capacity"

@@ -54,6 +54,19 @@ impl FreshReservation {
             }
             return Ok(row.reserved_bytes);
         }
+        // Exactly this source is already being exported or reconciled by a live
+        // owner: one more full bundle reservation would only add pressure.
+        let request = &encoded.request;
+        let source = storage::pressure::Source {
+            project: request.project_id,
+            repository: request.repository_id,
+            binding_generation: request.binding_generation,
+            base: &request.base.hex,
+        };
+        let busy = storage::pressure::in_flight(tx, &source, request.operation_id);
+        if let Some(other) = busy.await.map_err(database)? {
+            return Err(super::in_flight(other));
+        }
         self.admission.check_fresh(now)?;
         let staging = &self.staging;
         let project = encoded.request.project_id;
@@ -92,7 +105,15 @@ pub async fn reserve(state: &AppState, request: Request) -> Result<Reservation, 
         tx.commit().await.map_err(database)?;
         return Ok(reservation);
     }
-    state.source_retention.as_ref().ok_or_else(unavailable)?;
+    let runtime = state.source_retention.as_ref().ok_or_else(unavailable)?;
+    // A fresh reservation is only useful when its export can start now: one
+    // made while every bulk slot is busy stays pending, charged, until it is
+    // reconciled (2026-12-07: 15 such reservations held a project).
+    if runtime.bulk().available_permits() == 0 {
+        return Err(AppError::UpdatesUnavailable(
+            "source export capacity busy; no reservation made".into(),
+        ));
+    }
     let limits = crate::source_retention::limits(&mut tx).await?;
     let reserved = limits
         .max_bundle_bytes
