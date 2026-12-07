@@ -336,6 +336,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/operations/{id}" | "/v1/agent/operations/{operation_id}" => NONE,
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
+        // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -415,6 +417,7 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
+        | "/api/projects/{id}/admission-capacity"
         | "/api/projects/{id}/revisions/{revision}"
         | "/api/projects/{home}/tasks/{task}/workspace"
         | "/api/projects/{target}/workspace-requests" => NONE,

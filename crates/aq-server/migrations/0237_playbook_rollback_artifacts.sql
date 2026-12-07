@@ -17,4 +17,4 @@ CREATE TABLE playbook_rollback_artifacts (
  retained_at_ms BIGINT NOT NULL CHECK(retained_at_ms>=0),
  PRIMARY KEY(namespace_id,artifact)
 );
-UPDATE meta SET value='235' WHERE key='state_format_version';
+UPDATE meta SET value='237' WHERE key='state_format_version';

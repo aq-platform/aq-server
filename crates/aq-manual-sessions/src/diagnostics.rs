@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
 };
 use sqlx::Row;
+pub mod held_slot;
 pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
@@ -70,6 +71,7 @@ async fn request(
         ));
     }
     let mut tx = s.pool.begin().await?;
+    lock_operation(&mut tx, req.operation_id).await?;
     aq_machine_control::allocation::lock(&mut tx, node)
         .await
         .map_err(management::storage)?;
@@ -88,6 +90,17 @@ async fn request(
         }
         return Ok(Json(json!({"operation_id":req.operation_id})));
     }
+    let held_slot: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM held_slot_diagnostics WHERE operation_id=$1)",
+    )
+    .bind(req.operation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if held_slot {
+        return Err(conflict(
+            "Operation was used for a different worker request",
+        ));
+    }
     let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running'))").bind(node).fetch_one(&mut *tx).await?;
     if active {
         return Err(conflict("A worker check is already queued or running"));
@@ -96,6 +109,14 @@ async fn request(
     tx.commit().await?;
     Ok(Json(json!({"operation_id":req.operation_id})))
 }
+async fn lock_operation(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("worker-diagnostics:{id}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Poll {
@@ -127,10 +148,29 @@ async fn poll(
     Json(req): Json<Poll>,
 ) -> Result<Json<Value>> {
     let node = (s.node)(headers.clone()).await?;
-    if !req.valid() {
+    if req.version != 1 || req.operation_id.is_some() != req.report.is_some() {
         return Err(bad("Invalid worker diagnostic receipt"));
     }
+    let supports_hold = headers
+        .get("x-aq-receiver-version")
+        .is_some_and(|v| v == "2")
+        && headers
+            .get("x-aq-receiver-features")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|feature| feature.trim() == held_slot::KIND)
+            });
+    let hold_receipt = req
+        .report
+        .as_ref()
+        .is_some_and(|r| r["phase"] == held_slot::PHASE);
     let mut tx = s.pool.begin().await?;
+    if supports_hold || hold_receipt {
+        aq_machine_control::allocation::lock(&mut tx, node)
+            .await
+            .map_err(management::storage)?;
+    }
     super::logins::live(&mut tx, node).await?;
     sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR KEY SHARE")
         .bind(node)
@@ -139,11 +179,34 @@ async fn poll(
     if (s.node)(headers).await? != node {
         return Err(Error::enrolled_worker_required());
     }
-    sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2,version=$3").bind(node).bind(now()).bind(req.version).execute(&mut *tx).await?;
     if let (Some(id), Some(report)) = (req.operation_id, req.report) {
-        save_receipt(&mut tx, node, id, report).await?;
+        if hold_receipt {
+            let report = serde_json::from_value(report)
+                .map_err(|_| bad("Invalid held-slot diagnostic receipt"))?;
+            held_slot::save(&mut tx, node, id, report).await?;
+        } else {
+            if !valid_report(&report) {
+                return Err(bad("Invalid worker diagnostic receipt"));
+            }
+            sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version) VALUES($1,$2,1) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2")
+                .bind(node).bind(now()).execute(&mut *tx).await?;
+            save_receipt(&mut tx, node, id, report).await?;
+        }
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
+    }
+    let boot = if supports_hold {
+        held_slot::identity(&mut tx, node).await?.1
+    } else {
+        None
+    };
+    sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version,held_slot_boot_id) VALUES($1,$2,$3,$4) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2,version=$3,held_slot_boot_id=$4")
+        .bind(node).bind(now()).bind(if supports_hold { 2 } else { req.version }).bind(boot).execute(&mut *tx).await?;
+    // The receiver caches one receipt per node. Keep a dispatched diagnosis
+    // ahead of subsequently queued owner jobs until it settles or expires.
+    if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node).await? {
+        tx.commit().await?;
+        return Ok(Json(job));
     }
     let job:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',id,'kind',kind,'installer_sha256',installer_sha256) FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running') ORDER BY created_at_ms LIMIT 1 FOR UPDATE").bind(node).fetch_optional(&mut *tx).await?;
     if let Some(ref job) = job {
@@ -155,13 +218,6 @@ async fn poll(
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }
 
-impl Poll {
-    fn valid(&self) -> bool {
-        self.version == 1
-            && self.operation_id.is_some() == self.report.is_some()
-            && self.report.as_ref().is_none_or(valid_report)
-    }
-}
 async fn save_receipt(
     conn: &mut sqlx::PgConnection,
     node: Uuid,
