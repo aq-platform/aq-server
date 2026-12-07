@@ -93,13 +93,56 @@ pub(crate) async fn observe(
     retained::observe(state, actor, subject, o).await
 }
 
-/// The receipt names this report's current head, attempt and assignment generation.
-fn bound(r: &results::RecordedResult, s: &Subject<'_>, o: &Observation) -> bool {
-    r.spec.source.project_id == s.project
-        && r.receipt.report_digest.as_str() == s.revision
-        && r.is_current_report_head
-        && r.report.binding.attempt_id == o.attempt_id
-        && r.report.binding.assignment_generation == o.assignment_generation
+/// The receipt names this report's current head, attempt and assignment
+/// generation; the refusal names the first precondition that differs.
+fn bound(r: &results::RecordedResult, s: &Subject<'_>, o: &Observation) -> Result<()> {
+    if r.spec.source.project_id != s.project {
+        return Err(refused("the report is not a result of this project"));
+    }
+    let generation = Some(o.assignment_generation);
+    match unbound(r, s.revision, o.attempt_id, generation) {
+        Some(why) => Err(refused(&why)),
+        None => Ok(()),
+    }
+}
+
+/// Why a delivery receipt does not name the exact current result: the first
+/// precondition that differs, with the expected and the supplied value. An
+/// attempt's assignment generation is readable with `attempt.show` and in
+/// `task.work`'s execution. `None`: the receipt names it exactly.
+pub(crate) fn unbound(
+    r: &results::RecordedResult,
+    revision: &str,
+    attempt: Uuid,
+    generation: Option<u64>,
+) -> Option<String> {
+    let binding = &r.report.binding;
+    let recorded = r.receipt.report_digest.as_str();
+    if recorded != revision {
+        return Some(format!(
+            "revision {revision} is not the report's recorded revision {recorded}"
+        ));
+    }
+    if !r.is_current_report_head {
+        return Some(format!(
+            "the report is not its attempt's current report: report {} superseded it",
+            r.head_report_id
+        ));
+    }
+    if binding.attempt_id != attempt {
+        return Some(format!(
+            "attempt_id {attempt} is not the report's attempt {}",
+            binding.attempt_id
+        ));
+    }
+    match generation {
+        Some(supplied) if supplied != binding.assignment_generation => Some(format!(
+            "assignment_generation {supplied} is not the attempt's assignment generation {} \
+             (attempt.show and task.work show it)",
+            binding.assignment_generation
+        )),
+        _ => None,
+    }
 }
 
 async fn lock_operation(

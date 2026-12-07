@@ -71,11 +71,7 @@ async fn load(
     o: &Observation,
 ) -> Result<results::RecordedResult> {
     let r = results::load_locked(state, tx, s.report).await?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     aq_profiled_state::result_reads::lock_settlement(tx, s.report)
         .await
         .map_err(db)?;
@@ -392,11 +388,7 @@ pub(crate) async fn recovery_candidate(
         published_head: String::new(),
         commands: Vec::new(),
     };
-    if !bound(&r, s, &o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, &o)?;
     if r.outcome.review != aq_admission::outcome::ReviewRequirement::PolicyActor {
         return Err(refused("an explicit human decision is required"));
     }
