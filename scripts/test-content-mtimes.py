@@ -180,7 +180,7 @@ class ContentMtimesTests(unittest.TestCase):
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= self.run_build()[0])
         data = json.loads(state.read_text())
         data["entries"] = {p: [h, time.time_ns() + 10**12] for p, (h, _) in data["entries"].items()}
-        state.write_text(json.dumps(data))
+        self.write_coherent_state(data)
         self.checkout(mtime=OLD)
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= self.run_build()[0])
 
@@ -204,6 +204,14 @@ class ContentMtimesTests(unittest.TestCase):
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= rebuilt)
 
 
+    def write_coherent_state(self, data):
+        """Adjust saved timestamps while keeping the record bound to this cache."""
+        payload = json.dumps(data).encode()
+        (self.cache / ".aq-content-mtimes.json").write_bytes(payload)
+        owner = self.cache / ".aq-build-cache-owner"
+        identity = b"".join(owner.read_bytes().splitlines(keepends=True)[:2])
+        owner.write_bytes(identity + hashlib.sha256(payload).hexdigest().encode() + b"\n")
+
     def advance_cache(self, ns, state=True):
         """Move the cache ahead of the clock: its files' and directories' mtimes, and (state) the stored ones."""
         path = self.cache / ".aq-content-mtimes.json"
@@ -211,7 +219,7 @@ class ContentMtimesTests(unittest.TestCase):
             data = json.loads(path.read_text())
             for entry in data["entries"].values():
                 entry[1] += ns
-            path.write_text(json.dumps(data))
+            self.write_coherent_state(data)
         for path in sorted(self.cache.rglob("*"), key=lambda p: -len(p.parts)):  # Files before their directories.
             if state or path.name != ".aq-content-mtimes.json":
                 st = os.lstat(path)
@@ -300,8 +308,8 @@ class ContentMtimesTests(unittest.TestCase):
     def test_unowned_future_cache_keeps_its_contents(self):
         self.checkout()
         self.run_build()
-        (self.cache / ".aq-build-cache-owner").unlink()
         self.advance_cache(3600 * 10**9)
+        (self.cache / ".aq-build-cache-owner").unlink()
         binary = self.cache / "debug/app"
         original = binary.read_bytes()
         with self.assertRaises(subprocess.CalledProcessError) as refused:

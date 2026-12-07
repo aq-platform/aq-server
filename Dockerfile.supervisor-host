@@ -22,13 +22,12 @@ ARG CARGO_FEATURES=""
 # as the build, content-mtimes gives each input the mtime at which this cache
 # first saw its current content (now, when it changed), so cargo rebuilds
 # exactly the crates whose inputs differ from what the cache built, including
-# vendor/ path crates and the vendored playbooks workspace. If the cache is
-# ahead of the clock (it moved backwards), the script clears target/ (only it)
-# before Cargo checks freshness, once it verifies ownership of the cache. Only
-# builds that run the script may use this cache id: change the id if the
-# scheme changes (v2: recover a build-owned cache ahead of the clock).
+# vendor/ path crates and the vendored playbooks workspace. If the clock moved
+# backwards or the saved state is untrustworthy, the script clears its owned
+# target cache before Cargo checks freshness. Only builds using this scheme
+# may use this cache id (v3 binds saved state to the cache owner marker).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=aq-supervisor-host-release-content-v2,sharing=locked,target=/build/target \
+    --mount=type=cache,id=aq-supervisor-host-release-content-v3,sharing=locked,target=/build/target \
     python3 -I /usr/local/libexec/aq-content-mtimes target/.aq-content-mtimes.json \
         Cargo.toml Cargo.lock rust-toolchain.toml crates vendor protocol \
     && cargo build --locked --release -p aq-supervisor-host --bins ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
