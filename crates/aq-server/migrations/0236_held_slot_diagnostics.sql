@@ -24,4 +24,4 @@ CREATE TABLE held_slot_diagnostics (
 CREATE UNIQUE INDEX held_slot_diagnostics_active ON held_slot_diagnostics(node_id)
     WHERE unavailable_reason IS NULL AND result IS NULL;
 
-UPDATE meta SET value='235' WHERE key='state_format_version';
+UPDATE meta SET value='236' WHERE key='state_format_version';
