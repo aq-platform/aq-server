@@ -208,9 +208,12 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             } else {
                 requested.clone()
             };
-            json!({"operation_id":operation,"requested":requested,"state":state,
-                "fence_operation_id":fence,"publication_operation_id":dispatched,
-                "merge_operation_id":merged.map(|(_, merge)| merge)})
+            let mut row = json!({"operation_id":operation,"requested":requested,"state":state,
+                "fence_operation_id":fence,"publication_operation_id":dispatched});
+            if let Some((_, merge)) = merged {
+                row["merge_operation_id"] = json!(merge);
+            }
+            row
         })
         .collect();
     Ok(
