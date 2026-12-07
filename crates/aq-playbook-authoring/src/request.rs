@@ -45,6 +45,14 @@ pub struct PreviousPlaybook {
 
 /// The record as the engine's tools read it.
 pub fn engine_record(record: &SourceRecord, facts_version: &str) -> draft::SourceRecord {
+    record_for_compiler(record, facts_version, Default::default())
+}
+
+pub(crate) fn record_for_compiler(
+    record: &SourceRecord,
+    facts_version: &str,
+    callables: BTreeMap<String, aq_playbooks_model::CallableDependency>,
+) -> draft::SourceRecord {
     draft::SourceRecord {
         id: record.id.clone(),
         binding: record.binding.clone(),
@@ -54,7 +62,7 @@ pub fn engine_record(record: &SourceRecord, facts_version: &str) -> draft::Sourc
         events: record.events.clone(),
         capabilities: record.capabilities.clone(),
         facts_version: facts_version.to_owned(),
-        callables: Default::default(),
+        callables,
     }
 }
 
@@ -314,6 +322,16 @@ pub fn workspace_files(
     catalog: &Registry,
     previous: Option<&PreviousPlaybook>,
 ) -> Result<BTreeMap<String, String>> {
+    workspace_files_with_callables(record, source, catalog, previous, Default::default())
+}
+
+pub(crate) fn workspace_files_with_callables(
+    record: &SourceRecord,
+    source: WorkspaceSource<'_>,
+    catalog: &Registry,
+    previous: Option<&PreviousPlaybook>,
+    callables: BTreeMap<String, aq_playbooks_model::CallableDependency>,
+) -> Result<BTreeMap<String, String>> {
     let WorkspaceSource {
         markdown,
         facts,
@@ -322,10 +340,8 @@ pub fn workspace_files(
     let mut files = BTreeMap::new();
     let mut put = |path: &str, text: String| files.insert(path.to_owned(), text);
     put(draft::SOURCE_FILE, markdown.to_owned());
-    put(
-        draft::RECORD_FILE,
-        pretty(&engine_record(record, facts_version))?,
-    );
+    let compiler_record = record_for_compiler(record, facts_version, callables);
+    put(draft::RECORD_FILE, pretty(&compiler_record)?);
     put(draft::CATALOG_FILE, pretty(&catalog_for(record, catalog)?)?);
     put(draft::FACTS_FILE, pretty(facts)?);
     put("GUIDE.md", docs::GUIDE.to_owned());
@@ -339,6 +355,8 @@ pub fn workspace_files(
             "Omit `hold` when authoring a new route. AQ accepts the field in older drafts as a preference.\n",
         ));
     }
+    #[cfg(feature = "playbook_calls")]
+    notes.push_str(&docs::callables(&compiler_record.callables));
     put("CATALOG.md", notes);
     for (path, text) in docs::example_files() {
         put(&format!("examples/{path}"), text.to_owned());
@@ -410,6 +428,8 @@ mod tests {
             events: names(&["aq.work.changed"]),
             capabilities: names(&["message.send", "work.read"]),
             facts: vec![],
+            #[cfg(feature = "playbook_calls")]
+            callees: vec![],
             revision: 1,
         }
     }

@@ -1368,6 +1368,8 @@ async fn an_authored_playbook_runs_under_a_source_grant_that_never_expires() {
         events: BTreeSet::new(),
         capabilities: names(&["context.read"]),
         facts: vec![],
+        #[cfg(feature = "playbook_calls")]
+        callees: vec![],
         revision: 0,
     };
     authoring::register(&pool, &record, "A document.\n")

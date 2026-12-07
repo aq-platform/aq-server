@@ -782,7 +782,41 @@ async fn playbook_locked<'a>(
 /// it has no source receipt) never completes its task, on any of these paths
 /// ([`deliverable`]): it is held with `delivery_result_not_deliverable`.
 pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<Settled> {
-    complete_at(state, report_id, None, None, None).await
+    complete_at(state, report_id, None, None, None, false).await
+}
+
+/// The squash receipt supplies delivery evidence for a successful result.
+/// Human review and any separate delivery hold still require their owner.
+pub(crate) async fn require_squash_eligible(
+    tx: &mut sqlx::PgConnection,
+    r: &results::RecordedResult,
+) -> Result<()> {
+    use aq_admission::outcome::ReviewRequirement;
+    use aq_delivery::retained_publication::PUBLICATION_HOLD;
+    let refused = |reason| {
+        crate::error::AppError::Conflict(format!("verified squash settlement refused: {reason}"))
+    };
+    if !outcome_acceptable(r.report.outcome) || r.report.platform_interrupted() {
+        return Err(refused(
+            aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE,
+        ));
+    }
+    if r.outcome.review == ReviewRequirement::HumanOwner {
+        return Err(refused("owner_review_required"));
+    }
+    let decision: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(r.report.report_id)
+            .fetch_optional(tx)
+            .await
+            .map_err(db)?;
+    match decision
+        .as_ref()
+        .map(|(state, reason)| (state.as_str(), reason.as_deref()))
+    {
+        None | Some(("held", Some(PUBLICATION_HOLD))) => Ok(()),
+        _ => Err(refused("delivery_decision_requires_owner")),
+    }
 }
 
 /// Complete from independently accepted delivery evidence with the normal
@@ -792,7 +826,7 @@ pub(crate) async fn complete_reviewed_revision(
     report_id: Uuid,
     review: Uuid,
 ) -> Result<Settled> {
-    complete_at(state, report_id, None, None, Some(review)).await
+    complete_at(state, report_id, None, None, Some(review), false).await
 }
 
 pub(super) async fn complete_at(
@@ -801,6 +835,7 @@ pub(super) async fn complete_at(
     observed: Option<aq_admission::TaskRevision>,
     _recovery: Option<&super::actor::ActorPin>,
     review: Option<Uuid>,
+    verified_squash: bool,
 ) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
         AutoDisposition::Confirmed => Settled::Completed,
@@ -825,6 +860,9 @@ pub(super) async fn complete_at(
         (Some(receipt), Some(op)) if receipt["operation_id"] == json!(op) => {}
         (None, None) => {}
         _ => return Ok(Settled::Stale),
+    }
+    if verified_squash && deliverable::guards(prior.as_ref(), fenced) {
+        require_squash_eligible(&mut tx, &r).await?;
     }
     if correction.is_none()
         && deliverable::guards(prior.as_ref(), fenced)
@@ -865,7 +903,15 @@ pub(super) async fn complete_at(
         let original = rebase::retained_context(&mut tx, &r).await;
         tx.rollback().await.map_err(db)?;
         let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
-        return Box::pin(complete_at(state, report_id, Some(task), _recovery, review)).await;
+        return Box::pin(complete_at(
+            state,
+            report_id,
+            Some(task),
+            _recovery,
+            review,
+            verified_squash,
+        ))
+        .await;
     };
     let task = rebase::expected_for(&r, &observed).clone();
     let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.complete", "report": r.receipt_artifact});

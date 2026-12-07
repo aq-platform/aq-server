@@ -1,5 +1,5 @@
 use super::{
-    RECOVERY, Recovery, Result, ancestry,
+    RECOVERY, Recovery, Result, admission, ancestry,
     observe::{self, Pending},
 };
 use crate::{AppState, profiled_execution::settlement::publication::ancestry as delivery_ancestry};
@@ -176,6 +176,7 @@ pub(super) async fn run(
         task,
         subject,
         command,
+        admission_capacity,
         ..
     } = effect
     else {
@@ -244,11 +245,25 @@ pub(super) async fn run(
                 refused("result is no longer current")
             });
         }
+        if *admission_capacity
+            && !replay_ancestry
+            && let Some(row) = current
+            && !admission::still_helps(state, row).await?
+        {
+            return Ok(Outcome::Superseded {
+                reason: "the current admission charges changed".into(),
+            });
+        }
         (request, attempt, dispatch)
     } else {
         let Some(row) = current.filter(|_| active) else {
             return Ok(refused("result is no longer current"));
         };
+        if *admission_capacity && !admission::still_helps(state, &row).await? {
+            return Ok(Outcome::Superseded {
+                reason: "the current admission charges changed".into(),
+            });
+        }
         let graph = state
             .agent_access
             .as_ref()

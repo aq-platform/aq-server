@@ -52,6 +52,9 @@ pub struct SourceRecord {
     pub capabilities: BTreeSet<String>,
     /// Fact provider names, in the order the agent is shown them.
     pub facts: Vec<String>,
+    /// Bindings this source may call when authored.
+    #[cfg(feature = "playbook_calls")]
+    pub callees: Vec<String>,
     pub revision: u64,
 }
 
@@ -111,6 +114,14 @@ pub fn record_digest(record: &SourceRecord) -> String {
         "capabilities": record.capabilities,
         "facts": record.facts,
     });
+    #[cfg(feature = "playbook_calls")]
+    let value = if record.callees.is_empty() {
+        value
+    } else {
+        let mut value = value;
+        value["callees"] = serde_json::json!(record.callees);
+        value
+    };
     let bytes = serde_json::to_vec(&sorted(&value)).unwrap_or_default();
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
@@ -193,6 +204,8 @@ mod tests {
             events: BTreeSet::new(),
             capabilities: BTreeSet::from(["work.read".to_string()]),
             facts: vec!["routing_options".into()],
+            #[cfg(feature = "playbook_calls")]
+            callees: vec![],
             revision: 1,
         };
         let later = SourceRecord {
