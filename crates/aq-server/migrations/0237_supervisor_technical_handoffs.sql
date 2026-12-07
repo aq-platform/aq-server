@@ -29,4 +29,4 @@ $$;
 CREATE TRIGGER followthrough_handoff_source AFTER INSERT OR UPDATE OF revision ON task_comments
     FOR EACH ROW EXECUTE FUNCTION wake_supervisor_handoff_source();
 
-UPDATE meta SET value='236' WHERE key='state_format_version';
+UPDATE meta SET value='237' WHERE key='state_format_version';
