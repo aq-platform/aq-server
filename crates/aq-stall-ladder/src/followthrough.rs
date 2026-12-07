@@ -593,10 +593,18 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                     continue;
                 };
                 if now < t.expected_by_ms
-                    || now < f.next_check_ms
                     || f.actions
                         .last()
                         .is_some_and(|a| a.outcome == Outcome::Pending)
+                {
+                    continue;
+                }
+                // A permission or a new fact can make an escalated finding
+                // actionable between scheduled checks. Normal retries keep
+                // their backoff and an outstanding action keeps its identity.
+                if now < f.next_check_ms
+                    && !(f.status == Status::Escalated
+                        && matches!(choose(f, t, &obs.grants), Choice::Run(_, _)))
                 {
                     continue;
                 }

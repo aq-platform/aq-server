@@ -489,13 +489,49 @@ fn the_owner_is_asked_only_for_a_missing_permission_and_only_once() {
         actor: Actor::GlobalSupervisor,
         command: "server.deploy".into(),
     });
-    obs.now_ms += policy.backoff_max_ms;
+    obs.now_ms += 1;
     let effects = step(&mut l, &obs, &policy);
     assert_eq!(
         runs(&effects),
         vec![(A1, Actor::GlobalSupervisor, "server.deploy".into())]
     );
     assert_eq!(escalations(&effects), 0);
+}
+
+#[test]
+fn fresh_ancestry_evidence_reopens_an_escalation_after_restart() {
+    let policy = Policy::v1();
+    let mut obs = deployment(false);
+    obs.transitions = vec![transition(
+        SERVER,
+        A1,
+        Stage::Publication,
+        "delivery_indeterminate",
+        "forge_publication",
+        T0 + 30 * MIN,
+    )];
+    let mut ledger = Ledger::default();
+    let first = step(&mut ledger, &obs, &policy);
+    assert_eq!(escalations(&first), 1);
+    for effect in first {
+        ledger.settle(effect.id(), Outcome::Done, obs.now_ms);
+    }
+    let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    obs.now_ms += 1;
+    assert!(step(&mut ledger, &obs, &policy).is_empty());
+    obs.transitions[0].facts.insert(HEAD_IN_MAIN.into());
+    let resumed = step(&mut ledger, &obs, &policy);
+    assert_eq!(
+        runs(&resumed),
+        vec![(
+            A1,
+            Actor::ProjectSupervisor(SERVER),
+            "result.delivery.ancestry".into()
+        )]
+    );
+    let mut restored = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    assert_eq!(restored.outbox, resumed);
+    assert!(step(&mut restored, &obs, &policy).is_empty());
 }
 
 #[test]
