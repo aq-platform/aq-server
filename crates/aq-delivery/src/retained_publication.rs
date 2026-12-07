@@ -107,6 +107,7 @@ fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
                 | "reconciliation_required"
                 | "publication_not_dispatched"
                 | "publication_indeterminate"
+                | crate::external_merge::PUBLICATION_REPLAY
         )
     });
     let reason = output["reason"]
@@ -157,6 +158,8 @@ pub async fn in_flight(
 }
 
 /// The operation holding publication authority, used to identify the recovery blocker.
+/// A dispatch can consume the queued first request before its Git answer is known.
+/// Keep that dispatch visible when evaluating retirement against an external merge.
 pub async fn in_flight_operation(
     db: &mut PgConnection,
     report: Uuid,
@@ -174,6 +177,12 @@ pub async fn in_flight_operation(
                           WHERE d.authorization_id=q.operation_id)
            AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
                 SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id))
+         UNION ALL
+         SELECT p.operation_id FROM retained_publication_dispatches p
+           JOIN retained_publication_redispatch_requests q USING(report_id)
+           JOIN delivery_external_merges x USING(report_id)
+           WHERE p.report_id=$1 AND q.publication_operation_id IS NULL
+             AND q.request->'identity'=x.receipt->'identity'
          ) active ORDER BY operation_id LIMIT 1",
     )
     .bind(report)
@@ -298,7 +307,8 @@ pub async fn validate_target(
     }
     Ok(admitted)
 }
-/// Historical requests and committed dispatches both forbid another push.
+/// Historical requests and committed dispatches both forbid another push. A host
+/// answer replayed from an external merge is a read, even though it says `published`.
 pub async fn dispatched(
     db: impl sqlx::PgExecutor<'_>,
     operation: Uuid,
@@ -308,10 +318,12 @@ pub async fn dispatched(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_dispatches WHERE report_id=$2)
         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
         AND operation_id<>$1 AND request#>>'{result_ready,result_id}'=$2::uuid::text
-        AND NOT (status='refused' AND request->>'answer_note' IS NOT DISTINCT FROM 'publication_not_dispatched'))",
+        AND NOT ((status='refused' AND request->>'answer_note' IS NOT DISTINCT FROM 'publication_not_dispatched')
+              OR (status='published' AND request->>'answer_note' IS NOT DISTINCT FROM $3)))",
     )
     .bind(operation)
     .bind(report)
+    .bind(crate::external_merge::PUBLICATION_REPLAY)
     .fetch_one(db)
     .await
 }
@@ -551,10 +563,7 @@ pub async fn recover_step(
     if let Some(merged) = crate::external_merge::replay(db, origin, target).await?
         && !dispatched(&mut *db, frozen.operation, id.report_id).await?
     {
-        return Ok(Completion::new(
-            "published",
-            json!({"head":merged.result_head}),
-        ));
+        return Ok(merged.publication_replay());
     }
     let receipt: Option<Value> = sqlx::query_scalar("SELECT evidence FROM retained_publication_recoveries WHERE report_id::text=$1 AND evidence#>>'{observation,state}'='published' ORDER BY recorded_at LIMIT 1")
         .bind(report).fetch_optional(&mut *db).await?;
@@ -789,7 +798,17 @@ async fn redispatch(
     // Committed before Git is called, under the same lock as the first dispatch.
     let mut tx = pool.begin().await?;
     lock_publication(&mut tx, identity.report_id).await?;
-    if current_dispatch(&mut tx, identity.report_id).await? != Some(dispatch) {
+    let origin = (
+        identity.project_id,
+        identity.task_id,
+        identity.attempt_id,
+        identity.report_id,
+    );
+    if current_dispatch(&mut tx, identity.report_id).await? != Some(dispatch)
+        || crate::external_merge::replay(&mut tx, origin, target)
+            .await?
+            .is_some()
+    {
         return Ok(None);
     }
     let inserted = sqlx::query("INSERT INTO retained_publication_redispatches(operation_id,report_id,previous_operation_id,cause,authorization_id,evidence) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
