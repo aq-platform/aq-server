@@ -32,6 +32,243 @@ pub(super) async fn landings(held: &Held) -> Vec<Value> {
         .unwrap()
 }
 
+pub(super) struct NamedMain {
+    pub(super) held: Held,
+    pub(super) remote: Repo,
+    pub(super) scope: main_sync::Scope,
+}
+
+impl NamedMain {
+    pub(super) async fn new() -> Self {
+        let remote = Repo::new();
+        let base = remote.write("f", "before\n").commit();
+        let head = remote.write("f", "delivered\n").commit();
+        remote.write("unrelated", "first main\n").commit();
+
+        let mut f = fixture().await;
+        f.profiled.source.base.hex = base;
+        let (f, _, report) = Box::pin(prepare_on_checks(
+            f,
+            true,
+            true,
+            None,
+            false,
+            Some(default_policy("required")),
+            false,
+            Some((
+                vec![aq_delivery::local_integration::required_check()],
+                false,
+            )),
+        ))
+        .await;
+        let env = Box::pin(finish_auto_env(
+            f,
+            report,
+            StatusCode::OK,
+            ReportSource::LegacyAt(head.clone()),
+        ))
+        .await;
+        let mut held = Box::pin(synced(env, head)).await;
+        let source = admitted(&held.env).await;
+        let scope = main_sync::Scope::new(
+            source.project_id,
+            source.repository_id,
+            source.repository_binding_generation,
+            "refs/heads/main",
+        );
+        let f = &mut held.env.f;
+        let config = Arc::make_mut(&mut f.state.config);
+        config.delivery = Some(aq_delivery::github::DeliveryConfig::default());
+        let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+        profiled.revision += 1;
+        profiled
+            .projects
+            .push(aq_server::profiled_execution::config::ProjectPolicy {
+                project_id: source.project_id,
+                enabled: true,
+                priority: 0,
+                source: aq_admission::SourceSelection::NamedRef {
+                    reference: aq_admission::Label::new(scope.reference.clone()).unwrap(),
+                },
+                retention_handle: Uuid::new_v4(),
+                placement: None,
+                agent_grants: None,
+            });
+        aq_server::profiled_execution::policies::install(&f.state)
+            .await
+            .unwrap();
+        f.time.store(NOW as i64 + 1, Ordering::SeqCst);
+        *held.git.repo.lock().unwrap() = Some(Repo::new());
+        *held.git.followed.lock().unwrap() = Some(Followed {
+            scope: scope.clone(),
+            remote: remote.0.path().into(),
+            time: f.time.clone(),
+            available: true,
+            pause: None,
+        });
+        let pool = f.db.pool().await;
+        let socket = &f.state.source_retention.as_ref().unwrap().config.git_socket;
+        let follower = main_sync::MainFollower::new(&pool, socket, || NOW + 1);
+        let initial = follower
+            .refresh(&scope, &main_sync::limits(&pool).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(initial.head, remote.oid("main"));
+        Self {
+            held,
+            remote,
+            scope,
+        }
+    }
+
+    pub(super) async fn latest(&self) -> MainSync {
+        let pool = self.held.env.f.db.pool().await;
+        let main = main_sync::latest(&pool, &self.scope)
+            .await
+            .unwrap()
+            .unwrap();
+        let central = self.held.git.repo.lock().unwrap();
+        let central = central.as_ref().unwrap();
+        assert_eq!(central.oid(&self.scope.reference), main.head);
+        assert_eq!(
+            central.oid(&format!("refs/aq-git/retained/{}", main.retention_handle)),
+            main.head
+        );
+        main
+    }
+
+    pub(super) fn available(&self, available: bool) {
+        self.held
+            .git
+            .followed
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .available = available;
+    }
+
+    fn receipt(&self, published_head: &str, exit: i32) -> Value {
+        let mut receipt = self.held.receipt(Uuid::new_v4(), exit);
+        receipt["published_head"] = json!(published_head);
+        receipt
+    }
+
+    async fn binding(&self, field: &str, value: Value) {
+        sqlx::query(
+            "UPDATE project_execution_bindings
+                     SET binding=jsonb_set(binding,ARRAY[$2],$3) WHERE project_id=$1",
+        )
+        .bind(self.scope.project_id)
+        .bind(field)
+        .bind(value)
+        .execute(&self.held.env.f.db.pool().await)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn no_grant_ancestry_refreshes_the_exact_main_and_keeps_the_fences() {
+    let case = Box::pin(NamedMain::new()).await;
+    let held = &case.held;
+    let old = case.latest().await;
+    let edited = case.remote.write("f", "edited again\n").commit();
+    held.env.f.time.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(case.latest().await, old, "remote advanced without an offer");
+    held.refused(
+        case.receipt(&old.head, 0),
+        "published_head is not the latest synced main",
+    )
+    .await;
+    assert_eq!(case.latest().await.head, edited);
+    for (exit, reason) in [(1, observed::CI_FAILED), (0, observed::UNVERIFIABLE)] {
+        let (status, response) = held.observe(case.receipt(&edited, exit)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["reason"], reason, "{response}");
+    }
+    let reverted = case.remote.write("f", "before\n").commit();
+    held.env.f.time.fetch_add(1, Ordering::SeqCst);
+    let (status, response) = held.observe(case.receipt(&reverted, 0)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["reason"], observed::REVERTED, "{response}");
+
+    let head = case.remote.write("f", "delivered\n").commit();
+    held.env.f.time.fetch_add(1, Ordering::SeqCst);
+    let pause = Arc::new(GitPause::default());
+    held.git.followed.lock().unwrap().as_mut().unwrap().pause = Some(pause.clone());
+    let observe = held.observe(case.receipt(&head, 0));
+    tokio::pin!(observe);
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        early = &mut observe => panic!("observation finished before retaining main: {early:?}"),
+    }
+    let generation = case.scope.binding_generation;
+    case.binding("repository_binding_generation", json!(generation + 1))
+        .await;
+    pause.resume.notify_one();
+    let (status, response) = observe.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response.to_string().contains("repository binding changed"),
+        "{response}"
+    );
+    case.binding("repository_binding_generation", json!(generation))
+        .await;
+
+    let reads = held.git.operations();
+    case.binding(
+        "publication",
+        json!({"mode":"fast_forward","target":"refs/heads/other"}),
+    )
+    .await;
+    held.refused(
+        case.receipt(&head, 0),
+        "the delivery target is not an enabled named source ref",
+    )
+    .await;
+    case.binding(
+        "publication",
+        json!({"mode":"fast_forward","target":"refs/heads/main"}),
+    )
+    .await;
+    assert_eq!(
+        held.git.operations(),
+        reads,
+        "refused before contacting Git"
+    );
+    assert_eq!(case.latest().await.head, head);
+    case.available(false);
+    let (status, response) = held.observe(case.receipt(&head, 0)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    assert!(
+        response
+            .to_string()
+            .contains("cannot refresh published main"),
+        "{response}"
+    );
+    assert!(landings(held).await.is_empty());
+    assert!(held.env.holds_task().await);
+    assert_eq!(held.env.writes.load(Ordering::SeqCst), 0);
+
+    case.available(true);
+    let (status, response) = held.observe(case.receipt(&head, 0)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["landing"]["main_sync"]["head"], head);
+    assert_eq!(
+        response["settlement"]["disposition"], "confirmed",
+        "{response}"
+    );
+    assert!(!held.env.holds_task().await);
+    assert_eq!(held.env.writes.load(Ordering::SeqCst), 1);
+    assert!(held.git.operations().iter().all(|op| {
+        matches!(
+            op.as_str(),
+            "repo.retain_ref" | "contains" | "capabilities" | "diff.patch"
+        )
+    }));
+}
+
 #[tokio::test]
 async fn missing_delivery_and_integration_check_settle_only_from_the_certified_main() {
     let ci = aq_delivery::local_integration::required_check();
