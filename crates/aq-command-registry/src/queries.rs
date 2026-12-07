@@ -349,6 +349,7 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
             const { &[req("repository_id", UUID)] }
         }
+        // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
             const {
                 &[
