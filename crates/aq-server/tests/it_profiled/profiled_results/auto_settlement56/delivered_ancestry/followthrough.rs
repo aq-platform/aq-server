@@ -19,14 +19,14 @@ async fn authorize(held: &Held) -> sqlx::PgPool {
     pool
 }
 
-async fn sweep(held: &Held) {
+pub(super) async fn sweep(held: &Held) {
     let state = &held.env.f.state;
     followthrough::sweep(state, &build_admin_router(state.clone()))
         .await
         .unwrap();
 }
 
-async fn ledger(pool: &sqlx::PgPool) -> Ledger {
+pub(super) async fn ledger(pool: &sqlx::PgPool) -> Ledger {
     let sqlx::types::Json(ledger) =
         sqlx::query_scalar("SELECT ledger FROM supervisor_followthrough WHERE singleton")
             .fetch_one(pool)
@@ -264,7 +264,7 @@ fn supervisor_collects_ci_and_completes_without_an_owner_command() {
     common::on_large_stack(replay_supervisor_recovery);
 }
 
-async fn setup_supervisor_worker() -> (common::native_offer::Case, Held) {
+pub(super) async fn setup_supervisor_worker() -> (common::native_offer::Case, Held) {
     let mut worker = Box::pin(common::native_offer::setup()).await;
     let next = worker.env.lineage.clone();
     let parent = aq_selection::TaskLineage {
@@ -523,18 +523,7 @@ async fn admission_relief() {
     let now = (worker.env.env.state.clock)()
         .timestamp_millis()
         .max(NOW as i64);
-    let base = common::sealed::usage(&pool, "admission_artifacts", Some(project), now, None)
-        .await
-        .0;
-    let mut tx = common::sealed::replica(&pool).await;
-    sqlx::query("WITH owners AS MATERIALIZED (
-                     SELECT gen_random_uuid()::text AS owner FROM generate_series(1,10)
-                 )
-                 INSERT INTO admission_artifacts(artifact_id,descriptor,content_digest,byte_length,owner_kind,owner_key,body,created_at_ms,retain_until_ms)
-                 SELECT id,'{}',encode(sha256(uuid_send(id)),'hex'),1,'graph_snapshot',owner,decode('78','hex'),$1,$1+86400000
-                 FROM (SELECT gen_random_uuid() AS id, owner FROM owners CROSS JOIN generate_series(1,410) LIMIT $2) fresh")
-        .bind(now).bind(4043 - base).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
+    fill_admission_capacity(&pool, project, now, 4043).await;
 
     let (status, reply) = common::native_offer::poll(&worker).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -661,7 +650,27 @@ async fn admission_relief() {
     );
 }
 
-async fn start_new_offer(
+pub(super) async fn fill_admission_capacity(
+    pool: &sqlx::PgPool,
+    project: Uuid,
+    now: i64,
+    charged_rows: i64,
+) {
+    let base = common::sealed::usage(pool, "admission_artifacts", Some(project), now, None)
+        .await
+        .0;
+    let mut tx = common::sealed::replica(pool).await;
+    sqlx::query("WITH owners AS MATERIALIZED (
+                     SELECT gen_random_uuid()::text AS owner FROM generate_series(1,10)
+                 )
+                 INSERT INTO admission_artifacts(artifact_id,descriptor,content_digest,byte_length,owner_kind,owner_key,body,created_at_ms,retain_until_ms)
+                 SELECT id,'{}',encode(sha256(uuid_send(id)),'hex'),1,'graph_snapshot',owner,decode('78','hex'),$1,$1+86400000
+                 FROM (SELECT gen_random_uuid() AS id, owner FROM owners CROSS JOIN generate_series(1,410) LIMIT $2) fresh")
+        .bind(now).bind(charged_rows - base).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+pub(super) async fn start_new_offer(
     worker: &mut common::native_offer::Case,
     offer: &aq_admission::startup::NativeOffer,
 ) -> Uuid {

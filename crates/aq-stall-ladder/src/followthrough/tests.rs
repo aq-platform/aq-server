@@ -790,11 +790,7 @@ fn an_integration_through_another_branch_goes_to_review_not_ancestry() {
     // Without the review grant the owner is asked for it, not for ancestry.
     let mut l = Ledger::default();
     let effects = step(&mut l, &obs, &policy);
-    assert!(
-        runs(&effects)
-            .iter()
-            .all(|(_, _, c)| c != "result.delivery.ancestry")
-    );
+    assert!(runs(&effects).is_empty());
 
     obs.grants
         .extend(grants(Actor::ProjectSupervisor(SERVER), &[review]));
@@ -817,10 +813,7 @@ fn an_integration_through_another_branch_goes_to_review_not_ancestry() {
         policy.attempts_per_path as usize,
         "bounded review requests"
     );
-    assert!(
-        ran.iter().all(|(_, _, c)| c != "result.delivery.ancestry"),
-        "{ran:?}"
-    );
+    assert!(ran.iter().all(|(_, _, c)| c == review), "{ran:?}");
     let f = finding_of(&l, A2);
     assert!(
         f.failed_mechanisms

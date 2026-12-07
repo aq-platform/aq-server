@@ -415,11 +415,17 @@ enum Choice {
 
 fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
     let mut missing = None;
-    let admission = t.facts.contains(catalog::ADMISSION_CAPACITY);
-    let preferred = (admission || t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN))
+    let reviewed = t.facts.contains(catalog::INTEGRATED_ELSEWHERE);
+    let admission = !reviewed && t.facts.contains(catalog::ADMISSION_CAPACITY);
+    let preferred = (!reviewed && (admission || t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN)))
         .then_some(&catalog::ANCESTRY);
-    for path in preferred.into_iter().chain(
+    let paths = if reviewed {
+        std::slice::from_ref(&catalog::REVIEWED_INTEGRATION)
+    } else {
         catalog::paths(t.stage)
+    };
+    for path in preferred.into_iter().chain(
+        paths
             .iter()
             .filter(|path| !admission && preferred != Some(*path)),
     ) {
@@ -427,10 +433,6 @@ fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
             || (t.mechanism == "forge_publication"
                 && matches!(path.mechanism, "forge_push" | "forge_observation"))
             || f.failed_mechanisms.contains(path.mechanism)
-            // An integration through another branch refuses main's ancestry
-            // delivery; its review is the path, never a resubmission.
-            || (t.facts.contains(catalog::INTEGRATED_ELSEWHERE)
-                && path.mechanism == catalog::ANCESTRY_MECHANISM)
         {
             continue;
         }

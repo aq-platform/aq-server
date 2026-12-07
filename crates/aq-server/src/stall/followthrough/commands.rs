@@ -1,11 +1,6 @@
 use super::{
-<<<<<<< HEAD
-    RECOVERY, Recovery, Result, admission, ancestry,
-    observe::{self, Pending, Prepared, REVIEW_COMMAND},
-=======
     RECOVERY, Recovery, Result, admission,
-    observe::{self, Pending},
->>>>>>> refs/remotes/central/main
+    observe::{self, Pending, Prepared, REVIEW_COMMAND},
 };
 use crate::{AppState, profiled_execution::settlement::publication::ancestry as delivery_ancestry};
 use aq_command_registry::{CommandRequest, Principal};
@@ -169,13 +164,8 @@ pub(super) async fn run(
     router: &Router,
     effect: &Effect,
     active: bool,
-<<<<<<< HEAD
     prepared: &Prepared,
-=======
-    ancestry_params: &BTreeMap<Uuid, Value>,
->>>>>>> refs/remotes/central/main
 ) -> Result<Outcome> {
-    let granted_ancestry = &prepared.ancestry;
     let Effect::Run {
         id,
         actor,
@@ -302,7 +292,7 @@ pub(super) async fn run(
             command,
             *id,
             version,
-            ancestry_params.get(subject),
+            prepared.ancestry.get(subject),
         )
         .await?
         else {

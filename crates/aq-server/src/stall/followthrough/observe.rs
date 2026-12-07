@@ -294,67 +294,14 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-<<<<<<< HEAD
-            if row.git_granted {
-                let granted = |command: &str| {
-                    obs.grants.iter().any(|g| {
-                        g.command == command
-                            && (g.actor == Actor::GlobalSupervisor
-                                || g.actor == Actor::ProjectSupervisor(row.project))
-                    })
-                };
-                let authorized = granted("result.delivery.ancestry");
-                let review = granted(REVIEW_COMMAND);
-                if authorized {
-                    match ancestry::granted_evidence(state, &row).await {
-                        Ok(Ok(params)) => {
-                            t.facts.insert(catalog::HEAD_IN_MAIN.into());
-                            t.facts.insert(catalog::GRANTED_HEAD_IN_MAIN.into());
-                            ancestry_params.insert(row.report, params);
-                        }
-                        Ok(Err(reason)) => t.evidence.push(reason),
-                        Err(error) => {
-                            tracing::warn!(report = %row.report, %error, "granted ancestry evidence deferred");
-                            t.evidence
-                                .push("protected delivery evidence could not be read".into());
-                        }
-                    }
-                } else {
-                    t.evidence
-                        .push("supervisor ancestry authority unavailable".into());
-                }
-                // Main's ancestry cannot deliver it: look for the exact
-                // retained commit integrated through another pull request.
-                if review && !t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN) {
-                    let key = (
-                        row.project,
-                        row.report,
-                        row.revision.as_str(),
-                        row.repository,
-                    );
-                    match crate::profiled_execution::human_results::alternate_review(state, key)
-                        .await
-                    {
-                        Ok(Ok(found)) => {
-                            t.facts.insert(catalog::INTEGRATED_ELSEWHERE.into());
-                            t.evidence.push(review_summary(&found));
-                            reviews.insert(row.report, found);
-                        }
-                        Ok(Err(_)) => {}
-                        Err(error) => {
-                            tracing::warn!(report = %row.report, error = ?error, "alternate integration evidence deferred");
-                        }
-                    }
-                }
-            } else if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
-=======
-            let authorized = obs.grants.iter().any(|g| {
-                g.command == "result.delivery.ancestry"
-                    && (g.actor == Actor::GlobalSupervisor
-                        || g.actor == Actor::ProjectSupervisor(row.project))
-            });
-            if authorized {
->>>>>>> refs/remotes/central/main
+            let granted = |command: &str| {
+                obs.grants.iter().any(|g| {
+                    g.command == command
+                        && (g.actor == Actor::GlobalSupervisor
+                            || g.actor == Actor::ProjectSupervisor(row.project))
+                })
+            };
+            if granted("result.delivery.ancestry") {
                 match ancestry::evidence(state, &row).await {
                     Ok(Ok(params)) => {
                         t.facts.insert(catalog::HEAD_IN_MAIN.into());
@@ -373,6 +320,29 @@ pub(super) async fn read(
             } else {
                 t.evidence
                     .push("supervisor ancestry authority unavailable".into());
+            }
+            if overdue
+                && row.git_granted
+                && granted(REVIEW_COMMAND)
+                && !t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN)
+            {
+                let key = (
+                    row.project,
+                    row.report,
+                    row.revision.as_str(),
+                    row.repository,
+                );
+                match crate::profiled_execution::human_results::alternate_review(state, key).await {
+                    Ok(Ok(found)) => {
+                        t.facts.insert(catalog::INTEGRATED_ELSEWHERE.into());
+                        t.evidence.push(review_summary(&found));
+                        reviews.insert(row.report, found);
+                    }
+                    Ok(Err(reason)) => t.evidence.push(reason),
+                    Err(error) => {
+                        tracing::warn!(report = %row.report, error = ?error, "alternate integration evidence deferred");
+                    }
+                }
             }
             if let Some((_, candidate)) = early {
                 let project_matches = project_of(&raw).map_or_else(
