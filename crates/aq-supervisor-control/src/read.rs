@@ -27,6 +27,8 @@ pub struct Permit {
     /// The authenticated supervisor acting as `owner`.
     pub supervisor: DelegatedSupervisor,
     pub guard: Transaction<'static, Postgres>,
+    #[cfg(feature = "supervisor_full_access")]
+    pub(crate) credential_digest: String,
 }
 /// The supervisor behind a delegated request: its actor, and its project when
 /// it is a project supervisor. Set beside [`ReadOwner`] by the in-process
@@ -310,6 +312,8 @@ pub(crate) fn bearer(pool: sqlx::PgPool, clock: Clock, scope: &'static str) -> A
                     project_id: principal.project_id,
                 },
                 guard: tx,
+                #[cfg(feature = "supervisor_full_access")]
+                credential_digest: crate::session::digest(token),
             })
         })
     })
