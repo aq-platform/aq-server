@@ -20,6 +20,8 @@ mod reviewed_correction;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
+type History = (Vec<u8>, Vec<u8>);
+
 /// A scratch Git repository: the patches served below are real `git diff
 /// --binary --full-index` output between its commits.
 struct Repo(tempfile::TempDir);
@@ -68,7 +70,7 @@ impl Repo {
         self.oid("HEAD")
     }
     /// (the original change `base..head`, the later history `head..main`).
-    fn history(&self, base: &str, head: &str, main: &str) -> (Vec<u8>, Vec<u8>) {
+    fn history(&self, base: &str, head: &str, main: &str) -> History {
         let diff = |a: &str, b: &str| self.git(&["diff", "--binary", "--full-index", a, b]);
         (diff(base, head), diff(head, main))
     }
@@ -76,7 +78,7 @@ impl Repo {
 
 /// Review case 1: the original changes `f`; main later moves the unrelated
 /// `g` onto `f`'s pre-change blob. The change is intact.
-fn intact() -> (Vec<u8>, Vec<u8>) {
+fn intact() -> History {
     let repo = Repo::new();
     let base = repo.write("f", "old\n").write("g", "new\n").commit();
     let head = repo.write("f", "new\n").commit();
@@ -84,7 +86,7 @@ fn intact() -> (Vec<u8>, Vec<u8>) {
     repo.history(&base, &head, &main)
 }
 /// Review case 2: the original makes `f` executable; main restores 0644.
-fn mode_reverted() -> (Vec<u8>, Vec<u8>) {
+fn mode_reverted() -> History {
     let repo = Repo::new();
     let base = repo.write("f", "x\n").mode("f", 0o644).commit();
     let head = repo.mode("f", 0o755).commit();
@@ -92,13 +94,105 @@ fn mode_reverted() -> (Vec<u8>, Vec<u8>) {
     repo.history(&base, &head, &main)
 }
 /// The original's edit of `f` is reverted, then `f` is edited differently.
-fn reverted_then_edited() -> (Vec<u8>, Vec<u8>) {
+fn reverted_then_edited() -> History {
     let repo = Repo::new();
     let base = repo.write("f", "a\n").commit();
     let head = repo.write("f", "b\n").commit();
     repo.write("f", "a\n").commit();
     let main = repo.write("f", "c\n").commit();
     repo.history(&base, &head, &main)
+}
+
+fn disjoint_document_edits() -> [History; 2] {
+    let repo = Repo::new();
+    let document: String = (1..=17).map(|line| format!("Line {line}\n")).collect();
+    let first_edit = |doc: &str| doc.replace("Line 13\n", "First edit\n");
+    let second_edit = |doc: &str| {
+        format!(
+            "New heading\n{}Append one\nAppend two\nAppend three\nAppend four\nAppend five\nAppend six\n",
+            doc.replace("Line 15\n", "Second edit\n")
+        )
+    };
+    let base = repo.write("f", &document).commit();
+    let combined = first_edit(&second_edit(&document));
+    [first_edit(&document), second_edit(&document)].map(|first| {
+        repo.git(&["reset", "--hard", &base]);
+        let head = repo.write("f", &first).commit();
+        let main = repo.write("f", &combined).commit();
+        repo.history(&base, &head, &main)
+    })
+}
+
+fn same_file_holds() -> impl Iterator<Item = (History, &'static str, Value)> {
+    let repo = Repo::new();
+    let base = repo
+        .write("f", "alpha\nbravo\ncharlie\ndelta\necho\n")
+        .mode("f", 0o644)
+        .commit();
+    let head = repo
+        .write("f", "alpha\nBRAVO\ncharlie\ndelta\necho\n")
+        .commit();
+    let disjoint = "alpha\nBRAVO\ncharlie\ndelta\nECHO\n";
+    let main = repo.write("f", disjoint).commit();
+    let (original, later) = repo.history(&base, &head, &main);
+    let mut malformed = later.clone();
+    let context = b" charlie\n";
+    let position = malformed
+        .windows(context.len())
+        .position(|line| line == context)
+        .unwrap();
+    malformed[position + 1] = b'C';
+    let mut truncated = later;
+    let body = truncated
+        .windows(4)
+        .position(|line| line == b"--- ")
+        .unwrap();
+    truncated.truncate(body);
+
+    let overlap = repo
+        .write("f", "alpha\nother\ncharlie\ndelta\necho\n")
+        .commit();
+    let boundary = repo
+        .write("f", "alpha\nBRAVO\nnew\ncharlie\ndelta\necho\n")
+        .commit();
+    let binary = repo.write("f", "\0binary\0").commit();
+    let mode = repo.write("f", disjoint).mode("f", 0o755).commit();
+    repo.git(&["reset", "--hard", &head]);
+    let reverted = repo
+        .write("f", "alpha\nbravo\ncharlie\ndelta\necho\n")
+        .commit();
+    repo.git(&["reset", "--hard", &head]);
+    repo.git(&["mv", "f", "moved"]);
+    let renamed = repo.commit();
+    let conflict = "the same file changed again later";
+    [
+        (repo.history(&base, &head, &overlap), conflict),
+        (repo.history(&base, &head, &boundary), conflict),
+        (repo.history(&base, &head, &binary), conflict),
+        (repo.history(&base, &head, &mode), conflict),
+        (
+            repo.history(&base, &head, &renamed),
+            "a changed file was deleted or moved later",
+        ),
+        (
+            (original.clone(), malformed),
+            "the hunks disagree on lines in the original head",
+        ),
+        ((original, truncated), "malformed regular file patch"),
+    ]
+    .into_iter()
+    .map(|(history, why)| {
+        (
+            history,
+            observed::UNVERIFIABLE,
+            json!({"path":"f","why":why}),
+        )
+    })
+    .chain([(
+        repo.history(&base, &head, &reverted),
+        observed::REVERTED,
+        json!({"path":"f"}),
+    )])
 }
 
 /// Patch bytes by (base, target) commit.
@@ -389,7 +483,7 @@ async fn human_gated() -> AutoEnv {
 impl Held {
     /// Serves a real Git history for the result's base, original head and
     /// [`MAIN`].
-    fn history(&self, (original, later): (Vec<u8>, Vec<u8>)) {
+    fn history(&self, (original, later): History) {
         let head = self.head.clone();
         let mut patches = self.git.patches.lock().unwrap();
         patches.insert((self.base.clone(), head.clone()), original);
@@ -443,17 +537,14 @@ impl Held {
 
 #[tokio::test]
 async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
+    for history in disjoint_document_edits() {
+        Box::pin(settles_once(history)).await;
+    }
+}
+
+async fn settles_once(history: History) {
     let held = Box::pin(held(false)).await;
-    // The same document has two independent edits, including a line shift.
-    let repo = Repo::new();
-    let base = repo.write("f", "one\ntwo\nthree\nfour\nfive\n").commit();
-    let head = repo
-        .write("f", "one\nTWO\nnew\nthree\nfour\nfive\n")
-        .commit();
-    let main = repo
-        .write("f", "one\nTWO\nnew\nthree\nfour\nFIVE\n")
-        .commit();
-    held.history(repo.history(&base, &head, &main));
+    held.history(history);
     let env = &held.env;
     // The existing recovery paths leave it held: no replacement (fresh or
     // ordinary) is admitted, and a D1 replay neither publishes nor settles.
@@ -553,7 +644,7 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
 }
 
 #[tokio::test]
-async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
+async fn conflicting_or_inexact_ancestry_stays_held_with_its_reason() {
     let held = Box::pin(held(false)).await;
     let env = &held.env;
     // A later commit on main restored the original file mode (no content
@@ -567,7 +658,7 @@ async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
             json!({"path":"f","why":"the same file changed again later"}),
         ),
     ];
-    for (history, reason, detail) in cases {
+    for (history, reason, detail) in cases.into_iter().chain(same_file_holds()) {
         held.history(history);
         for attempt in 0..2 {
             let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
@@ -608,7 +699,8 @@ async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
 #[tokio::test]
 async fn an_owner_checkpoint_gate_is_never_auto_approved() {
     let held = Box::pin(held(true)).await;
-    held.history(intact());
+    let [_, shifted] = disjoint_document_edits();
+    held.history(shifted);
     let env = &held.env;
     for _ in 0..2 {
         let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;

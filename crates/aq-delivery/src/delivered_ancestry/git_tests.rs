@@ -287,7 +287,7 @@ fn inexact_or_inconsistent_patches_are_unverifiable() {
     let twice = format!("{0}{0}", section(&format!("index {b}..{c} 100644\n")));
     assert_eq!(refused(&twice), "a path appears twice in one patch");
     // The same lines, well formed, decide normally.
-    let back = section(&format!("index {b}..{a} 100644\n"));
+    let back = section(&format!("index {b}..{a} 100644\n")).replace("-x\n+y\n", "-y\n+x\n");
     assert_eq!(
         survival(original.as_bytes(), back.as_bytes()),
         reverted("f")
@@ -337,6 +337,38 @@ fn separated_edits_in_one_file_use_the_intermediate_blobs_line_numbers() {
         survival(&first, &truncated),
         Survival::Unverifiable { .. }
     ));
+}
+
+#[test]
+fn mismatched_intermediate_text_and_incomplete_sections_cannot_prove_survival() {
+    let repo = Repo::new();
+    let path = "doc notes";
+    let base = repo.write(path, "one\ntwo\nthree\nfour\nfive\n").commit();
+    let head = repo.write(path, "one\nTWO\nthree\nfour\nfive\n").commit();
+    let main = repo.write(path, "one\nTWO\nthree\nfour\nFIVE\n").commit();
+    let original = repo.diff(&base, &head, false);
+    let later = repo.diff(&head, &main, false);
+    assert_eq!(survival(&original, &later), Survival::Intact);
+
+    // Keep the index and line counts, but change a shared context line.
+    let later = String::from_utf8(later).unwrap();
+    let contradicted = later.replace("\n three\n", "\n other\n");
+    assert_ne!(contradicted, later);
+    assert_eq!(
+        survival(&original, contradicted.as_bytes()),
+        unverifiable(path, "the hunks disagree on lines in the original head")
+    );
+
+    // A complete index line without its hunks can be a truncated patch.
+    let (header, _) = later.split_once("--- ").unwrap();
+    assert_eq!(
+        survival(&original, header.as_bytes()),
+        unverifiable(path, "malformed regular file patch")
+    );
+    assert_eq!(
+        survival(header.as_bytes(), b""),
+        unverifiable(path, "malformed regular file patch")
+    );
 }
 
 #[test]
