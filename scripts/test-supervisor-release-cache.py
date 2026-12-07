@@ -101,7 +101,7 @@ class PolicyTests(unittest.TestCase):
             "no features": self.content_id(self.tree(), features=""),
             "rust-toolchain.toml": self.content_id(self.tree().write("rust-toolchain.toml", '[toolchain]\nchannel = "1.97.0"\n')),
             "base image": self.content_id(self.tree(DOCKERFILE.replace(image, "0" * 64))),
-            "cargo flags": self.content_id(self.tree(DOCKERFILE.replace("--release -p aq-supervisor-host", "--profile ci-image -p aq-supervisor-host"))),
+            "cargo flags": self.content_id(self.tree(DOCKERFILE.replace("ARG CARGO_PROFILE=release", "ARG CARGO_PROFILE=ci-image"))),
             "build jobs": self.content_id(self.tree(DOCKERFILE.replace("CARGO_BUILD_JOBS=2", "CARGO_BUILD_JOBS=4"))),
             "dockerfile scheme": self.content_id(self.tree(DOCKERFILE.replace("release-content-v2", "release-content-next"))),
             "content-mtimes": self.content_id(self.tree().write("scripts/content-mtimes.py", "FORMAT = 'x'\n")),
