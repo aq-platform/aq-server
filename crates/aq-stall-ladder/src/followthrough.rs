@@ -221,6 +221,7 @@ pub enum Outcome {
     Pending,
     Done,
     Refused { reason: String },
+    Superseded { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +265,8 @@ pub enum Effect {
         task: Uuid,
         subject: Uuid,
         command: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        admission_capacity: bool,
     },
     Notify {
         id: Uuid,
@@ -332,9 +335,13 @@ impl Ledger {
             return;
         };
         if let Some(record) = f.actions.iter_mut().find(|a| a.id == id) {
-            if let Outcome::Refused { .. } = &outcome {
-                f.failed_mechanisms.insert(record.mechanism.clone());
-                f.next_check_ms = now_ms;
+            match &outcome {
+                Outcome::Refused { .. } => {
+                    f.failed_mechanisms.insert(record.mechanism.clone());
+                    f.next_check_ms = now_ms;
+                }
+                Outcome::Superseded { .. } => f.next_check_ms = now_ms,
+                _ => {}
             }
             record.outcome = outcome;
         }
@@ -343,10 +350,20 @@ impl Ledger {
     /// When the next reconciliation is due: a finding's next check or a
     /// transition's deadline, whichever comes first.
     pub fn next_wake_ms(&self, obs: &Observation) -> Option<u64> {
+        let future: BTreeSet<_> = obs
+            .transitions
+            .iter()
+            .filter(|t| t.expected_by_ms > obs.now_ms)
+            .map(finding_id)
+            .collect();
         let checks = self
             .findings
             .values()
-            .filter(|f| !matches!(f.status, Status::Resolved { .. } | Status::Grouped { .. }))
+            .filter(|f| match f.status {
+                Status::Resolved { .. } | Status::Grouped { .. } => false,
+                Status::Recovering | Status::Escalated => !future.contains(&f.id),
+                Status::Verifying { .. } => true,
+            })
             .map(|f| f.next_check_ms);
         let deadlines = obs
             .transitions
@@ -398,7 +415,14 @@ enum Choice {
 
 fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
     let mut missing = None;
-    for path in catalog::paths(t.stage) {
+    let admission = t.facts.contains(catalog::ADMISSION_CAPACITY);
+    let preferred = (admission || t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN))
+        .then_some(&catalog::ANCESTRY);
+    for path in preferred.into_iter().chain(
+        catalog::paths(t.stage)
+            .iter()
+            .filter(|path| !admission && preferred != Some(*path)),
+    ) {
         if path.mechanism == t.mechanism
             || (t.mechanism == "forge_publication"
                 && matches!(path.mechanism, "forge_push" | "forge_observation"))
@@ -647,6 +671,7 @@ fn recover(
             .iter()
             .rev()
             .take_while(|a| a.command == last.command && a.mechanism == last.mechanism)
+            .filter(|a| !matches!(a.outcome, Outcome::Superseded { .. }))
             .count();
         if tries >= policy.attempts_per_path as usize {
             f.failed_mechanisms.insert(last.mechanism.clone());
@@ -681,6 +706,7 @@ fn recover(
                 task: t.task,
                 subject: t.subject,
                 command: path.command.into(),
+                admission_capacity: t.facts.contains(catalog::ADMISSION_CAPACITY),
             });
         }
         Choice::Escalate(missing) => {

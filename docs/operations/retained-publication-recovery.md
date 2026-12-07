@@ -209,6 +209,35 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## A published result whose pull request was never opened
+
+Task 2c3d4e5f (live 2026-12-06, canary result 1ae25abf): a publication
+operation completed `published` after the run that asked for it had stopped
+waiting for it (its join deadline passed while the operation runner stalled).
+No run went on to `pull_request.open`, and the task stayed held as
+`result_ready` with the wake `delivery_reconciliation`. The next run's
+duplicate `branch.publish` looked only at aq-git's journal and observation
+receipts, and was refused `reconciliation_required`.
+
+The host's own retained `published` completion of the exact result is now a
+receipt: a later `branch.publish` of the same task, project, attempt, result,
+commit and frozen publication target answers `published` at once, without
+observing aq-git and without pushing. Recovery needs no command: the ordinary
+timer announces the result again (Settings `delivery-limits.decision_repeat_ms`
+after the last announcement, once its run has ended), and that run reuses the
+publication and opens or finds the task's pull request (`open_or_find`, or the
+recorded pull request). Repeating it pushes nothing and opens no second pull
+request. `result.publication.redispatch` still refuses a result that is
+already published.
+
+While a result is in that state, the task read's `result_ready` wait carries
+`reason_code: "published_without_pull_request"` and names the publication
+operation and commit. The operation runner logs each answer under
+`aq_delivery_dispatch` (INFO `delivery operation answered`, with the command,
+outcome and diagnostic code), and a reused publication logs
+`reason=published_by_host_operation`; `platform.diagnostics` returns both under
+`delivery_dispatch`.
+
 ## Record a pull request merged outside delivery
 
 Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores

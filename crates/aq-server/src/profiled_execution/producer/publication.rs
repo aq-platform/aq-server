@@ -316,6 +316,17 @@ pub(super) async fn publish(
     aq_machine_control::slots::assign(&mut tx, binding.attempt_id, node, slot)
         .await
         .map_err(crate::machine_api::mapped)?;
+    // H5: the successor of a released suspended predecessor is the only one
+    // that can receive its continuation.
+    if let Some(replacement) = &built.decision.inputs.replacement {
+        crate::hibernation::bind_successor_locked(
+            &mut tx,
+            replacement.predecessor_attempt_id,
+            binding.attempt_id,
+            end,
+        )
+        .await?;
+    }
     // At this point the task and compatible slot passed publication's gates.
     // Keep the episode local to the transaction so a rollback cannot qualify.
     let capture = state.store.scheduling_diagnostics.as_ref();

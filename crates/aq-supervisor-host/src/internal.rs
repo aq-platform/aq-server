@@ -104,7 +104,7 @@ async fn run_candidate(
         (Some("claude"), _, Some(h)) => claude::claude(h, run).await,
         _ => Err(failure(
             Reason::ProviderUnavailable,
-            "no runner for this harness on this host",
+            aq_internal_work::diagnostic::launch::NO_RUNNER,
         )),
     }
 }

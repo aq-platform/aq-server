@@ -142,7 +142,8 @@ impl Service {
         }))
     }
 
-    /// Re-submits the stored request of a failed run, resolving candidates
+    /// Re-submits the stored request of a failed run ([`Request::for_retry`]:
+    /// with at least [`crate::RETRY_MIN_DEADLINE_MS`]), resolving candidates
     /// afresh from Settings, and links the new run to it. A supervisor's retry
     /// counts as one of its [`SUPERVISOR_ATTEMPTS`] on the failed run, and the
     /// new run carries the count; anyone else's carries it unchanged.
@@ -163,10 +164,12 @@ impl Service {
             supervisor_attempts,
         };
         let now_ms = (self.now)();
-        let candidates = self.resolve(&row.request, now_ms).await?;
+        // A run recorded before the retry deadline existed carries 1 s.
+        let request = row.request.for_retry();
+        let candidates = self.resolve(&request, now_ms).await?;
         let candidates = candidates.as_deref().map_err(String::as_str);
         store::Queue::at(&self.pool, now_ms)
-            .submit_retry(&row.request, candidates, lineage)
+            .submit_retry(&request, candidates, lineage)
             .await
     }
 

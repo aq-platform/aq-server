@@ -338,6 +338,10 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
         (Some(12), Some(7), Some(5))
     );
     assert_eq!(slots["availability"]["state"], "fresh");
+    assert_fields(
+        &swarm_allocation(&app, id).await,
+        json!({"compute_claims":0,"manual_sessions":0}),
+    );
     assert_eq!(node(sibling, &body)["slots"]["idle"], 2);
     assert_eq!(
         node(sibling, &body)["slots"]["availability"]["state"],
@@ -417,5 +421,51 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
         aq_swarm::machine::record(&pool, id, &report, now + 3)
             .await
             .is_err()
+    );
+}
+
+async fn swarm_allocation(app: &axum::Router, id: uuid::Uuid) -> Value {
+    let (status, body) = read(app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|machine| machine["nodes"].as_array().unwrap())
+        .find(|node| node["node"]["id"] == json!(id))
+        .unwrap()["allocation"]
+        .clone()
+}
+
+#[tokio::test]
+async fn rollout_allocations_include_pending_manual_sessions_and_exclude_released_compute() {
+    let f = common::profiled::fixture().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    let app = aq_server::build_admin_router(f.state.clone());
+    let attempt = common::profiled::insert(&f).await;
+    let project = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,'{}',1,'{}')").bind(project).execute(&pool).await.unwrap();
+    let session = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms) SELECT $1,id,$2,$3,'{}','pending','test',1,1 FROM users LIMIT 1").bind(session).bind(node).bind(project).execute(&pool).await.unwrap();
+    let first = swarm_allocation(&app, node).await;
+    assert_fields(
+        &first,
+        json!({"schema_version":1,"compute_claims":1,"manual_sessions":1}),
+    );
+    assert!(chrono::DateTime::parse_from_rfc3339(first["observed_at"].as_str().unwrap()).is_ok());
+    sqlx::query("UPDATE execution_attempt_compute SET released=true WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE manual_agent_sessions SET status='stopped',stopped_at_ms=2 WHERE id=$1")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_fields(
+        &swarm_allocation(&app, node).await,
+        json!({"compute_claims":0,"manual_sessions":0}),
     );
 }

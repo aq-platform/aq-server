@@ -10,6 +10,13 @@ use uuid::Uuid;
 
 /// The engine and the grants of the namespace playbooks run in.
 pub trait Deployer: Send + Sync {
+    /// The immutable artifact currently selected by each requested engine binding.
+    #[cfg(feature = "playbook_calls")]
+    fn active_artifacts(
+        &self,
+        bindings: &[String],
+    ) -> impl Future<Output = Result<std::collections::BTreeMap<String, Artifact>>> + Send;
+
     /// Installs the artifact; installing the same artifact again is no change.
     fn install(&self, artifact: &Artifact) -> impl Future<Output = Result<()>> + Send;
     /// The live grant the server holds for `source` (ruling R2): the one it

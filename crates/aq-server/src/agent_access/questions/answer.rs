@@ -278,9 +278,11 @@ fn receipt(row: &sqlx::postgres::PgRow) -> Value {
 }
 /// The asking attempt can no longer receive a wait wake: it released the task,
 /// was cancelled, or its launch binding was revoked. A merely stopped attempt
-/// with a live wait is a hibernated continuation and still wakes by the wait.
+/// with a live wait is a hibernated continuation and still wakes by the wait:
+/// H5 retained parking keeps the task claim and the open question, so the
+/// credential its stop revoked does not end it.
 async fn ended(tx: &mut Transaction<'_, Postgres>, attempt: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT NOT e.holds_task OR e.state->>'cancellation_id' IS NOT NULL OR COALESCE(b.revoked,FALSE) FROM execution_attempts e LEFT JOIN agent_launch_bindings b USING(attempt_id) WHERE e.attempt_id=$1")
+    Ok(sqlx::query_scalar("SELECT NOT e.holds_task OR e.state->>'cancellation_id' IS NOT NULL OR (COALESCE(b.revoked,FALSE) AND NOT EXISTS(SELECT 1 FROM hibernation_suspensions s WHERE s.predecessor_attempt_id=e.attempt_id AND s.phase='parked_retained')) FROM execution_attempts e LEFT JOIN agent_launch_bindings b USING(attempt_id) WHERE e.attempt_id=$1")
         .bind(attempt)
         .fetch_optional(&mut **tx)
         .await?

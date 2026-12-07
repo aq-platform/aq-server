@@ -75,6 +75,16 @@ impl LinkedExport {
     pub fn manifest(&self) -> &TransferManifest {
         &self.manifest
     }
+    /// `aq.source-export/<operation>`: the attempt's input retention, as a lost-attempt release
+    /// records it and a terminal retention confirmation names it.
+    pub fn retention_reference(&self) -> Result<aq_admission::ArtifactRef, AppError> {
+        let export = self.token.request().operation_id;
+        let m = &self.manifest;
+        crate::profiled_execution::closure::settlement::reference(
+            format!("aq.source-export/{export}"),
+            &serde_json::json!({"operation_id": export, "manifest_digest": m.manifest_digest, "bundle_digest": m.bundle_digest, "checkpoint": m.checkpoint}),
+        )
+    }
 }
 pub async fn load_linked_locked(
     tx: &mut Transaction<'_, Postgres>,

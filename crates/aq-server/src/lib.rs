@@ -451,6 +451,9 @@ fn build_worker_router_inner(
         ))
         .merge(profiled_execution::started::routes(state.clone()))
         .merge(profiled_execution::stopped::routes(state.clone()))
+        .merge(profiled_execution::terminal_retention::routes(
+            state.clone(),
+        ))
         .merge(profiled_execution::results::routes(state.clone()))
         .merge(profiled_execution::material_api::routes(state.clone()))
         .merge(profiled_execution::login_refresh::api::routes(

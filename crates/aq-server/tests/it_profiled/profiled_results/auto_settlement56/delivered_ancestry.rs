@@ -5,12 +5,18 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/followthrough.rs"]
+mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
 use aq_server::profiled_execution::{
     human_results, replacement, settlement::publication::ancestry as observed,
 };
 use std::collections::HashMap;
 use tower::ServiceExt;
+
+#[path = "delivered_ancestry/reviewed_correction.rs"]
+mod reviewed_correction;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
@@ -24,19 +30,27 @@ impl Repo {
         repo
     }
     fn git(&self, args: &[&str]) -> Vec<u8> {
-        let out = std::process::Command::new("git")
-            .current_dir(self.0.path())
+        let out = self.command(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    }
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(self.0.path())
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Fixture")
             .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
             .env("GIT_COMMITTER_NAME", "Fixture")
-            .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}");
-        out.stdout
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.test");
+        cmd
+    }
+    fn oid(&self, revision: &str) -> String {
+        String::from_utf8(self.git(&["rev-parse", revision]))
+            .unwrap()
+            .trim()
+            .into()
     }
     fn write(&self, name: &str, content: &str) -> &Self {
         std::fs::write(self.0.path().join(name), content).unwrap();
@@ -51,10 +65,7 @@ impl Repo {
     fn commit(&self) -> String {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", "fixture"]);
-        String::from_utf8(self.git(&["rev-parse", "HEAD"]))
-            .unwrap()
-            .trim()
-            .into()
+        self.oid("HEAD")
     }
     /// (the original change `base..head`, the later history `head..main`).
     fn history(&self, base: &str, head: &str, main: &str) -> (Vec<u8>, Vec<u8>) {
@@ -96,8 +107,11 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 /// Scripted central aq-git: reads only. Every request is kept, so a test can
 /// prove nothing was published.
 struct Git {
+    repo: Arc<Mutex<Option<Repo>>>,
     contains: Arc<AtomicBool>,
+    ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
+    path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 impl Git {
@@ -105,8 +119,11 @@ impl Git {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let git = Self {
+            repo: Arc::default(),
             contains: Arc::new(AtomicBool::new(true)),
+            ancestry: Arc::default(),
             patches: Arc::default(),
+            path_reads: Arc::default(),
             requests: Arc::default(),
         };
         let (contains, patches, requests) = (
@@ -114,6 +131,9 @@ impl Git {
             git.patches.clone(),
             git.requests.clone(),
         );
+        let path_reads = git.path_reads.clone();
+        let repo = git.repo.clone();
+        let ancestry = git.ancestry.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -121,25 +141,93 @@ impl Git {
                 reader.read_line(&mut line).await.unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let p = &req["params"];
-                let result = match req["operation"].as_str().unwrap() {
+                let op = req["operation"].as_str().unwrap();
+                requests.lock().unwrap().push(req.clone());
+                let missing = |code: &str| {
+                    json!({"protocol_version":1,"request_id":req["request_id"],
+                    "ok":false,"error":{"code":code,"details":{}}})
+                };
+                let result = match op {
                     "capabilities" => {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
-                    "contains" => json!({"contains":contains.load(Ordering::SeqCst),
-                        "semantics":"strict_commit_ancestry_v1"}),
+                    "contains" => {
+                        let repo = repo.lock().unwrap();
+                        let contains = repo.as_ref().map_or_else(
+                            || {
+                                ancestry
+                                    .lock()
+                                    .unwrap()
+                                    .get(&(
+                                        p["ancestor"]["hex"].as_str().unwrap().to_owned(),
+                                        p["descendant"]["hex"].as_str().unwrap().to_owned(),
+                                    ))
+                                    .copied()
+                                    .unwrap_or_else(|| contains.load(Ordering::SeqCst))
+                            },
+                            |repo| {
+                                let status = repo
+                                    .command(&[
+                                        "merge-base",
+                                        "--is-ancestor",
+                                        p["ancestor"]["hex"].as_str().unwrap(),
+                                        p["descendant"]["hex"].as_str().unwrap(),
+                                    ])
+                                    .status()
+                                    .unwrap();
+                                assert!(matches!(status.code(), Some(0 | 1)));
+                                status.success()
+                            },
+                        );
+                        json!({"contains":contains,"semantics":"strict_commit_ancestry_v1"})
+                    }
+                    "inspect" => {
+                        let repo = repo.lock().unwrap();
+                        let repo = repo.as_ref().unwrap();
+                        let head = p["oid"]["hex"].as_str().unwrap();
+                        let typed = |hex: String| json!({"algorithm":"sha1","hex":hex});
+                        json!({"oid":p["oid"],"tree":typed(repo.oid(&format!("{head}^{{tree}}"))),
+                            "parents":[typed(repo.oid(&format!("{head}^")))]})
+                    }
+                    op @ ("diff" | "tree") => {
+                        path_reads.lock().unwrap()[&(op.to_string(), p.to_string())].clone()
+                    }
                     "diff.patch" => {
                         let key = (
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
-                        let bytes = patches.lock().unwrap()[&key].clone();
+                        let bytes = patches.lock().unwrap().get(&key).cloned().or_else(|| {
+                            repo.lock().unwrap().as_ref().map(|repo| {
+                                repo.git(&["diff", "--binary", "--full-index", &key.0, &key.1])
+                            })
+                        });
+                        let Some(bytes) = bytes else {
+                            reader
+                                .get_mut()
+                                .write_all(
+                                    format!("{}\n", missing("object_unavailable")).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            continue;
+                        };
+
+                        if bytes.len() > 4194304 {
+                            let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":false,"error":{"code":"limit_exceeded","details":{"limit":4194304}}});
+                            reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            continue;
+                        }
                         json!({"format":"git_diff_binary_full_index_v1","base":p["base"],"target":p["target"],
                             "size":bytes.len(),"sha256":Digest::of(&bytes).as_str(),
                             "patch":{"encoding":"base64","value":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)}})
                     }
                     other => panic!("unexpected aq-git operation {other}"),
                 };
-                requests.lock().unwrap().push(req.clone());
                 let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
                 let stream = reader.get_mut();
                 stream
@@ -547,7 +635,16 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
 /// with no publication operation, whose exact pushed head the owner merged
 /// outside AQ. Main has been synced at [`MAIN`].
 async fn granted() -> Held {
-    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+    Box::pin(granted_with(transport::ProcessOutcome::Success)).await
+}
+
+async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
+    Box::pin(granted_on(fixture().await, outcome)).await
+}
+
+async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
+    let (f, _, mut report) = Box::pin(prepare_on(
+        f,
         true,
         true,
         None,
@@ -556,6 +653,7 @@ async fn granted() -> Held {
         true,
     ))
     .await;
+    report.outcome = outcome;
     let env = Box::pin(finish_auto_env(
         f,
         report,
@@ -828,3 +926,8 @@ async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge
     assert!(!env.holds_task().await);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }
+
+#[path = "delivered_ancestry/path_proof.rs"]
+mod path_proof;
+#[path = "delivered_ancestry/squash.rs"]
+mod squash;
