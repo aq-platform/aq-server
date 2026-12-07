@@ -844,4 +844,5 @@ async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }
 
+#[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
