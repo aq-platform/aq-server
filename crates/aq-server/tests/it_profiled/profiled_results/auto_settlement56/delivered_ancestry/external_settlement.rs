@@ -185,6 +185,58 @@ async fn human_review_keeps_its_hold_and_task_stays_active() {
 }
 
 #[tokio::test]
+async fn pending_human_review_on_the_retained_result_keeps_its_hold() {
+    let held = Box::pin(held(false)).await;
+    held.history(intact());
+    let env = &held.env;
+    let pool = env.f.db.pool().await;
+    let lineage = &env.f.selection.lineage;
+    let subject = "d".repeat(64);
+    sqlx::query(
+        "INSERT INTO review_subjects(subject_digest,report_id,project_id,workspace_id,task_id,sealed_version,key_id,nonce,ciphertext)
+         VALUES($1,$2,$3,$4,$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))",
+    )
+    .bind(&subject)
+    .bind(env.report.report_id)
+    .bind(lineage.project_id)
+    .bind(lineage.workspace_id)
+    .bind(lineage.task_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let decision = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO human_decision_requests(decision_id,requester_id,operation_id,request_digest,subject_digest,decision_revision,state,expires_at_ms,sealed_version,key_id,nonce,ciphertext)
+         VALUES($1,$2,gen_random_uuid(),repeat('a',64),$3,1,'pending',$4,1,'fixture',
+                decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))",
+    )
+    .bind(decision)
+    .bind(env.f.actor)
+    .bind(&subject)
+    .bind(NOW as i64 + 60_000)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, refusal) = settle(&env.f, env.report.binding.attempt_id, &request()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["error"], "human_review_required");
+    let (_, action) = complete(env).await;
+    assert_eq!(action["data"]["reason"], "task_held_by_attempt", "{action}");
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM human_decision_requests WHERE decision_id=$1")
+            .bind(decision)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "pending");
+    assert!(env.holds_task().await);
+    assert_eq!(count(env).await, 0);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    assert!(held.git.operations().is_empty());
+}
+
+#[tokio::test]
 async fn pending_owner_checkpoint_keeps_its_hold() {
     let held = Box::pin(held(false)).await;
     let env = &held.env;

@@ -3,7 +3,6 @@
 //! are checked again before recording the receipt and releasing the claim.
 use super::*;
 use crate::{admin_api::ApiJson, authz::RequireOwner};
-use aq_admission::outcome::ReviewRequirement;
 use axum::{
     Json,
     extract::{Path, State},
@@ -225,7 +224,7 @@ async fn admit(
         .map_err(db)?;
     let task = r.spec.task.task_id;
     let project = r.spec.lifecycle.project_id;
-    if r.outcome.review == ReviewRequirement::HumanOwner {
+    if requires_human_review(tx, &r).await? {
         return Err(refused("human_review_required"));
     }
     let checkpoint: bool = sqlx::query_scalar(
@@ -357,10 +356,10 @@ async fn granted_publication(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     report: Uuid,
 ) -> Result<&'static str> {
-    aq_delivery::retained_publication::lock_publication(tx, report)
-        .await
-        .map_err(db)?;
-    if granted::in_flight(tx, report, None).await? {
+    use aq_delivery::retained_publication::{dispatched, in_flight, lock_publication};
+
+    lock_publication(tx, report).await.map_err(db)?;
+    if in_flight(tx, report, None).await.map_err(db)? {
         return Err(refused("publication_in_flight"));
     }
     // A grant can retain a task ref without any outbound publication. Respect
@@ -382,10 +381,10 @@ async fn granted_publication(
     if published {
         return Err(refused("publication_state_ineligible"));
     }
-    let dispatched = aq_delivery::retained_publication::dispatched(&mut **tx, Uuid::nil(), report)
+    let was_dispatched = dispatched(&mut **tx, Uuid::nil(), report)
         .await
         .map_err(db)?;
-    Ok(if dispatched {
+    Ok(if was_dispatched {
         "delivery_indeterminate"
     } else {
         "not_published"

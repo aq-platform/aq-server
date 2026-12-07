@@ -10,6 +10,7 @@
 //! by [`granted`] and settles through the delivery playbook's settlement.
 use super::*;
 use crate::{error::AppError, profiled_execution::settlement::actor::ActorPin};
+use aq_admission::outcome::ReviewRequirement;
 use aq_delivery::{
     commands::GitTarget,
     delivered_ancestry::{KIND, Survival, survival},
@@ -146,6 +147,24 @@ fn pending(row: Option<&(String, Value)>) -> Result<bool> {
         _ => Err(refused("no indeterminate delivery for the retained source")),
     }
 }
+
+async fn requires_human_review(
+    tx: &mut sqlx::PgConnection,
+    r: &results::RecordedResult,
+) -> Result<bool> {
+    if r.outcome.review == ReviewRequirement::HumanOwner {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
+                       WHERE s.report_id=$1 AND d.state='pending')",
+    )
+    .bind(r.report.report_id)
+    .fetch_one(tx)
+    .await
+    .map_err(db)
+}
+
 async fn latest(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, scope: &Scope) -> Result<MainSync> {
     main_sync::latest(&mut **tx, scope)
         .await
@@ -227,7 +246,6 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
     if !ci::passed(&o.commands) {
         return Ok(Verdict::Held(CI_FAILED, Value::Null));
     }
-<<<<<<< HEAD
     verify_history(state, base, git, &o.original_head, &o.published_head).await
 }
 
@@ -237,16 +255,6 @@ async fn verify_history(
     git: &GitTarget,
     original_head: &str,
     published_head: &str,
-=======
-    verify_change(state, base, git, o).await
-}
-
-async fn verify_change(
-    state: &AppState,
-    base: &str,
-    git: &GitTarget,
-    o: &Observation,
->>>>>>> refs/remotes/central/main
 ) -> Result<Verdict> {
     let socket = &state
         .source_retention
@@ -264,7 +272,15 @@ async fn verify_change(
             ));
         }
     }
-    verify_survival(socket, git, base, o, &o.original_head).await
+    verify_survival(
+        socket,
+        git,
+        base,
+        original_head,
+        original_head,
+        published_head,
+    )
+    .await
 }
 
 /// Judge the original patch against the edits since its integration commit.
@@ -272,8 +288,9 @@ async fn verify_survival(
     socket: &std::path::Path,
     git: &GitTarget,
     base: &str,
-    o: &Observation,
+    original_head: &str,
     integrated_head: &str,
+    published_head: &str,
 ) -> Result<Verdict> {
     let repository = diff_patch::Repository {
         repository_id: git.repository_id,
@@ -289,19 +306,11 @@ async fn verify_survival(
             diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
         }
     };
-<<<<<<< HEAD
     let original = read(base, original_head).await;
-    let later = if original_head == published_head {
+    let later = if integrated_head == published_head {
         Ok(None)
     } else {
-        read(original_head, published_head).await.map(Some)
-=======
-    let original = read(base, &o.original_head).await;
-    let later = if integrated_head == o.published_head {
-        Ok(None)
-    } else {
-        read(integrated_head, &o.published_head).await.map(Some)
->>>>>>> refs/remotes/central/main
+        read(integrated_head, published_head).await.map(Some)
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),

@@ -101,7 +101,15 @@ async fn verify(
     {
         return Err(refused("squash_parent_differs"));
     }
-    let verdict = verify_survival(socket, &f.git, &f.base, o, &merge.merge_sha).await?;
+    let verdict = verify_survival(
+        socket,
+        &f.git,
+        &f.base,
+        &o.original_head,
+        &merge.merge_sha,
+        &o.published_head,
+    )
+    .await?;
     let proof = json!({"merge_operation_id":merge.merge_operation_id,"pull_request":merge.pull_request,
         "merge_sha":merge.merge_sha,"parent":parent["hex"],"tree":merged["tree"]["hex"],
         "repository_id":repo.id,"binding_generation":repo.generation});

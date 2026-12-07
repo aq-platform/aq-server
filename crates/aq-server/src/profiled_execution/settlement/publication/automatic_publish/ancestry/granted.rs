@@ -101,34 +101,6 @@ async fn recorded(
     }
 }
 
-<<<<<<< HEAD
-/// A queued or authorized dispatch not yet sent, or a publication command of
-/// this result still running.
-pub(super) async fn in_flight(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    report: Uuid,
-    superseded: Option<Uuid>,
-) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
-           WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
-           AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
-                OR o.command_name LIKE 'pull_request.%'))
-         OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
-           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
-                          WHERE d.authorization_id=q.operation_id)
-           AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
-                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id)))",
-    )
-    .bind(report)
-    .bind(superseded)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)
-}
-
-=======
->>>>>>> refs/remotes/central/main
 /// Reads under the report lock. The fences of a delivery recorded later are
 /// checked again by [`record`].
 async fn fences(
@@ -221,20 +193,15 @@ async fn recovery_gate(
     r: &results::RecordedResult,
     report: Uuid,
 ) -> Result<()> {
-    use aq_admission::outcome::ReviewRequirement;
-
-    let (current, human): (bool, bool) = sqlx::query_as(
+    let current: bool = sqlx::query_scalar(
         "SELECT a.holds_task AND hot.state#>>'{stop,kind}'='stopped'
            AND hot.state->'revoked'='false'::jsonb AND hot.state->>'cancellation_id' IS NULL
            AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=a.attempt_id)
-           AND NOT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=a.task_id),
-           EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
-                  WHERE s.report_id=$2 AND d.state='pending')
+           AND NOT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=a.task_id)
          FROM execution_attempts a JOIN profiled_authority_hot hot USING(attempt_id)
          WHERE a.attempt_id=$1",
     )
     .bind(r.report.binding.attempt_id)
-    .bind(report)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
@@ -243,7 +210,7 @@ async fn recovery_gate(
             "the stopped attempt no longer holds an eligible task",
         ));
     }
-    if human || r.outcome.review == ReviewRequirement::HumanOwner {
+    if requires_human_review(tx, r).await? {
         return Err(refused("an explicit human decision is required"));
     }
     let blocked: bool = sqlx::query_scalar(
@@ -446,7 +413,14 @@ pub(crate) async fn recovery_candidate(
     observation.published_head.clone_from(&frozen.sync.head);
     // The same ancestry and patch checks that the route runs before recording.
     // Here they determine whether it is worth collecting CI for this result.
-    let verdict = verify_change(state, &frozen.base, &frozen.git, &observation).await?;
+    let verdict = verify_history(
+        state,
+        &frozen.base,
+        &frozen.git,
+        &observation.original_head,
+        &observation.published_head,
+    )
+    .await?;
     match squash::when_needed(state, &frozen, &observation, verdict)
         .await?
         .0
