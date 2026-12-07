@@ -1,0 +1,250 @@
+//! `result.delivery.merged` (task d5ea8d9f): an owner's or project
+//! supervisor's report that a Git-granted retained result's pull request was
+//! opened and merged outside delivery. The server finds the task branch's
+//! merged pull request on the forge itself, verifies it against the exact
+//! retained identity ([`aq_delivery::external_merge::verify`]) and records
+//! the merge once per result under the same fences as settlement. It pushes,
+//! merges, settles and approves nothing: the delivery playbook replays its
+//! publication, pull request, checks and merge against the recorded merge and
+//! decides `work.complete` itself, with every gate it has.
+use super::*;
+use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
+use crate::profiled_execution::results::RecordedResult;
+use crate::profiled_execution::settlement::publication::ancestry::unbound;
+use aq_delivery::{
+    commands::{DeliveryTarget, GitTarget},
+    external_merge::{self, CentralLineage, Claim, Verdict},
+    main_sync::{self, Scope},
+    retained_publication::{Identity, PUBLICATION_HOLD},
+};
+use axum::routing::post;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    repository_id: Uuid,
+    operation_id: Uuid,
+    attempt_id: Uuid,
+    assignment_generation: u64,
+    /// The pull request the caller saw merged; omitted: the one the forge finds.
+    pull_request: Option<u64>,
+}
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
+        post(record),
+    )
+}
+
+fn refused(why: &str) -> AppError {
+    AppError::Conflict(format!("external merge refused: {why}"))
+}
+pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
+    match e {
+        aq_delivery::DeliveryError::Transport => {
+            AppError::UpdatesUnavailable("the forge or central Git is unavailable".into())
+        }
+        e => super::publication::error(e),
+    }
+}
+
+/// What the read under the result lock froze for the forge and Git reads.
+struct Frozen {
+    target: DeliveryTarget,
+    base: Option<String>,
+    synced_main: Option<String>,
+}
+
+async fn record(
+    State(s): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(key): Path<(Uuid, Uuid, String)>,
+    Extension(budget): Extension<Arc<Semaphore>>,
+    Json(q): Json<Report>,
+) -> Result<Json<Value>> {
+    if q.operation_id.is_nil() || q.pull_request.is_some_and(|n| n == 0) {
+        return Err(AppError::BadRequest(
+            "a fresh operation ID and a valid pull request number are required".into(),
+        ));
+    }
+    let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
+    let actor = ActorPin::observe(&s, &user).await?;
+    let id = super::publication::identity(&s, &user, &key, q.repository_id).await?;
+    // A replay returns its receipt without another forge read.
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    let prior = external_merge::recorded(&mut conn, &id, q.operation_id, actor.id())
+        .await
+        .map_err(error)?;
+    drop(conn);
+    if let Some(receipt) = prior {
+        return Ok(Json(answer(&q, receipt)));
+    }
+    let frozen = freeze(&s, &id, &q).await?;
+    let delivery = ServerDelivery::new(s.clone())
+        .commands()
+        .await
+        .ok_or_else(|| AppError::UpdatesUnavailable("delivery is not configured".into()))?;
+    let socket = &s
+        .source_retention
+        .as_ref()
+        .ok_or_else(|| AppError::UpdatesUnavailable("central Git unavailable".into()))?
+        .config
+        .git_socket;
+    let lineage = CentralLineage {
+        socket,
+        git: frozen.target.git.clone(),
+    };
+    let claim = Claim {
+        identity: &id,
+        source_base: frozen.base.as_deref(),
+        synced_main: frozen.synced_main.as_deref(),
+        pull_request: q.pull_request,
+    };
+    let merged = match external_merge::verify(&delivery, &frozen.target, &claim, &lineage)
+        .await
+        .map_err(error)?
+    {
+        Verdict::Merged(merged) => merged,
+        Verdict::Refused { reason, detail } => {
+            return Err(refused(&format!("{reason} {detail}")));
+        }
+    };
+    let mut tx = s.store.pool.begin().await.map_err(db)?;
+    let (hold, result) = eligible(&s, &mut tx, &id).await?;
+    assignment(&result, &q)?;
+    aq_profiled_state::result_reads::lock_settlement(&mut tx, id.report_id)
+        .await
+        .map_err(db)?;
+    let current = ServerDelivery::new(s.clone())
+        .target(id.project_id)
+        .await
+        .map_err(|_| AppError::Busy)?;
+    if current.as_ref() != Some(&frozen.target) {
+        return Err(refused("the project's delivery target changed"));
+    }
+    actor.fence(&mut tx).await?;
+    let now = (s.clock)().timestamp_millis();
+    let receipt = external_merge::record(
+        &mut tx,
+        (&frozen.target, &id),
+        (q.operation_id, actor.id()),
+        &merged,
+        now,
+    )
+    .await
+    .map_err(error)?;
+    // The publication is proven: its stuck hold ends, as a redispatch ends it.
+    if hold.as_deref() == Some(PUBLICATION_HOLD) {
+        sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3")
+            .bind(id.report_id).bind(id.task_id).bind(PUBLICATION_HOLD)
+            .execute(&mut *tx).await.map_err(db)?;
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(Json(answer(&q, receipt)))
+}
+
+fn answer(q: &Report, receipt: Value) -> Value {
+    let replayed = receipt["operation_id"] != json!(q.operation_id);
+    json!({"operation_id":q.operation_id,"verdict":"recorded","replayed_from":
+        replayed.then(|| receipt["operation_id"].clone()),"receipt":receipt,
+        "next":"The delivery playbook is announced the result again and replays its publication, pull request, checks and merge against this merge without any forge write; it still decides work.complete. If no run picks it up, re-send aq.work.result_ready with playbook.event.retry."})
+}
+
+/// The exact current result of a stopped Git-granted attempt that still holds
+/// its task, with no decision on it but a hold. Returns the hold's reason.
+pub(super) async fn eligible(
+    s: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    id: &Identity,
+) -> Result<(Option<String>, RecordedResult)> {
+    let r = crate::profiled_execution::results::load_locked(s, tx, id.report_id).await?;
+    if r.spec.lifecycle.project_id != id.project_id {
+        return Err(refused("the report is not a result of this project"));
+    }
+    if let Some(why) = unbound(&r, &id.revision, id.attempt_id, None) {
+        return Err(refused(&why));
+    }
+    if !crate::profiled_execution::has_delivery_grant(&mut **tx, id.attempt_id).await? {
+        return Err(refused(
+            "the attempt has no delivery grant; use result.delivery.ancestry",
+        ));
+    }
+    let held: Option<bool> = sqlx::query_scalar(
+        "SELECT a.holds_task AND ah.state#>>'{stop,kind}'='stopped'
+           AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
+         FROM execution_attempts a JOIN profiled_authority_hot ah USING(attempt_id)
+         WHERE a.attempt_id=$1",
+    )
+    .bind(id.attempt_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if held != Some(true) {
+        return Err(refused("the attempt no longer holds its task"));
+    }
+    let decision: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(id.report_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?;
+    match decision {
+        None => Ok((None, r)),
+        Some((decision, reason)) if decision == "held" => Ok((reason, r)),
+        Some(_) => Err(refused("the result already has a delivery decision")),
+    }
+}
+
+/// The caller names the result's exact attempt and assignment generation; the
+/// refusal names which one differs, with the expected and the supplied value.
+fn assignment(result: &RecordedResult, report: &Report) -> Result<()> {
+    let revision = result.receipt.report_digest.as_str();
+    let generation = Some(report.assignment_generation);
+    match unbound(result, revision, report.attempt_id, generation) {
+        Some(why) => Err(refused(&why)),
+        None => Ok(()),
+    }
+}
+
+/// Reads under the result lock, released before any forge or Git read.
+async fn freeze(s: &AppState, id: &Identity, q: &Report) -> Result<Frozen> {
+    let mut tx = s.store.pool.begin().await.map_err(db)?;
+    let (_, r) = eligible(s, &mut tx, id).await?;
+    assignment(&r, q)?;
+    let target = ServerDelivery::new(s.clone())
+        .target(id.project_id)
+        .await
+        .map_err(|_| AppError::Busy)?
+        .ok_or_else(|| refused("the project has no onboarded delivery target"))?;
+    if target.git
+        != (GitTarget {
+            repository_id: id.repository_id,
+            binding_generation: id.binding_generation,
+        })
+    {
+        return Err(refused("the repository binding changed"));
+    }
+    let base =
+        aq_machine_control::lineage_base(&mut tx, id.task_id, &r.spec.source.resolved_object.hex)
+            .await?;
+    let scope = Scope::new(
+        id.project_id,
+        id.repository_id,
+        id.binding_generation,
+        &format!("refs/heads/{}", target.default_branch),
+    );
+    let synced_main = main_sync::latest(&mut *tx, &scope)
+        .await
+        .map_err(|_| AppError::UpdatesUnavailable("main sync unavailable".into()))?
+        .map(|sync| sync.head);
+    tx.rollback().await.map_err(db)?;
+    Ok(Frozen {
+        target,
+        base,
+        synced_main,
+    })
+}

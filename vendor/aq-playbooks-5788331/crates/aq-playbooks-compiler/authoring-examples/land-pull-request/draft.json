@@ -1,0 +1,299 @@
+{
+  "purpose": "Open a pull request, wait for its checks and merge the published head",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "max_length": 4096
+          },
+          "expected_head_sha": {
+            "type": "string",
+            "max_length": 128
+          }
+        },
+        "required": [
+          "task",
+          "expected_head_sha"
+        ]
+      },
+      "outcomes": {
+        "merged": {
+          "type": "null"
+        },
+        "checks_failed": {
+          "type": "null"
+        },
+        "held": {
+          "type": "null"
+        },
+        "failed": {
+          "type": "null"
+        }
+      },
+      "start": "open"
+    }
+  },
+  "triggers": [],
+  "steps": {
+    "open": {
+      "op": {
+        "kind": "invoke",
+        "command": "pull_request.open",
+        "bind": "open_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "task": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "task"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_open",
+        "opened": "failed",
+        "refused": "failed"
+      },
+      "on_error": "failed"
+    },
+    "await_open": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "open_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "o"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "opened"
+        ],
+        "deadline_ms": 120000,
+        "remaining": "track",
+        "bind": "opened"
+      },
+      "edges": {
+        "completed": "checks",
+        "no_match": "failed",
+        "timeout": "failed"
+      },
+      "on_error": "failed"
+    },
+    "checks": {
+      "op": {
+        "kind": "invoke",
+        "command": "pull_request.await_checks",
+        "bind": "checks_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "task": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "task"
+              ]
+            },
+            "deadline_ms": {
+              "op": "literal",
+              "value": 1800000
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_checks",
+        "passed": "failed",
+        "failed": "failed",
+        "conflict": "failed",
+        "closed": "failed",
+        "timeout": "failed"
+      },
+      "on_error": "failed"
+    },
+    "await_checks": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "checks_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "k"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "passed",
+          "failed"
+        ],
+        "deadline_ms": 1860000,
+        "remaining": "track",
+        "bind": "verdict"
+      },
+      "edges": {
+        "completed": "passed",
+        "no_match": "held",
+        "timeout": "held"
+      },
+      "on_error": "failed"
+    },
+    "passed": {
+      "op": {
+        "kind": "decide",
+        "predicate": {
+          "op": "eq",
+          "left": {
+            "op": "ref",
+            "root": "verdict",
+            "path": [
+              "k",
+              "outcome"
+            ]
+          },
+          "right": {
+            "op": "literal",
+            "value": "passed"
+          }
+        }
+      },
+      "edges": {
+        "true": "merge",
+        "false": "checks_failed",
+        "unknown": "failed"
+      },
+      "on_error": null
+    },
+    "merge": {
+      "op": {
+        "kind": "invoke",
+        "command": "pull_request.merge",
+        "bind": "merge_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "task": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "task"
+              ]
+            },
+            "method": {
+              "op": "literal",
+              "value": "squash"
+            },
+            "expected_head_sha": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "expected_head_sha"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_merge",
+        "merged": "failed",
+        "conflict": "failed",
+        "not_mergeable": "failed",
+        "refused": "failed"
+      },
+      "on_error": "failed"
+    },
+    "await_merge": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "merge_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "m"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "merged"
+        ],
+        "deadline_ms": 300000,
+        "remaining": "track",
+        "bind": "merged"
+      },
+      "edges": {
+        "completed": "merged",
+        "no_match": "held",
+        "timeout": "held"
+      },
+      "on_error": "failed"
+    },
+    "merged": {
+      "op": {
+        "kind": "return",
+        "outcome": "merged",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "checks_failed": {
+      "op": {
+        "kind": "return",
+        "outcome": "checks_failed",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "held": {
+      "op": {
+        "kind": "return",
+        "outcome": "held",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "failed": {
+      "op": {
+        "kind": "return",
+        "outcome": "failed",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    }
+  }
+}

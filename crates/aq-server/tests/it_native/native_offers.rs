@@ -21,6 +21,8 @@ mod git_author;
 mod git_grant;
 #[path = "native_offers/handoff.rs"]
 mod handoff;
+#[path = "native_offers/hibernation.rs"]
+mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
 #[path = "native_offers/holds.rs"]

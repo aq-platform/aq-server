@@ -9,7 +9,26 @@ use crate::protocol::Request;
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
+
+// Drain both pipes to EOF so build tools can keep writing. Retain only a
+// bounded diagnostic suffix from each stream.
+async fn diagnostic_tail(mut stream: impl AsyncRead + Unpin) -> Vec<u8> {
+    let mut tail = Vec::with_capacity(4096);
+    let mut buffer = [0_u8; 4096];
+    while let Ok(count) = stream.read(&mut buffer).await {
+        if count == 0 {
+            break;
+        }
+        let discard = (tail.len() + count).saturating_sub(buffer.len());
+        tail.drain(..discard);
+        tail.extend_from_slice(&buffer[..count]);
+    }
+    tail
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,31 +122,34 @@ impl CommandHost {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        child.process_group(0);
         let mut child = child
             .spawn()
             .map_err(|e| format!("{name}: cannot start: {e}"))?;
-        let mut out = child.stdout.take();
-        let mut err = child.stderr.take();
-        let tail = async {
-            let (mut a, mut b) = (Vec::new(), Vec::new());
-            if let Some(out) = out.as_mut() {
-                let _ = out.take(4096).read_to_end(&mut a).await;
-            }
-            if let Some(err) = err.as_mut() {
-                let _ = err.take(4096).read_to_end(&mut b).await;
-            }
-            let mut text = String::from_utf8_lossy(&b).into_owned();
-            text.push_str(&String::from_utf8_lossy(&a));
-            text.trim().chars().take(400).collect::<String>()
-        };
+        #[cfg(unix)]
+        let group = child.id().map(|id| nix::unistd::Pid::from_raw(id as i32));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
         let limit = Duration::from_secs(self.config.command_timeout_secs);
         let run = async {
-            let tail = tail.await;
-            let status = child.wait().await;
-            (status, tail)
+            let (out, err) = tokio::join!(diagnostic_tail(stdout), diagnostic_tail(stderr));
+            let mut text = String::from_utf8_lossy(&err).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out));
+            (
+                child.wait().await,
+                text.trim().chars().take(400).collect::<String>(),
+            )
         };
         match tokio::time::timeout(limit, run).await {
-            Err(_) => Err(format!("{name}: no answer in {} s", limit.as_secs())),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(group) = group {
+                    let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+                }
+                let _ = child.kill().await;
+                Err(format!("{name}: no answer in {} s", limit.as_secs()))
+            }
             Ok((Err(e), _)) => Err(format!("{name}: {e}")),
             Ok((Ok(status), _)) if status.success() => Ok(()),
             Ok((Ok(status), tail)) => Err(format!("{name}: {status}: {tail}")),
@@ -258,6 +280,28 @@ mod tests {
         let slow = host("command_timeout_secs=1\nrestart=['sleep','30']");
         let error = slow.restart(&request()).await.unwrap_err();
         assert!(error.contains("no answer in 1 s"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn drains_verbose_commands_on_both_pipes() {
+        let h = host(
+            "command_timeout_secs=5\nbuild=['sh','-c','head -c 524288 /dev/zero >&2 && head -c 524288 /dev/zero']",
+        );
+        assert_eq!(h.build(&request(), "c").await, Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_commands_do_not_leave_work_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let h = host(&format!(
+            "command_timeout_secs=1\nbuild=['sh','-c','(sleep 2 && touch {}) & wait']",
+            marker.display()
+        ));
+        assert!(h.build(&request(), "c").await.is_err());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

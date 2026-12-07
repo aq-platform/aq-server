@@ -92,7 +92,13 @@ pub async fn close_unadmitted_delivery(
     if admitted {
         return Ok(None);
     }
-    let output = json!({"reason":aq_playbook_host::DELIVERY_ADMISSION_EXPIRED});
+    // Why the command never settled, from the reason the engine kept for it
+    // (the host's own answer, or none when the host never answered): the
+    // closure replaces that reason in the engine, so it is kept here, in
+    // operator-safe words (task c7a1e3f0).
+    let cause = crate::host_rejection::classify(intent.reason.as_deref());
+    let output =
+        json!({"reason":aq_playbook_host::DELIVERY_ADMISSION_EXPIRED,"cause":cause.receipt()});
     record_effect(
         db,
         namespace,
@@ -180,11 +186,25 @@ pub struct Operations<'a>(pub &'a Namespace);
 
 impl Operations<'_> {
     pub async fn require_project_workspace(&self, db: impl PgExecutor<'_>) -> Result<()> {
+        self.require_binding(
+            db,
+            json!({"enabled": true, "graph_workspace_id": self.0.workspace_id}),
+        )
+        .await
+    }
+
+    /// Installation routing serves other projects even when execution in the host project is paused.
+    pub async fn require_installation_workspace(&self, db: impl PgExecutor<'_>) -> Result<()> {
+        self.require_binding(db, json!({"graph_workspace_id": self.0.workspace_id}))
+            .await
+    }
+
+    async fn require_binding(&self, db: impl PgExecutor<'_>, expected: Value) -> Result<()> {
         let matches: Option<bool> = sqlx::query_scalar(
             "SELECT binding @> $2 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
         )
         .bind(self.0.project_id)
-        .bind(json!({"enabled": true, "graph_workspace_id": self.0.workspace_id}))
+        .bind(expected)
         .fetch_optional(db)
         .await?;
         if matches != Some(true) {

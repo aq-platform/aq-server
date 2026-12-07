@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Give build inputs content-addressed mtimes before a cached cargo build.
 
-Usage: content-mtimes.py CACHE ROOT...
+Usage: content-mtimes.py STATE ROOT...
 
 Dockerfile.supervisor-host shares one cargo target cache between every
 branch and worktree built on a host. Cargo decides that a path crate is fresh
@@ -36,10 +36,10 @@ That last step, and the invariant, hold only while the clock is ahead of the
 cache. A clock that moved backwards (a stored mtime, or any file or directory
 in CACHE, at or after the current time) leaves cached units that look newer
 than any mtime this script could give a changed input, so cargo would reuse
-units compiled from old content. The script then deletes everything inside
-CACHE (never following a symlink out of it, and never anything else) before
+units compiled from old content. When the cache bears the ownership marker
+created on its first empty build, the script clears its contents before
 it marks every path new: a cold build instead of a stale binary. If CACHE
-cannot be cleared the script fails, so cargo does not run.
+is unowned or cannot be cleared, the script stops before cargo runs.
 """
 
 import hashlib
@@ -137,6 +137,8 @@ def clear_cache(cache):
         with os.scandir(cache) as it:
             entries = list(it)
         for entry in entries:
+            if entry.name == ".aq-build-cache-owner":
+                continue
             if entry.is_dir(follow_symlinks=False):
                 shutil.rmtree(entry.path)  # Unlinks symlinks inside; never follows them.
             else:
@@ -144,8 +146,7 @@ def clear_cache(cache):
     except OSError as error:
         raise SystemExit(
             f"content-mtimes: cannot clear {cache}, whose cached builds are ahead of the clock ({error}). "
-            "Do not build from it: delete the cache (for Docker, `docker builder prune --filter "
-            "type=exec.cachemount`), then build again."
+            "Do not build from it: delete the cache (or select a fresh build-owned target), then build again."
         ) from error
 
 
@@ -161,18 +162,33 @@ def write_state(path, cwd, entries):
 
 def main(argv):
     if len(argv) < 3:
-        raise SystemExit("usage: content-mtimes.py CACHE ROOT...")
-    cache, roots = argv[1], argv[2:]
+        raise SystemExit("usage: content-mtimes.py STATE ROOT...")
+    state_path, roots = argv[1], argv[2:]
+    cache = os.path.dirname(os.path.abspath(state_path))
+    target = os.environ.get("CARGO_TARGET_DIR") or "target"
+    if os.path.basename(state_path) != STATE or os.path.abspath(target) != cache:
+        raise SystemExit("content-mtimes: CACHE must be the build's Cargo target directory and state must be " + STATE)
     for root in roots:
         if os.path.isabs(root) or os.path.normpath(root).startswith(".."):
             raise SystemExit(f"content-mtimes: ROOT must be relative to the build directory: {root}")
     check_cache(cache, roots)
-    state_path = os.path.join(cache, STATE)
+    os.makedirs(cache, exist_ok=True)
+    owner = os.path.join(cache, ".aq-build-cache-owner")
+    identity = os.path.realpath(os.getcwd()) + "\n" + os.path.realpath(cache) + "\n"
+    if not os.listdir(cache):
+        with open(owner, "x", encoding="utf-8") as marker:
+            marker.write(identity)
     now = time.time_ns()
     previous = load_state(state_path)
     if any(m >= now for _, m in previous.values()) or cache_ahead(cache, now):
         print(f"content-mtimes: the cache is ahead of the clock; clearing {cache} and treating every input as new")
+        if os.path.islink(owner) or not os.path.isfile(owner):
+            raise SystemExit("content-mtimes: unowned future-dated cache; select a fresh build-owned target cache")
+        with open(owner, encoding="utf-8") as marker:
+            if marker.read() != identity:
+                raise SystemExit("content-mtimes: cache owner changed; select a fresh build-owned target cache")
         clear_cache(cache)
+        os.utime(owner, ns=(now, now))
         previous = {}
     entries = scan(roots)
     changed = {p for p, (_, h) in entries.items() if previous.get(p, (None,))[0] != h}

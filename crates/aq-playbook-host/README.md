@@ -1,7 +1,7 @@
 # AQ playbook owner foundation
 
 An internal embedding of the exact aq-playbooks source pinned in
-`vendor/aq-playbooks-source-0.2.0.json`. By default, no domain commands or events
+`vendor/aq-playbooks-source-0.2.0-5788331.json`. By default, no domain commands or events
 are registered. Explicit AQ adapters remain the embedding owner's responsibility.
 The CLI and synthetic host are not dependencies. There is no automatic driver,
 production registration, worker launch, supervisor, notification dispatcher or
@@ -120,8 +120,8 @@ no-canonical-change boundary are tracked in
 ## Live-state engine (0.2.0, 5b86e0f)
 
 The host consumes exact component source 5b86e0f (model, compiler, runner,
-postgres, simulation and CLI all 0.2.0), pinned in
-`vendor/aq-playbooks-source-0.2.0.json`. This engine drains a namespace an
+postgres, simulation and CLI all 0.2.0). The current pin is
+`vendor/aq-playbooks-source-0.2.0-5788331.json` (see the next section). This engine drains a namespace an
 older engine wrote, a bounded amount per commit. `Limits::engine_retention`
 (`[playbooks.engine_retention]`: `event_replay_ms`, `admission_replay_ms`,
 `replay_keep`, `history_keep`, `audit_ms`; the engine's defaults) is written
@@ -139,3 +139,15 @@ bounded backoff; `protected::Timeouts` are the engine session deadlines. The eng
 must forward `persists_history`, `history_page` and `delete_history`, or
 `Engine::new` refuses it. See
 [the vendor note](../../docs/implementation/playbook-authoring-B1-interim-vendor.md).
+
+## Bounded artifact retention (0.2.0, 7e1d8b9)
+
+The host now consumes aq-playbooks protected main 7e1d8b9 (crate versions
+still 0.2.0, so the pin carries the commit in its name; it replaces c6c3f18).
+The host API did not change. The engine now disposes of installed artifacts
+nothing references, keeping the newest `artifact_keep` (default 4, not set by
+`[playbooks.engine_retention]`) activated artifacts of each source as the
+rollback window. Re-activating a digest outside that window answers
+`NotFound` unless it is installed again. Compatibility evidence (c6c3f18
+namespace advanced by 7e1d8b9, reopened by c6c3f18 and again by 7e1d8b9) is in
+[playbook-runner-7e1d8b9.md](../../docs/implementation/playbook-runner-7e1d8b9.md).

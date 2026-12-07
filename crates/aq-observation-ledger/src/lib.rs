@@ -13,8 +13,10 @@ use sqlx::{Postgres, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod baselines;
 mod batch_projections;
 mod event_accounting;
+pub use baselines::register_verified_baseline;
 pub use batch_projections::BatchProjections;
 
 #[derive(Debug, thiserror::Error)]

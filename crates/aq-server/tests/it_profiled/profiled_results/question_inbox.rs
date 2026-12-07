@@ -128,7 +128,12 @@ impl Inbox {
         // Bootstrap advertises both question capabilities to the owner.
         let (status, boot) = get(&self.app, "/api/v1/bootstrap", OWNER).await;
         assert_eq!(status, StatusCode::OK, "{boot}");
-        for name in ["questions.read", "questions.answer", "dashboard.actions"] {
+        for name in [
+            "questions.read",
+            "questions.answer",
+            "questions.result_link",
+            "dashboard.actions",
+        ] {
             let cap = boot["data"]["capabilities"]
                 .as_array()
                 .unwrap()
@@ -358,7 +363,11 @@ async fn question_inbox_refuses_non_owners() {
         );
     }
     let (_, boot) = get(&app, "/api/v1/bootstrap", viewer).await;
-    for name in ["questions.read", "questions.answer"] {
+    for name in [
+        "questions.read",
+        "questions.answer",
+        "questions.result_link",
+    ] {
         let cap = boot["data"]["capabilities"]
             .as_array()
             .unwrap()

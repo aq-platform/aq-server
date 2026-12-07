@@ -101,7 +101,12 @@ async fn fresh_retry_preserves_a_recorded_result_with_a_missing_head() {
 }
 
 async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
-    let (original, profile, release, fresh) = Box::pin(unpublished()).await;
+    // Run the original attempt on its own poll stack, as it runs before the recovery attempt.
+    let runtime = tokio::runtime::Handle::current();
+    let (original, profile, release, fresh) =
+        tokio::task::spawn_blocking(move || runtime.block_on(unpublished()))
+            .await
+            .unwrap();
     let state = &original.f.state;
     let task = original.f.selection.lineage.task_id;
     // The original fixture uses immutable source; inject only the newly
@@ -141,10 +146,10 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
     sqlx::query("INSERT INTO retained_local_integrations(operation_id,predecessor,report_id,task_id,plan,plan_digest) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(plan.operation).bind(plan.predecessor).bind(plan.report).bind(task).bind(&body)
         .bind(Digest::of(&serde_json::to_vec(&body).unwrap()).as_str()).execute(&pool).await.unwrap();
-    let mut f = common::profiled::fixture_on(
+    let mut f = Box::pin(common::profiled::fixture_on(
         original.f.db.clone(),
         Some((original.f.actor, original.f.selection.lineage.clone())),
-    )
+    ))
     .await;
     f.state.config = original.f.state.config.clone();
     f.profiled.source = original.f.profiled.source.clone();
@@ -180,12 +185,12 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
     let integrated = if human {
         human_env(f, report).await
     } else {
-        finish_auto_env(
+        Box::pin(finish_auto_env(
             f,
             report,
             axum::http::StatusCode::OK,
             ReportSource::Legacy { changed: true },
-        )
+        ))
         .await
     };
     super::replacement::seed_agent_binding(&integrated, &profile).await;

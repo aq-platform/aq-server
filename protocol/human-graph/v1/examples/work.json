@@ -35,7 +35,8 @@
       "session_id": "00000000-0000-0000-0000-000000000005",
       "status": "finished",
       "node_id": "00000000-0000-0000-0000-000000000006",
-      "last_event_at_ms": 1767225600000
+      "last_event_at_ms": 1767225600000,
+      "assignment_generation": 1
     },
     "routing": {
       "state": "routed",

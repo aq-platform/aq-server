@@ -9,6 +9,7 @@ pub mod intelligence;
 pub mod logins;
 mod management;
 mod stream;
+pub mod terminal_stream;
 
 mod supervisor;
 mod terminal;

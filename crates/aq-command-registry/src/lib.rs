@@ -65,6 +65,8 @@ pub enum TargetRule {
     Own,
     /// The attempt's own task (its comment thread).
     OwnTask,
+    /// The attempt's own task, accepting an attempt-scoped grant.
+    AttemptTask,
     /// The task named by this param.
     Task(&'static str),
     /// A create under the task named by `field`; with no parent the command
@@ -90,6 +92,7 @@ impl TargetRule {
         match self {
             Self::Own => json!({"rule":"own"}),
             Self::OwnTask => json!({"rule":"own_task"}),
+            Self::AttemptTask => json!({"rule":"attempt_task"}),
             Self::Task(f) => json!({"rule":"task","param":f}),
             Self::ParentTask { field, unparented } => {
                 json!({"rule":"parent_task","param":field,"unparented_grant":unparented})

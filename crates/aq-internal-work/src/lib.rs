@@ -4,6 +4,7 @@
 //! (`internal_tasks`), outside the graph and outside project capacity, and
 //! tries the ordered [`Candidate`] list until one answers or the task fails.
 pub mod api_backend;
+pub mod diagnostic;
 pub mod http;
 mod notice;
 pub mod resolve;
@@ -18,6 +19,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub use api_backend::{ApiBackend, ApiEndpoint, InternalWorkConfig};
+pub use diagnostic::Diagnostic;
 pub use resolve::{ObservedAt, Resolved, resolve};
 pub use store::Row;
 
@@ -54,6 +56,12 @@ pub const MAX_OUTPUT_BYTES: std::ops::RangeInclusive<u64> = 1..=1_048_576;
 pub const AGENT_MAX_OUTPUT_BYTES: std::ops::RangeInclusive<u64> = 1..=4_194_304;
 /// The smallest candidate budget, unless less time is left to the deadline.
 pub const MIN_CANDIDATE_BUDGET_MS: i64 = 30_000;
+/// The shortest deadline a retry of a failed run gets, and the deadline of
+/// the request a failure the server recorded carries
+/// ([`store::Queue::record_failure`]). Nobody waits on a retry but the
+/// supervisor that asked for it, and a logged-in harness needs seconds to
+/// start: a retry kept at the 1 s smallest deadline could only time out.
+pub const RETRY_MIN_DEADLINE_MS: u64 = 120_000;
 /// The most a runner stops a candidate before the end of its budget, so the
 /// attempt is recorded within the budget. The sweep waits [`SWEEP_GRACE_MS`]
 /// past the full budget, so it only catches a runner that died.
@@ -316,6 +324,17 @@ impl Request {
     }
 }
 
+impl Request {
+    /// The request a retry of a failed run submits: this one with at least
+    /// [`RETRY_MIN_DEADLINE_MS`] to answer.
+    pub fn for_retry(&self) -> Request {
+        Request {
+            deadline_ms: self.deadline_ms.max(RETRY_MIN_DEADLINE_MS),
+            ..self.clone()
+        }
+    }
+}
+
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
@@ -431,13 +450,18 @@ impl Claimed {
 
     /// The failure detail of an attempt stopped at [`Claimed::stop_at_ms`]:
     /// "`who` did not answer within N s", or "did not finish" for agent work.
+    /// A wait under a second, which only a task deadline nearly gone gives,
+    /// is said in milliseconds, so that it is not read as a full second.
     pub fn unanswered(&self, who: &str) -> String {
         let waited_ms = runner_budget_ms(self.budget_ms()).max(0);
         let verb = match self.request.agent {
             Some(_) => "finish",
             None => "answer",
         };
-        format!("{who} did not {verb} within {} s", (waited_ms + 999) / 1000)
+        match waited_ms {
+            0..1000 => format!("{who} did not {verb} within {waited_ms} ms"),
+            _ => format!("{who} did not {verb} within {} s", (waited_ms + 999) / 1000),
+        }
     }
 }
 
@@ -501,6 +525,83 @@ mod tests {
                 "remaining {remaining}, candidate {index} of {count}"
             );
         }
+    }
+
+    fn claimed(request: Request, index: u32, submitted_ms: i64, claimed_at_ms: i64) -> Claimed {
+        let harness = ["claude", "codex"][index as usize];
+        Claimed {
+            id: Uuid::nil(),
+            deadline_at_ms: submitted_ms + request.deadline_ms as i64,
+            request,
+            candidate: Candidate {
+                provider: "provider".into(),
+                model: "model".into(),
+                reasoning: None,
+                harness: Some(harness.into()),
+                way: Way::Login,
+                credential_index: 0,
+            },
+            candidate_index: index,
+            claimed_at_ms,
+            candidate_count: 2,
+        }
+    }
+
+    /// Run b72f4895 (2026-12-06): a supervisor's retry of a task left
+    /// unrouted, whose recorded request had the 1 s smallest deadline. Claimed
+    /// 733 ms after submission, claude had 267 ms of budget and was stopped at
+    /// 241 ms; codex, claimed at 977 ms, had 23 ms. Both were reported as
+    /// "did not answer within 1 s".
+    #[test]
+    fn a_retry_of_a_recorded_failure_gets_time_to_answer() {
+        let submitted = 1_000_000;
+        let recorded = store::FailureCause {
+            purpose: Purpose::RoutingClassification,
+            affected: &Affected {
+                kind: "task".into(),
+                id: "5eab3daa".into(),
+                project_id: None,
+            },
+            cause: "unrouted@4",
+        }
+        .request("This task has been ready for more than 10 minutes and has no route.");
+        // Before the fix: the retry kept the 1 s deadline.
+        let old = Request {
+            deadline_ms: *DEADLINE_MS.start(),
+            ..recorded.clone()
+        };
+        let first = claimed(old.clone(), 0, submitted, submitted + 733);
+        assert_eq!(first.budget_ms(), 267);
+        assert_eq!(first.stop_at_ms() - first.claimed_at_ms, 241);
+        // The stop is said as it was, not rounded up to a second.
+        assert_eq!(
+            first.unanswered("claude"),
+            "claude did not answer within 241 ms"
+        );
+        let second = claimed(old.clone(), 1, submitted, submitted + 977);
+        assert_eq!(
+            second.unanswered("codex"),
+            "codex did not answer within 21 ms"
+        );
+
+        // The fix: a recorded failure asks for, and every retry gets, enough
+        // time for a logged-in harness, even after a queue wait.
+        assert_eq!(recorded.deadline_ms, RETRY_MIN_DEADLINE_MS);
+        for request in [recorded.for_retry(), old.for_retry()] {
+            assert!(request.validate().is_ok());
+            let first = claimed(request.clone(), 0, submitted, submitted + 10_000);
+            assert!(first.budget_ms() >= MIN_CANDIDATE_BUDGET_MS);
+            assert_eq!(
+                first.unanswered("claude"),
+                "claude did not answer within 54 s"
+            );
+        }
+        // A longer deadline is kept.
+        let long = Request {
+            deadline_ms: 600_000,
+            ..old
+        };
+        assert_eq!(long.for_retry().deadline_ms, 600_000);
     }
 
     fn agent_request(files: &[(&str, &str)], max_turns: u32, deadline_ms: u64) -> Request {

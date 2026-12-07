@@ -33,6 +33,7 @@ struct GraphRecovery {
     /// Whether a write applies only at the served task's current version
     /// (Graph's compare-and-set), answering 409 otherwise.
     cas: AtomicBool,
+    downstream: Mutex<Vec<Value>>,
 }
 
 pub(crate) struct AutoEnv {
@@ -119,18 +120,34 @@ pub(crate) async fn auto_env_source(
     if let Some(conclusion) = conclusion {
         report.conclusion = Label::new(conclusion).unwrap();
     }
-    finish_auto_env(f, report, graph_status, ReportSource::Legacy { changed }).await
+    Box::pin(finish_auto_env(
+        f,
+        report,
+        graph_status,
+        ReportSource::Legacy { changed },
+    ))
+    .await
 }
 
 enum ReportSource {
-    Legacy { changed: bool },
-    Pushed { changed: bool },
+    Legacy {
+        changed: bool,
+    },
+    Pushed {
+        changed: bool,
+    },
+    PushedAt(String),
+    /// An enrolled attempt that reported without pushing its task ref and
+    /// names no source receipt (its copy-back was refused).
+    Unpushed,
 }
 impl ReportSource {
     fn changed(&self) -> bool {
         match self {
             Self::Legacy { changed } => *changed,
             Self::Pushed { changed } => *changed,
+            Self::PushedAt(_) => true,
+            Self::Unpushed => false,
         }
     }
 }
@@ -144,13 +161,24 @@ async fn finish_auto_env(
     let auth = context(&f).await;
     let task_ref = match report_source {
         ReportSource::Pushed { changed } => {
-            Some(record_push(&mut f, &mut report, &auth, changed).await)
+            let head = if changed {
+                "4".repeat(40)
+            } else {
+                f.profiled.source.base.hex.clone()
+            };
+            Some(record_push(&mut f, &mut report, &auth, &head).await)
         }
+        ReportSource::PushedAt(ref head) => {
+            Some(record_push(&mut f, &mut report, &auth, head).await)
+        }
+        ReportSource::Unpushed => Some(record_unpushed(&mut f, &mut report, &auth).await),
         ReportSource::Legacy { .. } => None,
     };
     let source = match report_source {
         ReportSource::Legacy { .. } => record_legacy(&f, &mut report, &auth).await,
-        ReportSource::Pushed { .. } => report.report_id,
+        ReportSource::Pushed { .. } | ReportSource::PushedAt(_) | ReportSource::Unpushed => {
+            report.report_id
+        }
     };
 
     let checkpoint = retained_checkpoint(&f, &report, source, changed).await;
@@ -194,18 +222,14 @@ async fn record_push(
     f: &mut Fixture,
     report: &mut ResultReport,
     auth: &aq_server::worker_api::AuthenticatedNode,
-    changed: bool,
+    head: &str,
 ) -> super::pushed_ref::TaskRef {
     let task_ref = super::pushed_ref::task_ref(f, report).await;
-    let head = if changed {
-        "4".repeat(40)
-    } else {
-        f.profiled.source.base.hex.clone()
-    };
-    *task_ref.at.lock().unwrap() = Some(head.clone());
+    let changed = head != f.profiled.source.base.hex;
+    *task_ref.at.lock().unwrap() = Some(head.to_owned());
     let pushed = aq_delivery::git_grant::Pushed::At(aq_delivery::git_grant::PushedRef {
         reference: task_ref.task_ref.clone(),
-        head,
+        head: head.to_owned(),
     });
     let headers = super::pushed_ref::headers(&pushed);
     results::record_pushed(&f.state, auth, report, &headers)
@@ -216,6 +240,19 @@ async fn record_push(
         .await
         .expect("facts recorded");
     assert_eq!(facts["source"]["changed"], json!(changed));
+    task_ref
+}
+async fn record_unpushed(
+    f: &mut Fixture,
+    report: &mut ResultReport,
+    auth: &aq_server::worker_api::AuthenticatedNode,
+) -> super::pushed_ref::TaskRef {
+    let task_ref = super::pushed_ref::task_ref(f, report).await;
+    results::record_pushed(&f.state, auth, report, &axum::http::HeaderMap::new())
+        .await
+        .unwrap();
+    assert!(report.source_receipt_ids.is_empty());
+    assert_eq!(settlement_rows(f, report.report_id).await, 0);
     task_ref
 }
 async fn record_legacy(
@@ -374,6 +411,8 @@ impl AutoEnv {
 
 #[path = "auto_settlement56/default_policy.rs"]
 mod default_policy;
+#[path = "auto_settlement56/delivered_ancestry.rs"]
+mod delivered_ancestry;
 #[path = "auto_settlement56/git_peer.rs"]
 mod git_peer;
 #[path = "auto_settlement56/graph_peer.rs"]
