@@ -114,3 +114,53 @@ under a human review policy records the delivery fact only; its approval stays
 with the owner. Limits: work built on later in the same file is held as
 unverifiable, never delivered, until an owner decides; and a later patch above
 aq-git's `diff.patch` bound (4 MiB) leaves the result held as unverifiable.
+
+## Record external delivery of a Git-granted result
+
+A result of a delivery-enrolled (Git-granted) attempt is delivered by the
+delivery playbook: publish the task branch, open the pull request, wait for
+checks, merge, `work.complete`. When the playbook could not dispatch (the
+result is held `result_ready` with no publication operations) and the owner
+merged the exact retained result head outside AQ, the same
+`result.delivery.ancestry` request records that delivery. Use it instead of
+`attempt.abandon` followed by `task.complete`, which loses the link from the
+result to its delivery. `original_head` is the retained result head (the
+pushed task branch head that `result.show` and `result.publication.show`
+report), and `published_head` is the latest synced main commit of the
+project's delivery branch (the publication target, else the onboarded default
+branch), on which CI ran.
+
+AQ checks the receipt against the exact current report, attempt, assignment
+generation and retained head, runs the same ancestry and revert reads as above,
+and then:
+
+- records the delivery once in `delivery_ancestry_receipts` (kind
+  `aq.delivered-by-ancestry.v1`, returned as `delivery`);
+- settles the result as the playbook settles a merged one: `work.complete`'s
+  settlement completes the task through Graph and releases the attempt's claim
+  on the validated receipt, and the result's delivery decision becomes
+  `completed` (`settlement` in the answer: `settled` is `completed`, `pending`
+  while Graph has not answered, or `stale` when the attempt no longer holds the
+  task; repeat the same request to continue a `pending` one);
+- counts the recorded head as the task's landed delivery for the tasks that
+  depend on it.
+
+The same operation ID returns the same answer. Another operation ID, or another
+main that also contains the head, records nothing more and returns the delivery
+already recorded. Reusing an operation ID for a different observation is
+refused.
+
+Unlike the path above, nothing is held beside the result: every negative
+answer is a 409 `delivery ancestry observation refused: <reason>` that records
+nothing, and the result stays with its playbook. The reasons are
+`original_head_not_in_published_main`, `delivered_change_reverted`,
+`delivery_ancestry_unverifiable` (with the path and cause),
+`published_head_ci_failed`, and `publication_in_flight` while the playbook has
+a live publication operation for the result (a running `branch.publish`,
+`branch.renumber_migrations` or `pull_request.*` command, or a queued or
+authorized `result.publication.redispatch` not yet sent). Wait for that
+operation to finish, or inspect it with `result.publication.show`. A result that
+already has a `completed` or `returned` delivery decision, or a task with a
+multi-repository workspace, is refused too. The request never pushes, forces,
+merges or approves a human phase: a result that still needs a human checkpoint
+records its delivery and stays `stale` until that decision is made.

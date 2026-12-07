@@ -423,10 +423,23 @@ pub(super) async fn provider_usage(
     }
     let now = stamp(state)?;
     let inventory = crate::provider_accounts::project(state.config.intelligence.as_deref(), now);
-    let (data, partial) = runtime
+    let (mut data, mut partial) = runtime
         .quota
         .collect(inventory.accounts, &state.config.provider_quota, now)
         .await;
+    match aq_swarm_settings::limits(&state.store.pool).await {
+        Ok(limits) => {
+            for usage in &mut data {
+                usage.credit_preference = limits
+                    .credit_preference(&usage.provider_id, &usage.account_ref)
+                    .and_then(|ends| {
+                        let stale = limits.balancing.stale_after_ms;
+                        aq_provider_quota::credit_preference_status(usage, ends, stale, now)
+                    });
+            }
+        }
+        Err(_) => partial = true,
+    }
     fence(state, runtime, user, &a).await?;
     envelope(
         state,

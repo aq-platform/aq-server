@@ -180,10 +180,37 @@ pub(crate) struct TaskNeedsSet {
     pub project_id: Uuid,
     #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
     pub expected_version: String,
-    /// The capability labels the task needs, stored as Graph metadata
-    /// `aq:needs`. Null, absent or empty clears them.
+    /// Replacement capability list. Use {"service":"postgres"} or "postgres"
+    /// for PostgreSQL. Null, absent or empty clears the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs: Option<super::enqueue::Needs>,
+    #[schemars(length(max = 32))]
+    needs: Option<Vec<TaskNeed>>,
+}
+
+#[cfg(feature = "project_environments")]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+enum TaskNeed {
+    Capability(String),
+    Service {
+        service: aq_project_policy::workspace::Service,
+    },
+}
+
+#[cfg(feature = "project_environments")]
+impl TaskNeedsSet {
+    fn labels(&self) -> Vec<String> {
+        self.needs
+            .iter()
+            .flatten()
+            .map(|need| match need {
+                TaskNeed::Capability(label) => label.clone(),
+                TaskNeed::Service {
+                    service: aq_project_policy::workspace::Service::Postgres,
+                } => "postgres".into(),
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct GraphAction<P> {

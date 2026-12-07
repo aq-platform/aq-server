@@ -143,6 +143,18 @@ fn seal_outcome(
                 })
             })
             .fold(expires, u64::min);
+        // A credit preference that decided the ranking lasts only while its
+        // balance observation is fresh and the owner's policy has not ended.
+        let expires = traces
+            .iter()
+            .filter_map(|t| t.balancing.as_ref())
+            .filter(|t| t.credit_preferred())
+            .filter_map(|t| {
+                let credits = t.measurement.prepaid_credits.as_ref()?;
+                let ends = t.credit_preference.as_ref()?.ends_at_ms;
+                Some(ends.min(credits.observed_at_ms.saturating_add(t.stale_after_ms)))
+            })
+            .fold(expires, u64::min);
         Some(ResolvedSelection {
             schema_version: 1,
             lineage: input.project.lineage.clone(),

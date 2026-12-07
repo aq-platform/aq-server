@@ -350,6 +350,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
+ "nix",
  "reqwest",
  "serde",
  "serde_json",
@@ -565,6 +566,7 @@ dependencies = [
  "aq-lifecycle-api",
  "aq-notifications",
  "axum",
+ "futures-util",
  "nix",
  "reqwest",
  "serde",
@@ -572,6 +574,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 

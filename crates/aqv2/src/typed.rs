@@ -519,7 +519,20 @@ pub async fn comment(ctx: &Ctx, c: &Comment) -> Result<Value> {
 pub enum Question {
     /// Ask the owner a question (`-` reads it from stdin). It returns at once;
     /// use `question wait` for the answer.
-    Ask { text: String },
+    Ask {
+        text: String,
+        /// Make it a checkpoint: bind it to this result (or report) ID, the
+        /// result the owner is asked to review. Needs `--checkpoint-revision`.
+        #[arg(long, requires = "checkpoint_revision")]
+        checkpoint_result: Option<Uuid>,
+        /// The reviewed result revision (64 hex characters).
+        #[arg(long, requires = "checkpoint_result")]
+        checkpoint_revision: Option<String>,
+        /// Only the owner's own answer approves the checkpoint, never a
+        /// supervisor reading the owner's Results comment.
+        #[arg(long, requires = "checkpoint_result")]
+        explicit_signoff: bool,
+    },
     /// Show one of your questions, with its answer once given.
     Show { id: Uuid },
     /// Wait, bounded, until the question is answered (exit 16 if it is not).
@@ -548,11 +561,24 @@ fn state(value: &Value) -> Option<&str> {
 }
 pub fn question_invocation(c: &Question) -> Result<Option<Invocation>> {
     Ok(match c {
-        Question::Ask { text } => Some(Invocation::mutation(
-            "question.ask",
-            obj(json!({"question":input::text(text)?})),
-            true,
-        )),
+        Question::Ask {
+            text,
+            checkpoint_result,
+            checkpoint_revision,
+            explicit_signoff,
+        } => {
+            let mut params = json!({"question":input::text(text)?});
+            if let (Some(result), Some(revision)) = (checkpoint_result, checkpoint_revision) {
+                let signoff = if *explicit_signoff {
+                    "explicit"
+                } else {
+                    "comment"
+                };
+                params["checkpoint"] =
+                    json!({"result_id":result,"revision":revision,"signoff":signoff});
+            }
+            Some(Invocation::mutation("question.ask", obj(params), true))
+        }
         Question::Show { id } => Some(show(*id)),
         _ => None,
     })

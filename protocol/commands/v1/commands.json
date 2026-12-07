@@ -4749,10 +4749,36 @@
       "principals": {
         "agent": {
           "body": "params_with_api_version",
-          "params_digest": "sha256:fe33f0e16352747d509a595c2a09270aa344293a49f50d6664b683d8fd54ba9b",
+          "params_digest": "sha256:b5c2bf75fd879c73ed7f8fefb8387343fff8947dfb6a9162dd89900891a52258",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
+              "checkpoint": {
+                "additionalProperties": false,
+                "description": "Bind the question to the result revision it asks the owner to review",
+                "properties": {
+                  "result_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "signoff": {
+                    "description": "comment (default): the supervisor may record approval from the owner's unambiguous Results comment; explicit: only the owner's answer approves",
+                    "enum": [
+                      "comment",
+                      "explicit"
+                    ]
+                  }
+                },
+                "required": [
+                  "result_id",
+                  "revision"
+                ],
+                "type": "object"
+              },
               "operation_id": {
                 "format": "uuid",
                 "type": "string"
@@ -4778,6 +4804,43 @@
       "summary": "Ask the owner a question; wait on it with question.show",
       "target": {
         "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "question",
+        "comment-decide"
+      ],
+      "grant": "question.answer",
+      "kind": "mutation",
+      "name": "question.comment_decide",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:ae559547c416c2b09a977ab3467e6fde329db70d301455967b93868cd2d70721",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=question.comment_decide"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "decision_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_revision",
+            "type": "decision",
+            "version_key": "decision"
+          }
+        }
+      },
+      "summary": "Approve a checkpoint question, record requested changes or ask one clarifying question from the owner's exact Results comment revision",
+      "target": {
+        "rule": "subject"
       }
     },
     {
@@ -5578,7 +5641,7 @@
           }
         }
       },
-      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+      "summary": "Queue first publication of an exact retained result or authorize one more push under its recorded lease and lift its publication hold; never forces",
       "target": {
         "rule": "own"
       }
@@ -8395,6 +8458,257 @@
         }
       },
       "summary": "The receipt of one supervisor.set",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "owner-escalate"
+      ],
+      "grant": "message.send",
+      "kind": "mutation",
+      "name": "supervisor.owner_escalate",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:ae37b4cfa83451c5b92d3e69d7fcea7a466b520663d6274cbcdf8e37ba2f443c",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "items": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 6,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "decision": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "Your stable ID for this decision; the owner's answer names it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rationale": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              "resolved": {
+                "default": false,
+                "description": "true closes this decision revision once the owner answered",
+                "type": "boolean"
+              },
+              "revision": {
+                "description": "The decision's revision; raise it when the decision or choices change",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "decision_id",
+              "revision",
+              "decision",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/owner-escalations"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:ae37b4cfa83451c5b92d3e69d7fcea7a466b520663d6274cbcdf8e37ba2f443c",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "items": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 6,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "decision": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "Your stable ID for this decision; the owner's answer names it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rationale": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              "resolved": {
+                "default": false,
+                "description": "true closes this decision revision once the owner answered",
+                "type": "boolean"
+              },
+              "revision": {
+                "description": "The decision's revision; raise it when the decision or choices change",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "decision_id",
+              "revision",
+              "decision",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/owner-escalations"
+          }
+        }
+      },
+      "summary": "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "owner-escalation",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "supervisor.owner_escalation.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:3a69b5dac218f75a1d2d8268d3135a8288407e4342a17909ab240564ec34c4c1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "decision_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision_id",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/owner-escalations/{decision_id}/revisions/{revision}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:3a69b5dac218f75a1d2d8268d3135a8288407e4342a17909ab240564ec34c4c1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "decision_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision_id",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/owner-escalations/{decision_id}/revisions/{revision}"
+          }
+        }
+      },
+      "summary": "One owner escalation's notification and delivery state: whether a Discord route exists, each delivery's status (failed, unknown, retrying or accepted with the Discord message ID that a reply refers to). Acceptance is not an owner answer (global supervisor and owner)",
       "target": {
         "rule": "own"
       }

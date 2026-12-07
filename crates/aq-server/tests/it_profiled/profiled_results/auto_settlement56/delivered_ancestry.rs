@@ -163,13 +163,15 @@ struct Held {
     env: AutoEnv,
     git: Git,
     base: String,
+    /// The exact retained result head the receipt names.
+    head: String,
     _dir: tempfile::TempDir,
 }
 
 /// A D3 result accepted on every gate but delivery, whose publication is
 /// indeterminate; main has been synced at [`MAIN`].
 async fn held(human: bool) -> Held {
-    let mut env = if human {
+    let env = if human {
         Box::pin(human_gated()).await
     } else {
         // A replaceable lineage, as the local-integration recovery tests seed it.
@@ -210,6 +212,13 @@ async fn held(human: bool) -> Held {
     if human {
         env.delivery("indeterminate").await;
     }
+    let head = env.checkpoint.clone();
+    Box::pin(synced(env, head)).await
+}
+
+/// Main synced at [`MAIN`] for the result's repository, served by a scripted
+/// aq-git.
+async fn synced(mut env: AutoEnv, head: String) -> Held {
     let pool = env.f.db.pool().await;
     let admitted = admitted(&env).await;
     sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
@@ -250,6 +259,7 @@ async fn held(human: bool) -> Held {
         env,
         git,
         base,
+        head,
         _dir: dir,
     }
 }
@@ -292,7 +302,7 @@ impl Held {
     /// Serves a real Git history for the result's base, original head and
     /// [`MAIN`].
     fn history(&self, (original, later): (Vec<u8>, Vec<u8>)) {
-        let head = self.env.checkpoint.clone();
+        let head = self.head.clone();
         let mut patches = self.git.patches.lock().unwrap();
         patches.insert((self.base.clone(), head.clone()), original);
         patches.insert((head, MAIN.to_owned()), later);
@@ -300,7 +310,7 @@ impl Held {
     fn receipt(&self, operation: Uuid, exit: i32) -> Value {
         let b = &self.env.report.binding;
         json!({"operation_id":operation,"attempt_id":b.attempt_id,
-            "assignment_generation":b.assignment_generation,"original_head":self.env.checkpoint,
+            "assignment_generation":b.assignment_generation,"original_head":self.head,
             "published_head":MAIN,"commands":[{"command":"cargo nextest run --workspace","exit_code":exit}]})
     }
     async fn observe(&self, body: Value) -> (axum::http::StatusCode, Value) {
@@ -524,4 +534,206 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
     assert_eq!(evaluations, 0);
     assert_eq!(env.writes.load(Ordering::SeqCst), 0, "no Graph completion");
     assert!(env.holds_task().await, "the owner gate keeps the task");
+}
+
+/// Task b3d7a2e9: a delivery-enrolled (Git-granted) result held `result_ready`
+/// with no publication operation, whose exact pushed head the owner merged
+/// outside AQ. Main has been synced at [`MAIN`].
+async fn granted() -> Held {
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(default_policy("required")),
+        true,
+    ))
+    .await;
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    ))
+    .await;
+    let head: String =
+        sqlx::query_scalar("SELECT head FROM delivery_pushed_results WHERE report_id=$1")
+            .bind(env.report.report_id)
+            .fetch_one(&env.f.db.pool().await)
+            .await
+            .unwrap();
+    let held = Box::pin(synced(env, head)).await;
+    let operations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_host_operations WHERE request#>>'{result_ready,result_id}'=$1::text",
+    )
+    .bind(held.env.report.report_id)
+    .fetch_one(&held.env.f.db.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(operations, 0, "no publication operation (ops=[])");
+    assert!(held.env.holds_task().await);
+    held
+}
+
+impl Held {
+    async fn receipts(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM delivery_ancestry_receipts WHERE report_id=$1")
+            .bind(self.env.report.report_id)
+            .fetch_one(&self.env.f.db.pool().await)
+            .await
+            .unwrap()
+    }
+    async fn decision(&self) -> Option<String> {
+        sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+            .bind(self.env.report.report_id)
+            .fetch_optional(&self.env.f.db.pool().await)
+            .await
+            .unwrap()
+    }
+    /// The receipt is refused with `reason`, before or after the Git reads,
+    /// and nothing is recorded or settled.
+    async fn refused(&self, body: Value, reason: &str) {
+        let (status, answer) = self.observe(body).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CONFLICT,
+            "{reason}: {answer}"
+        );
+        assert!(answer.to_string().contains(reason), "{reason}: {answer}");
+        assert_eq!(self.receipts().await, 0);
+        assert_eq!(self.decision().await, None);
+        assert_eq!(self.env.writes.load(Ordering::SeqCst), 0);
+        assert!(self.env.holds_task().await);
+    }
+}
+
+#[tokio::test]
+async fn a_git_granted_result_merged_outside_aq_settles_once_through_its_playbook() {
+    let held = Box::pin(granted()).await;
+    held.history(intact());
+    let env = &held.env;
+    let operation = Uuid::new_v4();
+    let (status, first) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{first}");
+    assert_eq!(first["verdict"], "delivered");
+    assert_eq!(first["operation_id"], json!(operation));
+    let delivery = &first["delivery"];
+    assert_eq!(delivery["kind"], aq_delivery::delivered_ancestry::KIND);
+    assert_eq!(delivery["operation_id"], json!(operation));
+    assert_eq!(delivery["original_head"], held.head);
+    assert_eq!(delivery["published_head"], MAIN);
+    assert_eq!(delivery["source_base"], held.base);
+    assert_eq!(delivery["attempt_id"], json!(env.report.binding.attempt_id));
+    // Settled as the playbook's work.complete settles a merged result: the
+    // task completes on Graph, the claim is released and the result is decided.
+    assert_eq!(first["settlement"]["settled"], "completed", "{first}");
+    assert_eq!(first["settlement"]["decision"], "completed");
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1, "one Graph completion");
+    assert!(!env.holds_task().await, "the claim is released");
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "confirmed"
+    );
+    assert_eq!(held.decision().await.as_deref(), Some("completed"));
+    assert_eq!(held.receipts().await, 1);
+    let reads = held.git.operations();
+    assert_eq!(
+        reads,
+        [
+            "contains",
+            "capabilities",
+            "diff.patch",
+            "capabilities",
+            "diff.patch"
+        ],
+        "reads only: nothing is pushed"
+    );
+
+    // The same operation ID returns the same receipt, with no read or write.
+    let (status, again) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{again}");
+    assert_eq!(again, first);
+
+    // A later main that also contains the head records no second delivery.
+    let pool = env.f.db.pool().await;
+    let later = "6".repeat(40);
+    let admitted = admitted(env).await;
+    let synced = MainSync {
+        schema_version: 1,
+        project_id: admitted.project_id,
+        repository_id: admitted.repository_id,
+        binding_generation: admitted.repository_binding_generation,
+        reference: "refs/heads/main".into(),
+        head: later.clone(),
+        retention_handle: Uuid::new_v4(),
+        synced_at_ms: NOW + 1,
+    };
+    main_sync::record(&pool, &synced, NOW + 1).await.unwrap();
+    let mut other = held.receipt(Uuid::new_v4(), 0);
+    other["published_head"] = json!(later);
+    let (status, body) = held.observe(other).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["delivery"], first["delivery"], "the first delivery");
+    assert_eq!(body["settlement"], first["settlement"]);
+    // The first operation ID with another observation is refused.
+    let mut reused = held.receipt(operation, 0);
+    reused["published_head"] = json!(later);
+    let (status, body) = held.observe(reused).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+
+    assert_eq!(held.git.operations(), reads);
+    assert_eq!(held.receipts().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 1);
+}
+
+#[tokio::test]
+async fn a_git_granted_result_not_delivered_or_still_publishing_is_refused() {
+    let held = Box::pin(granted()).await;
+    let env = &held.env;
+    // Not in main's ancestry, reverted on main, or red CI on main.
+    held.history(intact());
+    held.git.contains.store(false, Ordering::SeqCst);
+    held.refused(held.receipt(Uuid::new_v4(), 0), observed::NOT_IN_MAIN)
+        .await;
+    held.git.contains.store(true, Ordering::SeqCst);
+    held.history(mode_reverted());
+    held.refused(held.receipt(Uuid::new_v4(), 0), observed::REVERTED)
+        .await;
+    held.history(reverted_then_edited());
+    held.refused(held.receipt(Uuid::new_v4(), 0), observed::UNVERIFIABLE)
+        .await;
+    held.history(intact());
+    held.refused(held.receipt(Uuid::new_v4(), 1), observed::CI_FAILED)
+        .await;
+    // Another head than the retained result head.
+    let mut body = held.receipt(Uuid::new_v4(), 0);
+    body["original_head"] = json!("f".repeat(40));
+    held.refused(body, "retained result head").await;
+
+    // A publication the playbook dispatched and is still running, then a
+    // queued first publication not yet sent: refused before any Git read.
+    let reads = held.git.operations();
+    let pool = env.f.db.pool().await;
+    let (namespace, publish) = (Uuid::new_v4(), Uuid::new_v4());
+    let lineage = &env.f.selection.lineage;
+    let (task, result) = (lineage.task_id, env.report.report_id);
+    sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'ancestry',$2,$3,$4,repeat('a',64),repeat('b',64))")
+        .bind(namespace).bind(lineage.workspace_id).bind(lineage.project_id).bind(env.f.actor)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,created_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,0,$5,'running',$6)")
+        .bind(publish).bind(namespace).bind(publish.to_string()).bind(task.to_string())
+        .bind(json!({"result_ready":{"result_id":result,"attempt_id":env.report.binding.attempt_id},"result_head":held.head}))
+        .bind(NOW as i64).execute(&pool).await.unwrap();
+    let in_flight = observed::PUBLICATION_IN_FLIGHT;
+    held.refused(held.receipt(Uuid::new_v4(), 0), in_flight)
+        .await;
+    sqlx::query("UPDATE playbook_host_operations SET status='refused',output='{\"reason\":\"unreachable\"}',completed_at_ms=$2 WHERE operation_id=$1")
+        .bind(publish).bind(NOW as i64).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,publication_operation_id,actor_id,request) VALUES($1,$2,NULL,$3,'{}')")
+        .bind(Uuid::new_v4()).bind(result).bind(env.f.actor)
+        .execute(&pool).await.unwrap();
+    held.refused(held.receipt(Uuid::new_v4(), 0), in_flight)
+        .await;
+    assert_eq!(held.git.operations(), reads, "no Git read while in flight");
 }

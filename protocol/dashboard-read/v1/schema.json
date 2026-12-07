@@ -385,6 +385,72 @@
       ],
       "type": "object"
     },
+    "CheckpointCommentAnswer": {
+      "additionalProperties": false,
+      "description": "Who said what: the immutable comment revision, its human author, the\nacting supervisor (null when the owner acted directly) and the outcome.",
+      "properties": {
+        "acting_user_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "author_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "comment_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "comment_revision": {
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "operation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/CheckpointCommentOutcome"
+        },
+        "recorded_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "supervisor_actor_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "operation_id",
+        "outcome",
+        "comment_id",
+        "comment_revision",
+        "author_id",
+        "acting_user_id",
+        "recorded_at_ms"
+      ],
+      "type": "object"
+    },
+    "CheckpointCommentOutcome": {
+      "enum": [
+        "approved",
+        "changes_requested"
+      ],
+      "type": "string"
+    },
+    "CheckpointSignoff": {
+      "description": "Who may approve a checkpoint question: the supervisor from the owner's\nunambiguous Results comment, or only the owner's own answer.",
+      "enum": [
+        "comment",
+        "explicit"
+      ],
+      "type": "string"
+    },
     "Completeness": {
       "enum": [
         "complete",
@@ -517,6 +583,41 @@
       },
       "required": [
         "state"
+      ],
+      "type": "object"
+    },
+    "CreditPreferenceReason": {
+      "oneOf": [
+        {
+          "enum": [
+            "policy_expired",
+            "balance_missing",
+            "balance_stale",
+            "balance_exhausted"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "Fresh positive balance: the account stays preferred past its included limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "CreditPreferenceStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "ends_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "selection_reason": {
+          "$ref": "#/$defs/CreditPreferenceReason",
+          "description": "Why selection does or does not prefer the account now."
+        }
+      },
+      "required": [
+        "ends_at",
+        "selection_reason"
       ],
       "type": "object"
     },
@@ -1973,6 +2074,42 @@
       ],
       "type": "object"
     },
+    "PrepaidCredits": {
+      "additionalProperties": false,
+      "properties": {
+        "balance": {
+          "description": "Decimal balance exactly as reported, when stated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_credits": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "observation": {
+          "$ref": "#/$defs/Observation"
+        },
+        "state": {
+          "$ref": "#/$defs/ResetCreditState",
+          "description": "`known` only with an explicit `has_credits` and `unlimited` report."
+        },
+        "unlimited": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "observation"
+      ],
+      "type": "object"
+    },
     "Principal": {
       "additionalProperties": false,
       "properties": {
@@ -2219,11 +2356,33 @@
             }
           ]
         },
+        "credit_preference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditPreferenceStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The owner's credit preference for this account, when one is set."
+        },
         "preferred_window_id": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "prepaid_credits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrepaidCredits"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Prepaid credit balance, independent of banked resets and of the\nincluded windows. Read only; never purchased or reloaded."
         },
         "provider_id": {
           "type": "string"
@@ -2263,6 +2422,47 @@
         "unknown"
       ],
       "type": "string"
+    },
+    "QuestionCheckpoint": {
+      "additionalProperties": false,
+      "description": "The result revision a checkpoint question asks the owner to review.",
+      "properties": {
+        "comment_answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointCommentAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The answer a supervisor recorded from a Results comment; null when the\nquestion is pending or the owner answered it directly."
+        },
+        "report_id": {
+          "description": "The exact report of the reviewed revision.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "result_id": {
+          "description": "The Results aggregate (`/api/v1/results/{result_id}`).",
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "signoff": {
+          "$ref": "#/$defs/CheckpointSignoff"
+        }
+      },
+      "required": [
+        "result_id",
+        "report_id",
+        "revision",
+        "signoff"
+      ],
+      "type": "object"
     },
     "QuestionDelivery": {
       "description": "How a recorded answer reached the agent: the waiting attempt's H4 wait, or\ntask-addressed mail for the continuation when the asking attempt had ended.",
@@ -2387,6 +2587,18 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionCheckpoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set for a checkpoint question: the result revision it was bound to when\nit was asked, and the Results comment that answered it, if one did.\nNull for an ordinary question."
         },
         "decision_id": {
           "format": "uuid",

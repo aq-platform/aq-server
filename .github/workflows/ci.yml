@@ -60,7 +60,9 @@ jobs:
           python3 scripts/check-dashboard-candidate.py
           python3 scripts/test-dashboard-candidate.py
       - name: Verify the supervisor image's content-addressed cargo cache
-        run: python3 scripts/test-content-mtimes.py
+        run: |
+          python3 scripts/test-content-mtimes.py
+          python3 scripts/test-supervisor-release-cache.py
       - name: Verify the pinned playbook source closure
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract
@@ -261,11 +263,11 @@ jobs:
       - name: Recovery authority and reserved control capacity regressions
         run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
       - name: Supervisor full-access command registry, control, internal work and host
-        run: cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access
+        run: cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access,project_environments
       - name: Supervisor full-access server commands
         run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_server -E 'test(/^commands::/)'
       - name: Supervisor full-access turns
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_dashboard -E 'test(/^supervisor_turns::/)'
+        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access,project_environments --test it_dashboard -E 'test(/^supervisor_turns::/)'
 
   # nextest does not run doctests.
   tests-doc:

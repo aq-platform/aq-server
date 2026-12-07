@@ -429,7 +429,12 @@ async fn insert_spec(
     binding.attempt_id
 }
 
-async fn insert_project_binding(f: &Fixture, pool: &sqlx::PgPool, now: u64, reuse_project: bool) {
+pub async fn insert_project_binding(
+    f: &Fixture,
+    pool: &sqlx::PgPool,
+    now: u64,
+    reuse_project: bool,
+) {
     let p = &f.profiled;
     // A real admission stores real owner observations. These synthetic table rows
     // exercise the same concrete decoder and manifest/selection digest checks.
