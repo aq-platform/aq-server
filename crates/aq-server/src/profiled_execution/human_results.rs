@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod ancestry;
+mod correction;
 mod integration;
 mod merged;
 mod publication;
@@ -166,6 +167,7 @@ pub fn routes() -> Router<AppState> {
         .merge(integration::routes())
         .merge(ancestry::routes())
         .merge(merged::routes())
+        .merge(correction::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))
