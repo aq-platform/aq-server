@@ -12,7 +12,10 @@
 //! flight (running, or a queued or authorized dispatch not yet sent) keeps the
 //! refusal: the playbook owns that result until its operation finishes.
 use super::*;
+use aq_delivery::external_merge::Exact;
 use aq_playbook_domain::delivery_decisions::{self as decisions, Decision, Settled};
+
+mod squash;
 
 /// The typed refusal while the playbook has a live publication operation.
 pub const PUBLICATION_IN_FLIGHT: &str = "publication_in_flight";
@@ -27,6 +30,7 @@ struct Granted {
     base: String,
     git: GitTarget,
     sync: MainSync,
+    exact_merge: Option<Exact>,
 }
 
 pub(super) async fn observe(
@@ -38,9 +42,11 @@ pub(super) async fn observe(
     let delivery = match freeze(state, subject, o).await? {
         Freeze::Recorded(delivery) => delivery,
         Freeze::Pending(frozen) => {
-            match verify(state, &frozen.base, &frozen.git, o).await? {
+            let verdict = verify(state, &frozen.base, &frozen.git, o).await?;
+            let (verdict, integration) = squash::when_needed(state, &frozen, o, verdict).await?;
+            match verdict {
                 Verdict::Delivered { patches } => {
-                    record(state, actor, subject, o, &frozen, patches).await?
+                    record(state, actor, subject, o, &frozen, (patches, integration)).await?
                 }
                 // Nothing is recorded: the result stays with its playbook.
                 Verdict::Held(reason, Value::Null) => return Err(refused(reason)),
@@ -50,7 +56,13 @@ pub(super) async fn observe(
             }
         }
     };
-    let settlement = settle(state, subject.report, actor).await?;
+    let settlement = settle(
+        state,
+        subject.report,
+        actor,
+        delivery["kind"] == squash::KIND,
+    )
+    .await?;
     Ok(
         json!({"operation_id":o.operation_id,"verdict":"delivered","reason":null,
         "delivery":delivery,"settlement":settlement}),
@@ -305,7 +317,9 @@ async fn freeze_pending(
     let base = aq_machine_control::lineage_base(tx, task, &r.spec.source.resolved_object.hex)
         .await?
         .ok_or_else(|| refused("lineage history unknown"))?;
+    let exact_merge = squash::exact_merge(state, tx, &scope, r, s, head).await?;
     Ok(Granted {
+        exact_merge,
         task,
         base,
         git: GitTarget {
@@ -421,7 +435,11 @@ pub(crate) async fn recovery_candidate(
     observation.published_head.clone_from(&frozen.sync.head);
     // The same ancestry and patch checks that the route runs before recording.
     // Here they determine whether it is worth collecting CI for this result.
-    match verify_change(state, &frozen.base, &frozen.git, &observation).await? {
+    let verdict = verify_change(state, &frozen.base, &frozen.git, &observation).await?;
+    match squash::when_needed(state, &frozen, &observation, verdict)
+        .await?
+        .0
+    {
         Verdict::Delivered { .. } => Ok((observation, Some(frozen.sync))),
         Verdict::Held(reason, Value::Null) => Err(refused(reason)),
         Verdict::Held(reason, detail) => Err(refused(&format!("{reason} {detail}"))),
@@ -437,7 +455,7 @@ async fn record(
     s: &Subject<'_>,
     o: &Observation,
     f: &Granted,
-    patches: Value,
+    (patches, integration): (Value, Option<Value>),
 ) -> Result<Value> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let r = results::load_locked(state, &mut tx, s.report).await?;
@@ -462,16 +480,30 @@ async fn record(
         return Err(refused("repository binding or delivery target changed"));
     }
     let superseded = fences(state, &f.sync.scope(), &mut tx, &r, s, &o.original_head).await?;
+    let kind = if integration.is_some() {
+        if squash::exact_merge(state, &mut tx, &f.sync.scope(), &r, s, &o.original_head).await?
+            != f.exact_merge
+        {
+            return Err(refused("the exact external merge changed"));
+        }
+        crate::profiled_execution::settlement::require_squash_eligible(&mut tx, &r).await?;
+        squash::KIND
+    } else {
+        KIND
+    };
     if latest(&mut tx, &f.sync.scope()).await? != f.sync {
         return Err(refused(SYNC_CHANGED));
     }
     actor.fence(&mut tx).await?;
-    let mut evidence = json!({"kind":KIND,"operation_id":o.operation_id,"actor_id":actor.id(),
+    let mut evidence = json!({"kind":kind,"operation_id":o.operation_id,"actor_id":actor.id(),
         "report_id":s.report,"revision":s.revision,"task_id":f.task,"attempt_id":o.attempt_id,
         "assignment_generation":o.assignment_generation,"original_head":o.original_head,
         "source_base":f.base,"published_head":o.published_head,"reference":f.sync.reference,
         "main_sync":{"retention_handle":f.sync.retention_handle,"synced_at_ms":f.sync.synced_at_ms},
         "commands":o.commands,"patches":patches});
+    if let Some(proof) = integration {
+        evidence["integration"] = proof;
+    }
     if let Some((retry, merged)) = superseded {
         evidence["superseded_first_publication"] =
             json!({"request_id":retry,"verified_merge_id":merged});
@@ -487,14 +519,14 @@ async fn record(
 /// The delivery playbook's settlement of a merged result: `work.complete`'s
 /// settlement, then the `completed` delivery decision once it confirmed.
 /// Idempotent per result; a pending Graph answer is replayed by the next call.
-async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin) -> Result<Value> {
+async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin, squash: bool) -> Result<Value> {
     use crate::profiled_execution::settlement::automatic;
 
     #[cfg(feature = "supervisor_full_access")]
     let recovery = recovering().then_some(_actor);
     #[cfg(not(feature = "supervisor_full_access"))]
     let recovery = None;
-    let settled = automatic::complete_at(state, report, None, recovery, None).await?;
+    let settled = automatic::complete_at(state, report, None, recovery, None, squash).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     if settled == Settled::Completed {
         let task: Uuid =
