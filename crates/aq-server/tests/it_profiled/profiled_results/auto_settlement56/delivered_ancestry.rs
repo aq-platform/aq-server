@@ -5,6 +5,9 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/followthrough.rs"]
+mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
 use aq_server::profiled_execution::{
     human_results, replacement, settlement::publication::ancestry as observed,
@@ -562,7 +565,12 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
 /// with no publication operation, whose exact pushed head the owner merged
 /// outside AQ. Main has been synced at [`MAIN`].
 async fn granted() -> Held {
-    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+    Box::pin(granted_on(fixture().await)).await
+}
+
+async fn granted_on(f: Fixture) -> Held {
+    let (f, _, report) = Box::pin(prepare_on(
+        f,
         true,
         true,
         None,
