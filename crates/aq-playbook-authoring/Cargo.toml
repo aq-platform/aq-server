@@ -12,9 +12,9 @@ project_environments = []
 [dependencies]
 aq-internal-work = { path = "../aq-internal-work" }
 aq-role-settings = { path = "../aq-role-settings" }
-aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-compiler", version = "=0.2.0" }
-aq-playbooks-model = { path = "../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-model", version = "=0.2.0" }
-aq-playbooks-simulation = { path = "../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-simulation", version = "=0.2.0" }
+aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
+aq-playbooks-model = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-model", version = "=0.2.0" }
+aq-playbooks-simulation = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-simulation", version = "=0.2.0" }
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

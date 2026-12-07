@@ -19,7 +19,7 @@ aq-role-settings = { path = "../aq-role-settings" }
 # The stall ladder's progress predicate, read by the supervisor digest.
 aq-stall-ladder = { path = "../aq-stall-ladder", version = "=0.1.0" }
 aq-playbook-host = { path = "../aq-playbook-host", version = "=0.1.3" }
-aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-compiler", version = "=0.2.0" }
+aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
 axum.workspace = true
 chrono.workspace = true

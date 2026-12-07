@@ -94,6 +94,40 @@ impl Session<'_> {
         })
     }
 
+    pub(super) async fn protected_branch_checks(
+        &self,
+        branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        let rules = self
+            .pages(&format!("/rules/branches/{branch}"), |v| array(v, None))
+            .await?;
+        let branch: Value = self
+            .call(ApiRequest::new(Method::GET, &format!("/branches/{branch}")))
+            .await?;
+        if branch["protected"] != true && rules.is_empty() {
+            return Err(GitHubApiError::Protocol(
+                "the base is no longer protected".into(),
+            ));
+        }
+        let head = branch["commit"]["sha"]
+            .as_str()
+            .ok_or_else(|| GitHubApiError::Protocol("branch without a head".into()))?;
+        let mut required = RequiredChecks::new();
+        apply_rules(&mut required, &rules);
+        apply_branch_protection(&mut required, &branch);
+        let reported = self.reported_checks(commit_sha(head)?).await?;
+        let (required_state, mut failing) = evaluate(&required, &reported);
+        let (reported_state, reported_failing) = evaluate(&BTreeMap::new(), &reported);
+        failing.extend(reported_failing);
+        failing.sort_unstable();
+        failing.dedup();
+        Ok(crate::default_branch_checks::HeadChecks {
+            head: head.to_owned(),
+            state: worst_state([required_state, reported_state].into_iter()),
+            failing,
+        })
+    }
+
     /// The ids and pages (`html_url`) of the failed check runs on `sha` named
     /// in `names`, by name. A GitHub Actions check run's id is its job's id.
     pub(super) async fn failed_runs(

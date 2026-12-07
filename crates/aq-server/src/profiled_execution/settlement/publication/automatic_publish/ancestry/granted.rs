@@ -89,34 +89,6 @@ async fn recorded(
     }
 }
 
-/// A queued or authorized dispatch not yet sent, or a publication command of
-/// this result still running.
-async fn in_flight(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    report: Uuid,
-    superseded: Option<Uuid>,
-) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT operation_id FROM (
-         SELECT o.operation_id FROM playbook_host_operations o
-           WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
-           AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
-                OR o.command_name LIKE 'pull_request.%')
-         UNION ALL
-         SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
-           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
-                          WHERE d.authorization_id=q.operation_id)
-           AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
-                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id))
-         ) active ORDER BY operation_id LIMIT 1",
-    )
-    .bind(report)
-    .bind(superseded)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)
-}
-
 /// Reads under the report lock. The fences of a delivery recorded later are
 /// checked again by [`record`].
 async fn fences(
@@ -130,9 +102,16 @@ async fn fences(
     if retained_head(tx, r, s.report).await? != head {
         return Err(refused("original_head is not the retained result head"));
     }
-    use aq_delivery::retained_publication::{lock_publication, superseded_first};
+    use aq_delivery::retained_publication::{in_flight_operation, lock_publication, superseded_first};
 
     lock_publication(tx, s.report).await.map_err(db)?;
+    if aq_delivery::reviewed_revision::receipt(tx, s.report)
+        .await
+        .map_err(|_| unavailable())?
+        .is_some()
+    {
+        return Err(refused("the task has a separate reviewed correction"));
+    }
     let mut retired = None;
     if let Some((retry, merge)) = superseded_first(tx, s.report).await.map_err(db)? {
         let git = GitTarget {
@@ -159,7 +138,7 @@ async fn fences(
             }
         }
     }
-    if let Some(operation) = in_flight(tx, s.report, retired.map(|(retry, _)| retry)).await? {
+    if let Some(operation) = in_flight_operation(tx, s.report, retired.map(|(retry, _)| retry)).await.map_err(db)? {
         return Err(refused(&format!("{PUBLICATION_IN_FLIGHT}: {operation}")));
     }
     Ok(retired)
@@ -492,7 +471,7 @@ async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin) -> Result<Val
     let recovery = recovering().then_some(_actor);
     #[cfg(not(feature = "supervisor_full_access"))]
     let recovery = None;
-    let settled = automatic::complete_at(state, report, None, recovery).await?;
+    let settled = automatic::complete_at(state, report, None, recovery, None).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     if settled == Settled::Completed {
         let task: Uuid =

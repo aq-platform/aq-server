@@ -297,7 +297,7 @@ async fn replay_supervisor_recovery() {
     Arc::make_mut(&mut fixture.state.config).profiled_execution = config.profiled_execution.clone();
     let mut scheduling_reasons =
         aq_server::test_support::scheduling_reasons(&mut worker.env.env.state);
-    let mut held = Box::pin(granted_on(fixture)).await;
+    let mut held = Box::pin(granted_on(fixture, transport::ProcessOutcome::Success)).await;
     held.history(intact());
     let pool = held.env.f.db.pool().await;
     // Leave space for an offer alongside the fixture's retained source.
