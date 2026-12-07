@@ -4,4 +4,4 @@ CREATE TABLE profiled_phase_prepare_failures (
  failure jsonb NOT NULL CHECK (octet_length(failure::text) <= 256)
 );
 
-UPDATE meta SET value='236' WHERE key='state_format_version';
+UPDATE meta SET value='237' WHERE key='state_format_version';
