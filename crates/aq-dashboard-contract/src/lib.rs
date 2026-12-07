@@ -6,9 +6,11 @@ pub mod feedback_contract;
 pub mod overview;
 pub mod result_metadata;
 pub mod review_view;
+pub mod slot_availability;
 pub mod swarm_contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub use slot_availability::*;
 pub use swarm_contract::*;
 use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -598,6 +600,9 @@ pub struct Eligibility {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSlots {
+    /// Worker source coverage and reasons; absent in older server responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<SlotAvailabilityObservation>,
     pub total: Option<u32>,
     pub occupied: u32,
     pub idle: Option<u32>,

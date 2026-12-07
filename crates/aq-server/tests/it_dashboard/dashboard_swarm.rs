@@ -240,8 +240,8 @@ async fn swarm_keeps_an_attempt_finishing_when_its_stop_is_unverified() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["server"]["running_agents"], 0, "{body}");
     assert_eq!(
-        body["data"]["machines"][0]["nodes"][0]["slots"]["occupied"], 1,
-        "a stopped status without proof still holds the slot: {body}"
+        body["data"]["machines"][0]["nodes"][0]["slots"]["occupied"], 2,
+        "a stopped unbound allocation without proof blocks every configured slot: {body}"
     );
     let listed = listed_agents(&body);
     assert_eq!(listed.len(), 1, "{body}");
@@ -524,8 +524,8 @@ async fn a_node_nothing_measured_has_no_measurement_hold() {
 }
 
 /// Every attempt that holds a slot is listed under its own node with its
-/// phase, title, times and `ran_with`; the rows of a node equal its occupied
-/// slots; a settled attempt is not listed.
+/// phase, title, times and `ran_with`; unavailable slots can exceed the listed
+/// agents when an unbound allocation blocks the node; settled attempts are omitted.
 #[tokio::test]
 async fn swarm_lists_every_slot_holding_attempt_with_its_phase() {
     let mut f = common::profiled::fixture().await;

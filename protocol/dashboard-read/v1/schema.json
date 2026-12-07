@@ -1729,6 +1729,17 @@
       "additionalProperties": false,
       "description": "A node's slots: `total`/`idle` are null when no backend advertises them.",
       "properties": {
+        "availability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotAvailabilityObservation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Worker source coverage and reasons; absent in older server responses."
+        },
         "idle": {
           "format": "uint32",
           "minimum": 0,
@@ -3726,6 +3737,78 @@
       ],
       "type": "object"
     },
+    "SlotAvailabilityObservation": {
+      "additionalProperties": false,
+      "properties": {
+        "age_ms": {
+          "description": "Server receive age; independent of the worker's clock.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotAvailabilityReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SlotAvailabilityState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "SlotAvailabilityReport": {
+      "additionalProperties": false,
+      "properties": {
+        "boot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "node_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "observed_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unavailable": {
+          "items": {
+            "$ref": "#/$defs/UnavailableSlot"
+          },
+          "maxItems": 1024,
+          "type": "array"
+        }
+      },
+      "required": [
+        "node_id",
+        "boot_id",
+        "observed_at_ms",
+        "unavailable"
+      ],
+      "type": "object"
+    },
+    "SlotAvailabilityState": {
+      "enum": [
+        "fresh",
+        "stale",
+        "superseded_boot",
+        "unreported"
+      ],
+      "type": "string"
+    },
     "SlotSummary": {
       "additionalProperties": false,
       "description": "Shared compute slots across online, unrevoked nodes. Occupied includes native\nattempts without stop proof and claimed manual sessions. Historical servers\ncan leave totals unknown; current counts come from server Settings.",
@@ -4440,6 +4523,34 @@
       },
       "required": [
         "accuracy"
+      ],
+      "type": "object"
+    },
+    "UnavailableSlot": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9_]+$",
+          "type": "string"
+        },
+        "since_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slot": {
+          "format": "uint32",
+          "maximum": 1024,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slot",
+        "code",
+        "since_ms"
       ],
       "type": "object"
     },
