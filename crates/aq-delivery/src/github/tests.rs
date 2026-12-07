@@ -16,6 +16,7 @@ const APP_ID: u64 = 4242;
 
 mod commands;
 mod pulls;
+mod release_checks;
 
 /// (private PKCS#1 PEM, public SPKI PEM), generated once per test process.
 fn keys() -> &'static (String, String) {

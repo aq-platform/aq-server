@@ -4,6 +4,12 @@ pub(super) fn reads(project: &str) -> Vec<(&'static str, String, Value, bool)> {
         ("worker.list", "/api/workers".to_string(), json!({}), true),
         ("server.status", "/api/status".to_string(), json!({}), true),
         (
+            "server.release_checks",
+            format!("/api/server/release-checks/{}", "a".repeat(40)),
+            json!({"commit": "a".repeat(40)}),
+            true,
+        ),
+        (
             "project.show",
             format!("/api/projects/{project}"),
             json!({"project_id":project}),
