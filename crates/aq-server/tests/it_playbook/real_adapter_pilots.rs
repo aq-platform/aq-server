@@ -1735,7 +1735,7 @@ async fn pilots_end_to_end() {
     .into_iter()
     .collect();
     let source: Value = serde_json::from_str(include_str!(
-        "../../../../vendor/aq-playbooks-source-0.2.0-5a841a3.json"
+        "../../../../vendor/aq-playbooks-source-0.2.0-5788331.json"
     ))
     .unwrap();
     let evidence = json!({
