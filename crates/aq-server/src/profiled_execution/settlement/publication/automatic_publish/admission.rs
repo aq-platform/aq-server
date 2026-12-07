@@ -68,6 +68,19 @@ pub(super) async fn fence(
         return Ok(Fence::NotAccepted);
     };
     let attempt = r.report.binding.attempt_id;
+    let landed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_delivery_landings
+         WHERE report_id=$1 AND attempt_id=$2 AND source_operation_id=$3)",
+    )
+    .bind(report_id)
+    .bind(attempt)
+    .bind(source_op)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if landed {
+        return Ok(Fence::Recorded);
+    }
     let existing: Option<(String, Option<String>)> = sqlx::query_as("SELECT state,evidence->>'phase' FROM profiled_delivery_evidence WHERE attempt_id=$1 AND source_operation_id=$2 FOR UPDATE")
         .bind(attempt).bind(source_op).fetch_optional(&mut *tx).await.map_err(db)?;
     let fenced = match existing {
