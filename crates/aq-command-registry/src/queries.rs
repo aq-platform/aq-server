@@ -417,6 +417,19 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
         "/api/projects/{project}/source-transfers/{transfer}"
         | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // observations/activity.rs::read (`ActivityQuery`)
+        "/api/projects/{project}/attempt-activity" => {
+            const {
+                &[
+                    opt("attempt_id", UUID),
+                    opt("task_id", UUID),
+                    opt(
+                        "limit",
+                        r#"{"type":"integer","minimum":1,"maximum":50,"default":20}"#,
+                    ),
+                ]
+            }
+        }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
         | "/api/projects/{id}/admission-capacity"
