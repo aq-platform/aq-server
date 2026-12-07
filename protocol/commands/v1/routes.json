@@ -221,7 +221,7 @@
     {"path": "/v1/worker/attempts/{id}/conversation", "class": "node", "note": "Original enrolled node saves a stopped attempt's provider conversation."},
     {"path": "/api/worker-diagnostics", "class": "owner_admin", "note": "Owner-only queued worker sandbox diagnostics (aq-manual-sessions diagnostics.rs); owner guard."},
     {"path": "/api/worker-diagnostics/{node}", "class": "owner_admin", "note": "Owner-only queued worker sandbox diagnostics (aq-manual-sessions diagnostics.rs); owner guard."},
-    {"path": "/v1/worker/diagnostics", "class": "node", "note": "Node poll for queued sandbox diagnostics under the node credential (aq-manual-sessions diagnostics.rs); node guard."},
+    {"path": "/v1/worker/diagnostics", "class": "node", "note": "Node poll for queued sandbox and held-slot diagnostics under the node credential (aq-manual-sessions diagnostics.rs); node guard."},
     {"path": "/api/worker-logins", "class": "owner_admin", "note": "Owner-only saved subscription login delivery to enrolled nodes (aq-manual-sessions logins.rs); owner guard."},
     {"path": "/api/worker-logins/{node}", "class": "owner_admin", "note": "Owner-only saved subscription login delivery to enrolled nodes (aq-manual-sessions logins.rs); owner guard."},
     {"path": "/v1/worker/manual-agents/{id}/login", "class": "node", "note": "Owning node leases the newest stored subscription login for its hand-started session (aq-server manual_agents/session_login.rs); node guard."},

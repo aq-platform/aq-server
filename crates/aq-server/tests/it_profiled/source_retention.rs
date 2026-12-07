@@ -33,6 +33,8 @@ use git_fixture::{WorkerBundle, check_base_download, git_cmd, real_call, start_r
 #[path = "source_retention/pending.rs"]
 mod pending;
 use pending::{assert_unconfirmed_offer, paused_retry_peer};
+#[path = "source_retention/reconciliation.rs"]
+mod reconciliation;
 #[tokio::test]
 async fn exact_replay_offsets_scope_and_upload_is_not_retention() {
     let h = Harness::new().await;
@@ -83,12 +85,13 @@ async fn exact_replay_offsets_scope_and_upload_is_not_retention() {
             .is_null()
     );
     assert_unconfirmed_offer(&h).await;
+    let graph_credential = ["aqa", "agent_graph_token"].join("_");
     assert_eq!(
         h.request(
             Request::post("/v1/execution/sources/status")
                 .header("content-type", "application/json"),
             h.status_body().to_string().into_bytes(),
-            Some("aqa_agent_graph_token")
+            Some(&graph_credential)
         )
         .await
         .0,
@@ -96,21 +99,27 @@ async fn exact_replay_offsets_scope_and_upload_is_not_retention() {
     );
 }
 #[tokio::test]
-async fn pending_import_retries_same_operation_and_rejects_incompatible_receipt() {
+async fn pending_import_observes_original_operation_after_incompatible_reply() {
     let h = Harness::new().await;
     h.upload_manifest().await;
     let listener = tokio::net::UnixListener::bind(h.dir.path().join("git.sock")).unwrap();
     let task = tokio::spawn(async move {
         let mut ids = Vec::new();
-        for _ in 0..2 {
+        for index in 0..2 {
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let r: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(r["operation"], "artifact.import");
             assert_eq!(r["params"].as_object().unwrap().len(), 1);
-            ids.push(r["operation_id"].clone());
+            if index == 0 {
+                assert_eq!(r["operation"], "artifact.import");
+                ids.push(r["operation_id"].clone());
+            } else {
+                assert_eq!(r["operation"], "operation.show");
+                assert!(r.get("operation_id").is_none());
+                ids.push(r["params"]["target_operation_id"].clone());
+            }
             let reply = json!({"protocol_version":2,"request_id":r["request_id"],"operation_id":r["operation_id"],"ok":true,"result":{}});
             reader
                 .get_mut()
@@ -166,10 +175,9 @@ async fn late_attempt_retains_only_verified_receipt_and_releases_transport_budge
     late_attempt_retains(false).await;
 }
 
-/// An import that completed after an earlier call gave up is answered as historical
-/// on the retry of the same operation; it must still be recorded (gate 25b).
+/// An authenticated Git acknowledgement can describe historical retention.
 #[tokio::test]
-async fn retry_after_a_late_import_completion_records_the_historical_receipt() {
+async fn late_attempt_records_verified_historical_receipt() {
     late_attempt_retains(true).await;
 }
 

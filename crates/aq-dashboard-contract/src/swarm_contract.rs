@@ -284,6 +284,65 @@ pub struct SwarmWaiting {
     pub reasons: Vec<HoldReason>,
     /// Empty until placement produces per-agent waits.
     pub agents: Vec<WaitingAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admission_capacity: Vec<AdmissionCapacity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCapacity {
+    pub project_id: Uuid,
+    pub project: AdmissionBudget,
+    pub server: AdmissionBudget,
+    pub recent_unattached: i64,
+    pub live_offer_stage: i64,
+    pub shared_between_attempts: i64,
+    pub candidate_count: i64,
+    pub candidates: Vec<AdmissionCandidate>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionBudget {
+    pub charged_artifacts: i64,
+    pub charged_bytes: i64,
+    pub artifacts_needed: i64,
+    pub bytes_needed: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionCandidate {
+    pub attempt_id: Uuid,
+    pub task_id: Uuid,
+    pub holds_task: bool,
+    pub stopped: bool,
+    pub authority_status: Option<String>,
+    pub charged_artifacts: i64,
+    /// Charge removed if this attempt ceases to be live in the observed snapshot.
+    pub releasable_artifacts: i64,
+    pub releasable_bytes: i64,
+    pub report_id: Option<Uuid>,
+    pub report_revision: Option<String>,
+    pub retained_result_head: Option<String>,
+    pub protected_delivery: Option<ProtectedDelivery>,
+    pub owner_decision: Option<Uuid>,
+    pub publication_operation: Option<Uuid>,
+    pub task_hold: Option<String>,
+    pub delivery_hold: Option<String>,
+    pub settlement_hold: Option<String>,
+    pub retention_state: Option<String>,
+    pub source_transfer_pending: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedDelivery {
+    pub kind: String,
+    pub operation_id: Uuid,
+    pub reference: Option<String>,
+    pub result_head: Option<String>,
+    pub protected_head: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

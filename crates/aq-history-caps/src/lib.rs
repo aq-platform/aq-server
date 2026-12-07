@@ -482,6 +482,7 @@ pub async fn node_holds(
 #[derive(Debug, Default)]
 pub struct PollGate {
     pub stop: Option<Hold>,
+    pub admission_held: bool,
     held: Vec<Uuid>,
 }
 
@@ -499,6 +500,7 @@ pub async fn poll_gate(
 ) -> Result<PollGate, sqlx::Error> {
     let mut gate = PollGate::default();
     for hold in holds(conn, &[node], projects, snapshot).await? {
+        gate.admission_held |= hold.kind == "admission_artifacts";
         match hold.scope {
             Scope::Project(p) => gate.held.push(p),
             _ => gate.stop = gate.stop.or(Some(hold)),

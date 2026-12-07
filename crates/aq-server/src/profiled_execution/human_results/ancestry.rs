@@ -1,7 +1,6 @@
-//! An owner's or project supervisor's receipt that a retained result with an
-//! indeterminate publication is already on the published main, with CI on that
-//! exact main SHA. The server verifies ancestry and records delivery once; D3's
-//! policy decides. No push, and no human phase approval.
+//! An owner or project supervisor attests CI on the exact published main SHA.
+//! The server verifies that the retained result landed and records delivery
+//! evidence for the result's settlement owner.
 use super::*;
 use crate::profiled_execution::settlement::publication::ancestry::{self, Observation, Subject};
 use serde_json::Value;

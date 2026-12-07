@@ -40,6 +40,7 @@ pub(super) struct Gathered {
     pub checks: Vec<CheckVerdict>,
     pub check_evidence: Vec<Value>,
     pub delivery_state: DeliveryState,
+    pub landing: Option<Value>,
 }
 
 /// Gathers only server-owned facts. The caller holds the report lock.
@@ -57,9 +58,19 @@ pub(super) async fn gather_locked(
     )
     .await?;
     let source = gather_source_locked(tx, r, enrolled).await?;
-    let (checks, check_evidence) = gather_checks_locked(tx, r, source.pin.as_ref()).await?;
-    let delivery_state =
-        delivery_state_locked(tx, r.report.binding.attempt_id, source.pin.as_ref()).await?;
+    let landing = match &source.pin {
+        Some((op, head, true)) if !enrolled => {
+            super::publication::ancestry::current_landing(state, tx, r, *op, head).await?
+        }
+        _ => None,
+    };
+    let (checks, check_evidence) =
+        gather_checks_locked(tx, r, source.pin.as_ref(), landing.as_ref()).await?;
+    let delivery_state = if landing.is_some() {
+        DeliveryState::Published
+    } else {
+        delivery_state_locked(tx, r.report.binding.attempt_id, source.pin.as_ref()).await?
+    };
     Ok(Gathered {
         view,
         source: source.pin,
@@ -67,6 +78,7 @@ pub(super) async fn gather_locked(
         checks,
         check_evidence,
         delivery_state,
+        landing,
     })
 }
 
@@ -129,10 +141,12 @@ async fn gather_checks_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     source: Option<&SourcePin>,
+    landing: Option<&Value>,
 ) -> Result<(Vec<CheckVerdict>, Vec<Value>)> {
     let attempt = r.report.binding.attempt_id;
     let mut checks = Vec::with_capacity(r.outcome.required_checks.len());
     let mut check_evidence = Vec::with_capacity(r.outcome.required_checks.len());
+    let integration = aq_delivery::local_integration::required_check();
     for check in &r.outcome.required_checks {
         let verdict = match source {
             None => CheckVerdict::Missing,
@@ -148,8 +162,20 @@ async fn gather_checks_locked(
                 }
             }
         };
+        let mut evidence = json!({"id":check.id.as_str(),"validator_digest":check.validator.digest.as_str(),"verdict":verdict});
+        let verdict = if verdict == CheckVerdict::Missing
+            && check == &integration
+            && let Some(landing) = landing
+        {
+            evidence["verdict"] = json!(CheckVerdict::Passed);
+            evidence["landing_operation_id"] = landing["operation_id"].clone();
+            evidence["published_head"] = landing["published_head"].clone();
+            CheckVerdict::Passed
+        } else {
+            verdict
+        };
         checks.push(verdict);
-        check_evidence.push(json!({"id":check.id.as_str(),"validator_digest":check.validator.digest.as_str(),"verdict":verdict}));
+        check_evidence.push(evidence);
     }
     Ok((checks, check_evidence))
 }

@@ -52,8 +52,9 @@ impl BlockerSummary {
     }
     /// The blockers of `blockers` (from a bounded Context) settled by this
     /// aggregate, plus every unsatisfied blocker the Context left out, named by
-    /// id with an unknown edge. A blocker whose source the Context did not hold
-    /// is satisfied unless named here (when the named list was not truncated).
+    /// id with an unknown edge. The complete list of open blockers
+    /// supersedes the earlier Context observation. A partial list only
+    /// establishes the state of the blockers it names.
     pub fn settle(&self, blockers: Vec<Value>, limit: usize) -> Vec<Value> {
         let open: std::collections::BTreeSet<String> =
             self.unsatisfied.iter().map(Uuid::to_string).collect();
@@ -63,7 +64,7 @@ impl BlockerSummary {
                 let named = b["id"].as_str().is_some_and(|id| open.contains(id));
                 if named {
                     b["satisfied"] = json!(false);
-                } else if b["satisfied"].is_null() && !self.unsatisfied_truncated {
+                } else if !self.unsatisfied_truncated {
                     b["satisfied"] = json!(true);
                 }
                 b

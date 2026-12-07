@@ -26,6 +26,9 @@ struct Evidence {
     /// Spec 0016 §4: the synced, retained head of the followed named ref.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main_sync: Option<Value>,
+    #[cfg(feature = "research_loops")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_base: Option<Value>,
     commit_inspection: Value,
     retention_inspection: Value,
 }
@@ -88,6 +91,13 @@ impl Body {
         )
     }
     fn matches_selection(&self, now: u64) -> bool {
+        #[cfg(feature = "research_loops")]
+        if self.evidence.research_base.is_some()
+            && (self.evidence.handoff.is_some()
+                || !matches!(self.admission.selection, SourceSelection::Immutable { .. }))
+        {
+            return false;
+        }
         match &self.admission.selection {
             SourceSelection::Immutable { object } => {
                 if self.evidence.main_sync.is_some() {

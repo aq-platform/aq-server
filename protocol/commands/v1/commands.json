@@ -3732,6 +3732,70 @@
     {
       "cli": [
         "project",
+        "admission",
+        "capacity"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "project.admission.capacity",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:892f5f15d5b42a267eba3c7de07cb434e17eaf96e40028afc81b57d095fa7a70",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{id}/admission-capacity"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:892f5f15d5b42a267eba3c7de07cb434e17eaf96e40028afc81b57d095fa7a70",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{id}/admission-capacity"
+          }
+        }
+      },
+      "summary": "Live admission artifact pressure and settlement candidates for one project",
+      "target": {
+        "param": "project_id",
+        "rule": "project"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "create"
       ],
       "grant": "project.admin",
@@ -5597,7 +5661,7 @@
           }
         }
       },
-      "summary": "Recover a receipt for an exact retained result by observation only; never publishes, forces, releases or accepts",
+      "summary": "Recover a receipt for an exact retained result by observation, or by resuming the current dispatch's own pre-dispatch aq-git intent; never sends a new publication, forces, releases or accepts",
       "target": {
         "rule": "own"
       }
@@ -8348,6 +8412,98 @@
         }
       },
       "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "source",
+        "transfer",
+        "reconcile"
+      ],
+      "grant": "attempt.control",
+      "kind": "mutation",
+      "name": "source.transfer.reconcile",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:1767fe8aa4219720c5a2ed1af3d3af7e61440d274076924397a105644f5ee6f5",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transfer_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "transfer_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project}/source-transfers/{transfer}/reconcile"
+          }
+        }
+      },
+      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "source",
+        "transfer",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "source.transfer.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:1767fe8aa4219720c5a2ed1af3d3af7e61440d274076924397a105644f5ee6f5",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transfer_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "transfer_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project}/source-transfers/{transfer}"
+          }
+        }
+      },
+      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
       "target": {
         "rule": "own"
       }
@@ -11735,6 +11891,124 @@
         }
       },
       "summary": "Create a one-time enrollment code for a new worker (each call makes a new code)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "hold-diagnosis",
+        "request"
+      ],
+      "grant": "graph.read",
+      "kind": "mutation",
+      "name": "worker.hold_diagnosis.request",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:2418427eb3bcf95487e5dc93054b9d13aa4a20a1fcec2fd712a542793eb4b744",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "properties": {
+                  "boot_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_attempt_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_generation": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "machine_id": {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "slot": {
+                    "maximum": 1024,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "machine_id",
+                  "node_id",
+                  "boot_id",
+                  "slot",
+                  "expected_attempt_id",
+                  "expected_generation"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "operation_id",
+              "target"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/held-slot-diagnostics"
+          }
+        }
+      },
+      "summary": "Request a fresh journal diagnosis for an enrolled worker's held slot. The slot must match an attempt in the supervisor’s scope. Repeat the same operation ID to retry",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "hold-diagnosis",
+        "show"
+      ],
+      "grant": "graph.read",
+      "kind": "read",
+      "name": "worker.hold_diagnosis.show",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/held-slot-diagnostics/{operation_id}"
+          }
+        }
+      },
+      "summary": "Read a held-slot diagnosis by operation ID, including its verified evidence or the reason fresh evidence is unavailable",
       "target": {
         "rule": "own"
       }

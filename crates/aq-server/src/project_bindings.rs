@@ -49,6 +49,10 @@ pub fn admin_routes() -> Router<AppState> {
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))
+        .route(
+            "/api/projects/{id}/admission-capacity",
+            get(admission_capacity),
+        )
         .route("/api/projects/{id}/revisions/{revision}", get(history))
         .route("/api/projects/{id}/disable", post(disable))
         .route("/api/projects/{id}/eligibility", post(eligibility))
@@ -70,12 +74,45 @@ pub(crate) async fn current(state: &AppState, id: Uuid) -> Result<ProjectRecord>
     let row=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1").bind(id).fetch_optional(&state.store.pool).await.map_err(db)?.ok_or_else(||AppError::NotFound("project not found".into()))?;
     record(row)
 }
+pub(crate) async fn current_locked(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<ProjectRecord> {
+    let row = sqlx::query(
+        "SELECT revision,binding,validated_at_ms,binding_observation
+         FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    record(row)
+}
 async fn inspect(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ProjectRecord>> {
     Ok(Json(current(&state, id).await?))
+}
+async fn admission_capacity(
+    State(state): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Option<aq_dashboard_contract::AdmissionCapacity>>> {
+    let _project = current(&state, id).await?;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    sqlx::query("SET LOCAL statement_timeout='500ms'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let capacity =
+        aq_swarm::admission::read(&mut tx, &[id], (state.clock)().timestamp_millis(), true)
+            .await
+            .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(capacity.into_iter().next()))
 }
 async fn history(
     State(state): State<AppState>,
