@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checks;
+pub use checks::ProtectedChecks;
 mod merge;
 mod queue;
 

@@ -1,7 +1,7 @@
 use super::{Result, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
-    Edge, Ledger, Observation, Stage, Status, TaskState, TaskView, Transition, catalog,
+    Actor, Edge, Ledger, Observation, Stage, Status, TaskState, TaskView, Transition, catalog,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -16,6 +16,8 @@ pub(super) struct Pending {
     pub repository: Uuid,
     pub report: Uuid,
     pub revision: String,
+    pub git_granted: bool,
+    pub ancestry_dispatched: bool,
     result_at: i64,
     delivery_hold: Option<String>,
     pub settlement_hold: Option<String>,
@@ -138,6 +140,8 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 repository: row.try_get("repository")?,
                 report: row.try_get("report")?,
                 revision: row.try_get("revision")?,
+                git_granted: row.try_get("git_granted")?,
+                ancestry_dispatched: row.try_get("ancestry_dispatched")?,
                 result_at: row.try_get("result_at")?,
                 delivery_hold: row.try_get("delivery_hold")?,
                 settlement_hold: row.try_get("settlement_hold")?,
@@ -182,7 +186,7 @@ pub(super) async fn read(
     graph: &agent_access::Runtime,
     ledger: &Ledger,
     obs: &mut Observation,
-) -> Result<()> {
+) -> Result<BTreeMap<Uuid, Value>> {
     let pool = &state.store.pool;
     let (limits, _) = aq_role_settings::supervisor_limits(pool).await?;
     let pending = pending(pool, None).await?;
@@ -194,6 +198,7 @@ pub(super) async fn read(
     let workspaces: BTreeMap<_, _> = bindings.into_iter().collect();
     let mut nodes = BTreeMap::new();
     let mut queue = VecDeque::new();
+    let mut ancestry_params = BTreeMap::new();
     for row in pending {
         if workspaces.get(&row.project) != Some(&row.workspace) {
             continue;
@@ -209,7 +214,31 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-            if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
+            if row.git_granted {
+                let authorized = obs.grants.iter().any(|g| {
+                    g.command == "result.delivery.ancestry"
+                        && (g.actor == Actor::GlobalSupervisor
+                            || g.actor == Actor::ProjectSupervisor(row.project))
+                });
+                if authorized {
+                    match ancestry::granted_evidence(state, &row).await {
+                        Ok(Ok(params)) => {
+                            t.facts.insert(catalog::HEAD_IN_MAIN.into());
+                            t.facts.insert(catalog::GRANTED_HEAD_IN_MAIN.into());
+                            ancestry_params.insert(row.report, params);
+                        }
+                        Ok(Err(reason)) => t.evidence.push(reason),
+                        Err(error) => {
+                            tracing::warn!(report = %row.report, %error, "granted ancestry evidence deferred");
+                            t.evidence
+                                .push("protected delivery evidence could not be read".into());
+                        }
+                    }
+                } else {
+                    t.evidence
+                        .push("supervisor ancestry authority unavailable".into());
+                }
+            } else if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
                 match ancestry::evidence(state, &row).await {
                     Ok(Some(_)) => {
                         t.facts.insert(catalog::HEAD_IN_MAIN.into());
@@ -342,5 +371,5 @@ pub(super) async fn read(
             state,
         });
     }
-    Ok(())
+    Ok(ancestry_params)
 }
