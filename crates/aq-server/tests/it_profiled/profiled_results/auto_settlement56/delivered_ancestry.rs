@@ -30,19 +30,27 @@ impl Repo {
         repo
     }
     fn git(&self, args: &[&str]) -> Vec<u8> {
-        let out = std::process::Command::new("git")
-            .current_dir(self.0.path())
+        let out = self.command(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    }
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(self.0.path())
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Fixture")
             .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
             .env("GIT_COMMITTER_NAME", "Fixture")
-            .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}");
-        out.stdout
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.test");
+        cmd
+    }
+    fn oid(&self, revision: &str) -> String {
+        String::from_utf8(self.git(&["rev-parse", revision]))
+            .unwrap()
+            .trim()
+            .into()
     }
     fn write(&self, name: &str, content: &str) -> &Self {
         std::fs::write(self.0.path().join(name), content).unwrap();
@@ -57,10 +65,7 @@ impl Repo {
     fn commit(&self) -> String {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", "fixture"]);
-        String::from_utf8(self.git(&["rev-parse", "HEAD"]))
-            .unwrap()
-            .trim()
-            .into()
+        self.oid("HEAD")
     }
     /// (the original change `base..head`, the later history `head..main`).
     fn history(&self, base: &str, head: &str, main: &str) -> (Vec<u8>, Vec<u8>) {
@@ -102,6 +107,7 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 /// Scripted central aq-git: reads only. Every request is kept, so a test can
 /// prove nothing was published.
 struct Git {
+    repo: Arc<Mutex<Option<Repo>>>,
     contains: Arc<AtomicBool>,
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
@@ -113,6 +119,7 @@ impl Git {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let git = Self {
+            repo: Arc::default(),
             contains: Arc::new(AtomicBool::new(true)),
             ancestry: Arc::default(),
             patches: Arc::default(),
@@ -125,6 +132,7 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let repo = git.repo.clone();
         let ancestry = git.ancestry.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -144,16 +152,43 @@ impl Git {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
                     "contains" => {
-                        let get = |key: &str| p[key]["hex"].as_str().unwrap().to_owned();
-                        let found = ancestry
-                            .lock()
-                            .unwrap()
-                            .get(&(get("ancestor"), get("descendant")))
-                            .copied()
-                            .unwrap_or_else(|| contains.load(Ordering::SeqCst));
-                        json!({"contains":found,"semantics":"strict_commit_ancestry_v1"})
+                        let repo = repo.lock().unwrap();
+                        let contains = repo.as_ref().map_or_else(
+                            || {
+                                ancestry
+                                    .lock()
+                                    .unwrap()
+                                    .get(&(
+                                        p["ancestor"]["hex"].as_str().unwrap().to_owned(),
+                                        p["descendant"]["hex"].as_str().unwrap().to_owned(),
+                                    ))
+                                    .copied()
+                                    .unwrap_or_else(|| contains.load(Ordering::SeqCst))
+                            },
+                            |repo| {
+                                let status = repo
+                                    .command(&[
+                                        "merge-base",
+                                        "--is-ancestor",
+                                        p["ancestor"]["hex"].as_str().unwrap(),
+                                        p["descendant"]["hex"].as_str().unwrap(),
+                                    ])
+                                    .status()
+                                    .unwrap();
+                                assert!(matches!(status.code(), Some(0 | 1)));
+                                status.success()
+                            },
+                        );
+                        json!({"contains":contains,"semantics":"strict_commit_ancestry_v1"})
                     }
-
+                    "inspect" => {
+                        let repo = repo.lock().unwrap();
+                        let repo = repo.as_ref().unwrap();
+                        let head = p["oid"]["hex"].as_str().unwrap();
+                        let typed = |hex: String| json!({"algorithm":"sha1","hex":hex});
+                        json!({"oid":p["oid"],"tree":typed(repo.oid(&format!("{head}^{{tree}}"))),
+                            "parents":[typed(repo.oid(&format!("{head}^")))]})
+                    }
                     op @ ("diff" | "tree") => {
                         path_reads.lock().unwrap()[&(op.to_string(), p.to_string())].clone()
                     }
@@ -162,7 +197,11 @@ impl Git {
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
-                        let bytes = patches.lock().unwrap().get(&key).cloned();
+                        let bytes = patches.lock().unwrap().get(&key).cloned().or_else(|| {
+                            repo.lock().unwrap().as_ref().map(|repo| {
+                                repo.git(&["diff", "--binary", "--full-index", &key.0, &key.1])
+                            })
+                        });
                         let Some(bytes) = bytes else {
                             reader
                                 .get_mut()
@@ -890,3 +929,5 @@ async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge
 
 #[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
+#[path = "delivered_ancestry/squash.rs"]
+mod squash;

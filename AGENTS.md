@@ -203,7 +203,8 @@ by raising the budget. Raising a budget needs the owner's review, as for
   A third way, which rebuilds only the crates whose inputs changed, is
   `scripts/content-mtimes.py` in the same `RUN`, as in
   `Dockerfile.supervisor-host`. It needs a cache id that only builds running
-  the script use (change the id when the scheme changes);
+  the script use (change the id when the scheme changes), and it clears that
+  target cache, and only it, when the cache is ahead of the clock;
   `python3 scripts/test-content-mtimes.py` checks it against real cargo.
   MS1 release builds use a cache id that `scripts/supervisor-release-cache.py`
   derives from the toolchain, features, build recipe and scheme

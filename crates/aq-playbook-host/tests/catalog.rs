@@ -167,3 +167,22 @@ async fn install_current(owner: &Owner) -> String {
         .unwrap();
     digest
 }
+
+#[cfg(feature = "playbook_calls")]
+#[tokio::test]
+async fn active_artifacts_read_the_selected_definition_and_omit_unknown_bindings() {
+    let owner = Owner::start("callables".into(), Limits::default(), || {
+        Ok(aq_playbook_host::runner::MemoryStorage::default())
+    })
+    .await
+    .unwrap();
+    let digest = install_current(&owner).await;
+    let active = owner
+        .active_artifacts(&["current-binding".into(), "unknown".into()], DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active["current-binding"].digest, digest);
+    assert_eq!(active["current-binding"], common::artifact());
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
+}
