@@ -102,7 +102,11 @@ async fn fresh_retry_preserves_a_recorded_result_with_a_missing_head() {
 
 async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
     // Run the original attempt on its own poll stack, as it runs before the recovery attempt.
-    let (original, profile, release, fresh) = tokio::spawn(unpublished()).await.unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let (original, profile, release, fresh) =
+        tokio::task::spawn_blocking(move || runtime.block_on(unpublished()))
+            .await
+            .unwrap();
     let state = &original.f.state;
     let task = original.f.selection.lineage.task_id;
     // The original fixture uses immutable source; inject only the newly
