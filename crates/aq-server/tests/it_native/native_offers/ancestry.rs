@@ -627,6 +627,49 @@ async fn write_reply(mut stream: BufReader<UnixStream>, reply: &Value) {
 }
 
 #[tokio::test]
+async fn main_sync_wait_is_retried_after_the_followed_source_recovers() {
+    use aq_role_settings::refusals::{self, DeliveryAncestryWait, OfferRefusal, RefusedTask};
+    let f = Fixture::new(true, false).await;
+    let state = &f.case.env.env.state;
+    let task = f.case.env.lineage.task_id;
+    let project = f.case.env.lineage.project_id;
+    let pool = &f.case.env.env.pool;
+    // Simulate the persisted failure surviving deployment with no new Graph event.
+    sqlx::query("DELETE FROM profiled_main_syncs WHERE project_id=$1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    refusals::record(
+        pool,
+        RefusedTask { task, project },
+        &OfferRefusal::DeliveryAncestry {
+            wait: DeliveryAncestryWait::MainSyncUnavailable,
+        },
+        (state.clock)().timestamp_millis(),
+    )
+    .await;
+    let mut sweep = agent_access::human::offer_waits::Sweep::default();
+    sweep.tick(state).await.unwrap();
+    assert!(refusals::shown(pool, task).await.is_some());
+    let repository = f.case.env.frozen.project.binding.repository_id;
+    let scope = Scope::new(project, repository, 1, "refs/heads/main");
+    let clock = || state.clock.as_ref()().timestamp_millis() as u64;
+    let follower = main_sync::MainFollower::new(
+        pool,
+        &state.source_retention.as_ref().unwrap().config.git_socket,
+        clock,
+    );
+    follower.current(&scope).await.unwrap();
+    sweep.tick(state).await.unwrap(); // finish the bounded pass
+    sweep.tick(state).await.unwrap(); // re-evaluate the persisted failure
+    assert!(refusals::shown(pool, task).await.is_none());
+    let offer = f.offer().await;
+    assert_eq!(offer.offered.lifecycle_binding.task_id, task);
+    assert_eq!(f.granted_base(&offer).await.as_deref(), Some(OLD));
+}
+
+#[tokio::test]
 async fn missing_merge_refreshes_fresh_cache_and_an_independent_sibling_can_offer() {
     let f = Fixture::new(true, true).await;
     f.insert_merges(true).await;

@@ -4,6 +4,7 @@ mod api;
 pub mod attachments;
 pub mod authority;
 pub mod delivery;
+mod diagnostics;
 pub mod extract;
 #[cfg(feature = "supervisor_full_access")]
 pub mod git;
@@ -27,11 +28,9 @@ pub fn machine_routes<S: Clone + Send + Sync + 'static>(
     clock: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
 ) -> axum::Router<S> {
     let clock: read::Clock = Arc::new(move || clock().timestamp_millis() as u64);
-    let supervisor = read::projects(pool.clone(), clock.clone()).merge(read::routes(
-        human,
-        pool.clone(),
-        clock.clone(),
-    ));
+    let supervisor = read::projects(pool.clone(), clock.clone())
+        .merge(read::routes(human, pool.clone(), clock.clone()))
+        .merge(diagnostics::routes(pool.clone(), clock.clone()));
     #[cfg(feature = "supervisor_full_access")]
     {
         let _ = settings;
