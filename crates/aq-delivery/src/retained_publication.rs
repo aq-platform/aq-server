@@ -449,23 +449,73 @@ async fn observe(
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
         journal
     };
-    let mut observation = delivery
+    let observation = delivery
         .reconcile_publication(target, operation, original, &identity.head, &journal)
         .await;
-    if observation["state"] != "published"
-        && let Some(contained) = delivery
-            .observe_publication(target, identity.task_id, &identity.head)
-            .await
-    {
-        observation = contained;
-    }
+    let observation = settle(db, delivery, target, identity, observation).await?;
     let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "identity":identity,"target_ref":task_branch(identity.task_id),
         "publisher":journal,
         "observation":observation});
     sqlx::query("INSERT INTO retained_publication_recoveries(operation_id,publication_operation_id,report_id,request,evidence) VALUES($1,$2,$3,$4,$5)")
         .bind(operation).bind(original).bind(identity.report_id).bind(request).bind(&evidence).execute(&mut *db).await?;
+    // The publication is proven: its stuck hold ends, as a redispatch or a recorded merge ends it.
+    if evidence["observation"]["state"] == "published" {
+        sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3")
+            .bind(identity.report_id).bind(identity.task_id).bind(PUBLICATION_HOLD)
+            .execute(&mut *db).await?;
+    }
     Ok(evidence)
+}
+/// An observation the publisher journal could not prove (unavailable, refused, held)
+/// still settles as published when the exact result commit is already proven: by a
+/// receipt AQ holds (the evidence `result.publication.redispatch` refuses as
+/// "already published"), or by the forge's task branch being at exactly that commit
+/// (a push that landed while its client saw a transport failure). A read; never pushes.
+async fn settle(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+    observation: Value,
+) -> Result<Value> {
+    if observation["state"] == "published" {
+        return Ok(observation);
+    }
+    let receipt = if exact_published(&mut *db, identity.report_id, &identity.head).await? {
+        "aq_receipt"
+    } else if let Some(mut contained) = delivery
+        .observe_publication(target, identity.task_id, &identity.head)
+        .await
+    {
+        if contained["observed_head"] == identity.head {
+            contained["receipt"] = json!("forge_branch");
+        }
+        contained["journal_observation"] = observation;
+        return Ok(contained);
+    } else {
+        return Ok(observation);
+    };
+    Ok(
+        json!({"state":"published","head":identity.head,"caused_by_this_operation":false,
+        "receipt":receipt,"journal_observation":observation}),
+    )
+}
+/// Whether AQ already holds proof that the exact result commit is published: a
+/// recovered receipt, a recorded outside merge or the host's own completed publication.
+async fn exact_published(db: &mut PgConnection, report: Uuid, head: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
+           AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
+           AND receipt#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
+           AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
+    )
+    .bind(report)
+    .bind(head)
+    .fetch_one(db)
+    .await
 }
 /// The refusal of a publication whose dispatch is not proven.
 fn reconciliation_required() -> Completion {
@@ -572,6 +622,58 @@ pub async fn recover_step(
 /// The stable reason a duplicate publication answers `published` from the
 /// host's own retained completion of the exact result (no push).
 pub const HOST_RECEIPT: &str = "published_by_host_operation";
+
+pub enum PublicationRead<'a> {
+    AwaitingPullRequest,
+    AtTarget(&'a DeliveryTarget),
+}
+
+/// The publication of the held result, from its exact host completion or a
+/// recovered publisher receipt.
+pub async fn published_result(
+    db: &mut PgConnection,
+    report: Uuid,
+    read: PublicationRead<'_>,
+) -> sqlx::Result<Option<(Uuid, String)>> {
+    let target = match read {
+        PublicationRead::AwaitingPullRequest => None,
+        PublicationRead::AtTarget(target) => Some(json!(target)),
+    };
+    sqlx::query_as(
+        "SELECT publication.operation_id,p.head FROM delivery_pushed_results p
+         JOIN profiled_result_heads h USING (report_id,attempt_id)
+         JOIN execution_attempts a USING (attempt_id)
+         JOIN profiled_launches l USING (attempt_id)
+         CROSS JOIN LATERAL (
+           SELECT o.operation_id,to_timestamp(o.completed_at_ms::double precision/1000) AS recorded_at
+           FROM playbook_host_operations o
+           WHERE o.subject_id=a.task_id::text AND o.command_name='branch.publish' AND o.status='published'
+             AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+             AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+             AND o.request->>'result_head'=p.head AND o.output->>'head'=p.head
+             AND ($2::jsonb IS NULL OR o.request->'publication_target' IS NULL OR o.request->'publication_target'=$2)
+           UNION ALL
+           SELECT r.publication_operation_id,r.recorded_at FROM retained_publication_recoveries r
+           WHERE r.report_id=p.report_id AND r.evidence#>>'{identity,head}'=p.head
+             AND r.evidence#>>'{observation,state}'='published'
+             AND ($2 IS NULL OR r.request->'target'=$2)
+         ) publication
+         WHERE p.report_id=$1 AND a.holds_task
+           AND ($2 IS NULL OR (l.execution_spec#>>'{source,repository_id}'=$2#>>'{git,repository_id}'
+             AND l.execution_spec#>>'{source,repository_binding_generation}'=$2#>>'{git,binding_generation}'))
+           AND (NOT $3 OR (
+             NOT EXISTS(SELECT 1 FROM delivery_pull_requests r WHERE r.task_id=a.task_id)
+             AND NOT EXISTS(SELECT 1 FROM playbook_host_operations x WHERE x.subject_id=a.task_id::text
+               AND x.command_name='pull_request.open' AND x.status IN ('running','opened')
+               AND x.request#>>'{result_ready,result_id}'=p.report_id::text)))
+         ORDER BY publication.recorded_at,publication.operation_id LIMIT 1",
+    )
+    .bind(report)
+    .bind(target)
+    .bind(matches!(read, PublicationRead::AwaitingPullRequest))
+    .fetch_optional(db)
+    .await
+}
 
 /// The `branch.publish` operation the host itself completed as `published` for
 /// exactly this task, project, attempt, result and commit, at the same frozen
@@ -888,19 +990,8 @@ pub async fn authorize_redispatch_for(
     if expected_dispatch.is_some_and(|expected| Some(expected) != dispatch) {
         return Err(DeliveryError::IdempotencyConflict);
     }
-    let published: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
-           AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
-         OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
-           AND receipt#>>'{identity,head}'=$2)
-         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
-           AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
-    )
-    .bind(identity.report_id)
-    .bind(&identity.head)
-    .fetch_one(&mut *tx)
-    .await?;
-    if published {
+    if exact_published(&mut tx, identity.report_id, &identity.head).await? {
+        // `result.publication.reconcile` records the receipt and lifts the hold.
         return Err(DeliveryError::InvalidInput(
             "the exact result is already published",
         ));

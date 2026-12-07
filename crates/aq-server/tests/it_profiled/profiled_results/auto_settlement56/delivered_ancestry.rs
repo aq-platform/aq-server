@@ -15,10 +15,14 @@ use aq_server::profiled_execution::{
 use std::collections::HashMap;
 use tower::ServiceExt;
 
+#[path = "delivered_ancestry/retained.rs"]
+mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
 mod reviewed_correction;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
+
+type History = (Vec<u8>, Vec<u8>);
 
 /// A scratch Git repository: the patches served below are real `git diff
 /// --binary --full-index` output between its commits.
@@ -68,7 +72,7 @@ impl Repo {
         self.oid("HEAD")
     }
     /// (the original change `base..head`, the later history `head..main`).
-    fn history(&self, base: &str, head: &str, main: &str) -> (Vec<u8>, Vec<u8>) {
+    fn history(&self, base: &str, head: &str, main: &str) -> History {
         let diff = |a: &str, b: &str| self.git(&["diff", "--binary", "--full-index", a, b]);
         (diff(base, head), diff(head, main))
     }
@@ -76,7 +80,7 @@ impl Repo {
 
 /// Review case 1: the original changes `f`; main later moves the unrelated
 /// `g` onto `f`'s pre-change blob. The change is intact.
-fn intact() -> (Vec<u8>, Vec<u8>) {
+fn intact() -> History {
     let repo = Repo::new();
     let base = repo.write("f", "old\n").write("g", "new\n").commit();
     let head = repo.write("f", "new\n").commit();
@@ -84,7 +88,7 @@ fn intact() -> (Vec<u8>, Vec<u8>) {
     repo.history(&base, &head, &main)
 }
 /// Review case 2: the original makes `f` executable; main restores 0644.
-fn mode_reverted() -> (Vec<u8>, Vec<u8>) {
+fn mode_reverted() -> History {
     let repo = Repo::new();
     let base = repo.write("f", "x\n").mode("f", 0o644).commit();
     let head = repo.mode("f", 0o755).commit();
@@ -92,13 +96,105 @@ fn mode_reverted() -> (Vec<u8>, Vec<u8>) {
     repo.history(&base, &head, &main)
 }
 /// The original's edit of `f` is reverted, then `f` is edited differently.
-fn reverted_then_edited() -> (Vec<u8>, Vec<u8>) {
+fn reverted_then_edited() -> History {
     let repo = Repo::new();
     let base = repo.write("f", "a\n").commit();
     let head = repo.write("f", "b\n").commit();
     repo.write("f", "a\n").commit();
     let main = repo.write("f", "c\n").commit();
     repo.history(&base, &head, &main)
+}
+
+fn disjoint_document_edits() -> [History; 2] {
+    let repo = Repo::new();
+    let document: String = (1..=17).map(|line| format!("Line {line}\n")).collect();
+    let first_edit = |doc: &str| doc.replace("Line 13\n", "First edit\n");
+    let second_edit = |doc: &str| {
+        format!(
+            "New heading\n{}Append one\nAppend two\nAppend three\nAppend four\nAppend five\nAppend six\n",
+            doc.replace("Line 15\n", "Second edit\n")
+        )
+    };
+    let base = repo.write("f", &document).commit();
+    let combined = first_edit(&second_edit(&document));
+    [first_edit(&document), second_edit(&document)].map(|first| {
+        repo.git(&["reset", "--hard", &base]);
+        let head = repo.write("f", &first).commit();
+        let main = repo.write("f", &combined).commit();
+        repo.history(&base, &head, &main)
+    })
+}
+
+fn same_file_holds() -> impl Iterator<Item = (History, &'static str, Value)> {
+    let repo = Repo::new();
+    let base = repo
+        .write("f", "alpha\nbravo\ncharlie\ndelta\necho\n")
+        .mode("f", 0o644)
+        .commit();
+    let head = repo
+        .write("f", "alpha\nBRAVO\ncharlie\ndelta\necho\n")
+        .commit();
+    let disjoint = "alpha\nBRAVO\ncharlie\ndelta\nECHO\n";
+    let main = repo.write("f", disjoint).commit();
+    let (original, later) = repo.history(&base, &head, &main);
+    let mut malformed = later.clone();
+    let context = b" charlie\n";
+    let position = malformed
+        .windows(context.len())
+        .position(|line| line == context)
+        .unwrap();
+    malformed[position + 1] = b'C';
+    let mut truncated = later;
+    let body = truncated
+        .windows(4)
+        .position(|line| line == b"--- ")
+        .unwrap();
+    truncated.truncate(body);
+
+    let overlap = repo
+        .write("f", "alpha\nother\ncharlie\ndelta\necho\n")
+        .commit();
+    let boundary = repo
+        .write("f", "alpha\nBRAVO\nnew\ncharlie\ndelta\necho\n")
+        .commit();
+    let binary = repo.write("f", "\0binary\0").commit();
+    let mode = repo.write("f", disjoint).mode("f", 0o755).commit();
+    repo.git(&["reset", "--hard", &head]);
+    let reverted = repo
+        .write("f", "alpha\nbravo\ncharlie\ndelta\necho\n")
+        .commit();
+    repo.git(&["reset", "--hard", &head]);
+    repo.git(&["mv", "f", "moved"]);
+    let renamed = repo.commit();
+    let conflict = "the same file changed again later";
+    [
+        (repo.history(&base, &head, &overlap), conflict),
+        (repo.history(&base, &head, &boundary), conflict),
+        (repo.history(&base, &head, &binary), conflict),
+        (repo.history(&base, &head, &mode), conflict),
+        (
+            repo.history(&base, &head, &renamed),
+            "a changed file was deleted or moved later",
+        ),
+        (
+            (original.clone(), malformed),
+            "the hunks disagree on lines in the original head",
+        ),
+        ((original, truncated), "malformed regular file patch"),
+    ]
+    .into_iter()
+    .map(|(history, why)| {
+        (
+            history,
+            observed::UNVERIFIABLE,
+            json!({"path":"f","why":why}),
+        )
+    })
+    .chain([(
+        repo.history(&base, &head, &reverted),
+        observed::REVERTED,
+        json!({"path":"f"}),
+    )])
 }
 
 /// Patch bytes by (base, target) commit.
@@ -113,6 +209,12 @@ struct Git {
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
+    pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
+}
+#[derive(Default)]
+struct GitPause {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 impl Git {
     fn start(socket: &std::path::Path) -> Self {
@@ -125,6 +227,7 @@ impl Git {
             patches: Arc::default(),
             path_reads: Arc::default(),
             requests: Arc::default(),
+            pause_contains: Arc::default(),
         };
         let (contains, patches, requests) = (
             git.contains.clone(),
@@ -134,6 +237,7 @@ impl Git {
         let path_reads = git.path_reads.clone();
         let repo = git.repo.clone();
         let ancestry = git.ancestry.clone();
+        let pause_contains = git.pause_contains.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -152,6 +256,11 @@ impl Git {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
                     "contains" => {
+                        let pause = pause_contains.lock().unwrap().take();
+                        if let Some(pause) = pause {
+                            pause.entered.notify_one();
+                            pause.resume.notified().await;
+                        }
                         let repo = repo.lock().unwrap();
                         let contains = repo.as_ref().map_or_else(
                             || {
@@ -389,7 +498,7 @@ async fn human_gated() -> AutoEnv {
 impl Held {
     /// Serves a real Git history for the result's base, original head and
     /// [`MAIN`].
-    fn history(&self, (original, later): (Vec<u8>, Vec<u8>)) {
+    fn history(&self, (original, later): History) {
         let head = self.head.clone();
         let mut patches = self.git.patches.lock().unwrap();
         patches.insert((self.base.clone(), head.clone()), original);
@@ -443,17 +552,14 @@ impl Held {
 
 #[tokio::test]
 async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
+    for history in disjoint_document_edits() {
+        Box::pin(settles_once(history)).await;
+    }
+}
+
+async fn settles_once(history: History) {
     let held = Box::pin(held(false)).await;
-    // The same document has two independent edits, including a line shift.
-    let repo = Repo::new();
-    let base = repo.write("f", "one\ntwo\nthree\nfour\nfive\n").commit();
-    let head = repo
-        .write("f", "one\nTWO\nnew\nthree\nfour\nfive\n")
-        .commit();
-    let main = repo
-        .write("f", "one\nTWO\nnew\nthree\nfour\nFIVE\n")
-        .commit();
-    held.history(repo.history(&base, &head, &main));
+    held.history(history);
     let env = &held.env;
     // The existing recovery paths leave it held: no replacement (fresh or
     // ordinary) is admitted, and a D1 replay neither publishes nor settles.
@@ -503,8 +609,8 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "delivered");
     assert_eq!(body["settlement"]["disposition"], "confirmed", "{body}");
-    let (state, evidence) = held.delivery_row().await;
-    assert_eq!(state, "published");
+    let evidence = body["landing"].clone();
+    assert_eq!(held.delivery_row().await.0, "indeterminate");
     assert_eq!(evidence["kind"], aq_delivery::delivered_ancestry::KIND);
     assert_eq!(evidence["published_head"], MAIN);
     assert_eq!(evidence["original_head"], env.checkpoint);
@@ -512,7 +618,7 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
     assert_eq!(evidence["attempt_id"], json!(env.report.binding.attempt_id));
     assert_eq!(evidence["commands"][0]["exit_code"], 0);
     assert_eq!(
-        evidence["previous"]["evidence"]["publisher"],
+        held.delivery_row().await.1["publisher"],
         "synthetic-delivery-owner"
     );
     assert_eq!(env.writes.load(Ordering::SeqCst), 1, "one Graph completion");
@@ -526,9 +632,10 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(body["verdict"], "delivered");
         assert_eq!(body["settlement"]["disposition"], "confirmed");
+        assert_eq!(body["landing"], evidence);
     }
     assert_eq!(held.git.operations(), reads);
-    assert_eq!(held.delivery_row().await.1, evidence);
+    assert_eq!(retained::landings(&held).await, vec![evidence]);
     assert_eq!(
         settlement::settle_after_record(&env.f.state, env.report.report_id)
             .await
@@ -553,7 +660,7 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
 }
 
 #[tokio::test]
-async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
+async fn conflicting_or_inexact_ancestry_stays_held_with_its_reason() {
     let held = Box::pin(held(false)).await;
     let env = &held.env;
     // A later commit on main restored the original file mode (no content
@@ -567,7 +674,7 @@ async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
             json!({"path":"f","why":"the same file changed again later"}),
         ),
     ];
-    for (history, reason, detail) in cases {
+    for (history, reason, detail) in cases.into_iter().chain(same_file_holds()) {
         held.history(history);
         for attempt in 0..2 {
             let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
@@ -608,7 +715,8 @@ async fn a_reverted_change_in_ancestry_stays_held_with_its_reason() {
 #[tokio::test]
 async fn an_owner_checkpoint_gate_is_never_auto_approved() {
     let held = Box::pin(held(true)).await;
-    held.history(intact());
+    let [_, shifted] = disjoint_document_edits();
+    held.history(shifted);
     let env = &held.env;
     for _ in 0..2 {
         let (status, body) = held.observe(held.receipt(Uuid::new_v4(), 0)).await;
@@ -617,7 +725,7 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
         assert!(body["settlement"].is_null(), "{body}");
     }
     // The delivery fact is recorded; the human decision is still open.
-    assert_eq!(held.delivery_row().await.0, "published");
+    assert_eq!(retained::landings(&held).await.len(), 1);
     assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 0);
     let evaluations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM profiled_settlement_evaluations WHERE attempt_id=$1",
@@ -643,11 +751,31 @@ async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
 }
 
 async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
+    Box::pin(granted_profiled(f, outcome, None)).await
+}
+
+/// The read-only Graph profile of the delivery fixture, whose launch binding
+/// [`super::replacement::seed_agent_binding`] records for an effect ledger.
+fn read_only_profile() -> Value {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
+    ))
+    .unwrap();
+    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
+    profile["capabilities"] = json!(["read.get", "read.context"]);
+    profile
+}
+
+async fn granted_profiled(
+    f: Fixture,
+    outcome: transport::ProcessOutcome,
+    graph_profile: Option<Value>,
+) -> Held {
     let (f, _, mut report) = Box::pin(prepare_on(
         f,
         true,
         true,
-        None,
+        graph_profile,
         false,
         Some(default_policy("required")),
         true,
@@ -790,6 +918,69 @@ async fn a_git_granted_result_merged_outside_aq_settles_once_through_its_playboo
     assert_eq!(held.receipts().await, 1);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
     assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 1);
+}
+
+/// Task b5e1c7a3: a supervisor that does not know the assignment generation
+/// reads it with `attempt.show`. A wrong generation or attempt is refused
+/// naming the expected and the supplied value, with nothing recorded; the
+/// generation `attempt.show` reads settles the externally merged head and
+/// releases the claim, which `attempt.show` then reports.
+#[tokio::test]
+async fn a_supervisor_settles_an_external_merge_with_the_generation_attempt_show_reads() {
+    use aq_profiled_state::replacement_sql::inspect;
+    let profile = read_only_profile();
+    let held = Box::pin(granted_profiled(
+        fixture().await,
+        transport::ProcessOutcome::Success,
+        Some(profile.clone()),
+    ))
+    .await;
+    held.history(intact());
+    let env = &held.env;
+    super::replacement::seed_agent_binding(env, &profile).await;
+    let attempt = env.report.binding.attempt_id;
+    let pool = env.f.db.pool().await;
+    let shown = || async {
+        let mut conn = pool.acquire().await.unwrap();
+        inspect(&mut conn, attempt, NOW + 1).await.unwrap().unwrap()
+    };
+    let before = shown().await;
+    assert_eq!(before["holds_task"], true, "{before}");
+    let generation = before["assignment_generation"].as_u64().unwrap();
+    assert_eq!(generation, env.report.binding.assignment_generation);
+
+    let wrong = generation + 1;
+    let mut body = held.receipt(Uuid::new_v4(), 0);
+    body["assignment_generation"] = json!(wrong);
+    let expected = format!(
+        "assignment_generation {wrong} is not the attempt's assignment generation {generation}"
+    );
+    held.refused(body, &expected).await;
+    let other = Uuid::new_v4();
+    let mut body = held.receipt(Uuid::new_v4(), 0);
+    body["attempt_id"] = json!(other);
+    let expected = format!("attempt_id {other} is not the report's attempt {attempt}");
+    held.refused(body, &expected).await;
+    assert!(
+        held.git.operations().is_empty(),
+        "refused before any Git read"
+    );
+
+    let mut body = held.receipt(Uuid::new_v4(), 0);
+    body["assignment_generation"] = json!(generation);
+    let (status, answer) = held.observe(body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+    assert_eq!(answer["verdict"], "delivered");
+    assert_eq!(answer["settlement"]["settled"], "completed", "{answer}");
+    assert_eq!(held.decision().await.as_deref(), Some("completed"));
+    assert!(!env.holds_task().await, "the claim is released");
+    let after = shown().await;
+    assert_eq!(after["holds_task"], false, "{after}");
+    // The delivered attempt's facts settle with it: its retention and effects
+    // no longer read pending and unknown.
+    assert_eq!(after["retention"]["kind"], "retained", "{after}");
+    assert_eq!(after["effects"]["kind"], "quiescent", "{after}");
+    assert_eq!(after["assignment_generation"], json!(generation));
 }
 
 #[tokio::test]

@@ -4,10 +4,12 @@ SELECT a.attempt_id AS attempt, a.task_id AS task,
        (l.execution_spec#>>'{source,repository_id}')::uuid AS repository,
        r.report_id AS report, r.report_digest AS revision,
        g.attempt_id IS NOT NULL AS git_granted,
-       (ancestry.report_id IS NOT NULL AND auto.disposition='possible') IS TRUE AS ancestry_dispatched,
+       (auto.disposition='possible' AND
+         (ancestry.report_id IS NOT NULL OR auto.evidence#>'{delivery,landing}' IS NOT NULL)) IS TRUE AS ancestry_dispatched,
        GREATEST((convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,
                 (convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint) AS result_at,
        d.reason AS delivery_hold, auto.reason AS settlement_hold, auto.updated_at_ms AS settlement_at,
+       (auto.disposition='held' AND auto.reason='delivery_unpublished') IS TRUE AS can_integrate,
        op.operation_id AS publication, op.status AS publication_status,
        COALESCE((SELECT p.operation_id FROM retained_publication_redispatches p
           WHERE p.report_id=r.report_id AND NOT EXISTS(
@@ -46,6 +48,10 @@ WHERE a.kind='profiled_v1' AND a.holds_task AND hot.state#>>'{stop,kind}'='stopp
   AND (d.result_id IS NULL OR (d.decision='held' AND d.reason='publication_stuck'))
   AND NOT EXISTS (SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
   AND NOT EXISTS (SELECT 1 FROM task_holds_current x WHERE x.task_id=a.task_id)
-  AND (auto.report_id IS NULL OR (auto.disposition='held'
-       AND auto.reason IN ('delivery_indeterminate','delivery_unpublished'))
-       OR (ancestry.report_id IS NOT NULL AND auto.disposition IN ('prepared','possible')))
+  AND (auto.report_id IS NULL
+       OR (auto.disposition='held' AND auto.reason IN ('delivery_indeterminate','delivery_unpublished'))
+       OR (g.attempt_id IS NULL AND (auto.disposition,auto.reason) IN
+          (('held','delivery_evidence_missing'),('held','required_check_evidence_missing'),
+           ('rework_required','delivery_unpublished')))
+       OR (auto.disposition IN ('prepared','possible')
+           AND (ancestry.report_id IS NOT NULL OR auto.evidence#>'{delivery,landing}' IS NOT NULL)))

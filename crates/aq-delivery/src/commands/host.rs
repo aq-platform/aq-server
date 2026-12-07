@@ -12,6 +12,7 @@ use super::{
 use crate::DeliveryError;
 use crate::github::{GitHubApp, GitHubAppConfig};
 use crate::policy::{GitHubAdapter, GitHubRepository, UnconfiguredGitHub};
+use crate::retained_publication::{self, PublicationRead};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -591,7 +592,7 @@ pub async fn run_step(
     let Some(step) = completed_step(step, frozen, now_ms) else {
         return Ok(None);
     };
-    let Step::Done(completion) = step else {
+    let Step::Done(mut completion) = step else {
         return Ok(None);
     };
     if command == "pull_request.await_checks" {
@@ -604,6 +605,19 @@ pub async fn run_step(
             .bind(evidence)
             .execute(&mut *db)
             .await?;
+    }
+    if command == "pull_request.open"
+        && completion.output["reason"] == "not_published"
+        && let (Some(target), Some(report)) =
+            (target, request_uuid(&request["result_ready"], "result_id"))
+        && (retained_publication::published_result(db, report, PublicationRead::AtTarget(target))
+            .await?
+            .is_some()
+            || retained_publication::dispatched(&mut *db, operation, report).await?)
+    {
+        // A missing forge ref can follow a completed publication. An unreceipted
+        // dispatch can also still land. Neither is a reason to publish again.
+        completion = Completion::pull_request_validation_failed();
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
         record_pull_request(pool, task, seen, now_ms).await?;

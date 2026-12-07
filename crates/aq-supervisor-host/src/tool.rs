@@ -39,9 +39,50 @@ pub async fn run(args: &[String]) -> Result<()> {
     let (output, succeeded) = execute(name, argument, &bytes).await?;
     serde_json::to_writer(std::io::stdout(), &output)?;
     println!();
-    ensure!(succeeded, "AQ refused the supervisor command");
+    if !succeeded {
+        return Err(Refused::of(name, &output).into());
+    }
     Ok(())
 }
+
+/// AQ answered a tool command with a refusal. Its text names only the
+/// command and AQ's refusal code, so `main` may print it: an agent sees
+/// `AQ refused task.history: owner_only` instead of a generic failure.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub command: String,
+    pub code: String,
+}
+
+impl Refused {
+    /// The refusal code of a command reply (`code`, else `error`), kept only
+    /// when it is a short identifier.
+    pub fn of(command: &str, reply: &Value) -> Self {
+        let code = ["code", "error"]
+            .iter()
+            .filter_map(|key| reply[*key].as_str())
+            .find(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                    })
+            })
+            .unwrap_or("unrecognized_refusal");
+        Self {
+            command: command.to_owned(),
+            code: code.to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AQ refused {}: {}", self.command, self.code)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 131_072;
 
@@ -349,6 +390,33 @@ fn describe_subject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refused_history_read_names_its_code_not_a_generic_failure() {
+        let reply = serde_json::json!({"code":"owner_only","message":"owner route"});
+        let refused = Refused::of("task.route.history", &reply);
+        assert_eq!(
+            refused.to_string(),
+            "AQ refused task.route.history: owner_only"
+        );
+        let bridge = serde_json::json!({"error":"manual_session_refused","message":"Project supervisor can act only on its own project"});
+        assert_eq!(
+            Refused::of("task.history", &bridge).to_string(),
+            "AQ refused task.history: manual_session_refused"
+        );
+        // Free text is never printed: it could carry placement.
+        let text = serde_json::json!({"error":"/srv/secret path"});
+        assert_eq!(
+            Refused::of("task.history", &text).code,
+            "unrecognized_refusal"
+        );
+        let error: anyhow::Error = refused.into();
+        assert!(error.downcast_ref::<Refused>().is_some());
+        assert!(
+            !error
+                .to_string()
+                .contains("retained state requires inspection")
+        );
+    }
     #[test]
     fn mutation_help_supplies_the_payload_and_a_valid_command_envelope() {
         let help = describe(&serde_json::json!({"name":"task.create","kind":"mutation"})).unwrap();

@@ -9,6 +9,7 @@ use aq_admission::{
 use aq_delivery::main_sync::{self, MainSync, Scope};
 use aq_server::{agent_access, source_retention::Runtime};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -35,6 +36,7 @@ struct Fixture {
     context_reads: Arc<AtomicUsize>,
     unavailable_on_old_base: Arc<AtomicBool>,
     blockers: [Uuid; 6],
+    task_heads: Arc<Mutex<BTreeMap<String, String>>>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -48,7 +50,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(named_source: bool, sibling_ready: bool) -> Self {
-        let mut case = setup().await;
+        Self::with_case(setup().await, named_source, sibling_ready).await
+    }
+
+    async fn with_case(mut case: Case, named_source: bool, sibling_ready: bool) -> Self {
         let lineage = &case.env.lineage;
         let (workspace, task, sibling) = (lineage.workspace_id, lineage.task_id, case.second_task);
         let repository = case.env.frozen.project.binding.repository_id;
@@ -169,6 +174,8 @@ impl Fixture {
         state.source_retention = Some(Arc::new(Runtime::new(config).unwrap()));
         let remote = Arc::new(Mutex::new(OLD));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let task_heads = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let peer_heads = task_heads.clone();
         let unavailable_on_old_base = Arc::new(AtomicBool::new(false));
         let (peer_remote, peer_requests, peer_unavailable) = (
             remote.clone(),
@@ -178,6 +185,7 @@ impl Fixture {
         let clock = state.clock.clone();
         let now = clock().timestamp_millis() as u64;
         let git_task = tokio::spawn(async move {
+            let mut pins = BTreeMap::new();
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);
@@ -233,6 +241,31 @@ impl Fixture {
                         "identity":"synthetic-native-repository","mode":"central","object_format":"sha1",
                         "allowed_targets":["refs/heads/main"]}),
                     "inspect" => json!({"oid":params["oid"], "tree":oid(NEW)}),
+                    "ref.show"
+                        if let Some(head) = peer_heads
+                            .lock()
+                            .unwrap()
+                            .get(params["ref"].as_str().unwrap()) =>
+                    {
+                        json!({"ref":params["ref"],"oid":oid(head)})
+                    }
+                    "candidate.create" if params["sources"] == json!([]) => {
+                        let id = request["operation_id"].as_str().unwrap().to_owned();
+                        let base = &params["base"];
+                        pins.insert(id.clone(), base["hex"].as_str().unwrap().to_owned());
+                        json!({"candidate_id":id,"state":"ready","candidate":base,
+                            "clean_prefix":base,"retention_handle":id,"conflict_step":null,
+                            "conflicting_paths":[],"conflict_paths_truncated":false,
+                            "conflict_path_count":0})
+                    }
+                    "retention.inspect"
+                        if let Some(head) = pins.get(params["handle_id"].as_str().unwrap()) =>
+                    {
+                        let id = params["handle_id"].as_str().unwrap();
+                        json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,
+                            "generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/base"),"oid":head}],
+                            "release_operation":null,"release_reason":null})
+                    }
                     "retention.inspect"
                         if [OLD, NEW]
                             .into_iter()
@@ -288,6 +321,7 @@ impl Fixture {
             context_reads,
             unavailable_on_old_base,
             blockers,
+            task_heads,
             tasks: [graph_task, git_task],
         }
     }
@@ -317,6 +351,17 @@ impl Fixture {
     /// A result `task` pushed to its task ref in the project's repository
     /// (spec 0016 section 5.2): the record that it has changes to deliver.
     async fn insert_pushed_result(&self, task: Uuid, head: &str) {
+        let (attempt, task_ref) = self.insert_base_attempt(task, OLD).await;
+        sqlx::query("INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head) VALUES($1,$2,$3,$4)")
+            .bind(Uuid::new_v4()).bind(attempt).bind(&task_ref).bind(head)
+            .execute(&self.case.env.env.pool).await.unwrap();
+        self.task_heads
+            .lock()
+            .unwrap()
+            .insert(task_ref, head.into());
+    }
+
+    async fn insert_base_attempt(&self, task: Uuid, base: &str) -> (Uuid, String) {
         let pool = &self.case.env.env.pool;
         let repository = self.case.env.frozen.project.binding.repository_id;
         let attempt = Uuid::new_v4();
@@ -325,11 +370,9 @@ impl Fixture {
             .bind(Uuid::new_v4()).bind(Uuid::new_v4()).execute(pool).await.unwrap();
         let task_ref = format!("refs/heads/aq/{task}");
         sqlx::query("INSERT INTO delivery_git_grants(attempt_id,repository_id,base,task_ref) VALUES($1,$2,$3,$4)")
-            .bind(attempt).bind(repository).bind(OLD).bind(&task_ref)
+            .bind(attempt).bind(repository).bind(base).bind(&task_ref)
             .execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head) VALUES($1,$2,$3,$4)")
-            .bind(Uuid::new_v4()).bind(attempt).bind(&task_ref).bind(head)
-            .execute(pool).await.unwrap();
+        (attempt, task_ref)
     }
 
     fn operations(&self, operation: &str) -> Vec<Value> {
@@ -412,6 +455,161 @@ impl Fixture {
         assert_eq!(page.offers.len(), 1, "{body}");
         page.offers.remove(0)
     }
+}
+
+async fn research_fixture(in_batch: bool) -> Fixture {
+    let case = crate::common::native_offer::setup_with_policy(
+        r#"{"schema_version":1,"kind":"aq.default-completion.v1","delivery":"not_required"}"#,
+    )
+    .await;
+    let f = Fixture::with_case(case, true, false).await;
+    if in_batch {
+        let pool = &f.case.env.env.pool;
+        let project = f.case.env.lineage.project_id;
+        let score = f.case.env.lineage.task_id;
+        let run = f.blockers[0];
+        let loop_id = Uuid::new_v4();
+        let batch = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,
+                 commands,events,capabilities,facts,markdown,revision,updated_at_ms)
+             VALUES('research','registered','aq.research','project','Research','research',
+                 '[]','[]','[]','[]','# Research',1,1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO research_loops(id,project_id,source_id,state,direction,created_at)
+             VALUES($1,$2,'research','running','higher_is_better',now())",
+        )
+        .bind(loop_id)
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO research_batches(id,loop_id,round,stage,state,deadline_at,spec,
+                 chunks_total,chunks_posted,created_at)
+             VALUES($1,$2,1,'run','running',now(),'{}',1,1,now())",
+        )
+        .bind(batch)
+        .bind(loop_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO research_tasks(task_id,batch_id,item_index,kind,pair_run,base_task,state)
+             VALUES($1,$3,0,'run',NULL,NULL,'finished'),($2,$3,0,'score',$1,$1,'pending')",
+        )
+        .bind(run)
+        .bind(score)
+        .bind(batch)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    f
+}
+
+#[tokio::test]
+async fn a_score_task_blocked_by_an_unmerged_run_is_never_offered() {
+    // With the feature enabled the task in the original reproduction offers.
+    let f = research_fixture(true).await;
+    f.insert_pushed_result(f.blockers[0], MERGE).await;
+    if cfg!(feature = "research_loops") {
+        assert_offered_from(&f, MERGE).await;
+    } else {
+        assert_unmerged_blocker_wait(&f).await;
+    }
+}
+
+#[cfg(feature = "research_loops")]
+#[tokio::test]
+async fn a_batch_task_starts_from_its_base_tasks_head() {
+    let f = research_fixture(true).await;
+    f.insert_pushed_result(f.blockers[0], MERGE).await;
+    let first = assert_offered_from(&f, MERGE).await;
+    assert!(f.operations("ref.show").contains(&json!({
+        "ref": aq_delivery::commands::task_branch(f.blockers[0])
+    })));
+
+    // A recorded blocker merge makes the old source insufficient on retry.
+    // The updated base task branch contains it, while the project's main is
+    // still on OLD.
+    f.insert_merges(true).await;
+    f.insert_pushed_result(f.blockers[0], NEW).await;
+    fail_and_release(&f.case, first.offered.lifecycle_binding.attempt_id).await;
+    let retry = assert_offered_from(&f, NEW).await;
+    assert_ne!(
+        retry.offered.lifecycle_binding,
+        first.offered.lifecycle_binding
+    );
+}
+
+#[cfg(feature = "research_loops")]
+#[tokio::test]
+async fn a_batch_task_whose_base_pushed_nothing_starts_from_the_bases_start() {
+    let f = research_fixture(true).await;
+    // The run's start and the current configured main differ.
+    f.insert_base_attempt(f.blockers[0], NEW).await;
+    assert_offered_from(&f, NEW).await;
+}
+
+#[tokio::test]
+async fn a_task_outside_a_batch_still_requires_landed_blockers() {
+    let f = research_fixture(false).await;
+    f.insert_pushed_result(f.blockers[0], MERGE).await;
+    assert_unmerged_blocker_wait(&f).await;
+}
+
+async fn assert_offered_from(f: &Fixture, head: &str) -> NativeOffer {
+    // Check assembly once before redelivery so this also fails promptly when
+    // the offer is refused.
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&f.case).await;
+    let refusal = f.refusal().await;
+    assert!(refusal.is_none(), "{refusal:?}");
+    let body = if body["body"]["offers"] == json!([]) {
+        let (status, body) = poll(&f.case).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    } else {
+        body
+    };
+    let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    assert_eq!(page.offers.len(), 1, "{body}");
+    let offer = page.offers.remove(0);
+    assert_eq!(
+        offer.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+    let source: String = sqlx::query_scalar(
+        "SELECT execution_spec #>> '{source,resolved_object,hex}'
+         FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(offer.offered.lifecycle_binding.attempt_id)
+    .fetch_one(&f.case.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(source, head);
+    assert_eq!(f.grant(&offer).await, (head.into(), None, false));
+    offer
+}
+
+async fn assert_unmerged_blocker_wait(f: &Fixture) {
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]));
+    assembled(&f.case).await;
+    assert!(f.operations("artifact.export").is_empty());
+    let reason = f.refusal().await.unwrap();
+    assert_eq!(reason["wait"]["reason"], "prerequisite_not_delivered");
+    assert_eq!(reason["wait"]["prerequisite"], json!(f.blockers[0]));
 }
 
 fn oid(hex: &str) -> Value {
