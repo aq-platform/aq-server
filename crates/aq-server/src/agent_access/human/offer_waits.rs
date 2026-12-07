@@ -28,9 +28,57 @@ pub(super) async fn refresh(
         Wait::PrerequisiteIncomplete { prerequisite }
         | Wait::PrerequisiteNotDelivered { prerequisite }
         | Wait::AncestryUnavailable { prerequisite, .. }
-        | Wait::MergeMissingFromBase { prerequisite, .. } => *prerequisite,
-        _ => return Ok(()),
+        | Wait::MergeMissingFromBase { prerequisite, .. } => Some(*prerequisite),
+        // Transient source observations must allow another source evaluation.
+        // In particular a failed main sync must not permanently hide a task
+        // after the follower recovers. Admission rechecks the exact retained base.
+        Wait::GraphContextIncomplete
+        | Wait::MergeEvidenceUnavailable
+        | Wait::MainSyncUnavailable
+        | Wait::SourceBaseChanged => None,
     };
+    if matches!(wait, Wait::MainSyncUnavailable) {
+        // A successful sync for another project's ref is not recovery of this
+        // task's source. Wait for a fresh observation of its configured ref.
+        let source = state.config.profiled_execution.as_ref().and_then(|config| {
+            config
+                .projects
+                .iter()
+                .find(|p| p.project_id == binding.project_id)
+        });
+        let Some(aq_admission::SourceSelection::NamedRef { reference }) = source.map(|p| &p.source)
+        else {
+            return Ok(());
+        };
+        let scope = aq_delivery::main_sync::Scope::new(
+            binding.project_id,
+            binding.repository_id,
+            binding.repository_binding_generation,
+            reference.as_str(),
+        );
+        let latest = aq_delivery::main_sync::latest(pool, &scope)
+            .await
+            .map_err(|_| unavailable())?;
+        let limits = aq_delivery::main_sync::limits(pool)
+            .await
+            .map_err(|_| unavailable())?;
+        let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| unavailable())?;
+        if !latest.is_some_and(|sync| sync.fresh(now, limits.main_freshness_ms)) {
+            return Ok(());
+        }
+        // A successful retain may reuse a still-fresh remote observation. Its
+        // receipt time, rather than that observation's age, orders the retry.
+        let recovered: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM profiled_main_syncs WHERE project_id=$1
+             AND repository_id=$2 AND binding_generation=$3 AND reference=$4 AND recorded_at_ms>=$5)",
+        )
+        .bind(scope.project_id).bind(scope.repository_id)
+        .bind(i64::try_from(scope.binding_generation).map_err(|_| unavailable())?)
+        .bind(&scope.reference).bind(recorded).fetch_one(pool).await.map_err(crate::error::db)?;
+        if !recovered {
+            return Ok(());
+        }
+    }
     let graph = runtime(state)?;
     let blockers = if raw["truncated"] == false {
         raw["edges"]
@@ -59,7 +107,7 @@ pub(super) async fn refresh(
             .await
             .map_err(|_| unavailable())?
     };
-    let mut resolved = !blockers.contains(&prerequisite);
+    let mut resolved = prerequisite.map_or(raw["truncated"] == false, |id| !blockers.contains(&id));
     if raw["truncated"] == false
         && (resolved
             || matches!(

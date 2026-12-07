@@ -179,3 +179,37 @@ async fn removed_edge_replaces_wait_with_another_undelivered_prerequisite() {
     assert_eq!(shown["wait"]["reason"], "prerequisite_not_delivered");
     assert_eq!(shown["wait"]["prerequisite"], json!(remaining));
 }
+
+#[tokio::test]
+async fn recurring_sweep_retries_transient_source_waits_without_graph_changes() {
+    let x = setup().await;
+    let id = Uuid::new_v4();
+    x.put_context(id, alone(&task(id, x.w(), "Retry source", "active")));
+    for wait in [
+        Wait::GraphContextIncomplete,
+        Wait::MergeEvidenceUnavailable,
+        Wait::SourceBaseChanged,
+    ] {
+        record(&x, id, wait).await;
+        assert!(refusals::shown(&x.pool().await, id).await.is_some());
+        let mut sweep = human::offer_waits::Sweep::default();
+        sweep.tick(&x.f.state).await.unwrap();
+        assert!(refusals::shown(&x.pool().await, id).await.is_none());
+        assert_eq!(x.work(id).await["readiness"]["state"], "ready");
+    }
+}
+
+#[tokio::test]
+async fn transient_wait_rechecks_delivery_before_allowing_a_retry() {
+    let id = Uuid::new_v4();
+    let (x, _, prerequisite) = waiting(id).await;
+    let prerequisite = prerequisite["id"].as_str().unwrap().parse().unwrap();
+    pushed_result(&x, prerequisite).await;
+    record(&x, id, Wait::MergeEvidenceUnavailable).await;
+    let mut sweep = human::offer_waits::Sweep::default();
+    sweep.tick(&x.f.state).await.unwrap();
+    let shown = refusals::shown(&x.pool().await, id).await.unwrap();
+    assert_eq!(shown["wait"]["reason"], "prerequisite_not_delivered");
+    assert_eq!(shown["wait"]["prerequisite"], json!(prerequisite));
+    assert_eq!(x.work(id).await["readiness"]["state"], "held");
+}
