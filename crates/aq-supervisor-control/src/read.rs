@@ -176,6 +176,71 @@ pub(crate) fn narrowed(query: Option<&str>, project: Uuid, default_native: bool)
     }
     Some(pairs.join("&"))
 }
+/// A supervisor's result metadata query in the form the owner read accepts:
+/// `after=0` (or empty), the first-page cursor of the supervisor feeds, starts
+/// at the beginning; a `limit` above the page maximum of 25 is read as 25 (the
+/// page's `next_after` continues it); and with `default_native` and no
+/// `profile` the native v2 profile is read, which covers every origin.
+pub(crate) fn paged(query: Option<&str>, default_native: bool) -> String {
+    let mut pairs = Vec::new();
+    let mut profile = false;
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        profile |= key == "profile";
+        match key {
+            "after" if value.is_empty() || value == "0" => {}
+            "limit" if value.parse::<u64>().is_ok_and(|v| v > MAX_PAGE) => {
+                pairs.push(format!("limit={MAX_PAGE}"));
+            }
+            _ => pairs.push(pair.to_string()),
+        }
+    }
+    if default_native && !profile {
+        pairs.push("profile=recorded_native_v2".into());
+    }
+    pairs.join("&")
+}
+/// The most reports one result metadata page holds.
+const MAX_PAGE: u64 = 25;
+fn paged_uri(uri: &axum::http::Uri, default_native: bool) -> Option<axum::http::Uri> {
+    let query = paged(uri.query(), default_native);
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = if query.is_empty() {
+        uri.path().parse().ok()
+    } else {
+        format!("{}?{query}", uri.path()).parse().ok()
+    };
+    axum::http::Uri::from_parts(parts).ok()
+}
+/// Whether a report's origin needs the native v2 profile (not legacy).
+async fn native_report(tx: &mut Transaction<'static, Postgres>, id: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE report_id=$1 AND result_origin_kind<>'legacy_prepare_v1')")
+        .bind(id).fetch_one(&mut **tx).await
+}
+/// A global supervisor's result metadata read: every list, and a native
+/// report's revision, reads the native v2 profile unless one is named, as a
+/// project supervisor's does; the paging forms are normalized ([`paged`]).
+async fn global_metadata(
+    target: &Reads,
+    request: &mut Request,
+    tx: &mut Transaction<'static, Postgres>,
+) -> Result<(), Refused> {
+    let native = match target {
+        Reads::Results { metadata: true } => true,
+        Reads::Result { id, metadata: true } => {
+            native_report(tx, *id).await.map_err(Error::from)?
+        }
+        _ => return Ok(()),
+    };
+    *request.uri_mut() = paged_uri(request.uri(), native).ok_or(unreadable())?;
+    Ok(())
+}
+fn unreadable() -> Refused {
+    Refused(
+        StatusCode::BAD_REQUEST,
+        "Result query is not a valid URI query",
+    )
+}
 /// The result's project ownership and whether its report needs native v2.
 async fn result_scope(
     tx: &mut Transaction<'static, Postgres>,
@@ -216,8 +281,8 @@ async fn scoped_read(
                 return Err(OTHER_PROJECT);
             }
             if metadata {
-                *request.uri_mut() =
-                    narrow_uri(request.uri(), project, native).ok_or(OTHER_PROJECT)?;
+                let narrowed = narrow_uri(request.uri(), project, native).ok_or(OTHER_PROJECT)?;
+                *request.uri_mut() = paged_uri(&narrowed, false).ok_or(unreadable())?;
             }
             Ok(())
         }
@@ -234,8 +299,12 @@ async fn scoped_read(
             own.then_some(()).ok_or(OTHER_PROJECT)
         }
         Reads::Results { metadata } => {
-            *request.uri_mut() =
-                narrow_uri(request.uri(), project, metadata).ok_or(OTHER_PROJECT)?;
+            let narrowed = narrow_uri(request.uri(), project, metadata).ok_or(OTHER_PROJECT)?;
+            *request.uri_mut() = if metadata {
+                paged_uri(&narrowed, false).ok_or(unreadable())?
+            } else {
+                narrowed
+            };
             Ok(())
         }
     }
@@ -267,6 +336,8 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
             return refusal.into_response();
         }
         request.extensions_mut().insert(ProjectScope);
+    } else if let Err(refusal) = global_metadata(&target, &mut request, &mut permit.guard).await {
+        return refusal.into_response();
     }
     request.extensions_mut().insert(permit.owner);
     request.extensions_mut().insert(permit.supervisor);
@@ -425,6 +496,29 @@ mod tests {
         }
         let path = format!("/api/v1/results/{a}/revisions/{rev}/comments");
         assert_eq!(reads(&path), Reads::Unserved, "{path}");
+    }
+
+    #[test]
+    fn a_supervisor_result_query_takes_the_feed_paging_forms() {
+        // `after=0` is the feeds' first-page cursor and a limit above 25 is
+        // read as a full page, so neither fails the owner read's validation.
+        assert_eq!(
+            paged(Some("project_id=p&after=0&limit=50"), false),
+            "project_id=p&limit=25"
+        );
+        assert_eq!(paged(Some("after=&limit=20"), false), "limit=20");
+        let after = id(3);
+        assert_eq!(
+            paged(Some(&format!("after={after}&limit=25")), true),
+            format!("after={after}&limit=25&profile=recorded_native_v2")
+        );
+        // Malformed values still reach the read, which names the accepted form.
+        assert_eq!(paged(Some("after=1&limit=x"), false), "after=1&limit=x");
+        assert_eq!(paged(None, false), "");
+        assert_eq!(
+            paged(Some("profile=recorded_legacy_native_only"), true),
+            "profile=recorded_legacy_native_only"
+        );
     }
 
     #[test]
