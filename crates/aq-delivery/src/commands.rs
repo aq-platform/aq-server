@@ -23,8 +23,8 @@ mod renumber;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 
 pub use git::{
-    GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
-    TRY_PREFIX, object_id,
+    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
+    TASK_BRANCH_PREFIX, TRY_PREFIX, object_id,
 };
 pub use host::{
     Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,
@@ -254,8 +254,58 @@ impl Delivery {
         old: Option<&str>,
         source: &str,
     ) -> Value {
-        self.git.inspect_publication(operation,&target.git,&task_branch(task),old,source).await
-            .unwrap_or_else(|e| json!({"state":"unavailable","failure":failure_diagnostic(&e),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+        self.inspect_publication_from(
+            TaskOperation::new(operation, target, task),
+            old,
+            source,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn inspect_publication_from(
+        &self,
+        branch: TaskOperation<'_>,
+        old: Option<&str>,
+        head: &str,
+        candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Value {
+        let TaskOperation {
+            operation,
+            target,
+            task,
+        } = branch;
+        let reference = task_branch(task);
+        let result = match candidate {
+            Some(candidate) => {
+                self.git
+                    .inspect_checkpoint_publication(
+                        operation,
+                        &target.git,
+                        &reference,
+                        old,
+                        candidate,
+                    )
+                    .await
+            }
+            None => {
+                self.git
+                    .inspect_publication(operation, &target.git, &reference, old, head)
+                    .await
+            }
+        };
+        result.unwrap_or_else(|e| json!({"state":"unavailable","failure":failure_diagnostic(&e),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+    }
+
+    pub(crate) async fn prepare_checkpoint(
+        &self,
+        target: &DeliveryTarget,
+        candidate: CheckpointCandidate<'_>,
+        handle: Uuid,
+    ) -> Result<(), GitFailure> {
+        self.git
+            .prepare_checkpoint(candidate.id, &target.git, candidate.head, handle)
+            .await
     }
     /// Reconcile only pending dispatched/indeterminate records of the bound original journal.
     pub async fn reconcile_publication(
@@ -365,21 +415,41 @@ impl Delivery {
         expected_old: Option<&str>,
         expected_source: Option<&str>,
     ) -> Step {
+        self.branch_publish_from(branch, expected_old, expected_source, None)
+            .await
+    }
+
+    pub(crate) async fn branch_publish_from(
+        &self,
+        branch: TaskOperation<'_>,
+        expected_old: Option<&str>,
+        expected_source: Option<&str>,
+        candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Step {
         let TaskOperation {
             operation,
             target,
             task,
         } = branch;
-        let published = self
-            .git
-            .publish_ref(
-                operation,
-                &target.git,
-                &task_branch(task),
-                expected_old,
-                expected_source,
-            )
-            .await;
+        let reference = task_branch(task);
+        let published = match candidate {
+            Some(candidate) => {
+                self.git
+                    .publish_checkpoint(operation, &target.git, &reference, expected_old, candidate)
+                    .await
+            }
+            None => {
+                self.git
+                    .publish_ref(
+                        operation,
+                        &target.git,
+                        &reference,
+                        expected_old,
+                        expected_source,
+                    )
+                    .await
+            }
+        };
         let step = match published {
             Ok(RefPublication::Published { head }) => {
                 return Step::Done(Completion::new("published", json!({"head": head})));

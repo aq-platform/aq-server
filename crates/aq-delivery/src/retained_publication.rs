@@ -6,7 +6,8 @@
 use crate::{
     DeliveryError,
     commands::{
-        Completion, Delivery, DeliveryTarget, FrozenCommand, Step, TaskOperation, task_branch,
+        CheckpointCandidate, Completion, Delivery, DeliveryTarget, FrozenCommand, GitFailure, Step,
+        TaskOperation, task_branch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,14 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, DeliveryError>;
+pub const MISSING_RESULT: &str = "exact retained result not found";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpoint {
+    pub receipt_id: Uuid,
+    pub retention_handle: Uuid,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,8 +35,47 @@ pub struct Identity {
     pub report_id: Uuid,
     pub revision: String,
     pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<RetainedCheckpoint>,
 }
 impl Identity {
+    pub(crate) fn candidate(&self) -> Option<CheckpointCandidate<'_>> {
+        self.checkpoint.as_ref().map(|_| CheckpointCandidate {
+            id: Uuid::new_v5(&self.report_id, b"aq.retained-publication.checkpoint.v1"),
+            head: &self.head,
+        })
+    }
+
+    pub(crate) async fn prepare_source(
+        &self,
+        delivery: &Delivery,
+        target: &DeliveryTarget,
+    ) -> std::result::Result<(), GitFailure> {
+        if let Some((checkpoint, candidate)) = self.checkpoint.as_ref().zip(self.candidate()) {
+            delivery
+                .prepare_checkpoint(target, candidate, checkpoint.retention_handle)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn inspect_publisher(
+        &self,
+        delivery: &Delivery,
+        target: &DeliveryTarget,
+        operation: Uuid,
+        request: &Value,
+    ) -> Value {
+        delivery
+            .inspect_publication_from(
+                TaskOperation::new(operation, target, self.task_id),
+                request["expected_old"].as_str(),
+                &self.head,
+                self.candidate(),
+            )
+            .await
+    }
+
     pub fn matches(&self, request: &Value, subject: &str) -> bool {
         subject == self.task_id.to_string()
             && request["project"] == self.project_id.to_string()
@@ -48,19 +96,20 @@ impl Identity {
 }
 /// The admitted repository, report digest and centrally retained commit must all agree.
 pub async fn identity(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     report: Uuid,
     revision: &str,
     repository: Uuid,
 ) -> Result<Identity> {
     let row = sqlx::query(
-        "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,
+        "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,p.source_receipt_id,s.artifact_id,
          (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
          FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id)
          JOIN delivery_git_grants g USING(attempt_id)
          JOIN delivery_pushed_results p ON p.report_id=r.report_id AND p.attempt_id=r.attempt_id
+         LEFT JOIN source_transfers s ON s.import_operation_id=p.source_receipt_id
          WHERE r.report_id=$1 AND r.report_digest=$2 AND g.repository_id=$3
          AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text
          AND l.execution_spec#>>'{lifecycle,project_id}'=$4::uuid::text
@@ -70,11 +119,15 @@ pub async fn identity(
     .bind(revision)
     .bind(repository)
     .bind(project)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?
-    .ok_or(DeliveryError::InvalidInput(
-        "exact retained result not found",
-    ))?;
+    .ok_or(DeliveryError::InvalidInput(MISSING_RESULT))?;
+    let checkpoint = row
+        .get::<Option<Uuid>, _>("source_receipt_id")
+        .map(|receipt_id| RetainedCheckpoint {
+            receipt_id,
+            retention_handle: row.get("artifact_id"),
+        });
     Ok(Identity {
         project_id: project,
         repository_id: repository,
@@ -85,6 +138,7 @@ pub async fn identity(
         report_id: report,
         revision: revision.into(),
         head: row.get("head"),
+        checkpoint,
     })
 }
 /// Only structured, bounded diagnostics leave the publisher. No raw stderr or credentials.
@@ -444,7 +498,7 @@ async fn observe(
         if row.get::<Value,_>("request") != request { return Err(DeliveryError::IdempotencyConflict); }
         row.get("publisher")
     } else {
-        let journal = delivery.inspect_publication(target,original,identity.task_id,frozen["expected_old"].as_str(),&identity.head).await;
+        let journal = identity.inspect_publisher(delivery, target, original, &frozen).await;
         sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
         journal
@@ -800,10 +854,11 @@ async fn redispatch(
         return Ok(None);
     }
     let step = delivery
-        .branch_publish(
+        .branch_publish_from(
             TaskOperation::new(frozen.operation, target, identity.task_id),
             lease,
             Some(&identity.head),
+            identity.candidate(),
         )
         .await;
     Ok(Some(match step {
@@ -1050,7 +1105,7 @@ pub async fn inspect_operation(
     Ok(
         json!({"publication":summary(original,row.get("status"),&request,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "frozen_target":request["publication_target"]["git"],"recovery_receipt":receipt,
-        "publisher":delivery.inspect_publication(target,original,identity.task_id,request["expected_old"].as_str(),&identity.head).await}),
+        "publisher":identity.inspect_publisher(delivery, target, original, &request).await}),
     )
 }
 

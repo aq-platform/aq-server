@@ -13,6 +13,43 @@ Agent grants are unchanged. The configured `source_retention.git_socket` must
 reach the **original** aq-git installation; a supervisor-host `operation.show`
 is a different journal. Its `not_found` says nothing about the push.
 
+## Bind a reported central receipt before first publication
+
+In the reported G11b case, the success report named a central import in
+`source_receipt_ids` and carried no push headers. The server wrote the
+`delivery_pushed_results` row only when it confirmed push headers, and
+enrolled settlement and publication both read their retained head from that
+table. The phase registry refresh path validated and stored the report and
+its stopped origin through the common report owner, leaving the central
+receipt unbound to delivery.
+
+Successful delivery reports now bind the first confirmed checkpoint named
+in the report when there is no recorded push or push conflict. The receipt
+must match the attempt, launch binding and admitted source. The delivery
+host publishes a candidate at that exact checkpoint under the existing
+forge lease.
+
+For an older, still-held result where `result.publication.show` replies
+`exact retained result not found`, an authorized owner or project supervisor
+can repair the binding and queue first publication with the recorded project,
+repository, report and revision. Use a fresh operation UUID and preserve it
+for retries of the same request.
+
+```sh
+aq run result.publication.redispatch \
+  --param project_id="$project" \
+  --param repository_id="$repository" \
+  --param report_id="$report" \
+  --param revision="$revision" \
+  --param operation_id="$operation" --json
+```
+
+The response returns `state: "queued"` and the bound checkpoint identity.
+Use `result.publication.show` to follow the delivery host's first dispatch.
+The report and its revision are reused. Git must still be able to resolve
+the retained checkpoint, and the normal delivery holds and forge lease
+apply. A missing or unconfirmed receipt leaves the result unavailable.
+
 ## Read the original request and journal
 
 First read `result.review.show` for the exact report digest. That authenticated

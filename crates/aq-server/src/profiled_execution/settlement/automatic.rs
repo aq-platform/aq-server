@@ -549,22 +549,32 @@ async fn retain_replacement_source_locked(
         hot.retention = Retention::Retained { receipt: reference };
         return Ok(true);
     }
-    if !enrolled {
-        for op in &r.report.source_receipt_ids {
-            match crate::source_retention::load_confirmed_locked(tx, *op, r).await {
-                Ok(confirmed) => {
-                    hot.retention = Retention::Retained {
-                        receipt: reference(
-                            format!("aq.git-import-receipt/{}", confirmed.receipt.receipt_id),
-                            &confirmed.acknowledgement,
-                        )?,
-                    };
-                    return Ok(true);
-                }
-                Err(crate::error::AppError::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
+    let confirmed = if enrolled {
+        let op = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT source_receipt_id FROM delivery_pushed_results WHERE report_id=$1",
+        )
+        .bind(report_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?
+        .flatten();
+        match op {
+            Some(op) => Some(crate::source_retention::load_confirmed_locked(tx, op, r).await?),
+            None => None,
         }
+    } else {
+        crate::source_retention::first_confirmed_locked(tx, r)
+            .await?
+            .map(|(_, source)| source)
+    };
+    if let Some(confirmed) = confirmed {
+        hot.retention = Retention::Retained {
+            receipt: reference(
+                format!("aq.git-import-receipt/{}", confirmed.receipt.receipt_id),
+                &confirmed.acknowledgement,
+            )?,
+        };
+        return Ok(true);
     }
     Ok(false)
 }
