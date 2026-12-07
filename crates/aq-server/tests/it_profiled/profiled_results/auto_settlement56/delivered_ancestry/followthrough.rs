@@ -65,7 +65,7 @@ async fn attest(held: &Held, pool: &sqlx::PgPool, head: &str, exit: i32) {
         .bind(ci::required_check().validator.digest.as_str())
         .bind(if exit == 0 { "passed" } else { "failed" })
         .bind(evidence)
-        .bind(OVERDUE as i64)
+        .bind((held.env.f.state.clock)().timestamp_millis())
         .execute(pool)
         .await
         .unwrap();
@@ -264,7 +264,7 @@ fn supervisor_collects_ci_and_completes_without_an_owner_command() {
     common::on_large_stack(replay_supervisor_recovery);
 }
 
-async fn replay_supervisor_recovery() {
+async fn setup_supervisor_worker() -> (common::native_offer::Case, Held) {
     let mut worker = Box::pin(common::native_offer::setup()).await;
     let next = worker.env.lineage.clone();
     let parent = aq_selection::TaskLineage {
@@ -295,9 +295,15 @@ async fn replay_supervisor_recovery() {
         });
     profiled.definition_bodies.push(default_policy("required"));
     Arc::make_mut(&mut fixture.state.config).profiled_execution = config.profiled_execution.clone();
+    let held = Box::pin(granted_on(fixture, transport::ProcessOutcome::Success)).await;
+    (worker, held)
+}
+
+async fn replay_supervisor_recovery() {
+    let (mut worker, mut held) = Box::pin(setup_supervisor_worker()).await;
+    let next = worker.env.lineage.clone();
     let mut scheduling_reasons =
         aq_server::test_support::scheduling_reasons(&mut worker.env.env.state);
-    let mut held = Box::pin(granted_on(fixture, transport::ProcessOutcome::Success)).await;
     held.history(intact());
     let pool = held.env.f.db.pool().await;
     // Leave space for an offer alongside the fixture's retained source.
@@ -470,6 +476,241 @@ async fn replay_supervisor_recovery() {
         settlement["change_set_id"],
         binding.attempt_id
     );
+}
+
+#[test]
+fn supervisor_relief_rechecks_last_pins_before_a_new_start() {
+    common::on_large_stack(admission_relief);
+}
+
+async fn admission_relief() {
+    let (mut worker, mut held) = Box::pin(setup_supervisor_worker()).await;
+    held.history(intact());
+    let project = held.env.f.selection.lineage.project_id;
+    *worker.metadata.lock().unwrap() = json!({"aq:project_id":worker.env.lineage.project_id});
+    let config = Arc::make_mut(&mut held.env.f.state.config);
+    let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+    let mut policy = profiled.projects[0].clone();
+    policy.project_id = project;
+    profiled.projects.push(policy);
+
+    let env = &held.env;
+    let pool = env.f.db.pool().await;
+    let attempt = env.report.binding.attempt_id;
+    common::set_source_limits(&pool, 4 * 1024 * 1024, 1024 * 1024).await;
+    common::supervisor::session_token(&pool, None, NOW - 1).await;
+    attest(&held, &pool, MAIN, 0).await;
+    env.recovery.active.lock().unwrap()["metadata"] = json!({"aq:project_id":project});
+    let mut tx = common::sealed::replica(&pool).await;
+    let sibling = common::sealed::attempt(&mut tx, true, Some("finished")).await;
+    for _ in 0..11 {
+        let id = common::sealed::artifact(&mut tx, project, NOW as i64 - 700_000).await;
+        common::sealed::link_artifact(&mut tx, attempt, id).await;
+    }
+    sqlx::query(
+        "INSERT INTO profiled_launch_artifacts(attempt_id,artifact_id)
+                 SELECT $2,artifact_id FROM profiled_launch_artifacts WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .bind(sibling)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Pressure is global so the next offer is blocked in the second project.
+    // Spread recent artifacts across projects within their per-project limit.
+    let now = (worker.env.env.state.clock)()
+        .timestamp_millis()
+        .max(NOW as i64);
+    let base = common::sealed::usage(&pool, "admission_artifacts", Some(project), now, None)
+        .await
+        .0;
+    let mut tx = common::sealed::replica(&pool).await;
+    sqlx::query("WITH owners AS MATERIALIZED (
+                     SELECT gen_random_uuid()::text AS owner FROM generate_series(1,10)
+                 )
+                 INSERT INTO admission_artifacts(artifact_id,descriptor,content_digest,byte_length,owner_kind,owner_key,body,created_at_ms,retain_until_ms)
+                 SELECT id,'{}',encode(sha256(uuid_send(id)),'hex'),1,'graph_snapshot',owner,decode('78','hex'),$1,$1+86400000
+                 FROM (SELECT gen_random_uuid() AS id, owner FROM owners CROSS JOIN generate_series(1,410) LIMIT $2) fresh")
+        .bind(now).bind(4043 - base).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let (status, reply) = common::native_offer::poll(&worker).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["body"]["offers"], json!([]));
+    common::native_offer::assembled(&worker).await;
+
+    let token = common::supervisor::supervisor_token(&env.f.state, &pool, Some(project)).await;
+    let machine = aq_server::build_worker_router_with_owner_app(
+        env.f.state.clone(),
+        build_admin_router(env.f.state.clone()),
+    );
+    let command = "project.admission.capacity";
+    let (status, capacity) =
+        common::supervisor::supervised(&machine, &token, command, json!({"project_id":project}))
+            .await;
+    assert_eq!(status, StatusCode::OK, "{capacity}");
+    assert_eq!(capacity["project_id"], json!(project));
+    assert_eq!(capacity["server"]["artifacts_needed"], 11);
+    assert!(capacity["candidates"].as_array().unwrap().iter().any(|c| {
+        c["attempt_id"] == json!(attempt) && c["stopped"] == true && c["releasable_artifacts"] == 0
+    }));
+    let (status, _) = common::supervisor::supervised(
+        &machine,
+        &token,
+        command,
+        json!({"project_id":worker.env.lineage.project_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    for _ in 0..2 {
+        sweep(&held).await;
+        assert!(ledger(&pool).await.outbox.is_empty());
+    }
+    assert_eq!(held.receipts().await, 0);
+    assert!(
+        held.git.operations().is_empty(),
+        "no delivery work for zero yield"
+    );
+    assert!(env.holds_task().await);
+
+    // A sibling's normal release keeps the shared bytes charged, but removes
+    // the remaining obstacle to freeing them by settling the delivered result.
+    let mut tx = common::sealed::replica(&pool).await;
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(sibling)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let cap = aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(cap.server.artifacts_needed, 11);
+    assert!(cap.candidates[0].stopped);
+    assert!(cap.candidates[0].releasable_artifacts >= 11);
+    assert_eq!(
+        cap.candidates[0].retained_result_head.as_ref(),
+        Some(&held.head)
+    );
+
+    env.recovery.write_status.store(503, Ordering::SeqCst);
+    sweep(&held).await;
+    assert!(env.holds_task().await);
+    let cap = aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let proof = cap.candidates[0].protected_delivery.as_ref().unwrap();
+    assert_eq!(proof.result_head.as_ref(), Some(&held.head));
+    assert_eq!(proof.protected_head.as_deref(), Some(MAIN));
+    let next_check: i64 = sqlx::query_scalar(
+        "SELECT next_graph_check_at_ms FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='possible'",
+    ).bind(env.report.report_id).fetch_one(&pool).await.unwrap();
+    env.recovery.active.lock().unwrap()["task_state"] = json!("completed");
+    env.recovery.has_receipt.store(true, Ordering::SeqCst);
+    env.f.time.store(next_check + 1, Ordering::SeqCst);
+    sweep(&held).await;
+    assert!(!env.holds_task().await);
+    assert_eq!(held.decision().await.as_deref(), Some("completed"));
+    assert_eq!(held.receipts().await, 1);
+    assert!(
+        aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let saved = ledger(&pool).await;
+    let actions: Vec<_> = saved.findings.values().flat_map(|f| &f.actions).collect();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].outcome, Outcome::Done);
+
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(10),
+        common::native_offer::poll_offered(&worker),
+    )
+    .await
+    .expect("the worker should receive an offer after the cap clears");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}");
+    };
+    let [offer] = page.offers.as_slice() else {
+        panic!("{body}");
+    };
+    assert_eq!(
+        offer.offered.lifecycle_binding.task_id,
+        worker.env.lineage.task_id
+    );
+    let started_attempt = start_new_offer(&mut worker, offer).await;
+    assert_ne!(attempt, started_attempt);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM profiled_started_receipts WHERE attempt_id=$1)"
+        )
+        .bind(started_attempt)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
+}
+
+async fn start_new_offer(
+    worker: &mut common::native_offer::Case,
+    offer: &aq_admission::startup::NativeOffer,
+) -> Uuid {
+    use aq_server::{
+        profiled_execution::{initial_grant, started},
+        worker_api,
+    };
+    let (_, _, prepare, _) = common::native_offer::prepare_request(worker, offer).await;
+    let state = &worker.env.env.state;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", worker.env.env.credential)
+            .parse()
+            .unwrap(),
+    );
+    let node = worker_api::authenticate_context(state, &headers)
+        .await
+        .unwrap();
+    let grant = initial_grant::prepare(state, &node, &prepare, Uuid::new_v4())
+        .await
+        .unwrap()
+        .original;
+    let runtime = &state
+        .config
+        .profiled_execution
+        .as_ref()
+        .unwrap()
+        .qualified_runtimes[0];
+    let mut request: aq_admission::started::Request = serde_json::from_str(include_str!(
+        "../../../../../../aq-admission/artifacts/started.fixture.json"
+    ))
+    .unwrap();
+    request.operation_id = Uuid::new_v4();
+    request.binding = grant.grant.binding;
+    request.grant_id = grant.grant.grant_id;
+    request.guardian_id = grant.guardian_id;
+    request.launch_id = grant.launch_id;
+    request.reservation_id = grant.reservation_id;
+    request.runtime = runtime.runtime.clone();
+    request.qualification = runtime.qualification.clone();
+    request.journal_revision = 3;
+    let intent = &mut request.observation.guardian.intent;
+    intent.launch_id = request.launch_id;
+    intent.session = request.binding.session.clone();
+    intent.manifest_digest = request.binding.launch_manifest_digest.clone();
+    request.observation_digest = request.observation.digest().unwrap();
+    started::record(state, &node, &request).await.unwrap();
+    request.binding.attempt_id
 }
 
 #[test]

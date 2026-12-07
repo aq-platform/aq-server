@@ -28,6 +28,201 @@
       ],
       "type": "object"
     },
+    "AdmissionBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "artifacts_needed": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "bytes_needed": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "charged_artifacts": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "charged_bytes": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "charged_artifacts",
+        "charged_bytes",
+        "artifacts_needed",
+        "bytes_needed"
+      ],
+      "type": "object"
+    },
+    "AdmissionCandidate": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "authority_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "charged_artifacts": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "delivery_hold": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "holds_task": {
+          "type": "boolean"
+        },
+        "owner_decision": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protected_delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtectedDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "publication_operation": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "releasable_artifacts": {
+          "description": "Charge removed if this attempt ceases to be live in the observed snapshot.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "releasable_bytes": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "report_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "report_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retained_result_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retention_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settlement_hold": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_transfer_pending": {
+          "type": "boolean"
+        },
+        "stopped": {
+          "type": "boolean"
+        },
+        "task_hold": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "task_id",
+        "holds_task",
+        "stopped",
+        "charged_artifacts",
+        "releasable_artifacts",
+        "releasable_bytes",
+        "source_transfer_pending"
+      ],
+      "type": "object"
+    },
+    "AdmissionCapacity": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "candidates": {
+          "items": {
+            "$ref": "#/$defs/AdmissionCandidate"
+          },
+          "type": "array"
+        },
+        "live_offer_stage": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "project": {
+          "$ref": "#/$defs/AdmissionBudget"
+        },
+        "project_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "recent_unattached": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "server": {
+          "$ref": "#/$defs/AdmissionBudget"
+        },
+        "shared_between_attempts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_id",
+        "project",
+        "server",
+        "recent_unattached",
+        "live_offer_stage",
+        "shared_between_attempts",
+        "candidate_count",
+        "candidates"
+      ],
+      "type": "object"
+    },
     "AgentPhase": {
       "description": "Where a slot-holding attempt is.",
       "oneOf": [
@@ -2285,6 +2480,41 @@
       ],
       "type": "object"
     },
+    "ProtectedDelivery": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "operation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "protected_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "operation_id"
+      ],
+      "type": "object"
+    },
     "ProviderAvailability": {
       "additionalProperties": false,
       "description": "One configured provider account's availability from unexpired node\ncredential reports. `observed_at` is the newest report used; it is null\nwhen no unexpired node reports the account's credential profiles.",
@@ -4537,6 +4767,12 @@
       "additionalProperties": false,
       "description": "Swarm-wide reasons why new work cannot start now.",
       "properties": {
+        "admission_capacity": {
+          "items": {
+            "$ref": "#/$defs/AdmissionCapacity"
+          },
+          "type": "array"
+        },
         "agents": {
           "description": "Empty until placement produces per-agent waits.",
           "items": {
