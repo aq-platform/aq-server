@@ -207,7 +207,12 @@ async fn local_offer_renews_once_when_retention_finishes_after_ref_freshness_exp
     let mut f = fixture().await;
     insert(&f).await;
     let pool = f.db.pool().await;
-    let frozen = frozen_binding(&pool, &f).await;
+    let mut frozen = frozen_binding(&pool, &f).await;
+    frozen.project.binding.publication = Some(aq_server::delivery::PublicationPolicy {
+        mode: aq_server::delivery::PublicationMode::FastForward,
+        target: "refs/heads/main".into(),
+        wait_for_checks: None,
+    });
     let policy = configure_main(&mut f, Uuid::new_v4());
     let (_dir, _socket, listener) = install_git(&mut f);
     crate::common::set_source_limits(&pool, 1024 * 1024, 65536).await;
