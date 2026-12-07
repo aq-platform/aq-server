@@ -46,6 +46,7 @@ fn node(
         last_seen_at: Some(crate::timestamp(NOW - 5_000 * n as u64).unwrap()),
         backend_kind: None,
         slots: NodeSlots {
+            availability: None,
             total,
             occupied,
             idle: total.map(|t| t.saturating_sub(occupied)),

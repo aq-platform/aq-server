@@ -506,6 +506,7 @@ name = "aq-machine-control"
 version = "0.1.0"
 dependencies = [
  "aq-agent-api",
+ "aq-dashboard-contract",
  "aq-intelligence-config",
  "aq-protocol",
  "aq-row-retention",
@@ -549,6 +550,7 @@ dependencies = [
  "aq-session-protocol",
  "aq-swarm-settings",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "serde",
@@ -1176,6 +1178,7 @@ dependencies = [
  "aq-internal-work",
  "aq-machine-control",
  "aq-manual-session",
+ "aq-manual-sessions",
  "aq-profiles",
  "aq-responses-transport",
  "aq-role-settings",

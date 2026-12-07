@@ -74,3 +74,64 @@ fn worker_machine_schema_matches_protocol() {
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), want);
 }
+
+#[test]
+fn slot_availability_is_optional_validated_and_round_trips() {
+    let mut r: MachineReport = serde_json::from_str(LINUX).unwrap();
+    assert!(r.slot_availability.is_none());
+    let report = SlotAvailabilityReport {
+        node_id: Uuid::from_u128(1),
+        boot_id: Uuid::from_u128(2),
+        observed_at_ms: r.observed_at_ms,
+        unavailable: vec![UnavailableSlot {
+            slot: 7,
+            code: "local_recovery".into(),
+            since_ms: r.observed_at_ms - 100,
+        }],
+    };
+    r.slot_availability = Some(report.clone());
+    assert_eq!(r.validate(), Ok(()));
+    assert_eq!(
+        serde_json::from_value::<MachineReport>(serde_json::to_value(&r).unwrap()).unwrap(),
+        r
+    );
+    for bad in [
+        SlotAvailabilityReport {
+            observed_at_ms: r.observed_at_ms + 1,
+            ..report.clone()
+        },
+        SlotAvailabilityReport {
+            node_id: Uuid::nil(),
+            ..report.clone()
+        },
+        SlotAvailabilityReport {
+            unavailable: vec![UnavailableSlot {
+                slot: 0,
+                ..report.unavailable[0].clone()
+            }],
+            ..report.clone()
+        },
+        SlotAvailabilityReport {
+            unavailable: vec![UnavailableSlot {
+                code: "bad reason".into(),
+                ..report.unavailable[0].clone()
+            }],
+            ..report.clone()
+        },
+        SlotAvailabilityReport {
+            unavailable: vec![UnavailableSlot {
+                since_ms: r.observed_at_ms + 1,
+                ..report.unavailable[0].clone()
+            }],
+            ..report.clone()
+        },
+    ] {
+        r.slot_availability = Some(bad);
+        assert_eq!(r.validate(), Err("slot_availability"));
+    }
+    r.slot_availability = Some(SlotAvailabilityReport {
+        unavailable: vec![],
+        ..report
+    });
+    assert_eq!(r.validate(), Ok(()));
+}

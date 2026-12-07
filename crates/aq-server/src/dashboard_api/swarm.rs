@@ -83,7 +83,7 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         task_holds,
         launch_overdue,
     })?;
-    let mut data = aq_swarm::management::apply(&state.store.pool, data).await?;
+    let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
     aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
     state.store.inventory_diagnostics.annotate(&mut data);
     fence(state, runtime, user, &a).await?;

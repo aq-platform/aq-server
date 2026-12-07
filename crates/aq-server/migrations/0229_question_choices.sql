@@ -7,6 +7,10 @@ ALTER TABLE owner_decision_escalations
  DROP CONSTRAINT owner_decision_escalations_choices_check,
  ADD CONSTRAINT owner_decision_escalations_choices_check
  CHECK (jsonb_typeof(choices)='array' AND jsonb_array_length(choices) BETWEEN 2 AND 10);
+ALTER TABLE owner_gate_replies
+ DROP CONSTRAINT owner_gate_replies_choice_check,
+ ADD CONSTRAINT owner_gate_replies_choice_check
+ CHECK (choice IN ('allow', 'keep_blocked') OR choice ~ '^c([1-9]|10)$');
 ALTER TABLE question_decisions
  ADD COLUMN options JSONB CHECK(options IS NULL OR (jsonb_typeof(options)='array' AND jsonb_array_length(options) BETWEEN 2 AND 10 AND octet_length(options::text)<=8192)),
  ADD COLUMN selected_option_id TEXT CHECK(selected_option_id IS NULL OR selected_option_id ~ '^[a-z0-9][a-z0-9_-]{0,63}$'),

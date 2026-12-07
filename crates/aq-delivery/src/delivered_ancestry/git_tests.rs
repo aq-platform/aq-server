@@ -311,3 +311,51 @@ fn a_path_replaced_in_place_is_one_transition() {
     let undone = repo.write("f", "x\n").commit();
     assert_eq!(judged(&repo, &base, &head, &undone), reverted("f"));
 }
+
+#[test]
+fn separated_edits_in_one_file_use_the_intermediate_blobs_line_numbers() {
+    let repo = Repo::new();
+    let base = repo.write("doc", "one\ntwo\nthree\nfour\nfive\n").commit();
+    let head = repo
+        .write("doc", "one\nTWO\nnew line\nthree\nfour\nfive\n")
+        .commit();
+    let main = repo
+        .write("doc", "one\nTWO\nnew line\nthree\nfour\nFIVE\n")
+        .commit();
+    assert_eq!(judged(&repo, &base, &head, &main), Survival::Intact);
+    let rewrite = repo
+        .write("doc", "one\noops\nnew line\nthree\nfour\nFIVE\n")
+        .commit();
+    assert!(matches!(
+        judged(&repo, &base, &head, &rewrite),
+        Survival::Unverifiable { .. }
+    ));
+    let first = repo.diff(&base, &head, false);
+    let mut truncated = repo.diff(&head, &main, false);
+    truncated.truncate(truncated.len() - 4);
+    assert!(matches!(
+        survival(&first, &truncated),
+        Survival::Unverifiable { .. }
+    ));
+}
+
+#[test]
+fn insertion_boundaries_preserve_added_lines_but_do_not_prove_deleted_text_stayed_deleted() {
+    let repo = Repo::new();
+    let base = repo.write("doc", "one\nend\n").commit();
+    let head = repo.write("doc", "one\na\nb\nend\n").commit();
+    let beside = repo.write("doc", "one\na\nb\nc\nend\n").commit();
+    assert_eq!(judged(&repo, &base, &head, &beside), Survival::Intact);
+    let inside = repo.write("doc", "one\na\nc\nb\nend\n").commit();
+    assert!(matches!(
+        judged(&repo, &base, &head, &inside),
+        Survival::Unverifiable { .. }
+    ));
+
+    let deletion = repo.write("doc", "one\nend\n").commit();
+    let restored = repo.write("doc", "one\na\nc\nb\nd\nend\n").commit();
+    assert!(matches!(
+        judged(&repo, &inside, &deletion, &restored),
+        Survival::Unverifiable { .. }
+    ));
+}

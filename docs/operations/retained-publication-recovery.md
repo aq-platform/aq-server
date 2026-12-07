@@ -180,7 +180,23 @@ to queue first publication of a current eligible result. The receipt has
 playbook receives a fresh `aq.work.result_ready` event and uses the ordinary
 publication preflight and lease. Reuse the request and its operation ID on
 uncertain transport. AQ records one first-publication request per result and
-uses the existing dispatch fence to prevent duplicate pushes.
+uses the existing dispatch fence to prevent duplicate pushes. The receipt
+itself never changes; `result.publication.show` lists each request under
+`redispatches`, with `state: "dispatched"` and the `publication_operation_id`
+of the operation that carried it out once there is one. If the fresh event's
+run ends without requesting the publication and its end is never on record
+(an engine restart), the result is announced again after Settings
+`delivery-limits.longest_check_wait_ms` plus `decision_repeat_ms`.
+
+The dispatcher (the `aq.work.result_ready` emitter of each driver quantum and
+the delivery operation runner) logs under the target `aq_delivery_dispatch`:
+one tick per pass (`aq_delivery_dispatch::tick`, DEBUG, counts of due, waiting,
+announced, skipped and failed results), each claimed result (INFO, with its
+task, result, event and any queued redispatch) and each failure (WARN).
+`platform.diagnostics` returns them under `delivery_dispatch` (`ticks` and
+`lines`). A result whose check, Graph read or event fails, or whose Graph task
+is no longer active, is skipped and goes behind the others; it no longer stops
+the announcement of every other result.
 
 Each re-dispatch replaces exactly one dispatch (`retained_publication_redispatches`
 is an immutable chain from `retained_publication_dispatches`); aq-git's lease

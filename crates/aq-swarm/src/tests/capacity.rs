@@ -2,6 +2,7 @@ use super::*;
 fn cap_node(health: WorkerHealth, total: Option<u32>) -> NodeCapacity {
     node_capacity(
         NodeInput {
+            slot_view: None,
             id: uuid::Uuid::nil(),
             name: "n",
             health,
@@ -55,6 +56,7 @@ fn a_deferring_node_is_ineligible_and_none_of_its_slots_is_idle() {
         credential_bindings: Vec::new(),
     };
     let input = |admission| NodeInput {
+        slot_view: None,
         id: uuid::Uuid::nil(),
         name: "n",
         health: WorkerHealth::Online,
@@ -93,7 +95,9 @@ fn slot_summary_unknown_when_an_online_node_has_no_total() {
     ));
     assert_eq!(
         reason.as_deref(),
-        Some("Some online workers advertise no slot total")
+        Some(
+            "Some online workers advertise no slot total; Some online workers have no fresh current-boot slot availability report"
+        )
     );
 }
 #[test]
@@ -240,4 +244,71 @@ fn provider_counts_per_attempt_delivery_and_rejects_stale_or_mismatched_readines
         availability(&snapshot, 2_000).state,
         AvailabilityState::Unknown
     );
+}
+
+#[test]
+fn recovery_capacity_and_summary_match_journal_union() {
+    let node = uuid::Uuid::from_u128(1);
+    let boot = uuid::Uuid::from_u128(2);
+    let report = SlotAvailabilityReport {
+        node_id: node,
+        boot_id: boot,
+        observed_at_ms: 1_000,
+        unavailable: (1..=7)
+            .map(|slot| UnavailableSlot {
+                slot,
+                code: "local_recovery".into(),
+                since_ms: 500,
+            })
+            .collect(),
+    };
+    let slots = aq_machine_control::slots::assemble(
+        12,
+        vec![1, 2],
+        false,
+        aq_machine_control::slot_availability::observation(
+            node,
+            Some(boot),
+            Some(report),
+            1_000,
+            2_000,
+        ),
+    );
+    let n = node_capacity(
+        NodeInput {
+            slot_view: Some(&slots),
+            id: node,
+            name: "worker",
+            health: WorkerHealth::Online,
+            last_seen_ms: None,
+            backend_kind: None,
+            total: Some(12),
+            occupied: 2,
+            ceiling: None,
+            snapshot: None,
+            storage: None,
+            sandbox_admission: None,
+        },
+        2_000,
+    )
+    .unwrap();
+    assert_eq!(
+        (n.slots.total, n.slots.occupied, n.slots.idle),
+        (Some(12), 7, Some(5))
+    );
+    let (summary, reason) = slot_summary(&[n], 7, false, 2_000).unwrap();
+    assert_eq!(
+        (
+            summary.total.value,
+            summary.occupied.value,
+            summary.idle.value
+        ),
+        (Some(12), Some(7), Some(5))
+    );
+    assert!(reason.is_none());
+    let n = cap_node(WorkerHealth::Online, Some(12));
+    let (summary, reason) = slot_summary(&[n], 0, false, 2_000).unwrap();
+    assert!(matches!(summary.idle.accuracy, Accuracy::Unknown));
+    assert!(matches!(summary.coverage.state, Completeness::Partial));
+    assert!(reason.unwrap().contains("slot availability"));
 }

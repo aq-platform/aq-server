@@ -6,6 +6,7 @@ publish = false
 description = "Service machines (spec 0007 phase 1): machine keys, slot nodes, desired state, handoffs, revocation, owner availability"
 
 [dependencies]
+aq-dashboard-contract = { path = "../aq-dashboard-contract" }
 serde.workspace = true
 aq-agent-api = { path = "../aq-agent-api", version = "=0.1.0" }
 aq-row-retention = { path = "../aq-row-retention", version = "=0.1.0" }

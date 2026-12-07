@@ -132,6 +132,25 @@ for path, value in ((("nodes", 0, "eligibility", "reasons"), ["invented_reason"]
     target[path[-1]] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
 print("Capacity fixture and invalid eligibility/availability fields checked")
+for state in ("fresh", "stale", "superseded_boot", "unreported"):
+    reported = deepcopy(capacity)
+    slots = reported["data"]["nodes"][0]["slots"]
+    slots.update(total=12, occupied=7, idle=5)
+    slots["availability"] = {
+        "state": state, "age_ms": 1000,
+        "report": {
+            "node_id": reported["data"]["nodes"][0]["node"]["id"],
+            "boot_id": "00000000-0000-0000-0000-000000000001",
+            "observed_at_ms": 10000,
+            "unavailable": [{"slot": n, "code": "local_recovery", "since_ms": 1000} for n in range(1, 8)],
+        },
+    }
+    if state == "unreported":
+        slots["availability"].update(age_ms=None, report=None)
+    jsonschema.validate(reported, schema)
+reported["data"]["nodes"][0]["slots"]["availability"]["state"] = "invented"
+assert not jsonschema.Draft202012Validator(schema).is_valid(reported)
+print("Node slot journal coverage, recovery reasons and invalid coverage state checked")
 
 # F5 question inbox (question-inbox-1): pending items carry no answer fields;
 # answered items carry all of them and a closed delivery route.

@@ -417,6 +417,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/projects/{target}/workspace-requests" => NONE,
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
+        // server_control/release_checks.rs::read
+        "/api/server/release-checks/{commit}" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read

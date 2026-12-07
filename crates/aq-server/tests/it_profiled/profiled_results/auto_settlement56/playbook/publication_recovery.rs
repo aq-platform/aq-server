@@ -986,6 +986,7 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
         )
         .await
         .unwrap()
+        .due
     };
     let mut db = c.pool.acquire().await.unwrap();
     let old = plan(&mut db).await.pop().unwrap();
@@ -1008,6 +1009,8 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     let fresh = plan(&mut db).await.pop().unwrap();
     assert_eq!(fresh.pending, old.pending);
     assert_ne!(fresh.facts, old.facts, "the new event has a distinct ID");
+    assert_eq!(fresh.redispatch, Some(operation));
+    assert_eq!(old.redispatch, None);
     delivery_store::sent(&mut db, &fresh, NOW as i64, Uuid::new_v4())
         .await
         .unwrap();
@@ -1023,6 +1026,14 @@ async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     c.journal.push_allowed.store(false, Ordering::SeqCst);
     assert_eq!(c.duplicate().await.outcome, "published");
     assert_eq!(c.pushes(), [(first, None, Some(c.id.head.clone()))]);
+    // `result.publication.show` names the operation that carried out the request.
+    let page = publication::inspect(&c.pool, &c.id, None).await.unwrap();
+    assert_eq!(page["redispatches"][0]["operation_id"], json!(operation));
+    assert_eq!(page["redispatches"][0]["state"], "dispatched");
+    assert_eq!(
+        page["redispatches"][0]["publication_operation_id"],
+        json!(first)
+    );
 }
 
 #[cfg(feature = "supervisor_full_access")]

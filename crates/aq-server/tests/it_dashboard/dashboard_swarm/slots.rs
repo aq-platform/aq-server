@@ -170,10 +170,12 @@ impl SlotPopulation {
         self.assert_profiles(&view);
     }
     fn assert_phases(&self, view: &SwarmView<'_>) {
-        for (node, expected) in [(self.first, 5), (self.second, 1)] {
+        // Unbound allocations block every configured slot, even when there is
+        // only one listed agent. Occupancy also preserves claims above the limit.
+        for (node, occupied, agents) in [(self.first, 5, 5), (self.second, 2, 1)] {
             let row = view.node(node);
-            assert_eq!(row["slots"]["occupied"], expected, "{row}");
-            assert_eq!(row["agents"].as_array().unwrap().len(), expected, "{row}");
+            assert_eq!(row["slots"]["occupied"], occupied, "{row}");
+            assert_eq!(row["agents"].as_array().unwrap().len(), agents, "{row}");
         }
         assert!(
             listed_agents(view.body)
