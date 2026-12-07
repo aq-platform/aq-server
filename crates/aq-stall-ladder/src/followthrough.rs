@@ -627,6 +627,8 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 {
                     continue;
                 }
+                // A project supervisor can be approved after the finding opened.
+                f.owner = owner_for(t.project, &obs.supervised);
                 // A permission or a new fact can make an escalated finding
                 // actionable between scheduled checks. Normal retries keep
                 // their backoff and an outstanding action keeps its identity.

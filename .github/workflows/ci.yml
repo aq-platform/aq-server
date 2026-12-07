@@ -36,6 +36,15 @@ jobs:
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Test changed command contracts before merge queue admission
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed=$(git diff --name-only "$BASE_SHA" HEAD -- crates/aq-command-registry protocol/commands .github/workflows/ci.yml)
+          if [[ -n "$changed" ]]; then
+            cargo test --locked -p aq-command-registry --lib --features supervisor_full_access
+          fi
       - name: Build budgets (test binaries and lib size ratchets)
         run: python3 scripts/build-budget.py
       - name: Verify migration numbering and parallel additions
@@ -266,7 +275,7 @@ jobs:
         run: cargo nextest run --locked --profile ci -p aq-server --features playbook_calls --test it_playbook
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
-        run: cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
+        run: cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
       - name: Research loops host catalog 2.11.0
         run: cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring --lib --features research_loops
       - name: Recovery authority and reserved control capacity regressions

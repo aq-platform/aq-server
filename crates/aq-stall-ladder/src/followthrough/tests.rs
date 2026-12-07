@@ -499,7 +499,7 @@ fn the_owner_is_asked_only_for_a_missing_permission_and_only_once() {
 }
 
 #[test]
-fn fresh_ancestry_evidence_reopens_an_escalation_after_restart() {
+fn a_new_project_supervisor_can_recover_a_finding_opened_under_global_ownership() {
     let policy = Policy::v1();
     let mut obs = deployment(false);
     obs.transitions = vec![transition(
@@ -510,17 +510,106 @@ fn fresh_ancestry_evidence_reopens_an_escalation_after_restart() {
         "forge_publication",
         T0 + 30 * MIN,
     )];
+    obs.transitions[0].facts.insert(HEAD_IN_MAIN.into());
+    obs.supervised.remove(&SERVER);
+    let command = "result.delivery.ancestry";
+    obs.grants = grants(Actor::ProjectSupervisor(WORKER), &[command]);
+
     let mut ledger = Ledger::default();
-    let first = step(&mut ledger, &obs, &policy);
-    assert_eq!(escalations(&first), 1);
-    for effect in first {
+    let effects = step(&mut ledger, &obs, &policy);
+    assert_eq!(escalations(&effects), 1);
+    assert!(runs(&effects).is_empty(), "the other project cannot act");
+    for effect in effects {
         ledger.settle(effect.id(), Outcome::Done, obs.now_ms);
     }
     let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    let check = finding_of(&ledger, A1).next_check_ms;
+    assert_eq!(finding_of(&ledger, A1).owner, Actor::GlobalSupervisor);
+    assert_eq!(check, obs.now_ms + policy.backoff_max_ms);
+
     obs.now_ms += 1;
     assert!(step(&mut ledger, &obs, &policy).is_empty());
-    obs.transitions[0].facts.insert(HEAD_IN_MAIN.into());
-    let resumed = step(&mut ledger, &obs, &policy);
+    assert_eq!(finding_of(&ledger, A1).next_check_ms, check);
+    obs.now_ms += 1;
+    assert!(obs.now_ms < check);
+    let actor = Actor::ProjectSupervisor(SERVER);
+    obs.supervised.insert(SERVER);
+    obs.grants.extend(grants(actor, &[command]));
+    let effects = step(&mut ledger, &obs, &policy);
+    assert_eq!(runs(&effects), vec![(A1, actor, command.into())]);
+    assert_eq!(effects.len(), 1);
+    let finding = finding_of(&ledger, A1);
+    assert_eq!(finding.owner, actor);
+    assert_eq!(finding.status, Status::Recovering);
+    assert!(matches!(
+        effects[0],
+        Effect::Run { project: SERVER, subject, .. } if subject == obs.transitions[0].subject
+    ));
+}
+
+#[test]
+fn fresh_ancestry_evidence_reopens_an_escalation_after_restart() {
+    let policy = Policy::v1();
+    let mut obs = deployment(false);
+    obs.transitions = vec![transition(
+        SERVER,
+        A1,
+        Stage::Attempt,
+        "result_ready",
+        "delivery_event",
+        T0 + 30 * MIN,
+    )];
+    obs.grants = grants(Actor::GlobalSupervisor, &["playbook.driver.recover"]);
+    obs.grants.extend(grants(
+        Actor::ProjectSupervisor(SERVER),
+        &["result.delivery.ancestry"],
+    ));
+    let mut sim = Sim {
+        stored: None,
+        obs,
+        performed: Vec::new(),
+        crash: false,
+    };
+    for _ in 0..policy.attempts_per_path {
+        let effects = drive(&mut sim, &policy).unwrap();
+        assert_eq!(
+            runs(&effects),
+            vec![(
+                A1,
+                Actor::GlobalSupervisor,
+                "playbook.driver.recover".into()
+            )]
+        );
+        sim.obs.now_ms += 1;
+        assert!(drive(&mut sim, &policy).unwrap().is_empty());
+        sim.obs.now_ms = finding_of(&ledger(&sim), A1).next_check_ms;
+    }
+    let held = drive(&mut sim, &policy).unwrap();
+    assert!(matches!(
+        held.as_slice(),
+        [Effect::Escalate {
+            missing: Missing::Decision { .. },
+            ..
+        }]
+    ));
+    let saved = ledger(&sim);
+    let finding = finding_of(&saved, A1);
+    assert!(finding.failed_mechanisms.contains("playbook_driver"));
+    assert_eq!(
+        finding.next_check_ms,
+        sim.obs.now_ms + policy.backoff_max_ms
+    );
+
+    sim.obs.now_ms += 1;
+    assert!(drive(&mut sim, &policy).unwrap().is_empty());
+    assert_eq!(finding_of(&ledger(&sim), A1), finding);
+    sim.obs.now_ms += 1;
+    assert!(sim.obs.now_ms < finding.next_check_ms);
+    sim.obs.transitions[0].facts.insert(HEAD_IN_MAIN.into());
+    sim.crash = true;
+    assert_eq!(drive(&mut sim, &policy), Err(DriveError::Port("crash")));
+    let resumed = ledger(&sim).outbox;
+    assert_eq!(resumed.len(), 1);
     assert_eq!(
         runs(&resumed),
         vec![(
@@ -529,9 +618,26 @@ fn fresh_ancestry_evidence_reopens_an_escalation_after_restart() {
             "result.delivery.ancestry".into()
         )]
     );
-    let mut restored = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
-    assert_eq!(restored.outbox, resumed);
-    assert!(step(&mut restored, &obs, &policy).is_empty());
+    sim.crash = false;
+    sim.obs.now_ms += 1;
+    assert_eq!(drive(&mut sim, &policy).unwrap(), resumed);
+    assert!(ledger(&sim).outbox.is_empty());
+    assert!(drive(&mut sim, &policy).unwrap().is_empty());
+
+    sim.obs.transitions.clear();
+    set(&mut sim.obs, B, TaskState::Ready);
+    assert!(drive(&mut sim, &policy).unwrap().is_empty());
+    assert!(matches!(
+        finding_of(&ledger(&sim), A1).status,
+        Status::Verifying { .. }
+    ));
+    set(&mut sim.obs, B, TaskState::PickedUp);
+    drive(&mut sim, &policy).unwrap();
+    assert!(matches!(
+        finding_of(&ledger(&sim), A1).status,
+        Status::Resolved { .. }
+    ));
+    assert_eq!(escalations(&sim.performed), 1);
 }
 
 #[test]

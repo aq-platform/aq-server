@@ -318,7 +318,7 @@ async fn open_or_find_opens_a_pull_request_when_none_is_open() {
 }
 
 #[tokio::test]
-async fn open_or_find_refusals_are_typed_and_not_retried() {
+async fn open_or_find_refusals_are_typed_and_do_not_repeat_the_post() {
     let (app, mock) = ready().await;
     assert_invalid_open(&app, &mock).await;
     mock.reply(200, vec![], json!([]));
@@ -327,6 +327,7 @@ async fn open_or_find_refusals_are_typed_and_not_retried() {
         vec![],
         json!({"message": "Validation Failed", "errors": [{"message": "No commits between main and aq/task-1"}]}),
     );
+    mock.reply(200, vec![], json!([]));
     let err = app
         .open_or_find(&repo(), "aq/task-1", "main", "Task 1", "")
         .await
@@ -337,7 +338,37 @@ async fn open_or_find_refusals_are_typed_and_not_retried() {
             message: "Validation Failed; No commits between main and aq/task-1".into()
         }
     );
-    assert_eq!(mock.seen().len(), 3, "token, find, open; no retry");
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", "/pulls"),
+            req("POST", "/pulls"),
+            req("GET", "/pulls")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn open_or_find_recovers_a_pull_request_created_between_lookup_and_post() {
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], json!([]));
+    mock.reply(422, vec![], json!({"message": "Validation Failed"}));
+    mock.reply(200, vec![], json!([pull(8, json!({}))]));
+    mock.reply(200, vec![], pull(8, json!({})));
+    let pr = app
+        .open_or_find(&repo(), "aq/task-1", "main", "Task 1", "Report")
+        .await
+        .unwrap();
+    assert_eq!(pr.number, 8);
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", "/pulls"),
+            req("POST", "/pulls"),
+            req("GET", "/pulls"),
+            req("GET", "/pulls/8")
+        ]
+    );
 }
 
 #[tokio::test]

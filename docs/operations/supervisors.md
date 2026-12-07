@@ -217,6 +217,28 @@ explicit state and message. Only files of messages received by that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
 identities and receipts are retained across uncertain responses.
 
+### Recovering a confirmed source import
+
+Use `source.transfer.show` with `project_id` and `transfer_id` to inspect
+one transfer's Server receipt, original import operation and current task hold.
+When a transfer is `import_pending` with `dispatch_intent: true` and a null
+receipt, invoke `source.transfer.reconcile` with the same parameters. The
+Server checks the recorded operation and active retention on the bound
+central AQ Git repository. A repeat after recovery returns the stored receipt.
+If Git cannot confirm the operation or the binding or authority has changed,
+record the refusal with the transfer and operation IDs for the owner.
+
+For Marketplace task `fa7a457d-f877-4a96-85cb-acb6ac6cd03c`, use transfer
+`0ee9ba42-d174-4fbb-831e-ca04254858ad`. Record the deployed supervisor's
+before-and-after observations with original operation
+`e83bc9c7-8e87-40fa-9d55-e1ee34df4de0`, artifact
+`37f034b7-54f0-4754-8a8c-a32d9e7a13ca` and source
+`b0e34647bf98f212372b14877e0346decc42256f`. Use `result.show` to record the
+exact stopped result revision and its disposition separately. The owner or
+global supervisor can look up an abandonment receipt using
+`attempt.disposition.show` with the attempt ID from the transfer. Successful
+execution requires its own evidence.
+
 ## Cutover and rollback
 
 Deploy the server and supervisor images from the same source and feature set:
