@@ -14,4 +14,4 @@ CREATE INDEX profiled_delivery_landings_report ON profiled_delivery_landings(rep
 CREATE TRIGGER profiled_delivery_landing_immutable BEFORE UPDATE OR DELETE ON profiled_delivery_landings
  FOR EACH ROW EXECUTE FUNCTION delivery_immutable();
 
-UPDATE meta SET value='234' WHERE key='state_format_version';
+UPDATE meta SET value='235' WHERE key='state_format_version';
