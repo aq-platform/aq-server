@@ -95,7 +95,7 @@ async fn oversized_later_diff_checks_original_paths_and_settles_once() {
         "SELECT evidence->'patches' FROM delivery_ancestry_receipts WHERE report_id=$1",
     )
     .bind(held.env.report.report_id)
-    .fetch_one(&held.env.f.state.store.pool)
+    .fetch_one(&held.env.f.db.pool().await)
     .await
     .unwrap();
     assert!(proof.get("later_sha256").is_none());
