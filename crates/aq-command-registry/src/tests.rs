@@ -872,6 +872,8 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.integration.check",
         "result.delivery.ancestry",
         "result.delivery.merged",
+        "result.delivery.correction.show",
+        "result.delivery.correction.accept",
     ] {
         let c = r.get(name).unwrap();
         assert!(c.agent.is_none(), "no agent mutation capability is added");
@@ -924,7 +926,7 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
 }
 
 #[test]
-fn workspace_commands_check_the_callers_task_scope() {
+fn workspace_commands_accept_attempt_grants_for_the_callers_task() {
     use aq_agent_grants::{
         Decision, Grant, GrantSet, Holder, RefusalCode, Relation, Scope, Target,
     };
@@ -939,7 +941,7 @@ fn workspace_commands_check_the_callers_task_scope() {
             (Scope::ProjectSelf, true),
             (Scope::Project(project), true),
             (Scope::Project(Uuid::from_u128(3)), false),
-            (Scope::AttemptSelf, false),
+            (Scope::AttemptSelf, true),
         ] {
             let grants = GrantSet::new(vec![Grant::new(
                 aq_agent_grants::op::WORKSPACE_REQUEST,
@@ -956,13 +958,7 @@ fn workspace_commands_check_the_callers_task_scope() {
                     relation: Relation::Other,
                 },
             );
-            assert_eq!(
-                target,
-                Target::Task {
-                    project,
-                    relation: Relation::Own
-                }
-            );
+            assert_eq!(target, Target::AttemptTask(project));
             match decision {
                 Decision::Allow(_) => assert!(allowed, "{name} {scope}"),
                 Decision::Deny(refusal) => {
@@ -980,7 +976,7 @@ fn workspace_commands_resolve_the_owner_paths_and_bind_the_reviewed_pin() {
     let targets = registry.get("task.workspace.targets").unwrap();
     assert_eq!(targets.kind, Kind::Read);
     assert_eq!(targets.grant, Some(aq_agent_grants::op::WORKSPACE_REQUEST));
-    assert_eq!(targets.target, TargetRule::OwnTask);
+    assert_eq!(targets.target, TargetRule::AttemptTask);
     assert!(targets.owner.is_none() && targets.supervisor.is_none());
     assert_eq!(targets.agent.unwrap().path, "/v1/agent/workspace/targets");
     let request = registry.get("task.workspace.request").unwrap();

@@ -33,10 +33,12 @@ const fn path(
 
 /// The retained result's exact head is already in main's ancestry.
 pub const HEAD_IN_MAIN: &str = "head_in_main";
+/// Protected main already carries a Git-granted result.
+pub const GRANTED_HEAD_IN_MAIN: &str = "granted_head_in_main";
 /// A retained patch and its source provenance exist for a fresh integration.
 pub const RETAINED_PATCH: &str = "retained_patch";
 
-const ANCESTRY: Path = path(
+pub(super) const ANCESTRY: Path = path(
     "result.delivery.ancestry",
     "main_ancestry",
     Some(HEAD_IN_MAIN),

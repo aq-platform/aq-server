@@ -24,6 +24,7 @@ pub(crate) struct RefusalContext {
 pub enum AppError {
     Unauthenticated(String),
     Forbidden(String),
+    TargetShareNotGranted(String),
     CsrfRejected(String),
     IdentityUnavailable(String),
     NotFound(String),
@@ -56,7 +57,9 @@ impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {
             AppError::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
-            AppError::Forbidden(_) | AppError::CsrfRejected(_) => StatusCode::FORBIDDEN,
+            AppError::Forbidden(_)
+            | AppError::TargetShareNotGranted(_)
+            | AppError::CsrfRejected(_) => StatusCode::FORBIDDEN,
             AppError::IdentityUnavailable(_) | AppError::RepositoryAdoptionUnavailable(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -88,6 +91,7 @@ impl AppError {
         let (code, message) = match self {
             AppError::Unauthenticated(m) => (UNAUTHENTICATED, m.clone()),
             AppError::Forbidden(m) => (FORBIDDEN, m.clone()),
+            AppError::TargetShareNotGranted(m) => ("target_share_not_granted", m.clone()),
             AppError::CsrfRejected(m) => (CSRF_REJECTED, m.clone()),
             AppError::IdentityUnavailable(m) => (IDENTITY_UNAVAILABLE, m.clone()),
             AppError::NotFound(m) => (NOT_FOUND, m.clone()),

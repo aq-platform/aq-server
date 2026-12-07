@@ -221,3 +221,120 @@ async fn a_run_recorded_without_its_task_is_stranded_after_the_grace() {
             .unwrap();
     assert_eq!(recorded, Some(task));
 }
+
+/// Epic research-loops (catalog 2.11.0): a registration may name the research
+/// commands and the round event. It is validated against catalog 2.11.0, the
+/// catalog its source is then authored with, whose notes the workspace's
+/// `CATALOG.md` renders; a Host10 namespace takes the artifact's contracts
+/// and grant. Every other source keeps catalog 2.2.0, and without the feature
+/// `research_loops` the names are not in the catalog at all.
+#[test]
+fn a_source_may_register_research_commands_and_the_round_event() {
+    use aq_playbook_authoring::request;
+    use aq_server::playbooks::{domain::GrantScope, review_domain::CatalogProfile};
+    let commands = names(&[
+        "research.batch.start",
+        "research.round.start",
+        "research.loop.stop",
+        "research.policy.revise",
+    ]);
+    let events = names(&["aq.research.round_started"]);
+    let registered = request::registration_catalog(&commands, &events);
+    // Any other registration is validated against catalog 2.2.0 as before.
+    let other = notify();
+    let (_, capabilities) = request::registration_catalog(&other.commands, &other.events).unwrap();
+    assert_eq!(capabilities, other.capabilities);
+    assert_eq!(
+        request::pinned_catalog(&other).unwrap(),
+        aq_playbooks_compiler::docs::catalog_registry()
+    );
+    let mut mixed = commands.clone();
+    mixed.insert("work.delete".into());
+    assert!(request::registration_catalog(&mixed, &events).is_err());
+    if !cfg!(feature = "research_loops") {
+        assert!(registered.is_err());
+        return;
+    }
+    let (kept, capabilities) = registered.unwrap();
+    // The research capabilities, and operation.get, which reconciles a batch.
+    let mut expected = commands.clone();
+    expected.insert("operation.get".into());
+    assert_eq!(capabilities, expected);
+    // The completion event of research.batch.start comes with it.
+    assert!(kept.events.contains_key("aq.research.batch_completed"));
+    // The source is authored against catalog 2.11.0 whole.
+    let record = SourceRecord {
+        id: "research".into(),
+        binding: "aq.research".into(),
+        purpose: "Run a research loop".into(),
+        commands: commands.clone(),
+        events: events.clone(),
+        capabilities: capabilities.clone(),
+        ..notify()
+    };
+    let catalog = request::pinned_catalog(&record).unwrap();
+    let vendored: aq_playbook_host::model::Registry = serde_json::from_str(include_str!(
+        "../../../../../vendor/aq-host-catalog-2.11.0/registry.json"
+    ))
+    .unwrap();
+    assert_eq!(catalog, vendored);
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../../vendor/aq-host-catalog-2.11.0/manifest.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        aq_playbook_host::model::digest(&("2.11.0", &catalog)).unwrap(),
+        manifest["fingerprint"]
+    );
+    assert_eq!(request::catalog_for(&record, &catalog).unwrap(), kept);
+    // A record naming the round event alone is a research source too.
+    let event_only = SourceRecord {
+        commands: names(&["message.send"]),
+        capabilities: names(&["message.send"]),
+        ..record.clone()
+    };
+    assert_eq!(request::pinned_catalog(&event_only).unwrap(), vendored);
+    // The workspace describes them with 2.11.0's notes.
+    let facts = BTreeMap::new();
+    let files = request::workspace_files(
+        &record,
+        request::WorkspaceSource {
+            markdown: "Run rounds of experiments.\n",
+            facts: &facts,
+            facts_version: "settings-1",
+        },
+        &catalog,
+        None,
+    )
+    .unwrap();
+    for name in [
+        "research.batch.start",
+        "aq.research.round_started",
+        "millionths",
+    ] {
+        assert!(files["CATALOG.md"].contains(name), "{name}");
+    }
+    // A Host10 namespace takes the artifact's contracts and its grant.
+    let host10 = CatalogProfile::Host10;
+    for contract in kept.commands.values() {
+        assert!(
+            aq_playbook_host::accepts_command(&host10.registry(), contract),
+            "{}",
+            contract.name
+        );
+    }
+    for contract in kept.events.values() {
+        assert!(
+            aq_playbook_host::accepts_event(&host10.registry(), contract),
+            "{}",
+            contract.name
+        );
+    }
+    let grant = GrantScope {
+        workspace_id: Uuid::new_v4(),
+        project_id: Uuid::new_v4(),
+        recipients: vec![],
+        capabilities,
+    };
+    assert!(host10.validate_scope(&grant).is_ok());
+}

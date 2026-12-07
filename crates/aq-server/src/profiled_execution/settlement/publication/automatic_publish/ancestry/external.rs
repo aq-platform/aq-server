@@ -360,7 +360,10 @@ async fn granted_publication(
     aq_delivery::retained_publication::lock_publication(tx, report)
         .await
         .map_err(db)?;
-    if granted::in_flight(tx, report, None).await? {
+    if aq_delivery::retained_publication::in_flight(tx, report, None)
+        .await
+        .map_err(db)?
+    {
         return Err(refused("publication_in_flight"));
     }
     // A grant can retain a task ref without any outbound publication. Respect

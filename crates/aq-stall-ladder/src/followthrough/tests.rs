@@ -632,6 +632,41 @@ fn a_refused_action_moves_recovery_to_an_alternate_path() {
 }
 
 #[test]
+fn protected_ancestry_precedes_publication_repair_and_can_observe_a_new_head() {
+    let policy = Policy::v1();
+    let mut ledger = Ledger::default();
+    let mut obs = incident(T0 + 50 * MIN);
+    obs.transitions.retain(|t| t.task == A1);
+    obs.transitions[0].mechanism = "forge_observation".into();
+    obs.transitions[0]
+        .facts
+        .extend([HEAD_IN_MAIN.into(), catalog::GRANTED_HEAD_IN_MAIN.into()]);
+    let mut previous = None;
+    for _ in 0..3 {
+        let effects = step(&mut ledger, &obs, &policy);
+        let id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Run { id, command, .. } if command == "result.delivery.ancestry" => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("a new observation");
+        assert_ne!(previous, Some(id));
+        previous = Some(id);
+        ledger.settle(
+            id,
+            Outcome::Superseded {
+                reason: "published main moved".into(),
+            },
+            obs.now_ms,
+        );
+        obs.now_ms += MIN;
+    }
+}
+
+#[test]
 fn backoff_is_bounded_and_the_policy_validated() {
     let policy = Policy::v1();
     assert_eq!(policy.validate(), Ok(()));

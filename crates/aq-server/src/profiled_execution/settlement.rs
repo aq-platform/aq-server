@@ -16,12 +16,14 @@ mod owner;
 pub mod publication;
 pub(crate) use automatic::recover_held_for_retry_exact;
 pub use automatic::settle_after_record;
-pub(crate) use automatic::settle_workspace_checkpoint_locked;
 pub use automatic::{
     AutoDisposition, AutoSettlement, ReplacementFacts, record_replacement_facts,
     reworked_without_facts,
 };
 pub use automatic::{complete_by_playbook, recover_held_for_retry, return_by_playbook};
+pub(crate) use automatic::{
+    complete_reviewed_revision, reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
+};
 pub use facts::record_facts;
 
 /// The review requirement an offer must name for this validation policy body:
