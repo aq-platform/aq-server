@@ -8,6 +8,8 @@ publish.workspace = true
 playbook_calls = []
 # Spec 0017: the delivery source on catalog 2.5.0.
 project_environments = []
+# Epic research-loops: a source naming the research commands or events is authored on catalog 2.11.0.
+research_loops = []
 
 [dependencies]
 aq-internal-work = { path = "../aq-internal-work" }
