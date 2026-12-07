@@ -25,12 +25,13 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub mod action;
+pub(crate) mod handoff;
 pub mod inbox;
 
 mod answer;
 mod ask;
-pub(crate) use answer::record_in;
 pub use answer::{Recorded, answer, answer_choice, answer_in};
+pub(crate) use answer::{record_handoff_in, record_in};
 pub use ask::{ask, ask_checkpoint, ask_with};
 
 pub use aq_wait_engine::question::{
@@ -91,6 +92,10 @@ fn view(row: &sqlx::postgres::PgRow, with_answer: bool) -> Value {
     }
     if with_answer && let Some(answer) = row.get::<Option<String>, _>("answer") {
         value["answer"] = json!(answer);
+        let delivery: Option<Value> = row.get("delivery");
+        if let Some(delivery) = delivery.filter(|v| v["kind"] == "technical_handoff") {
+            value["technical_handoff"] = delivery;
+        }
         value["receipt_digest"] = json!(row.get::<Option<String>, _>("receipt_digest"));
         if let Some(selected) = row.get::<Option<String>, _>("selected_option_id") {
             value["selected_option_id"] = json!(selected);
@@ -121,7 +126,10 @@ pub async fn show(state: &AppState, node: Uuid, attempt: Uuid, decision_id: Uuid
     let mut tx = state.store.pool.begin().await?;
     let caller = waits::load_caller(state, &mut tx, node, attempt).await?;
     let row = sqlx::query(&format!(
-        "SELECT *,{CHECKPOINT_JSON} FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND workspace_id=$3 AND task_id=$4",
+        "SELECT *,{CHECKPOINT_JSON},
+         (SELECT refusal FROM supervisor_technical_handoffs h WHERE h.decision_id=question_decisions.decision_id)
+            AS handoff_refusal
+         FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND workspace_id=$3 AND task_id=$4",
     ))
     .bind(decision_id)
     .bind(caller.fence.scope.project_id)
@@ -131,7 +139,13 @@ pub async fn show(state: &AppState, node: Uuid, attempt: Uuid, decision_id: Uuid
     .await?
     .ok_or(QuestionError("not_found"))?;
     tx.commit().await?;
-    Ok(view(&row, true))
+    let mut question = view(&row, true);
+    if question["state"] == "pending"
+        && let Some(reason) = row.get::<Option<String>, _>("handoff_refusal")
+    {
+        question["technical_handoff_refusal"] = json!(reason);
+    }
+    Ok(question)
 }
 
 /// F4 `question.asked`: best-effort, after commit; carries only the decision ID.

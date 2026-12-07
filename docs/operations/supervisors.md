@@ -505,3 +505,45 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+## Relay technical evidence
+
+Use a technical handoff when a task needs to send evidence to its Graph
+parent or receive a versioned fixture from a partner task. The source
+task publishes its evidence with the existing `task.comment.add` grant.
+Start the comment body with `AQ technical evidence v1` on its own line,
+followed by one JSON object with these fields.
+
+| Field | Value |
+| --- | --- |
+| `recipient` | Object with the receiving `project_id` and `task_id` |
+| `evidence` | The technical findings or versioned fixture as a UTF-8 string, up to 14,000 bytes |
+| `sha256` | Lowercase hexadecimal SHA-256 of the decoded `evidence` string's UTF-8 bytes |
+
+Use the comment's operation UUID as its comment ID. For a pending fixture,
+the task briefs can pin the source comment UUID and initial revision
+so the requester can ask before the partner publishes.
+
+The asking task submits a free-text `question.ask` starting with
+`AQ technical handoff v1` on its own line, followed by one JSON object.
+
+| Field | Value |
+| --- | --- |
+| `transfer` | `{"kind":"to_parent","parent_task_id":"…"}` from a child or `{"kind":"from_partner","partner":{"project_id":"…","task_id":"…"}}` from the receiving task |
+| `comment_id` | Source comment UUID |
+| `revision` | Positive integer comment revision |
+| `sha256` | Optional expected digest when the asking task already has it |
+
+The supervisor reconciler checks the current project bindings and the
+parent edge for parent delivery. Across projects it acts under the
+approved receiving project supervisor or global supervisor. The source
+publication must name the exact recipient. Publishing the pinned comment
+wakes a pending transfer. An edited or deleted source comment, wrong
+recipient, or digest mismatch prevents delivery of that revision.
+
+After delivery, `question.show` includes a `technical_handoff` receipt
+with the receiving project, task, comment ID and revision. The decision
+inbox shows the same receipt, and AQ resumes eligible work through the
+original wait. Repeated requests for the same publication revision share
+one recipient comment. Approval questions, retry holds, and retained
+source custody continue through their own flows.
