@@ -1184,15 +1184,15 @@ async fn event_outstanding(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
     event: Uuid,
-) -> Result<Option<bool>> {
-    let status = sqlx::query_scalar::<_, Option<bool>>(
+) -> Result<Option<(bool, bool)>> {
+    let status = sqlx::query_as::<_, (Option<bool>, bool)>(
         "SELECT CASE
            WHEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
            WHEN status='engine_accepted' AND jsonb_typeof(engine_receipt->'runs')='array' THEN
              EXISTS (SELECT 1 FROM jsonb_array_elements_text(engine_receipt->'runs') AS r(id)
                      WHERE NOT playbook_run_finished($1,$2,r.id))
            WHEN status='unknown' THEN FALSE
-         END
+         END, fanout_complete
          FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1' AND event_id=$3",
     )
@@ -1201,7 +1201,7 @@ async fn event_outstanding(
     .bind(event)
     .fetch_optional(db)
     .await?;
-    Ok(status.flatten())
+    Ok(status.and_then(|(outstanding, fanned_out)| Some((outstanding?, fanned_out))))
 }
 
 #[derive(Clone, Copy)]
@@ -1288,13 +1288,20 @@ async fn due_one(
     now_ms: i64,
     timing: Timing,
 ) -> Result<Looked> {
-    let first_request: Option<Uuid> = sqlx::query_scalar(
+    let mut first_request: Option<Uuid> = sqlx::query_scalar(
         "SELECT operation_id FROM retained_publication_redispatch_requests
          WHERE report_id=$1 AND publication_operation_id IS NULL",
     )
     .bind(p.result_id)
     .fetch_optional(&mut *db)
     .await?;
+    if first_request.is_some()
+        && aq_delivery::retained_publication::superseded_first(db, p.result_id)
+            .await?
+            .is_some()
+    {
+        first_request = None;
+    }
     let bound = (now_ms, timing.run_bound_ms);
     let emission = emission(db, namespace, p, bound, first_request.is_some()).await?;
     let moving = result_facts(db, p.task_id, p.project_id, None).await?;
@@ -1414,12 +1421,14 @@ async fn emission(
             None => None,
         };
         emission.run_unfinished = match exact {
-            Some(outstanding) => {
-                // An operator queued its first publication (`queued`): an
-                // outstanding run that never requested it holds it only
-                // within the run bound ([`host10::announcement_held`]).
-                let bounded =
-                    queued && outstanding && !publication_requested(db, namespace, pending).await?;
+            Some((outstanding, fanned_out)) => {
+                // A completed fanout can lose its run before the first publish.
+                // Pending fanout still owns ordinary delivery. Explicit recovery
+                // retains its existing timeout even before fanout completes.
+                let bounded = outstanding
+                    && (queued || fanned_out)
+                    && now_ms.saturating_sub(emission.emitted_at_ms) >= run_bound_ms
+                    && !publication_requested(db, namespace, pending).await?;
                 host10::announcement_held(
                     outstanding,
                     emission.emitted_at_ms,
