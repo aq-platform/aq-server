@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """content-mtimes.py against real cargo: a shared target, branch switches with misleading mtimes."""
+import hashlib
 import json
 import os
 import re
@@ -254,6 +255,38 @@ class ContentMtimesTests(unittest.TestCase):
         self.checkout(mtime=OLD)  # Switching back after the recovery rebuilds only what changed.
         self.assertEqual(self.run_build(), ({"lib", "app"}, ("lib-a other 2 2", "tool-a")))
 
+    def test_invalid_entry_with_a_populated_cache_never_yields_old_source(self):
+        self.checkout()
+        self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+        source = "crates/lib/src/lib.rs"
+        lib_b = 'pub const NAME: &str = "lib-b";\n'
+        self.checkout({source: lib_b}, mtime=OLD)
+        state = self.cache / ".aq-content-mtimes.json"
+        data = json.loads(state.read_text())
+        data["entries"][source] = [hashlib.sha256(b"f\0" + lib_b.encode()).hexdigest(), False]
+        state.write_text(json.dumps(data))
+
+        self.assertEqual(self.run_build()[1], ("lib-b other 2 2", "tool-a"))
+        self.assertEqual(self.run_build(), (set(), ("lib-b other 2 2", "tool-a")))
+
+    def test_future_artifacts_with_missing_or_malformed_state_recover(self):
+        lib_b = {"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}
+        for index, bad_state in enumerate((None, "[]", '{"format":"aq-content-mtimes/1"}')):
+            with self.subTest(bad_state=bad_state):
+                self.cache = self.tmp / f"cache-{index}"
+                self.env["CARGO_TARGET_DIR"] = str(self.cache)
+                self.checkout(mtime=OLD)
+                self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+                self.advance_cache(3600 * 10**9, state=False)
+                state = self.cache / ".aq-content-mtimes.json"
+                if bad_state is None:
+                    state.unlink()
+                else:
+                    state.write_text(bad_state)
+                self.checkout(lib_b, mtime=OLD)
+                self.assertEqual(self.run_build()[1], ("lib-b other 2 2", "tool-a"))
+                self.assertEqual(self.run_build(), (set(), ("lib-b other 2 2", "tool-a")))
+
     def test_refuses_a_cache_it_must_not_clear(self):
         self.checkout()
         for cache in ("crates", "crates/lib", ".", "..", str(self.build / "Cargo.toml")):
@@ -275,6 +308,23 @@ class ContentMtimesTests(unittest.TestCase):
             self.run_build()
         self.assertIn(b"select a fresh build-owned target", refused.exception.stderr)
         self.assertEqual(binary.read_bytes(), original)
+
+    def test_unowned_cache_without_state_keeps_its_contents(self):
+        self.checkout()
+        self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+        (self.cache / ".aq-build-cache-owner").unlink()
+        state = self.cache / ".aq-content-mtimes.json"
+        state.unlink()
+        binary = self.cache / "debug/app"
+        original = binary.stat()
+        self.checkout({"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}, mtime=OLD)
+
+        with self.assertRaises(subprocess.CalledProcessError) as refused:
+            self.run_build()
+        self.assertIn(b"select a fresh build-owned target", refused.exception.stderr)
+        self.assertEqual(binary.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(binary.stat().st_ino, original.st_ino)
+        self.assertFalse(state.exists())
 
 
 if __name__ == "__main__":
