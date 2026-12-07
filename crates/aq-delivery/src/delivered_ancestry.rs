@@ -399,7 +399,10 @@ fn transitions(patch: &[u8], intermediate: Intermediate) -> Result<Paths<'_>, Re
 
 /// Require a shared changed path between the retained and amended task patches.
 pub(crate) fn related(original: &[u8], amended: &[u8]) -> bool {
-    match (transitions(original), transitions(amended)) {
+    match (
+        transitions(original, Intermediate::After),
+        transitions(amended, Intermediate::After),
+    ) {
         (Ok(original), Ok(amended)) => original.keys().any(|path| amended.contains_key(path)),
         _ => false,
     }
