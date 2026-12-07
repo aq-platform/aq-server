@@ -127,6 +127,8 @@ async fn publisher_inspection_preserves_the_original_request_and_bounds_rejectio
         .inspect_publication(&target(), original, TASK, None, &sha('b'))
         .await;
     assert_eq!(wrong["state"], "unavailable");
+    // Which read failed is bounded: a protocol mismatch is not a transport outage.
+    assert_eq!(wrong["failure"], "git_protocol");
     assert_eq!(
         git.operations(),
         ["operation.show", "capabilities", "operation.show"]

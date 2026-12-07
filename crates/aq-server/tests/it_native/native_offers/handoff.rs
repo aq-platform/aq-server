@@ -28,6 +28,9 @@ use aq_server::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "handoff/workspace_requests.rs"]
+mod workspace_requests;
+
 async fn auth(c: &Case) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     let bearer = format!("Bearer {}", c.env.env.credential);
@@ -182,7 +185,7 @@ async fn record_stopped_result(
     };
     let source = retain_checkpoint(c, binding, checkpoint).await;
     if handoff {
-        sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now())")
+        sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now()) ON CONFLICT(attempt_id) DO NOTHING")
             .bind(binding.attempt_id).bind(node_id).execute(pool).await.unwrap();
     }
     let report = ResultReport {
