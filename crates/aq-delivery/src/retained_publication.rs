@@ -1,8 +1,9 @@
 //! Inspection and recovery of an exact retained result's publication. Observation
-//! recovers a receipt without pushing. The same exact commit is sent again, under
-//! the same lease, only when its dispatch is proven not to have landed or an
-//! operator authorized it (`result.publication.redispatch`). Never releases source, accepts
-//! a result or changes a review gate.
+//! recovers a receipt without a new push; it may resume the current dispatch's own
+//! pre-dispatch aq-git intent under its original operation ID ([`resume`]). The same
+//! exact commit is sent again, under the same lease, only when its dispatch is proven
+//! not to have landed or an operator authorized it (`result.publication.redispatch`).
+//! Never releases source, accepts a result or changes a review gate.
 use crate::{
     DeliveryError,
     commands::{
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
+pub(crate) mod resume;
 type Result<T> = std::result::Result<T, DeliveryError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,7 +266,7 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
         .collect();
     Ok(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation; it never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -449,16 +451,50 @@ async fn observe(
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
         journal
     };
-    let observation = delivery
-        .reconcile_publication(target, operation, original, &identity.head, &journal)
-        .await;
+    // A selected journal that proves nothing defers to the current dispatch:
+    // its applied receipt, or that receipt after resuming its exact pre-dispatch intent.
+    let dispatch =
+        resume::bound_dispatch(db, delivery, target, identity, (original, &journal)).await?;
+    let observation = match &dispatch {
+        Some(bound) => {
+            let fence = bound["operation_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or(DeliveryError::Protocol)?;
+            delivery
+                .reconcile_publication(target, operation, fence, &identity.head, &bound["journal"])
+                .await
+        }
+        None => {
+            delivery
+                .reconcile_publication(target, operation, original, &identity.head, &journal)
+                .await
+        }
+    };
+    // A proven publication of the exact commit lets ordinary delivery go on.
+    let hold_cleared = observation["state"] == "published"
+        && observation["head"] == json!(identity.head)
+        && clear_publication_hold(db, identity).await?;
     let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "identity":identity,"target_ref":task_branch(identity.task_id),
-        "publisher":journal,
+        "publisher":journal,"dispatch":dispatch,"hold_cleared":hold_cleared,
         "observation":observation});
     sqlx::query("INSERT INTO retained_publication_recoveries(operation_id,publication_operation_id,report_id,request,evidence) VALUES($1,$2,$3,$4,$5)")
         .bind(operation).bind(original).bind(identity.report_id).bind(request).bind(&evidence).execute(&mut *db).await?;
     Ok(evidence)
+}
+/// Lift the `publication_stuck` hold of the exact result, if it has one.
+async fn clear_publication_hold(db: &mut PgConnection, identity: &Identity) -> Result<bool> {
+    Ok(sqlx::query(
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3",
+    )
+    .bind(identity.report_id)
+    .bind(identity.task_id)
+    .bind(PUBLICATION_HOLD)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
 }
 /// The refusal of a publication whose dispatch is not proven.
 fn reconciliation_required() -> Completion {

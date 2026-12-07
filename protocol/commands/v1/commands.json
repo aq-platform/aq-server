@@ -5597,7 +5597,7 @@
           }
         }
       },
-      "summary": "Recover a receipt for an exact retained result by observation only; never publishes, forces, releases or accepts",
+      "summary": "Recover a receipt for an exact retained result by observation, or by resuming the current dispatch's own pre-dispatch aq-git intent; never sends a new publication, forces, releases or accepts",
       "target": {
         "rule": "own"
       }
