@@ -14,7 +14,11 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     os::unix::fs::PermissionsExt,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -23,6 +27,8 @@ use uuid::Uuid;
 struct Graph {
     nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
     contexts: Arc<Mutex<HashMap<Uuid, Value>>>,
+    stall_context: Arc<AtomicBool>,
+    context_started: Arc<tokio::sync::Notify>,
     trees: Arc<Mutex<HashMap<Uuid, Value>>>,
     cursors: Arc<Mutex<Vec<Option<String>>>>,
     /// A first history page served instead of the synthetic one.
@@ -52,6 +58,10 @@ async fn read_node(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) ->
     found(g.nodes.lock().unwrap().get(&id))
 }
 async fn read_context(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
+    if g.stall_context.load(Ordering::SeqCst) {
+        g.context_started.notify_one();
+        return std::future::pending().await;
+    }
     found(g.contexts.lock().unwrap().get(&id))
 }
 async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
@@ -257,6 +267,79 @@ async fn setup() -> Fixture {
         server,
         _dir: dir,
     }
+}
+
+#[tokio::test]
+async fn swarm_remains_available_while_graph_titles_stall_and_recovers() {
+    let f = setup().await;
+    let pool = f.f.db.pool().await;
+    let (node, boot) = (f.f.node.node_id, f.f.node.boot_id);
+    let now = common::profiled::NOW;
+    super::dashboard_swarm::mark_seen(&pool, node, now).await;
+    super::dashboard_swarm::journal(&pool, node, boot, now).await;
+    let task_id = f.held();
+    f.put_context(
+        task_id,
+        alone(&task(task_id, f.w(), "Recovered title", "active")),
+    );
+    f.graph.stall_context.store(true, Ordering::SeqCst);
+    let app = aq_server::build_admin_router(f.f.state.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("aq_server::swarm_read=debug")
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let read = |path| {
+        let app = app.clone();
+        async move {
+            let start = Instant::now();
+            let response = app
+                .oneshot(
+                    Request::get(path)
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            eprintln!(
+                "{path} HTTP {} {}ms",
+                status.as_u16(),
+                start.elapsed().as_millis()
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let allocations = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            f.graph.context_started.notified(),
+        )
+        .await
+        .expect("Graph title request started");
+        read("/api/v1/swarm/allocations").await
+    };
+    let (slow, allocation) = tokio::join!(read("/api/v1/swarm"), allocations);
+    let evidence = &allocation["data"]["machines"][0]["nodes"][0];
+    assert_eq!(evidence["boot_id"], json!(boot));
+    assert_eq!(evidence["allocation"]["compute_claims"], 1);
+    let title = |body: &Value| {
+        body["data"]["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["nodes"].as_array().unwrap())
+            .flat_map(|n| n["agents"].as_array().unwrap())
+            .find(|a| a["task"]["id"] == json!(task_id))
+            .unwrap()["task"]["title"]
+            .clone()
+    };
+    assert_eq!(title(&slow), task_id.to_string());
+    f.graph.stall_context.store(false, Ordering::SeqCst);
+    assert_eq!(title(&read("/api/v1/swarm").await), "Recovered title");
 }
 impl Fixture {
     fn w(&self) -> Uuid {

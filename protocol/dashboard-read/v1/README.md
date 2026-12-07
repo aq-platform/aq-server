@@ -153,6 +153,22 @@ fell in that window (`samples_15m` is 0). Samples are stored at most once per
 5 s per node. `agent_max` is the sum of the node slot
 totals, and absent when any total is unknown.
 
+Owner deployment automation reads `GET /api/v1/swarm/allocations`. Its
+all-authorized envelope contains `data.owner_availability` and
+`data.machines[]`, with each machine's `id`, `control`, and `nodes[]`.
+Each node has `node_id`, `boot_id`, `health`, `last_seen_at`,
+`worker_version`, `capability_observed_at`, `slot_availability`,
+`allocation`, and `fresh_until`. Allocation schema version 1 counts
+unreleased compute claims and every non-stopped manual session, including
+pending sessions. The journal can also contain worker-local recovery holds.
+Use evidence only while the envelope and target node are fresh and the
+journal confirms the node's current boot. A null allocation means evidence
+is unavailable for that node. HTTP 503 means the snapshot could not be read
+in full. A worker replacement must defer for missing or expired evidence,
+active claims, manual sessions, or local recovery holds.
+The server tracing target `aq_server::swarm_read=debug` records the stages
+of both reads, with elapsed milliseconds and the stage outcome.
+
 Slot-holding attempts (additive, 2026-11-17): a node's `agents` lists every
 attempt that holds a slot on it, not only the running ones, so the rows of a
 node equal its `slots.occupied` (both count `execution_attempts.holds_task`).
