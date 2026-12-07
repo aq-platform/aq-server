@@ -391,3 +391,50 @@ fn insertion_boundaries_preserve_added_lines_but_do_not_prove_deleted_text_staye
         Survival::Unverifiable { .. }
     ));
 }
+
+#[test]
+fn overlap_review_lists_all_and_only_precise_paths_and_refuses_a_revert() {
+    let repo = Repo::new();
+    std::fs::create_dir(repo.path().join("reviewer")).unwrap();
+    let files = ["reviewer/actions.ts", "standby-premium.test.ts"];
+    let keep = "keep.ts";
+    let document: String = (1..=16).map(|line| format!("line {line}\n")).collect();
+    for path in files.into_iter().chain([keep]) {
+        repo.write(path, &document);
+    }
+    let base = repo.commit();
+    let retained = document.replace("line 2\n", "retain behavior\n");
+    for path in files.into_iter().chain([keep]) {
+        repo.write(path, &retained);
+    }
+    let head = repo.commit();
+    let later = retained.replace("retain behavior\n", "keep behavior with a later edit\n");
+    for path in files {
+        repo.write(path, &later);
+    }
+    let other_tail = |doc: &str| doc.replace("line 16\n", "adjust the tail\n");
+    let main = repo.write(keep, &other_tail(&retained)).commit();
+    for (first, second) in repo.patches(&base, &head, &main) {
+        assert_eq!(
+            reviewable_overlaps(&first, &second)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.path)
+                .collect::<Vec<_>>(),
+            files
+        );
+        assert!(matches!(
+            survival(&first, &second),
+            Survival::Unverifiable { .. }
+        ));
+        assert!(reviewable_overlaps(&first, &second[..second.len() - 1]).is_err());
+    }
+    // A same-file edit can restore the original hunk while retaining an
+    // unrelated edit elsewhere in that file. The full blob then differs.
+    let reverted = repo.write(files[0], &other_tail(&document)).commit();
+    let undone = repo.diff(&head, &reverted, false);
+    assert_eq!(
+        reviewable_overlaps(&repo.diff(&base, &head, false), &undone),
+        Err("an original change was reverted")
+    );
+}

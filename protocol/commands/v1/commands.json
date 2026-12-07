@@ -5168,6 +5168,308 @@
     {
       "cli": [
         "result",
+        "delivery",
+        "overlap",
+        "accept"
+      ],
+      "grant": "result.delivery.overlap.accept",
+      "kind": "mutation",
+      "name": "result.delivery.overlap.accept",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:733f640f6e66a92db7d7a1427628f8718690561e936353bff01b25a7f6f6e4bb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "commands": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "command": {
+                      "maxLength": 2048,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "exit_code": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "command",
+                    "exit_code"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "review_digest": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id",
+              "review_digest",
+              "acceptance",
+              "commands",
+              "reviewed_paths"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:733f640f6e66a92db7d7a1427628f8718690561e936353bff01b25a7f6f6e4bb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "commands": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "command": {
+                      "maxLength": 2048,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "exit_code": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "command",
+                    "exit_code"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "review_digest": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id",
+              "review_digest",
+              "acceptance",
+              "commands",
+              "reviewed_paths"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        }
+      },
+      "summary": "Record fulfillment evidence for every pinned criterion and overlapping path on exact fast-forward main with passing behavior tests and trusted main CI",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "delivery",
+        "overlap",
+        "show"
+      ],
+      "grant": "result.read",
+      "kind": "read",
+      "name": "result.delivery.overlap.show",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6febb2805f9c84f3302939b64495d07adbef6544770024566906d449f6f20d7d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "report_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6febb2805f9c84f3302939b64495d07adbef6544770024566906d449f6f20d7d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "report_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        }
+      },
+      "summary": "Read the original retained patch, later patch, exact overlapping paths, pinned criteria and current main CI for a fast-forward review, or its recorded settlement",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
         "detail"
       ],
       "grant": "result.read",

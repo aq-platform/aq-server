@@ -346,7 +346,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
-        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction"
+        | "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap" => {
             const { &[req("repository_id", UUID)] }
         }
         // profiled_execution/human_results/publication.rs::inspect (`Inspection`)

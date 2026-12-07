@@ -102,7 +102,8 @@ async fn project_body(
     }
     // Graph actions require an exclusive workspace. These routes bind their
     // data directly to the project.
-    if !reads_own_project(project, method, uri.path()) && !publication_recovery(method, uri.path())
+    if !reads_own_project(project, method, uri.path())
+        && !project_result_delivery(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
@@ -116,23 +117,34 @@ async fn project_body(
     Ok(body)
 }
 
-fn publication_recovery(method: &Method, path: &str) -> bool {
-    method == Method::POST
-        && matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            [
-                "",
-                "api",
-                "projects",
-                _,
-                "results",
-                _,
-                "revisions",
-                _,
-                "publication",
-                "reconcile" | "redispatch"
-            ]
-        )
+fn project_result_delivery(method: &Method, path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "publication",
+            "reconcile" | "redispatch",
+        ] => method == Method::POST,
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "delivery",
+            "overlap",
+        ] => matches!(*method, Method::GET | Method::POST),
+        _ => false,
+    }
 }
 
 /// These reads are scoped by a project key in AQ storage.
