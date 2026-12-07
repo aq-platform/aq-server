@@ -4,7 +4,7 @@
 //! owner, through the server's admin nest.
 use crate::{Error, Server, SourceKind, SourceRecord, complete, store, view};
 use aq_internal_work::Purpose;
-use aq_playbooks_compiler::{docs, draft};
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, Path, State},
@@ -96,6 +96,9 @@ struct Register {
     markdown: String,
     commands: BTreeSet<String>,
     events: BTreeSet<String>,
+    #[cfg(feature = "playbook_calls")]
+    #[serde(default)]
+    callees: Vec<String>,
 }
 
 fn name(what: &str, value: &str, max: usize) -> Result<(), Error> {
@@ -122,9 +125,8 @@ async fn register<S: Server, O, E: From<Error>>(
     if body.purpose.trim().is_empty() || body.purpose.len() > 1024 {
         return Err(Error::Invalid("purpose must be 1 to 1024 bytes".into()).into());
     }
-    let (_, capabilities) =
-        draft::retain_registry(&docs::catalog_registry(), &body.commands, &body.events)
-            .map_err(|e| Error::Invalid(format!("{e}; name commands and events of the catalog")))?;
+    // Validated against the catalog the source will be authored with.
+    let (_, capabilities) = crate::request::registration_catalog(&body.commands, &body.events)?;
     if capabilities.is_empty() {
         return Err(Error::Invalid("a source needs at least one command".into()).into());
     }
@@ -139,6 +141,8 @@ async fn register<S: Server, O, E: From<Error>>(
         events: body.events,
         capabilities,
         facts: vec![],
+        #[cfg(feature = "playbook_calls")]
+        callees: body.callees,
         revision: 0,
     };
     // Create only: a source that exists keeps its document, binding and

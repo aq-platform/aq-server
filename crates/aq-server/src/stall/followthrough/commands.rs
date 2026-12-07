@@ -1,0 +1,435 @@
+use super::{
+    RECOVERY, Recovery, Result, admission, ancestry,
+    observe::{self, Pending},
+};
+use crate::{AppState, profiled_execution::settlement::publication::ancestry as delivery_ancestry};
+use aq_command_registry::{CommandRequest, Principal};
+use aq_stall_ladder::followthrough::{Actor, Effect, Grant, Outcome};
+use aq_supervisor_control::read::{self, ReadOwner};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use std::collections::BTreeMap;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PROJECT_COMMANDS: &[&str] = &[
+    "result.publication.reconcile",
+    "result.delivery.ancestry",
+    "task.retry",
+];
+const GLOBAL_COMMANDS: &[&str] = &["result.publication.redispatch"];
+const PLAYBOOK_COMMANDS: &[&str] = &["playbook.event.retry", "playbook.driver.recover"];
+
+/// The same owner approval and scope as the supervisor owner bridge. Shared
+/// Graph workspaces and installation-wide playbook control require global scope.
+pub(super) struct Authority {
+    actor_id: Uuid,
+    can_write: bool,
+}
+
+pub(super) async fn authorities(pool: &PgPool) -> Result<BTreeMap<Actor, Authority>> {
+    let rows: Vec<(Option<Uuid>, Uuid, bool)> = sqlx::query_as(
+        "SELECT i.project_id,c.actor_id,i.project_id IS NULL OR EXISTS (
+           SELECT 1 FROM project_execution_bindings b WHERE b.project_id=i.project_id
+             AND b.binding->>'graph_workspace_id'<>'00000000-0000-0000-0000-000000000000'
+             AND NOT EXISTS (SELECT 1 FROM project_execution_bindings o
+               WHERE o.project_id<>b.project_id AND o.binding->>'graph_workspace_id'=b.binding->>'graph_workspace_id')
+         ) FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id)
+         JOIN users u ON u.id=c.approved_by AND u.role='owner' WHERE c.enabled",
+    ).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(project, actor_id, can_write)| {
+            (
+                project.map_or(Actor::GlobalSupervisor, Actor::ProjectSupervisor),
+                Authority {
+                    actor_id,
+                    can_write,
+                },
+            )
+        })
+        .collect())
+}
+
+pub(super) fn grants(actors: &BTreeMap<Actor, Authority>, playbooks: bool) -> Vec<Grant> {
+    let mut grants = Vec::new();
+    for (&actor, authority) in actors {
+        if !authority.can_write {
+            continue;
+        }
+        let global = actor == Actor::GlobalSupervisor;
+        for command in PROJECT_COMMANDS
+            .iter()
+            .chain(GLOBAL_COMMANDS.iter().filter(|_| global))
+            .chain(PLAYBOOK_COMMANDS.iter().filter(|_| global && playbooks))
+        {
+            grants.push(Grant {
+                actor,
+                command: (*command).into(),
+            });
+        }
+    }
+    grants
+}
+
+async fn owner(
+    pool: &PgPool,
+    actor: Actor,
+    project: Uuid,
+    command: &str,
+    playbooks: bool,
+) -> Result<Option<ReadOwner>> {
+    if matches!(actor, Actor::ProjectSupervisor(own) if own != project) {
+        return Ok(None);
+    }
+    let actors = authorities(pool).await?;
+    if !grants(&actors, playbooks)
+        .iter()
+        .any(|g| g.actor == actor && g.command == command)
+    {
+        return Ok(None);
+    }
+    let mut tx = pool.begin().await?;
+    let user = match read::owner(&mut tx, actors[&actor].actor_id).await {
+        Ok(user) => Some(user),
+        Err(error) if error.0 == StatusCode::FORBIDDEN => None,
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "supervisor approval read: {} {}",
+                error.0,
+                error.1
+            ));
+        }
+    };
+    tx.commit().await?;
+    Ok(user)
+}
+
+async fn request(
+    state: &AppState,
+    row: &Pending,
+    command: &str,
+    id: Uuid,
+    version: u64,
+    granted_ancestry: Option<&Value>,
+) -> Result<Option<CommandRequest>> {
+    let (project, report, revision, repository) =
+        (row.project, row.report, &row.revision, row.repository);
+    let params = match command {
+        "result.publication.reconcile" if row.publication.is_some() => {
+            json!({"project_id":project,"report_id":report,"revision":revision,
+            "repository_id":repository,"publication_operation_id":row.publication})
+        }
+        "result.publication.redispatch" => {
+            json!({"project_id":project,"report_id":report,"revision":revision,
+            "repository_id":repository})
+        }
+        "playbook.event.retry" if row.held_event.is_some() => json!({"event_id":row.held_event}),
+        "playbook.driver.recover" => json!({}),
+        "task.retry" => {
+            let fresh = row.settlement_hold.as_deref() == Some("delivery_unpublished");
+            if !fresh && !observe::terminal_publication_refusal(state, row.report).await? {
+                return Ok(None);
+            }
+            json!({"project_id":project,"task_id":row.task,"expected_version":version.to_string(),"fresh":fresh})
+        }
+        "result.delivery.ancestry" if row.git_granted => match granted_ancestry {
+            Some(params) => params.clone(),
+            None => return Ok(None),
+        },
+        "result.delivery.ancestry" => match ancestry::evidence(state, row).await? {
+            Some(params) => params,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(CommandRequest {
+        operation_id: Some(id),
+
+        params: serde_json::from_value(params)?,
+        ..Default::default()
+    }))
+}
+
+fn refused(reason: &str) -> Outcome {
+    Outcome::Refused {
+        reason: reason.into(),
+    }
+}
+
+pub(super) async fn run(
+    state: &AppState,
+    router: &Router,
+    effect: &Effect,
+    active: bool,
+    granted_ancestry: &BTreeMap<Uuid, Value>,
+) -> Result<Outcome> {
+    let Effect::Run {
+        id,
+        actor,
+        project,
+        task,
+        subject,
+        command,
+        admission_capacity,
+        ..
+    } = effect
+    else {
+        unreachable!("command effect")
+    };
+    let pool = &state.store.pool;
+    let Some(user) = owner(
+        pool,
+        *actor,
+        *project,
+        command,
+        state.config.playbooks.is_some(),
+    )
+    .await?
+    else {
+        return Ok(refused("supervisor authority unavailable"));
+    };
+    let frozen: Option<(Uuid, Uuid, Option<Uuid>, sqlx::types::Json<CommandRequest>)> = sqlx::query_as(
+        "SELECT owner_id,attempt_id,publication_operation_id,request FROM supervisor_followthrough_commands WHERE operation_id=$1",
+    ).bind(id).fetch_optional(pool).await?;
+    let current = observe::pending(pool, Some(*subject))
+        .await?
+        .pop()
+        .filter(|row| row.project == *project && row.task == *task);
+    let (payload, attempt, dispatch) = if let Some((
+        owner,
+        attempt,
+        dispatch,
+        sqlx::types::Json(request),
+    )) = frozen
+    {
+        if user.id != owner {
+            return Ok(refused("supervisor approval changed"));
+        }
+        let current = current.as_ref().filter(|row| row.attempt == attempt);
+        // Graph may already have accepted the frozen write even when AQ has
+        // yet to receive its answer. Re-enter the owner settlement to read it.
+        let ancestry = command == "result.delivery.ancestry";
+        let replay_ancestry = ancestry && current.is_some_and(|row| row.ancestry_dispatched);
+        let finalize_ancestry = ancestry && current.is_none() && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM delivery_ancestry_receipts x JOIN profiled_auto_settlements s
+               USING (report_id,attempt_id)
+             WHERE x.report_id=$1 AND x.attempt_id=$2 AND s.disposition='confirmed'
+             AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=x.report_id
+                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')))",
+        ).bind(subject).bind(attempt).fetch_one(pool).await?;
+        if !finalize_ancestry && (current.is_none() || (!active && !replay_ancestry)) {
+            // The observation changed after journaling. Check receipts retained by
+            // the owner routes before retiring the old intent.
+            let applied: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE operation_id=$1)
+                 OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE operation_id=$1)
+                 OR EXISTS(SELECT 1 FROM owner_task_retry_intents WHERE operation_id=$1 AND released_at IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$2
+                       AND state='published' AND evidence->>'operation_id'=$1::uuid::text)
+                 OR ($4 AND EXISTS(
+                     SELECT 1 FROM delivery_ancestry_receipts x JOIN profiled_auto_settlements s
+                       USING (report_id, attempt_id)
+                     JOIN delivery_decisions d ON d.result_id=x.report_id
+                     WHERE x.report_id=$3 AND x.attempt_id=$2
+                       AND s.disposition='confirmed' AND d.decision='completed'))",
+            ).bind(id).bind(attempt).bind(subject).bind(ancestry).fetch_one(pool).await?;
+            return Ok(if applied {
+                Outcome::Done
+            } else {
+                refused("result is no longer current")
+            });
+        }
+        if *admission_capacity
+            && !replay_ancestry
+            && let Some(row) = current
+            && !admission::still_helps(state, row).await?
+        {
+            return Ok(Outcome::Superseded {
+                reason: "the current admission charges changed".into(),
+            });
+        }
+        (request, attempt, dispatch)
+    } else {
+        let Some(row) = current.filter(|_| active) else {
+            return Ok(refused("result is no longer current"));
+        };
+        if *admission_capacity && !admission::still_helps(state, &row).await? {
+            return Ok(Outcome::Superseded {
+                reason: "the current admission charges changed".into(),
+            });
+        }
+        let graph = state
+            .agent_access
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Graph unavailable"))?;
+        let Some(raw) = observe::node(graph, row.workspace, *task)
+            .await?
+            .filter(|raw| {
+                raw["task_state"] == "active"
+                    && raw["retired"] == false
+                    && raw["deleted"] == false
+                    && observe::project_of(raw).is_none_or(|actual| actual == *project)
+            })
+        else {
+            return Ok(refused("Graph task is outside the recovery scope"));
+        };
+        let version = raw["version"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("Graph task version absent"))?;
+        let Some(request) = request(
+            state,
+            &row,
+            command,
+            *id,
+            version,
+            granted_ancestry.get(subject),
+        )
+        .await?
+        else {
+            if command == "result.delivery.ancestry" && row.git_granted {
+                return Ok(Outcome::Superseded {
+                    reason: "the current protected delivery evidence changed".into(),
+                });
+            }
+            return Ok(refused("required recovery evidence is unavailable"));
+        };
+        if command == "result.publication.redispatch" && row.dispatch.is_none() {
+            return Ok(refused("current publication dispatch is unavailable"));
+        }
+        sqlx::query("INSERT INTO supervisor_followthrough_commands(operation_id,owner_id,attempt_id,publication_operation_id,request) VALUES($1,$2,$3,$4,$5)")
+            .bind(id).bind(user.id).bind(row.attempt).bind(row.dispatch).bind(sqlx::types::Json(&request))
+            .execute(pool).await?;
+        (request, row.attempt, row.dispatch)
+    };
+
+    let spec = crate::commands::registry()
+        .get(command)
+        .ok_or_else(|| anyhow::anyhow!("unregistered recovery command"))?;
+    let route = spec
+        .route(Principal::Owner)
+        .ok_or_else(|| anyhow::anyhow!("recovery command has no owner route"))?;
+    let forward = spec
+        .forward(route, &payload, None)
+        .map_err(|error| anyhow::anyhow!(error.0))?;
+    if let Actor::ProjectSupervisor(own) = actor
+        && !aq_supervisor_control::owner::names_only(
+            *own,
+            &axum::http::Method::POST,
+            &forward.uri,
+            forward.body.as_ref(),
+        )
+    {
+        return Ok(refused("command exceeds the project supervisor scope"));
+    }
+    let mut request = Request::builder()
+        .method(forward.method)
+        .uri(forward.uri)
+        .header("x-aq-request", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&forward.body)?))?;
+    request.extensions_mut().insert(user.clone());
+    let recovery = Recovery {
+        operation: *id,
+        attempt,
+        publication: dispatch,
+    };
+    let reply = RECOVERY
+        .scope(
+            recovery,
+            aq_supervisor_control::owner::DELEGATED_OWNER
+                .scope(user, router.clone().oneshot(request)),
+        )
+        .await?;
+    let status = reply.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(reply.into_body(), 65_536).await?).unwrap_or_default();
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        anyhow::bail!("recovery command {command} returned {status}");
+    }
+    if command == "result.delivery.ancestry" && body.get("delivery").is_some() {
+        match body["settlement"]["settled"].as_str() {
+            Some("completed") => return Ok(Outcome::Done),
+            Some("pending") => anyhow::bail!("ancestry settlement is awaiting a Graph receipt"),
+            Some(reason) => return Ok(refused(&format!("ancestry settlement: {reason}"))),
+            None => anyhow::bail!("ancestry delivery omitted its settlement outcome"),
+        }
+    }
+    if status == StatusCode::CONFLICT
+        && command == "result.delivery.ancestry"
+        && let Some(message) = body["message"].as_str()
+        && [
+            delivery_ancestry::PUBLISHED_HEAD_CHANGED,
+            delivery_ancestry::SYNC_CHANGED,
+            delivery_ancestry::PUBLICATION_IN_FLIGHT,
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+    {
+        return Ok(Outcome::Superseded {
+            reason: message.into(),
+        });
+    }
+    if status == StatusCode::CONFLICT && command == "playbook.event.retry" {
+        // The route has no operation ID. Re-delivery is a guarded transition
+        // of this exact occurrence, so it may already have been requeued.
+        let event: Uuid = serde_json::from_value(payload.params["event_id"].clone())?;
+        let requeued = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM playbook_outbox WHERE event_id=$1 AND status<>'unknown')",
+        )
+        .bind(event)
+        .fetch_one(pool)
+        .await?;
+        if requeued {
+            return Ok(Outcome::Done);
+        }
+    }
+    if !status.is_success()
+        || matches!(
+            body["disposition"].as_str(),
+            Some("rejected" | "conflict" | "refused")
+        )
+    {
+        return Ok(refused(
+            body["reason"]
+                .as_str()
+                .or_else(|| body["message"].as_str())
+                .unwrap_or_else(|| status.canonical_reason().unwrap_or("command refused")),
+        ));
+    }
+    if command == "playbook.driver.recover" {
+        return driver_recovery_outcome(&body);
+    }
+    Ok(Outcome::Done)
+}
+
+fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
+    match body["reconciled"].as_u64() {
+        Some(0) => Ok(refused("the driver found no operations to reconcile")),
+        Some(_) => Ok(Outcome::Done),
+        None => anyhow::bail!("driver recovery receipt omitted its count"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_requires_a_driver_receipt_showing_work() {
+        assert!(matches!(
+            driver_recovery_outcome(&json!({"reconciled":0})).unwrap(),
+            Outcome::Refused { .. }
+        ));
+        assert_eq!(
+            driver_recovery_outcome(&json!({"reconciled":1})).unwrap(),
+            Outcome::Done
+        );
+        assert!(driver_recovery_outcome(&json!({})).is_err());
+    }
+}

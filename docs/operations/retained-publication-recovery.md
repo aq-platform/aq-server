@@ -158,8 +158,8 @@ when either holds for the result's current dispatch:
   equals the lease (absent when the lease is none). The host records a
   `not_landed` re-dispatch before calling Git. A dispatch that did land still
   recovers its receipt by observation, without a second push.
-- **Authorized.** An owner or the global supervisor ran
-  `result.publication.redispatch` (project supervisors are refused):
+- **Authorized.** An owner, global supervisor or the result's project
+  supervisor ran `result.publication.redispatch`:
 
   ```sh
   aq run result.publication.redispatch \
@@ -174,6 +174,30 @@ when either holds for the result's current dispatch:
   Repeating the operation ID returns the same receipt; another ID for the same
   dispatch conflicts.
 
+When `result.publication.show` returns `operations: []`, use the same command
+to queue first publication of a current eligible result. The receipt has
+`state: "queued"` and `publication_operation_id: null`. The active delivery
+playbook receives a fresh `aq.work.result_ready` event and uses the ordinary
+publication preflight and lease. Reuse the request and its operation ID on
+uncertain transport. AQ records one first-publication request per result and
+uses the existing dispatch fence to prevent duplicate pushes. The receipt
+itself never changes; `result.publication.show` lists each request under
+`redispatches`, with `state: "dispatched"` and the `publication_operation_id`
+of the operation that carried it out once there is one. If the fresh event's
+run ends without requesting the publication and its end is never on record
+(an engine restart), the result is announced again after Settings
+`delivery-limits.longest_check_wait_ms` plus `decision_repeat_ms`.
+
+The dispatcher (the `aq.work.result_ready` emitter of each driver quantum and
+the delivery operation runner) logs under the target `aq_delivery_dispatch`:
+one tick per pass (`aq_delivery_dispatch::tick`, DEBUG, counts of due, waiting,
+announced, skipped and failed results), each claimed result (INFO, with its
+task, result, event and any queued redispatch) and each failure (WARN).
+`platform.diagnostics` returns them under `delivery_dispatch` (`ticks` and
+`lines`). A result whose check, Graph read or event fails, or whose Graph task
+is no longer active, is skipped and goes behind the others; it no longer stops
+the announcement of every other result.
+
 Each re-dispatch replaces exactly one dispatch (`retained_publication_redispatches`
 is an immutable chain from `retained_publication_dispatches`); aq-git's lease
 still refuses to overwrite anything else. When neither holds, the host refuses
@@ -185,49 +209,95 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
-## Announce a result whose publication was never dispatched
+## A published result whose pull request was never opened
 
-Migration 0220 covers the case where `result.publication.show` lists **no**
-operation for a `result_ready` result (live 2026-12-06: aq-worker result
-`ef88c769`, zero operations after 90 minutes; four aq-server results the same).
-Nothing was dispatched, so `reconcile` (which needs a
-`publication_operation_id`) cannot help. Two emitter defects could cause it:
+Task 2c3d4e5f (live 2026-12-06, canary result 1ae25abf): a publication
+operation completed `published` after the run that asked for it had stopped
+waiting for it (its join deadline passed while the operation runner stalled).
+No run went on to `pull_request.open`, and the task stayed held as
+`result_ready` with the wake `delivery_reconciliation`. The next run's
+duplicate `branch.publish` looked only at aq-git's journal and observation
+receipts, and was refused `reconciliation_required`.
 
-- The result's last `aq.work.result_ready` counted as outstanding while any run
-  of it was not in the engine's run history, with no bound. A run lost across
-  a server restart before it requested the publication therefore held the
-  result back for good. Such a run now holds it back only within Settings
-  `longest_check_wait_ms` + `decision_repeat_ms` of the announcement (62
-  minutes by default). Once a run has requested the result's `branch.publish`,
-  the result still waits for that run.
-- One result whose Graph task could not be read (or whose event could not be
-  built) rolled back the whole announcement pass, every pass, so that no
-  result of the namespace was announced. It is now skipped (looked at again
-  behind the others), and the pass reports `announcing results` in the driver's
-  reason.
+The host's own retained `published` completion of the exact result is now a
+receipt: a later `branch.publish` of the same task, project, attempt, result,
+commit and frozen publication target answers `published` at once, without
+observing aq-git and without pushing. Recovery needs no command: the ordinary
+timer announces the result again (Settings `delivery-limits.decision_repeat_ms`
+after the last announcement, once its run has ended), and that run reuses the
+publication and opens or finds the task's pull request (`open_or_find`, or the
+recorded pull request). Repeating it pushes nothing and opens no second pull
+request. `result.publication.redispatch` still refuses a result that is
+already published.
 
-To announce such a result at once, an owner or the global supervisor runs the
-same `result.publication.redispatch`. For a result with no dispatch, it resets
-the result's announcement state, so the next delivery pass sends
-`aq.work.result_ready` and the playbook run dispatches the first publication.
-It pushes nothing itself and refuses a result with a delivery decision. The
-receipt has `state: announce_requested`, `publication_operation_id: null` and
-`previous_announcement` (the emission it replaced, as evidence of why the
-result waited). Repeating the operation ID returns the same receipt. For
-`ef88c769` (use the aq-worker project's ID, as in `result.publication.show`):
+While a result is in that state, the task read's `result_ready` wait carries
+`reason_code: "published_without_pull_request"` and names the publication
+operation and commit. The operation runner logs each answer under
+`aq_delivery_dispatch` (INFO `delivery operation answered`, with the command,
+outcome and diagnostic code), and a reused publication logs
+`reason=published_by_host_operation`; `platform.diagnostics` returns both under
+`delivery_dispatch`.
+
+## Record a pull request merged outside delivery
+
+Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores
+the exact retained commit to its task branch `aq/<task>` and opens the pull
+request after the original dispatch was lost. GitHub merges it, but AQ holds
+no publication, pull request or merge for the result: the task waits as
+`result_ready` with no linked pull request and its dependents wait with it.
+Observed on protected `main`: aq-git PR 32 (merge `42c80caf`, task
+`95e78df1`) and aq-playbooks PR 22 (merge `20d1d2b7`, task `2772df03`).
+
+An owner or the result's project supervisor records the merge:
 
 ```sh
-aq run result.publication.redispatch \
-  --param project_id=AQ_WORKER_PROJECT \
-  --param repository_id=05bc6a33-1f3f-5e71-97ba-56c855715cb5 \
-  --param report_id=ef88c769-9f9d-4c55-ab5a-d667a2839088 \
-  --param revision=c2053a658b5d823b28463cc0f2ece5577b0cfef50e55aae291c6bb67f63de0b8 \
-  --param operation_id=$(uuidgen) --json
+aq run result.delivery.merged \
+  --param project_id=PROJECT --param repository_id=REPOSITORY \
+  --param report_id=RESULT --param revision=REVISION \
+  --param attempt_id=ATTEMPT --param assignment_generation=GENERATION \
+  --param pull_request=32 --param operation_id=$(uuidgen) --json
 ```
 
-Then `result.publication.show` lists the new `branch.publish` operation after
-the next delivery pass. If it still lists none, the driver's reason for
-`announcing results` names what fails.
+`pull_request` is optional. AQ itself reads the forge (no write): the one
+merged pull request from `aq/<task>` into the onboarded default branch, and
+that branch's protection. It refuses unless all of these hold:
+
+- the exact current result of a stopped Git-granted attempt that still holds
+  its task, at the named attempt and assignment generation, with no
+  completion or return decided on it, under the actor and settlement fences;
+- the project's current delivery target is the result's repository and
+  binding generation;
+- the base is protected (classic protection or an active ruleset)
+  (`base_not_protected`), the pull request merged from the task branch into it
+  (`wrong_target`, `no_merged_pull_request`, `pull_request_differs`) and
+  GitHub reports its merge commit (`no_merge_commit`);
+- the merged head is the exact retained commit, or, for a branch updated
+  with main, central aq-git proves that the merge is on the synced main
+  (`merge_not_in_synced_main`), that the merged head contains the retained
+  commit (`retained_head_not_merged`) and that every change of the retained
+  result survived the update, judged as `result.delivery.ancestry` judges
+  it (`delivered_change_reverted`, `delivery_unverifiable`).
+
+A verified merge is recorded once per result: the same
+`delivery_merge_evidence` the playbook's own merge records (with the retained
+head as its expected head), the task's merged pull request for `work.read`,
+and an immutable receipt in `delivery_external_merges`. Repeating the request
+returns that receipt; a fresh operation ID for the same result (for example
+after a supervisor restart) also returns the first receipt and records
+nothing. A `publication_stuck` hold on the result ends, as a redispatch ends
+it. Other holds stay with their owners.
+
+The command pushes, merges, settles and approves nothing. The result's new
+pull request facts announce it again to the delivery playbook. Its
+`branch.publish`, `pull_request.open`, `pull_request.await_checks` and
+`pull_request.merge` then answer from the recorded merge (`published` at the
+retained head, `opened` with the merged pull request, `passed`, `merged`)
+without any forge write, at the project's current target only. The playbook
+still makes its own decisions, and `work.complete` settles the task through
+the ordinary settlement, which completes it in Graph and readies its
+dependents. If no run picks the result up, re-send `aq.work.result_ready`
+with `playbook.event.retry`. A squash or rebase merge of an updated branch
+cannot be judged (`delivery_unverifiable`) and needs an owner decision.
 
 ## Evidence and release prerequisites
 

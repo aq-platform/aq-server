@@ -64,7 +64,7 @@ impl Worker {
         let live_controller = screen.controller.is_some_and(|(_, _, until)| until > now());
         let Some(viewer) = screen
             .viewer
-            .as_ref()
+            .as_mut()
             .filter(|v| v.generation == screen.generation && live_controller)
         else {
             return true;
@@ -88,15 +88,17 @@ impl Worker {
 }
 
 impl Viewer {
-    fn output(&self, frame: Message, fixed: bool) -> Option<Message> {
+    pub(super) fn output(&mut self, frame: Message, fixed: bool) -> Option<Message> {
         match frame {
             Message::Binary(bytes)
                 if (17..=16400).contains(&bytes.len())
                     && bytes[..16] == *self.connection.as_bytes() =>
             {
+                // Live bytes supersede any later watch-start snapshot.
+                self.snapshot_open = false;
                 Some(Message::Binary(bytes.slice(16..)))
             }
-            Message::Text(text) => ready(&text, self.connection, fixed),
+            Message::Text(text) => self.producer_text(&text, fixed),
             _ => None,
         }
     }

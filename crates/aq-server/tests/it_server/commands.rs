@@ -148,6 +148,10 @@ fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
             ("api.rs", "PATH"),
             "/v1/worker/profiled/material/refresh".to_string(),
         ),
+        (
+            ("terminal_retention.rs", "contract::ROUTE"),
+            aq_profiled_state::terminal_retention::ROUTE.to_string(),
+        ),
         // `results.rs` mounts LIST, SHOW and PATCH: the agent routes of the
         // `result.review.*` commands, so a path that drifts from the
         // registry is not mounted under the name the registry gives.
@@ -248,6 +252,14 @@ fn parse_source_routes(
         if !chained && !head.ends_with("routes") && !head.ends_with("router") {
             continue;
         }
+        // Registry lookups also use .route(principal), with no handler argument.
+        if !rest.trim_start().starts_with('"')
+            && rest
+                .find(['(', ')', ','])
+                .is_some_and(|i| rest.as_bytes()[i] == b')')
+        {
+            continue;
+        }
         let arg = rest[..rest.find(',').unwrap()].trim();
         let route = if let Some(lit) = arg.strip_prefix('"') {
             lit.trim_end_matches('"').to_string()
@@ -277,6 +289,9 @@ fn source_scan_keeps_router_routes_constants_and_nests_outside_test_modules() {
 Router::new()
     .route("/chained", get(handler))
     .nest("/nested", nested);
+spec
+    .route(Principal::Owner)
+    .and_then(check);
 routes.route(PATH, get(handler));
 router.route("/variable", get(handler));
 registry.route("/not-a-router", get(handler));

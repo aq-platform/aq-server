@@ -45,6 +45,8 @@ pub fn routing() -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![ROUTING_OPTIONS.into()],
+        #[cfg(feature = "playbook_calls")]
+        callees: vec![],
         revision: 0,
     };
     // What those commands need, the reconciliation of the judgment included.
@@ -118,6 +120,8 @@ pub fn delivery(environments: bool) -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![],
+        #[cfg(feature = "playbook_calls")]
+        callees: vec![],
         revision: 0,
     };
     #[cfg(not(feature = "project_environments"))]
@@ -249,7 +253,7 @@ mod tests {
     /// abilities (`project` is the one scope the contracts allow).
     #[test]
     fn the_delivery_example_seals_as_the_delivery_record() {
-        const DIR: &str = "../../vendor/aq-playbooks-7e1d8b9/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| {
             std::fs::read_to_string(format!("{}/{DIR}/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
         };
@@ -298,7 +302,7 @@ mod tests {
             serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
         let rule = fenced("\n````markdown\n", "\n````\n");
         assert!(rule.contains("failed_checks_head") && !rule.contains("pull_request."));
-        const DIR: &str = "../../vendor/aq-playbooks-7e1d8b9/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
         let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
         assert_eq!(draft["steps"]["read"]["edges"]["observed"], "publish");
@@ -464,7 +468,7 @@ mod tests {
             serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
         let rule = fenced("\n````markdown\n", "\n````\n");
         assert!(rule.contains("branch.renumber_migrations") && rule.contains("merge_conflict"));
-        const DIR: &str = "../../vendor/aq-playbooks-7e1d8b9/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
         let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
         // The two changes the document names.
@@ -690,7 +694,7 @@ mod tests {
             serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
         let rule = fenced("\n````markdown\n", "\n````\n");
         assert!(rule.contains("failed_checks_head") && rule.contains("merge_conflict"));
-        const DIR: &str = "../../vendor/aq-playbooks-7e1d8b9/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
         let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
         // The change the document names: a conflicting merge is not parked.

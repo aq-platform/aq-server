@@ -15,13 +15,16 @@ pub(crate) use facts::retained_bundle_head;
 mod owner;
 pub mod publication;
 pub(crate) use automatic::recover_held_for_retry_exact;
+pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;
-pub(crate) use automatic::settle_workspace_checkpoint_locked;
 pub use automatic::{
     AutoDisposition, AutoSettlement, ReplacementFacts, record_replacement_facts,
     reworked_without_facts,
 };
 pub use automatic::{complete_by_playbook, recover_held_for_retry, return_by_playbook};
+pub(crate) use automatic::{
+    complete_reviewed_revision, reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
+};
 pub use facts::record_facts;
 
 /// The review requirement an offer must name for this validation policy body:
@@ -50,5 +53,5 @@ fn default_policy_offers_name_the_policy_actor() {
     assert_eq!(review_requirement(other), HumanOwner);
 }
 
-#[cfg(feature = "project_environments")]
+#[cfg(any(feature = "project_environments", feature = "supervisor_full_access"))]
 pub(crate) use automatic::publication_retry::terminal_refusal;

@@ -1,5 +1,6 @@
 //! Host-owned calendar occurrences and domain-event collection.
 use super::{domain::*, review_domain::CatalogProfile, service::*};
+use crate::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET};
 use aq_playbook_host::model::{ContractRef, EventEnvelope};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -150,11 +151,34 @@ impl Service {
         Ok(count)
     }
     /// Announce an unsettled result or a publication whose lease is usable again.
+    /// One result whose check fails, whose Graph task cannot be read or whose
+    /// event cannot be built does not stop the others: it is marked as looked
+    /// at, so it goes behind them, and the pass reports the failure after
+    /// committing the rest. A result looked at and not announced (its Graph
+    /// task is gone or no longer active) goes behind the others too; otherwise
+    /// enough of them would hold the head of the line in every pass. Each pass
+    /// logs a tick, each announcement (a claim) and each failure under
+    /// [`DISPATCH_TARGET`], kept for `platform.diagnostics`.
     pub async fn collect_result_ready(&self, owner: &RuntimeOwner, limit: u32) -> Result<usize> {
-        use aq_playbook_domain::delivery_store as store;
         let (Some(host), true) = (self.host.as_deref(), self.profile.is_delivery()) else {
             return Ok(0);
         };
+        let pass = self.announce_results(host, owner, limit).await;
+        if let Err(error) = &pass
+            && *error != Error::Overloaded
+        {
+            tracing::warn!(target: DISPATCH_TARGET, namespace = %self.namespace.namespace_id,
+                %error, "delivery dispatch pass failed; aq.work.result_ready retried next pass");
+        }
+        pass
+    }
+    async fn announce_results(
+        &self,
+        host: &super::host_adapters::HostPorts,
+        owner: &RuntimeOwner,
+        limit: u32,
+    ) -> Result<usize> {
+        use aq_playbook_domain::delivery_store as store;
         let (limits, _) = aq_role_settings::delivery_limits(&self.pool)
             .await
             .map_err(|_| Error::Unknown)?;
@@ -165,7 +189,7 @@ impl Service {
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
         let project = (!self.installation_routing).then_some(self.namespace.project_id);
-        let due = store::plan(
+        let planned = store::plan(
             &mut tx,
             ns_key,
             (&*self.delivery, host.delivery_ops.as_ref()),
@@ -175,45 +199,72 @@ impl Service {
             &limits,
         )
         .await?;
+        let namespace = ns_key.0;
+        for failed in &planned.failed {
+            let (task, result) = failed
+                .pending
+                .map_or((None, None), |p| (Some(p.task_id), Some(p.result_id)));
+            tracing::warn!(target: DISPATCH_TARGET, %namespace, task = ?task, result = ?result,
+                error = %failed.error, "delivery dispatch could not check a result; it goes behind the others");
+        }
         let contract = self.registry().events["aq.work.result_ready"].clone();
-        let (mut count, mut failed) = (0, false);
-        for d in due {
-            // One result whose Graph task cannot be read, or whose event cannot
-            // be built, must not roll back the announcement of every other
-            // result in this pass (and in every later one). It is looked at
-            // again behind the others; the pass reports the failure.
-            let node = host
-                .graph
-                .node(d.pending.workspace_id, d.pending.task_id)
-                .await;
-            let event = node
-                .and_then(|node| match node {
-                    Some(node) => d.event(&node, ns_key, now, &contract),
-                    None => Ok(None),
-                })
-                .and_then(|event| {
-                    if let Some((_, event)) = &event {
-                        aq_playbook_host::model::validate_event(event, self.registry())
-                            .map_err(|_| Error::Invalid)?;
-                    }
-                    Ok(event)
-                });
-            let Some((id, event)) = event.unwrap_or_else(|_| {
-                failed = true;
-                None
-            }) else {
-                store::checked(&mut tx, d.pending.task_id, now).await?;
-                continue;
-            };
-            self.queue_occurrence(&mut tx, id, &event).await?;
-            store::sent(&mut tx, &d, now).await?;
-            count += 1;
+        let (due, waiting) = (planned.due.len(), planned.waiting);
+        let (mut count, mut skipped, mut failures) = (0, 0, planned.failed.len());
+        for d in planned.due {
+            let p = d.pending;
+            match self.result_event(host, &d, ns_key, now, &contract).await {
+                Ok(Some((id, event))) => {
+                    self.queue_occurrence(&mut tx, id, &event).await?;
+                    store::sent(&mut tx, &d, now, id).await?;
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
+                        result = %p.result_id, attempt = %p.attempt_id, project = %p.project_id,
+                        event = %id, redispatch = ?d.redispatch,
+                        "delivery dispatch claimed a result: aq.work.result_ready queued");
+                    count += 1;
+                }
+                Ok(None) => {
+                    store::checked(&mut tx, p.task_id, now).await?;
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
+                        result = %p.result_id, "delivery dispatch skipped a result: its Graph task is missing or not active");
+                    skipped += 1;
+                }
+                Err(error) => {
+                    store::checked(&mut tx, p.task_id, now).await?;
+                    tracing::warn!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
+                        result = %p.result_id, %error,
+                        "delivery dispatch could not announce a result; it goes behind the others");
+                    failures += 1;
+                }
+            }
         }
         tx.commit().await?;
-        if failed {
+        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, due, waiting, announced = count,
+            skipped, failed = failures, "delivery dispatch tick: aq.work.result_ready");
+        if failures > 0 {
             return Err(Error::Unknown);
         }
         Ok(count)
+    }
+    /// The `aq.work.result_ready` of `d`, valid against the registry; `None`
+    /// when its Graph task is gone or no longer active.
+    async fn result_event(
+        &self,
+        host: &super::host_adapters::HostPorts,
+        d: &aq_playbook_domain::delivery_store::Due,
+        ns_key: (Uuid, i64),
+        now: i64,
+        contract: &aq_playbook_host::model::EventContract,
+    ) -> Result<Option<(Uuid, EventEnvelope)>> {
+        let p = &d.pending;
+        let Some(node) = host.graph.node(p.workspace_id, p.task_id).await? else {
+            return Ok(None);
+        };
+        let Some((id, event)) = d.event(&node, ns_key, now, contract)? else {
+            return Ok(None);
+        };
+        aq_playbook_host::model::validate_event(&event, self.registry())
+            .map_err(|_| Error::Invalid)?;
+        Ok(Some((id, event)))
     }
     /// Spec 0017 §6.4: `aq.environment.base_changed` once per project whose
     /// environments were built on another base than the newest one.
