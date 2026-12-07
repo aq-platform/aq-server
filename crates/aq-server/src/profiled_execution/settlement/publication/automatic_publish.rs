@@ -30,10 +30,14 @@ static IN_FLIGHT: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
 struct Flight(Uuid);
 impl Flight {
     fn take(report: Uuid) -> Option<Self> {
-        let mut set = IN_FLIGHT.lock().ok()?;
-        set.get_or_insert_with(HashSet::new)
-            .insert(report)
-            .then_some(Self(report))
+        let inserted = IN_FLIGHT
+            .lock()
+            .ok()?
+            .get_or_insert_with(HashSet::new)
+            .insert(report);
+        // Dropping a Flight acquires IN_FLIGHT and removes the report. Only
+        // construct one for the request that actually inserted the entry.
+        if inserted { Some(Self(report)) } else { None }
     }
 }
 impl Drop for Flight {

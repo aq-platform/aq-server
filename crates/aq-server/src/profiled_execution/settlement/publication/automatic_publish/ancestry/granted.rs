@@ -39,8 +39,7 @@ pub(super) async fn observe(
         Freeze::Recorded(delivery) => delivery,
         Freeze::Pending(frozen) => {
             match verify(state, &frozen.base, &frozen.git, o).await? {
-                Verdict::Delivered { original, later } => {
-                    let patches = json!({"original_sha256":original,"later_sha256":later});
+                Verdict::Delivered { patches } => {
                     record(state, actor, subject, o, &frozen, patches).await?
                 }
                 // Nothing is recorded: the result stays with its playbook.
