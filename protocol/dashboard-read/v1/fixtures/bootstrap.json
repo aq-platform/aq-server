@@ -194,6 +194,11 @@
       },
       {
         "enabled": true,
+        "name": "questions.result_link",
+        "version": "1"
+      },
+      {
+        "enabled": true,
         "name": "providers.configured.read",
         "version": "1"
       },

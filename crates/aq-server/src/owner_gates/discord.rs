@@ -113,9 +113,23 @@ impl Outgoing {
         let buttons: Vec<Value> = self
             .items
             .iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(index, item)| {
+                let mut label = item.label.clone();
+                if label.encode_utf16().count() > 80 {
+                    label = format!("{}. ", index + 1);
+                    let mut units = label.len();
+                    for ch in item.label.chars() {
+                        units += ch.len_utf16();
+                        if units > 79 {
+                            break;
+                        }
+                        label.push(ch);
+                    }
+                    label.push('…');
+                }
                 json!({
-                    "type":2,"style":2,"label":item.label,
+                    "type":2,"style":2,"label":label,
                     "custom_id":custom_id(self.decision, self.revision, &item.code)
                 })
             })

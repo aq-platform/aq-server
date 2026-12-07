@@ -4712,7 +4712,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0cee3434385b154f032fca4c326f9510649a105045fe0a22ff1820f12b6a619e",
+          "params_digest": "sha256:9617c817c30fe2a40ef5ef84a01e8e3ba770804bdbd20345cb53352190a48ecb",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=question.answer"
           },
@@ -4749,7 +4749,7 @@
       "principals": {
         "agent": {
           "body": "params_with_api_version",
-          "params_digest": "sha256:b5c2bf75fd879c73ed7f8fefb8387343fff8947dfb6a9162dd89900891a52258",
+          "params_digest": "sha256:fcb25d3ab446e5c7193294091e74b689b7c5cfe325db3c3fd560268a81ae2e07",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -4783,10 +4783,55 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "options": {
+                "description": "Choices the owner picks from, in display order; omit for a free-text question. IDs are unique; labels are unique ignoring case and surrounding space",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "label": {
+                      "description": "Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen",
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "option_id": {
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "option_id",
+                    "label"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array"
+              },
               "question": {
                 "maxLength": 4096,
                 "minLength": 1,
                 "type": "string"
+              },
+              "result": {
+                "additionalProperties": false,
+                "description": "Link the question to one exact result revision of your project",
+                "properties": {
+                  "result_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "result_id",
+                  "revision"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -4801,7 +4846,7 @@
           }
         }
       },
-      "summary": "Ask the owner a question; wait on it with question.show",
+      "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
       "target": {
         "rule": "own"
       }
@@ -4855,7 +4900,7 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:afdc3e7812472caff992ae8d7794bb7b07d78c21d34b12ae94f6b2a7d9e9ee22",
+          "params_digest": "sha256:11021350bae97e74312becfa2991c5f414530c39055c491fb88da6a22a52df43",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -4873,6 +4918,16 @@
               },
               "project_id": {
                 "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "description": "With result_revision: only questions linked to exactly this result revision",
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_revision": {
+                "description": "With result_id",
+                "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
               },
               "state": {
@@ -8474,17 +8529,17 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
+          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
               "choices": {
                 "items": {
-                  "maxLength": 80,
+                  "maxLength": 200,
                   "minLength": 1,
                   "type": "string"
                 },
-                "maxItems": 6,
+                "maxItems": 10,
                 "minItems": 2,
                 "type": "array",
                 "uniqueItems": true
@@ -8511,7 +8566,7 @@
               },
               "recommended_choice": {
                 "description": "One of choices",
-                "maxLength": 80,
+                "maxLength": 200,
                 "minLength": 1,
                 "type": "string"
               },
@@ -8554,17 +8609,17 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:5b65e0fdc057f37e66d6778b629bc3ffeefd05c5b42e3f0189544b985b1d118b",
+          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
               "choices": {
                 "items": {
-                  "maxLength": 80,
+                  "maxLength": 200,
                   "minLength": 1,
                   "type": "string"
                 },
-                "maxItems": 6,
+                "maxItems": 10,
                 "minItems": 2,
                 "type": "array",
                 "uniqueItems": true
@@ -8591,7 +8646,7 @@
               },
               "recommended_choice": {
                 "description": "One of choices",
-                "maxLength": 80,
+                "maxLength": 200,
                 "minLength": 1,
                 "type": "string"
               },

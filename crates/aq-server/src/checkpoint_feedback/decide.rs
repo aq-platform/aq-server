@@ -4,7 +4,7 @@ use super::origin::{self, Origin};
 use crate::{
     AppState,
     agent_access::questions::{
-        self, DecisionRevision, MAX_ANSWER_BYTES, QuestionError, Submission,
+        self, ChoiceOption, DecisionRevision, MAX_ANSWER_BYTES, QuestionError, Reply,
     },
 };
 use aq_supervisor_control::read::DelegatedSupervisor;
@@ -106,15 +106,17 @@ struct Checkpoint {
     report_revision: Option<String>,
     result: Option<Uuid>,
     explicit: bool,
+    options: Option<sqlx::types::Json<Vec<ChoiceOption>>>,
 }
 impl Checkpoint {
     async fn lock(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Self> {
-        let row = sqlx::query("SELECT d.project_id,d.decision_revision,d.state,d.expires_at_ms,d.created_at_ms,c.report_id,c.report_revision,c.signoff,p.result_id FROM question_decisions d LEFT JOIN question_checkpoints c USING(decision_id) LEFT JOIN result_revision_pins p ON p.report_id=c.report_id AND p.report_revision=c.report_revision WHERE d.decision_id=$1 FOR UPDATE OF d")
+        let row = sqlx::query("SELECT NULLIF(to_jsonb(d)->'options','null'::jsonb) AS options,d.project_id,d.decision_revision,d.state,d.expires_at_ms,d.created_at_ms,c.report_id,c.report_revision,c.signoff,p.result_id FROM question_decisions d LEFT JOIN question_checkpoints c USING(decision_id) LEFT JOIN result_revision_pins p ON p.report_id=c.report_id AND p.report_revision=c.report_revision WHERE d.decision_id=$1 FOR UPDATE OF d")
             .bind(id)
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(DecideError("not_found"))?;
         Ok(Self {
+            options: row.try_get("options")?,
             project: row.get("project_id"),
             revision: row.get("decision_revision"),
             state: row.get("state"),
@@ -233,12 +235,19 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
     let recorded = match &answer {
         Some(text) => {
             let text = bounded(text, MAX_ANSWER_BYTES);
-            let (_, recorded) = questions::answer_in(
+            let reply = match &checkpoint.options {
+                Some(options) => {
+                    Reply::Choice(checkpoint_choice(options, d.outcome, &comment.body)?)
+                }
+                None => Reply::Text(text),
+            };
+            let (_, recorded) = questions::record_in(
                 state,
                 &mut tx,
                 comment.author,
                 DecisionRevision::new(d.decision_id, d.expected_revision),
-                Submission::new(d.operation_id, text),
+                d.operation_id,
+                reply,
             )
             .await?;
             recorded
@@ -281,6 +290,42 @@ fn verify(
         return Err(DecideError("not_human_origin"));
     }
     Ok(())
+}
+
+/// An inferred checkpoint verdict can select a plain approval or change-request
+/// option. A label with extra actions requires the owner's exact wording.
+fn checkpoint_choice<'a>(
+    options: &'a [ChoiceOption],
+    outcome: Outcome,
+    body: &str,
+) -> Result<&'a str> {
+    let (intended, plain): (_, &[&str]) = match outcome {
+        Outcome::Approve => (
+            CommentIntent::Approves,
+            &["approve", "approved", "approve checkpoint"],
+        ),
+        Outcome::ChangesRequested => (
+            CommentIntent::RequestsChanges,
+            &["request changes", "changes requested"],
+        ),
+        Outcome::Clarify => return Err(DecideError("invalid_request")),
+    };
+    if comment_intent(body) != intended {
+        return Err(DecideError("choice_requires_clarification"));
+    }
+    if let Some(option) = options
+        .iter()
+        .find(|o| o.label.trim().eq_ignore_ascii_case(body.trim()))
+    {
+        return Ok(&option.option_id);
+    }
+    let mut candidates = options
+        .iter()
+        .filter(|o| plain.iter().any(|s| o.label.trim().eq_ignore_ascii_case(s)));
+    match (candidates.next(), candidates.next()) {
+        (Some(option), None) => Ok(&option.option_id),
+        _ => Err(DecideError("choice_requires_clarification")),
+    }
 }
 
 fn bounded(text: &str, max: usize) -> &str {
@@ -423,5 +468,29 @@ async fn replay(
         Ok(Some(receipt(&row)))
     } else {
         Err(DecideError("id_conflict"))
+    }
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::*;
+    #[test]
+    fn approval_only_picks_an_unambiguous_checkpoint_option() {
+        let options = [
+            ChoiceOption {
+                option_id: "ok".into(),
+                label: "Approve".into(),
+            },
+            ChoiceOption {
+                option_id: "publish".into(),
+                label: "Approve and publish".into(),
+            },
+        ];
+        assert_eq!(
+            checkpoint_choice(&options, Outcome::Approve, "Looks good!"),
+            Ok("ok")
+        );
+        assert!(checkpoint_choice(&options[1..], Outcome::Approve, "Looks good!").is_err());
+        assert!(checkpoint_choice(&options, Outcome::Approve, "Looks good if CI passes").is_err());
     }
 }

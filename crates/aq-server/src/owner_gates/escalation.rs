@@ -11,6 +11,7 @@ use aq_notifications::escalation::OwnerEscalation;
 /// The escalated decision as AQ holds it.
 struct Subject {
     kind: Kind,
+    options: QuestionOptions,
     project: Uuid,
     task: Uuid,
     /// The revision an answer must name, while the decision is open.
@@ -48,17 +49,20 @@ async fn subject(
 ) -> crate::notifications::Result<Option<Subject>> {
     let pool = &state.store.pool;
     let now = (state.clock)().timestamp_millis();
-    let question: Option<(Uuid, Uuid, bool, i64)> = sqlx::query_as(
-        "SELECT project_id,task_id,state='pending' AND expires_at_ms>$2,decision_revision
-         FROM question_decisions WHERE decision_id=$1",
+    type OpenQuestion = (Uuid, Uuid, bool, i64, QuestionOptions);
+    let question: Option<OpenQuestion> = sqlx::query_as(
+        "SELECT project_id,task_id,state='pending' AND expires_at_ms>$2,decision_revision,
+                NULLIF(to_jsonb(q)->'options','null'::jsonb)
+         FROM question_decisions q WHERE decision_id=$1",
     )
     .bind(decision)
     .bind(now)
     .fetch_optional(pool)
     .await?;
-    if let Some((project, task, open, revision)) = question {
+    if let Some((project, task, open, revision, options)) = question {
         return Ok(Some(Subject {
             kind: Kind::Question,
+            options,
             project,
             task,
             open: open.then_some(revision),
@@ -88,6 +92,7 @@ async fn subject(
     .await?;
     Ok(Some(Subject {
         kind: Kind::Startup,
+        options: None,
         project: gate.project_id,
         task: gate.task_id,
         open: open.then_some(REVISION),
@@ -156,6 +161,14 @@ pub(crate) async fn escalate(
         || request.task_id.is_some_and(|task| task != subject.task)
     {
         // Another project's or task's decision.
+        return Err(Error::Conflict);
+    }
+    if let Some(options) = &subject.options
+        && !options
+            .iter()
+            .map(|option| &option.label)
+            .eq(request.choices.iter())
+    {
         return Err(Error::Conflict);
     }
     request.task_id = Some(subject.task);

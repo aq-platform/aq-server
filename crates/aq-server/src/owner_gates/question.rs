@@ -3,7 +3,9 @@
 //! revision, through the same answer path as the AQ inbox, so the asking task
 //! wakes by its wait (or gets task mail when that attempt ended).
 use super::*;
-use crate::agent_access::questions::{DecisionRevision, QuestionError, Submission, answer_in};
+use crate::agent_access::questions::{
+    DecisionRevision, QuestionError, Reply as QuestionReply, record_in,
+};
 
 /// The open escalation's choices, when the question is still pending at the
 /// escalated revision in an enabled project.
@@ -14,16 +16,17 @@ pub(super) async fn reply(
     reply: &Reply<'_>,
     now: i64,
 ) -> Result<Outcome> {
-    let question: (Uuid, Uuid, String, i64, i64) = sqlx::query_as(
-        "SELECT project_id,task_id,state,decision_revision,expires_at_ms
-         FROM question_decisions WHERE decision_id=$1 FOR UPDATE",
+    let question: (Uuid, Uuid, String, i64, i64, QuestionOptions) = sqlx::query_as(
+        "SELECT project_id,task_id,state,decision_revision,expires_at_ms,
+                NULLIF(to_jsonb(q)->'options','null'::jsonb)
+         FROM question_decisions q WHERE decision_id=$1 FOR UPDATE",
     )
     .bind(reply.decision)
     .fetch_optional(&mut **tx)
     .await
     .map_err(crate::error::db)?
     .ok_or_else(not_found)?;
-    let (project, task, status, revision, expires) = question;
+    let (project, task, status, revision, expires, options) = question;
     let escalated: Option<(Value, Uuid)> = sqlx::query_as(
         "SELECT choices,project_id FROM owner_decision_escalations
          WHERE decision_id=$1 AND revision=$2 AND subject_kind='question'",
@@ -59,12 +62,22 @@ pub(super) async fn reply(
         format!("aq.owner-decision/{}/{}", reply.source, reply.event).as_bytes(),
     );
     let expected = u64::try_from(reply.revision).map_err(|_| AppError::Internal)?;
-    let (_, answered) = answer_in(
+    let selection = match &options {
+        Some(options) => {
+            let Some(option) = options.iter().find(|option| option.label == item.label) else {
+                return Ok(Outcome::stale(Some(item)));
+            };
+            QuestionReply::Choice(&option.option_id)
+        }
+        None => QuestionReply::Text(&item.label),
+    };
+    let (_, answered) = record_in(
         state,
         tx,
         owner.id,
         DecisionRevision::new(reply.decision, expected),
-        Submission::new(operation, &item.label),
+        operation,
+        selection,
     )
     .await
     .map_err(error)?;

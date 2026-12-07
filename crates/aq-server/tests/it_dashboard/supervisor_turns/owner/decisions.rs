@@ -582,3 +582,91 @@ async fn escalated_startup_exception_keeps_one_prompt_and_releases_only_its_gate
         StatusCode::CONFLICT
     );
 }
+
+#[tokio::test]
+async fn discord_choice_for_a_typed_question_records_the_creator_option_id() {
+    let o = discord_owner().await;
+    let asked = question(&o, o.project).await;
+    let options = json!([
+        {"option_id":"ship_staging","label":"Deploy to staging"},
+        {"option_id":"wait_review","label":"Wait for review"}
+    ]);
+    sqlx::query("UPDATE question_decisions SET options=$2 WHERE decision_id=$1")
+        .bind(asked)
+        .bind(options)
+        .execute(&o.f.pool)
+        .await
+        .unwrap();
+    let unrelated = escalation(
+        o.project,
+        asked,
+        1,
+        &["Deploy to production", "Wait for review"],
+    );
+    assert_eq!(o.escalate(unrelated).await.0, StatusCode::CONFLICT);
+    let requested = escalation(
+        o.project,
+        asked,
+        1,
+        &["Deploy to staging", "Wait for review"],
+    );
+    assert_eq!(o.escalate(requested).await.0, StatusCode::OK);
+    let prompt = discord_fixture_publish(&o.f.state, Some("700"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(custom_ids(&prompt)[0].1, "Deploy to staging");
+    let click = button(710, "700", asked, 1, "c1");
+    assert!(o.event("INTERACTION_CREATE", &click).await.is_some());
+    let recorded: (String, String, i64) = sqlx::query_as(
+        "SELECT selected_option_id,answer,decision_revision FROM question_decisions WHERE decision_id=$1"
+    ).bind(asked).fetch_one(&o.f.pool).await.unwrap();
+    assert_eq!(
+        recorded,
+        ("ship_staging".into(), "Deploy to staging".into(), 2)
+    );
+}
+
+#[tokio::test]
+async fn ten_full_length_choices_reach_the_owner_and_record_the_last_option() {
+    let o = discord_owner().await;
+    let asked = question(&o, o.project).await;
+    let labels: Vec<_> = (0..10).map(|i| format!("{i}{}", "x".repeat(199))).collect();
+    let options: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| json!({"option_id":format!("option_{i}"),"label":label}))
+        .collect();
+    sqlx::query("UPDATE question_decisions SET options=$2 WHERE decision_id=$1")
+        .bind(asked)
+        .bind(json!(options))
+        .execute(&o.f.pool)
+        .await
+        .unwrap();
+    let labels_ref: Vec<_> = labels.iter().map(String::as_str).collect();
+    let (status, result) = o
+        .escalate(escalation(o.project, asked, 1, &labels_ref))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let prompt = discord_fixture_publish(&o.f.state, Some("700"))
+        .await
+        .unwrap()
+        .unwrap();
+    let buttons = custom_ids(&prompt);
+    assert_eq!(buttons.len(), 10);
+    assert!(
+        buttons
+            .iter()
+            .all(|(_, label)| label.encode_utf16().count() <= 80)
+    );
+    let click = button(711, "700", asked, 1, "c10");
+    assert!(o.event("INTERACTION_CREATE", &click).await.is_some());
+    let recorded: (String, String) = sqlx::query_as(
+        "SELECT selected_option_id,answer FROM question_decisions WHERE decision_id=$1",
+    )
+    .bind(asked)
+    .fetch_one(&o.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, ("option_9".into(), labels[9].clone()));
+}

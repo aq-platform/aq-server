@@ -242,7 +242,7 @@ impl CapabilitySources<'_> {
             ),
         ]
     }
-    fn decisions(&self) -> [Capability; 6] {
+    fn decisions(&self) -> [Capability; 7] {
         let a = self.auth;
         let mounted = self.mounted;
         let reviews = a.owner && mounted.reviews;
@@ -278,6 +278,13 @@ impl CapabilitySources<'_> {
                 // `question.answer` is a dashboard-actions-1 kind, gated with `dashboard.actions`.
                 questions,
                 "Answering agent questions requires an owner account and dashboard actions",
+            ),
+            capability(
+                // Items carry `options`, `selected_option_id` and `result`; the
+                // list filters by `result_id` with `result_revision`.
+                "questions.result_link",
+                questions,
+                "Question choices and result links require an owner account",
             ),
         ]
     }

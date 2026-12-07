@@ -2627,6 +2627,19 @@
         "kind": {
           "$ref": "#/$defs/QuestionKind"
         },
+        "options": {
+          "default": null,
+          "description": "A choice question's creator-defined options in display order; null for\na free-text question. Older servers omit it.",
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "maxItems": 10,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "project_id": {
           "format": "uuid",
           "type": "string"
@@ -2636,6 +2649,27 @@
           "maxLength": 4096,
           "minLength": 1,
           "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionResultLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The one exact result revision this question is linked to, if any."
+        },
+        "selected_option_id": {
+          "default": null,
+          "description": "The chosen `options[].option_id` once a choice question is answered\n(`answer` then holds its label); null otherwise.",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "state": {
           "$ref": "#/$defs/QuestionState"
@@ -2676,6 +2710,46 @@
         "question"
       ],
       "type": "string"
+    },
+    "QuestionOption": {
+      "additionalProperties": false,
+      "description": "One creator-defined choice of a question.",
+      "properties": {
+        "label": {
+          "description": "The button text and, once chosen, the recorded answer (1..200 bytes).",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "option_id": {
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "option_id",
+        "label"
+      ],
+      "type": "object"
+    },
+    "QuestionResultLink": {
+      "additionalProperties": false,
+      "description": "The link from a question to one exact result revision.",
+      "properties": {
+        "result_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result_id",
+        "revision"
+      ],
+      "type": "object"
     },
     "QuestionState": {
       "enum": [

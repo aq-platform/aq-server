@@ -33,6 +33,7 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, AppError>;
+type QuestionOptions = Option<sqlx::types::Json<Vec<aq_wait_engine::question::ChoiceOption>>>;
 const REVISION: i64 = 1;
 
 struct Decision {

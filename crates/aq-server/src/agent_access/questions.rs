@@ -29,11 +29,13 @@ pub mod inbox;
 
 mod answer;
 mod ask;
-pub use answer::{Recorded, answer, answer_in};
-pub use ask::{ask, ask_checkpoint};
+pub(crate) use answer::record_in;
+pub use answer::{Recorded, answer, answer_choice, answer_in};
+pub use ask::{ask, ask_checkpoint, ask_with};
 
 pub use aq_wait_engine::question::{
-    Checkpoint, DecisionRevision, MAX_ANSWER_BYTES, MAX_QUESTION_BYTES, ROUTES, Signoff, Submission,
+    Checkpoint, ChoiceOption, DecisionRevision, MAX_ANSWER_BYTES, MAX_QUESTION_BYTES,
+    QuestionShape, ROUTES, Reply, ResultLink, Signoff, Submission,
 };
 use aq_wait_engine::question::{Command, Route};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,14 +79,42 @@ fn view(row: &sqlx::postgres::PgRow, with_answer: bool) -> Value {
         "wait_id": row.get::<Uuid, _>("wait_id"),
         "expires_at_ms": row.get::<i64, _>("expires_at_ms"),
     });
+    let shape = shape(row);
+    if let Some(options) = shape.options {
+        value["options"] = json!(options);
+    }
+    if let Some(result) = shape.result {
+        value["result"] = json!(result);
+    }
     if let Ok(Some(checkpoint)) = row.try_get::<Option<Value>, _>("checkpoint") {
         value["checkpoint"] = checkpoint;
     }
     if with_answer && let Some(answer) = row.get::<Option<String>, _>("answer") {
         value["answer"] = json!(answer);
         value["receipt_digest"] = json!(row.get::<Option<String>, _>("receipt_digest"));
+        if let Some(selected) = row.get::<Option<String>, _>("selected_option_id") {
+            value["selected_option_id"] = json!(selected);
+        }
     }
     value
+}
+/// The stored choices and result link of a question row. Rows are written
+/// only from validated shapes; an unreadable stored value reads as absent.
+pub(crate) fn shape(row: &sqlx::postgres::PgRow) -> QuestionShape {
+    let options = row
+        .get::<Option<Value>, _>("options")
+        .and_then(|v| serde_json::from_value::<Vec<ChoiceOption>>(v).ok());
+    let result = match (
+        row.get::<Option<Uuid>, _>("result_id"),
+        row.get::<Option<String>, _>("result_revision"),
+    ) {
+        (Some(result_id), Some(revision)) => Some(ResultLink {
+            result_id,
+            revision,
+        }),
+        _ => None,
+    };
+    QuestionShape { options, result }
 }
 /// The caller task's own question, with the answer once one is recorded.
 pub async fn show(state: &AppState, node: Uuid, attempt: Uuid, decision_id: Uuid) -> Result<Value> {
@@ -160,13 +190,15 @@ async fn dispatch(state: AppState, headers: HeaderMap, body: Bytes, route: Route
         Ok(Command::Ask {
             operation_id,
             question,
+            shape,
             checkpoint,
         }) => {
-            ask_checkpoint(
+            ask::ask_full(
                 &state,
                 node,
                 attempt,
                 Submission::new(operation_id, &question),
+                &shape,
                 checkpoint.as_ref(),
             )
             .await

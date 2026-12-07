@@ -46,7 +46,7 @@ pub(super) fn startup() -> Vec<Item> {
     ]
 }
 
-/// The escalation creator's choices, in their order (`c1` to `c6`).
+/// The escalation creator's choices, in their order (`c1` to `c10`).
 pub(super) fn creator(choices: &[String]) -> Vec<Item> {
     choices
         .iter()
