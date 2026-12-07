@@ -9,7 +9,7 @@ use crate::{
 };
 use aq_project_policy::{
     ProjectRecord,
-    workspace::{Access, Disposition, SourcePin},
+    workspace::{Access, Denial, Disposition, SourcePin},
 };
 use axum::{
     Json, Router,
@@ -308,7 +308,11 @@ pub(crate) async fn targets(s: &AppState, home: &ProjectRecord, task: Uuid) -> R
         for mode in aq_project_policy::workspace::requestable_access(home, &target) {
             match requestable(s, home, task, &target, mode, false).await {
                 Ok(_) => access.push(mode),
-                Err(AppError::Forbidden(_) | AppError::Conflict(_)) => {}
+                Err(
+                    AppError::Forbidden(_)
+                    | AppError::TargetShareNotGranted(_)
+                    | AppError::Conflict(_),
+                ) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -347,7 +351,19 @@ async fn requestable(
     retain: bool,
 ) -> Result<(SourcePin, Disposition)> {
     let disposition = aq_project_policy::workspace::request_disposition(home, target, access)
-        .map_err(|e| AppError::Forbidden(e.into()))?;
+        .map_err(|denial| match denial {
+            Denial::Ineligible(reason) => AppError::Forbidden(reason.into()),
+            Denial::ShareNotGranted => {
+                let grants = match access {
+                    Access::Read => "workspace.share.read, workspace.share.write, or workspace.share.request",
+                    Access::Write => "workspace.share.write or workspace.share.request",
+                };
+                AppError::TargetShareNotGranted(format!(
+                    "Target project must grant {grants} at project:{} in ceilings.permissions. Use task.workspace.targets to list requestable projects.",
+                    home.binding.project_id
+                ))
+            }
+        })?;
     let rows: Vec<(Uuid, i64, String, String, Uuid)> = sqlx::query_as(
         "SELECT target_project_id,project_revision,access,state,repository_id FROM task_workspace_sources WHERE home_project_id=$1 AND task_id=$2",
     ).bind(home.binding.project_id).bind(task).fetch_all(&s.store.pool).await.map_err(db)?;

@@ -11100,7 +11100,7 @@
       },
       "summary": "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
       "target": {
-        "rule": "own_task"
+        "rule": "attempt_task"
       }
     },
     {
@@ -11177,7 +11177,7 @@
       },
       "summary": "List projects and access modes this task may request with task.workspace.request",
       "target": {
-        "rule": "own_task"
+        "rule": "attempt_task"
       }
     },
     {
