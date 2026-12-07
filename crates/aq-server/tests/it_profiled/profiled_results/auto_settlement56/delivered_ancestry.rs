@@ -744,3 +744,87 @@ async fn a_git_granted_result_not_delivered_or_still_publishing_is_refused() {
         .await;
     assert_eq!(held.git.operations(), reads, "no Git read while in flight");
 }
+
+#[tokio::test]
+async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge() {
+    use aq_delivery::{external_merge as merge, retained_publication as publication};
+    let held = Box::pin(granted()).await;
+    held.history(intact());
+    let env = &held.env;
+    let source = admitted(env).await;
+    let pool = env.f.db.pool().await;
+    let report = env.report.report_id;
+    let revision: String =
+        sqlx::query_scalar("SELECT report_digest FROM profiled_result_reports WHERE report_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let id = publication::identity(
+        &pool,
+        source.project_id,
+        report,
+        &revision,
+        source.repository_id,
+    )
+    .await
+    .unwrap();
+    let git = aq_delivery::commands::GitTarget {
+        repository_id: id.repository_id,
+        binding_generation: id.binding_generation,
+    };
+    let onboarding = json!({"binding_generation":id.binding_generation, "request":{"github":{"owner":"aq","name":"fixture"}},"default_branch":"main"});
+    sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
+        .bind(Uuid::new_v4()).bind(env.f.actor).bind(id.project_id).bind(id.repository_id)
+        .bind(onboarding).bind(NOW as i64).execute(&pool).await.unwrap();
+    let target = aq_delivery::commands::onboarded_target(&pool, id.project_id, git)
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = Uuid::new_v4();
+    publication::authorize_redispatch(&pool, &id, retry, env.f.actor)
+        .await
+        .unwrap();
+    held.refused(
+        held.receipt(Uuid::new_v4(), 0),
+        observed::PUBLICATION_IN_FLIGHT,
+    )
+    .await;
+    let merged = merge::Merged {
+        pull_request: 22,
+        url: "https://github.com/aq/fixture/pull/22".into(),
+        pull_request_head: id.head.clone(),
+        merge_sha: MAIN.into(),
+        base_branch: "main".into(),
+        required_checks: vec!["tests".into()],
+        fit: merge::Fit::Exact,
+        patches: None,
+    };
+    let verified = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    merge::record(
+        &mut tx,
+        (&target, &id),
+        (verified, env.f.actor),
+        &merged,
+        NOW as i64,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    held.refused(held.receipt(Uuid::new_v4(), 1), observed::CI_FAILED)
+        .await;
+    let operation = Uuid::new_v4();
+    let (status, answer) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["delivery"]["superseded_first_publication"],
+        json!({"request_id":retry,"verified_merge_id":verified})
+    );
+    assert_eq!(answer["settlement"]["settled"], "completed");
+    let (status, again) = held.observe(held.receipt(operation, 0)).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(answer, again);
+    assert!(!env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}

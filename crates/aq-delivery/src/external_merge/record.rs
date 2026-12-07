@@ -62,6 +62,7 @@ pub async fn record(
             "an external merge needs its own operation ID",
         ));
     }
+    crate::retained_publication::lock_publication(db, identity.report_id).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,223))")
         .bind(identity.report_id.to_string())
         .execute(&mut *db)

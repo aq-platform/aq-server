@@ -159,7 +159,15 @@ nothing, and the result stays with its playbook. The reasons are
 a live publication operation for the result (a running `branch.publish`,
 `branch.renumber_migrations` or `pull_request.*` command, or a queued or
 authorized `result.publication.redispatch` not yet sent). Wait for that
-operation to finish, or inspect it with `result.publication.show`. A result that
+operation to finish, or inspect it with `result.publication.show`.
+
+A verified external merge can supersede a queued first publication. Record the
+merge with `result.delivery.merged`, then attest CI on the latest synced main
+with `result.delivery.ancestry`. For the same result and destination, the
+server checks the queued request, the immutable merge receipt and the absence
+of a possible outgoing push. The delivery receipt identifies both operation
+IDs. Inspect the settlement and Graph task state to confirm release. An issued
+or ambiguous push retains its existing publication fence. A result that
 already has a `completed` or `returned` delivery decision, or a task with a
 multi-repository workspace, is refused too. The request never pushes, forces,
 merges or approves a human phase: a result that still needs a human checkpoint
