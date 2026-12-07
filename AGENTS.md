@@ -54,7 +54,7 @@ again. Follow them in interactive sessions and in AQ task sessions.
 
   | Binary | Modules |
   | --- | --- |
-  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `lifecycle_artifacts` |
+  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `terminal_retention`, `lifecycle_artifacts` |
   | `it_native` | `native_*`, `never_granted`, `granted_closure`, `delegated_permit*`, `permit_fixture_conformance`, `scoped_presence_inventory`, `subscription_refresh` |
   | `it_phase` | `phase_*`, `terminal_tail` |
   | `it_schema` | `schema*`, `store`, `migration_catalog`, `*_migration`, `row_retention` |
@@ -206,6 +206,11 @@ by raising the budget. Raising a budget needs the owner's review, as for
   the script use (change the id when the scheme changes), and it clears that
   target cache, and only it, when the cache is ahead of the clock;
   `python3 scripts/test-content-mtimes.py` checks it against real cargo.
+  MS1 release builds use a cache id that `scripts/supervisor-release-cache.py`
+  derives from the toolchain, features, build recipe and scheme
+  ([`docs/operations/supervisor-release-cache.md`](docs/operations/supervisor-release-cache.md)).
+  Never name an `aq-supervisor-host-protected-*` id in a Dockerfile: those
+  caches are for protected main builds only.
 - **Release-only settings stay out of CI images.** ThinLTO and opt-level 3
   live only in `[profile.release]`. CI, smoke and test images build with
   `--build-arg CARGO_PROFILE=ci-image`: no LTO, workspace crates at

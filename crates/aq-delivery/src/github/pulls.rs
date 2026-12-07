@@ -8,8 +8,9 @@ use super::{
 };
 use super::{log_excerpt, log_tail};
 use crate::policy::{
-    BranchDeletion, Checks, ChecksState, GitHubAdapter, GitHubRepository, MergeMethod,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait,
+    BaseProtection, BranchDeletion, Checks, ChecksState, GitHubAdapter, GitHubRepository,
+    MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState,
+    QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checks;
+pub use checks::ProtectedChecks;
 mod merge;
 mod queue;
 
@@ -27,8 +29,14 @@ const GITHUB_MAX_PER_PAGE: usize = 100;
 #[derive(Deserialize)]
 struct WireRef {
     sha: String,
+    #[serde(default)]
+    repo: Option<PullRepository>,
     #[serde(rename = "ref")]
     name: String,
+}
+#[derive(Deserialize)]
+struct PullRepository {
+    full_name: String,
 }
 #[derive(Deserialize)]
 struct WireGitRef {
@@ -218,6 +226,15 @@ impl GitHubAdapter for GitHubApp {
             failing,
         })
     }
+    async fn protected_branch_checks(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        let s = Session::new(self, repo).await?;
+        s.protected_branch_checks(short_branch(branch)?).await
+    }
+
     async fn open_or_find(
         &self,
         repo: &GitHubRepository,
@@ -262,6 +279,82 @@ impl GitHubAdapter for GitHubApp {
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest> {
         let s = Session::new(self, repo).await?;
         s.pull(pr).await?.pull()
+    }
+
+    async fn merged_task_pull_request(
+        &self,
+        repo: &GitHubRepository,
+        head_branch: &str,
+        base_branch: &str,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        /// More pull requests than this for one task branch are not a task's.
+        const MOST: usize = 10;
+        let head = short_branch(head_branch)?;
+        let base = short_branch(base_branch)?;
+        let s = Session::new(self, repo).await?;
+        let head_filter = format!("{}:{head}", repo.owner);
+        let found: Vec<WirePull> = s
+            .call(ApiRequest::new(Method::GET, "/pulls").query(&[
+                ("state", "closed"),
+                ("head", &head_filter),
+                ("base", base),
+            ]))
+            .await?;
+        if found.len() > MOST {
+            return Err(GitHubApiError::Protocol(
+                "too many pull requests for one task branch".into(),
+            ));
+        }
+        let full_name = format!("{}/{}", repo.owner, repo.name);
+        let mut merged = None;
+        for listed in found
+            .iter()
+            .filter(|p| p.head.name == head && p.base.name == base)
+        {
+            // The detail endpoint distinguishes closed from merged.
+            let detail = s.pull(listed.number).await?;
+            if detail.head.name != head
+                || detail.base.name != base
+                || [&detail.head, &detail.base].iter().any(|endpoint| {
+                    endpoint
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(&full_name))
+                })
+            {
+                continue;
+            }
+            let pull_request = detail.pull()?;
+            if pull_request.state != PullRequestState::Merged {
+                continue;
+            }
+            if merged.is_some() {
+                return Err(GitHubApiError::Protocol(
+                    "more than one merged pull request for the task branch".into(),
+                ));
+            }
+            let merge_sha = detail
+                .merge_commit_sha
+                .as_deref()
+                .and_then(|sha| commit_sha(sha).ok())
+                .map(str::to_owned);
+            merged = Some(TaskPullRequest {
+                pull_request,
+                head_branch: detail.head.name.clone(),
+                merge_sha,
+            });
+        }
+        Ok(merged)
+    }
+
+    async fn base_protection(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<BaseProtection> {
+        let branch = short_branch(branch)?;
+        let s = Session::new(self, repo).await?;
+        s.protection(branch).await
     }
 
     async fn checks(

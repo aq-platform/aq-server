@@ -1,0 +1,135 @@
+//! Read and verify the integrated revision of an amended task branch.
+use crate::{
+    ChecksState, DeliveryError, PullRequestState, Result,
+    commands::{Delivery, DeliveryTarget},
+    delivered_ancestry::{self, Survival},
+    diff_patch::Patch,
+    external_merge::{self, Lineage, Verdict},
+    retained_publication::Identity,
+};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+pub struct Candidate {
+    pub change: Patch,
+    pub correction: Patch,
+    pub evidence: Value,
+}
+
+fn invalid(reason: &'static str) -> DeliveryError {
+    DeliveryError::InvalidInput(reason)
+}
+
+/// Verify protection, distinct commits from the task base, survival on the
+/// protected branch, and forge CI on both the amended PR and integrated main.
+pub async fn observe(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+    base: &str,
+    main: &str,
+    lineage: &dyn Lineage,
+) -> Result<Candidate> {
+    let Verdict::Merged(merged) = external_merge::find(delivery, target, identity, None).await?
+    else {
+        return Err(invalid(
+            "no scoped pull request merged into the protected branch",
+        ));
+    };
+    let head = merged.pull_request_head.as_str();
+    if head == identity.head || !lineage.contains(base, head).await? {
+        return Err(invalid("expected an amended head of the retained task"));
+    }
+    if !lineage.contains(&merged.merge_sha, main).await? {
+        return Err(invalid("the protected merge is absent from synced main"));
+    }
+    let patch = |err| match err {
+        crate::diff_patch::PatchError::Unavailable => DeliveryError::Transport,
+        _ => invalid("exact patch evidence is unavailable"),
+    };
+    let original = lineage.patch(base, &identity.head).await.map_err(patch)?;
+    let change = lineage.patch(base, head).await.map_err(patch)?;
+    let correction = lineage.patch(&identity.head, head).await.map_err(patch)?;
+    if correction.bytes.is_empty() || !delivered_ancestry::related(&original.bytes, &change.bytes) {
+        return Err(invalid(
+            "the amended head does not correct the retained change",
+        ));
+    }
+    // A squash or rebase can carry the amended patch without its head in
+    // main's ancestry. Compare the exact amended patch against both trees.
+    if head != main {
+        let integrated = lineage.patch(head, main).await.map_err(patch)?;
+        if delivered_ancestry::survival(&change.bytes, &integrated.bytes) != Survival::Intact {
+            return Err(invalid("the amended change did not survive on synced main"));
+        }
+    }
+    if merged.merge_sha != main && merged.merge_sha != head {
+        let at_merge = lineage
+            .patch(head, &merged.merge_sha)
+            .await
+            .map_err(patch)?;
+        if delivered_ancestry::survival(&change.bytes, &at_merge.bytes) != Survival::Intact {
+            return Err(invalid(
+                "the amended change did not survive its protected merge",
+            ));
+        }
+    }
+    let forge = delivery.forge();
+    let pr = forge
+        .checks(
+            &target.github,
+            merged.pull_request,
+            Some(&merged.required_checks),
+        )
+        .await
+        .map_err(|_| DeliveryError::Transport)?;
+    if pr.pull_request.number != merged.pull_request
+        || pr.pull_request.base_branch != target.default_branch
+        || pr.pull_request.head_sha != head
+        || pr.pull_request.state != PullRequestState::Merged
+    {
+        return Err(invalid(
+            "the merged pull request changed during verification",
+        ));
+    }
+    let integrated = forge
+        .protected_branch_checks(&target.github, &target.default_branch)
+        .await
+        .map_err(|_| DeliveryError::Transport)?;
+    if integrated.head != main {
+        return Err(invalid("the protected branch head changed"));
+    }
+    if pr.state != ChecksState::Passed
+        || integrated.state != ChecksState::Passed
+        || !pr.failed.is_empty()
+        || !integrated.failing.is_empty()
+    {
+        return Err(invalid(
+            "passing CI is required on the amended head and synced main",
+        ));
+    }
+    let evidence = json!({
+        "source_base":base, "amended_head":head, "merge_sha":merged.merge_sha, "main_head":main,
+        "pull_request":merged.pull_request, "pull_request_url":merged.url,
+        "original_patch_sha256":original.sha256, "reviewed_patch_sha256":change.sha256,
+        "correction_patch_sha256":correction.sha256, "required_checks":pr.required,
+        "pull_request_ci":"passed", "main_ci":"passed"
+    });
+    Ok(Candidate {
+        change,
+        correction,
+        evidence,
+    })
+}
+
+/// Read a retained correction receipt. The report UUID is the same one used
+/// by the publication and settlement locks.
+pub async fn receipt(db: &mut PgConnection, report: Uuid) -> Result<Option<Value>> {
+    Ok(
+        sqlx::query_scalar("SELECT receipt FROM reviewed_revision_deliveries WHERE report_id=$1")
+            .bind(report)
+            .fetch_optional(db)
+            .await?,
+    )
+}

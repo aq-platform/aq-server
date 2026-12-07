@@ -85,7 +85,11 @@ impl<'a> ActiveEpisode<'a> {
         let window = (now / FLOOD_WINDOW_MS * FLOOD_WINDOW_MS) as i64;
         let notified = window_count(tx, &event.scope, window).await?;
         let mut request = None;
-        let outcome = if notified < FLOOD_INDIVIDUAL_LIMIT {
+        // An owner escalation carries its decision in the message itself, so
+        // a burst never collapses it into a counted summary.
+        let individual =
+            notified < FLOOD_INDIVIDUAL_LIMIT || event.kind == super::Kind::OwnerEscalation;
+        let outcome = if individual {
             let send = self.source.message(owner(tx).await?, identity, generation);
             request = Some(serde_json::to_value(&send)?);
             sqlx::query("UPDATE notification_flood_windows SET notified=notified+1 WHERE project_id=$1 AND workspace_id=$2 AND window_start_ms=$3")

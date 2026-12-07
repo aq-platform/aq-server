@@ -785,3 +785,5 @@ pub async fn attempt_released(pool: &sqlx::PgPool, attempt: uuid::Uuid, node: uu
 }
 
 pub mod task_needs;
+
+pub mod slot_availability;

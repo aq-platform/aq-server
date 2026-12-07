@@ -69,6 +69,7 @@ pub fn ineligible_reason(ceiling: NodeCeiling) -> IneligibleReason {
 }
 
 pub struct NodeInput<'a> {
+    pub slot_view: Option<&'a aq_machine_control::slots::SlotView>,
     pub id: Uuid,
     pub name: &'a str,
     pub health: WorkerHealth,
@@ -85,6 +86,7 @@ pub struct NodeInput<'a> {
 
 pub fn node_capacity(input: NodeInput<'_>, now_ms: u64) -> Result<NodeCapacity, TimeError> {
     let NodeInput {
+        slot_view,
         id,
         name,
         health,
@@ -97,6 +99,8 @@ pub fn node_capacity(input: NodeInput<'_>, now_ms: u64) -> Result<NodeCapacity, 
         storage,
         sandbox_admission,
     } = input;
+    let total = slot_view.map(|s| s.total).or(total);
+    let occupied = slot_view.map_or(occupied, |s| s.occupied);
     let mut reasons = Vec::new();
     match health {
         WorkerHealth::Revoked => reasons.push(IneligibleReason::WorkerRevoked),
@@ -124,6 +128,7 @@ pub fn node_capacity(input: NodeInput<'_>, now_ms: u64) -> Result<NodeCapacity, 
         last_seen_at: last_seen_ms.map(timestamp).transpose()?,
         backend_kind,
         slots: NodeSlots {
+            availability: slot_view.and_then(|s| s.availability.clone()),
             total,
             occupied,
             // A deferring node takes no work, so none of its slots is idle.
@@ -131,7 +136,7 @@ pub fn node_capacity(input: NodeInput<'_>, now_ms: u64) -> Result<NodeCapacity, 
                 if deferred {
                     0
                 } else {
-                    t.saturating_sub(occupied)
+                    slot_view.map_or_else(|| t.saturating_sub(occupied), |s| s.idle)
                 }
             }),
         },
@@ -169,12 +174,30 @@ pub fn slot_summary(
             None => unadvertised = true,
         }
     }
+    let missing_reports = nodes.iter().any(|n| {
+        n.health == WorkerHealth::Online
+            && n.slots
+                .availability
+                .as_ref()
+                .is_none_or(|a| a.state != SlotAvailabilityState::Fresh)
+    });
+    let uncertain_idle = nodes.iter().any(|n| {
+        n.health == WorkerHealth::Online
+            && n.slots.idle != Some(0)
+            && n.slots
+                .availability
+                .as_ref()
+                .is_none_or(|a| a.state != SlotAvailabilityState::Fresh)
+    });
     let mut gaps = Vec::new();
     if unadvertised {
         gaps.push("Some online workers advertise no slot total");
     }
     if truncated {
         gaps.push("Worker inventory exceeds the bounded read");
+    }
+    if missing_reports {
+        gaps.push("Some online workers have no fresh current-boot slot availability report");
     }
     let observed_total = |value| {
         if unadvertised || truncated {
@@ -187,7 +210,11 @@ pub fn slot_summary(
     let summary = SlotSummary {
         total: observed_total(total),
         occupied: exact(occupied_all),
-        idle: observed_total(idle),
+        idle: if uncertain_idle {
+            Total::unknown()
+        } else {
+            observed_total(idle)
+        },
         observed_at: timestamp(now_ms)?,
         coverage: Coverage {
             state: if reason.is_some() {

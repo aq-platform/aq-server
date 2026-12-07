@@ -13,6 +13,7 @@ pub(super) struct EventAccounting {
 
 struct CallHistory {
     key: Digest,
+    baseline: Option<reconcile::Baseline>,
     current: Option<Fact>,
     owner: Option<Uuid>,
     target: Option<Fact>,
@@ -27,6 +28,21 @@ impl CallHistory {
         .fetch_one(&mut **tx)
         .await?;
         let current = current.map(parse::<Fact>).transpose()?;
+        // The call key includes account/namespace, source ID/generation and
+        // counter ID/generation. Only owner-verified evidence can seed it.
+        // Existing heads keep their original baseline through supersession.
+        let baseline =
+            if current.is_none() && matches!(usage.basis, CounterBasis::Cumulative { .. }) {
+                let v: Option<Value> = sqlx::query_scalar(
+                    "SELECT baseline FROM observation_counter_baselines WHERE counter_key=$1",
+                )
+                .bind(key.as_str())
+                .fetch_optional(&mut **tx)
+                .await?;
+                v.map(parse::<reconcile::Baseline>).transpose()?
+            } else {
+                None
+            };
         let target = if let Some(reference) = &usage.correction_of {
             let v: Option<Value> = sqlx::query_scalar(
                 "SELECT fact FROM observation_facts WHERE event_id=$1 AND call_key=$2",
@@ -41,6 +57,7 @@ impl CallHistory {
         };
         Ok(Self {
             key,
+            baseline,
             current,
             owner,
             target,
@@ -93,7 +110,7 @@ impl CallHistory {
                     policy: &source.policy,
                     current: self.current.as_ref(),
                     correction_target: self.target.as_ref(),
-                    baseline: None,
+                    baseline: self.baseline.as_ref(),
                     pricing_reference: pin.as_ref(),
                 },
             ) {

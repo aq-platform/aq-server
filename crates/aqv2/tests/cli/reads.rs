@@ -165,3 +165,67 @@ async fn review_regression_preserves_project_not_found() {
     assert_eq!(srv.next().await.method, "GET");
     assert!(srv.seen.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn chat_decision_reply_sends_the_selected_revision_and_operation() {
+    let discovery: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-supervisor-conversation/v1/discovery.example.json"
+    ))
+    .unwrap();
+    let conversation = discovery["conversation"]["id"].as_str().unwrap().to_owned();
+    let decision = "00000000-0000-4000-8000-000000000020";
+    let operation = "00000000-0000-4000-8000-000000000021";
+    let decisions = json!({"items":[{"decision_id":decision,"revision":1}]});
+    let mut srv = server(vec![
+        (StatusCode::OK, discovery.clone()),
+        (StatusCode::OK, decisions.clone()),
+        (StatusCode::OK, discovery),
+        (
+            StatusCode::OK,
+            json!({"disposition":"released","acknowledgment":"Startup exception recorded."}),
+        ),
+    ])
+    .await;
+    assert_eq!(
+        aqv2::execute(srv.client.clone(), &["chat", "--decisions"])
+            .await
+            .unwrap(),
+        decisions
+    );
+    assert_eq!(srv.next().await.path, "/api/human/conversations/global");
+    assert_eq!(
+        srv.next().await.path,
+        format!("/api/human/conversations/{conversation}/decisions")
+    );
+
+    let receipt = aqv2::execute(
+        srv.client.clone(),
+        &[
+            "chat",
+            "--decision",
+            decision,
+            "--decision-revision",
+            "1",
+            "--operation-id",
+            operation,
+            "--once",
+            "Go ahead",
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["disposition"], "released");
+    assert_eq!(receipt["operation_id"], operation);
+    assert_eq!(srv.next().await.path, "/api/human/conversations/global");
+    let posted = srv.next().await;
+    assert_eq!(posted.method, "POST");
+    assert_eq!(
+        posted.path,
+        format!("/api/human/conversations/{conversation}/decisions/{decision}/reply")
+    );
+    assert_eq!(posted.headers["x-aq-request"], "1");
+    assert_eq!(
+        posted.body,
+        json!({"operation_id":operation,"expected_revision":1,"text":"Go ahead"})
+    );
+}

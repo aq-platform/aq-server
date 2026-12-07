@@ -4,7 +4,7 @@
 //! owner, through the server's admin nest.
 use crate::{Error, Server, SourceKind, SourceRecord, complete, store, view};
 use aq_internal_work::Purpose;
-use aq_playbooks_compiler::{docs, draft};
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, Path, State},
@@ -122,9 +122,8 @@ async fn register<S: Server, O, E: From<Error>>(
     if body.purpose.trim().is_empty() || body.purpose.len() > 1024 {
         return Err(Error::Invalid("purpose must be 1 to 1024 bytes".into()).into());
     }
-    let (_, capabilities) =
-        draft::retain_registry(&docs::catalog_registry(), &body.commands, &body.events)
-            .map_err(|e| Error::Invalid(format!("{e}; name commands and events of the catalog")))?;
+    // Validated against the catalog the source will be authored with.
+    let (_, capabilities) = crate::request::registration_catalog(&body.commands, &body.events)?;
     if capabilities.is_empty() {
         return Err(Error::Invalid("a source needs at least one command".into()).into());
     }
