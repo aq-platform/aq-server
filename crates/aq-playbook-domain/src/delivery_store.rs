@@ -873,6 +873,43 @@ pub async fn checking_pr(db: &mut PgConnection, result: Uuid) -> Result<Option<S
     }))
 }
 
+/// The stable reason code of a result whose branch delivery published while no
+/// pull request is open or being opened for the task (task 2c3d4e5f).
+pub const PUBLISHED_WITHOUT_PULL_REQUEST: &str = "published_without_pull_request";
+
+/// The held result's own completed publication when delivery has not gone on
+/// to its pull request: no pull request is recorded for the task and no
+/// `pull_request.open` of this result is running or opened. Names only the
+/// operation and the commit.
+pub async fn published_without_pull_request(
+    db: &mut PgConnection,
+    result: Uuid,
+) -> Result<Option<String>> {
+    let published: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT o.operation_id,p.head FROM delivery_pushed_results p
+         JOIN profiled_result_heads h ON h.report_id=p.report_id AND h.attempt_id=p.attempt_id
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
+         WHERE p.report_id=$1 AND a.holds_task AND o.command_name='branch.publish' AND o.status='published'
+           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
+           AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+           AND o.request->>'result_head'=p.head AND o.output->>'head'=p.head
+           AND NOT EXISTS(SELECT 1 FROM delivery_pull_requests r WHERE r.task_id=a.task_id)
+           AND NOT EXISTS(SELECT 1 FROM playbook_host_operations x WHERE x.subject_id=o.subject_id
+             AND x.command_name='pull_request.open' AND x.status IN ('running','opened')
+             AND x.request#>>'{result_ready,result_id}'=p.report_id::text)
+         ORDER BY o.completed_at_ms,o.operation_id LIMIT 1",
+    )
+    .bind(result)
+    .fetch_optional(db)
+    .await?;
+    Ok(published.map(|(operation, head)| {
+        format!(
+            "Delivery published commit {head} for this result (operation {operation}) and has not opened its pull request ({PUBLISHED_WITHOUT_PULL_REQUEST}). The next delivery run reuses this publication without pushing again and opens or finds the task's pull request."
+        )
+    }))
+}
+
 /// The current claimed report's actual outcome and recorded return, for a
 /// project supervisor inspecting a budget hold. Only bounded status fields
 /// pass through; the report body stays on its own route.

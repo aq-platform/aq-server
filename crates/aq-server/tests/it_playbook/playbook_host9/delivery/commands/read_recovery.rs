@@ -26,6 +26,7 @@ use aq_server::playbooks::{
 const DRAFT: &str = include_str!("../../../fixtures/delivery_publishes_the_result.draft.json");
 
 mod dispatch;
+mod published;
 mod scheduling;
 
 /// The retained identity `branch.publish` is fenced on, for result `p` at `head`.
