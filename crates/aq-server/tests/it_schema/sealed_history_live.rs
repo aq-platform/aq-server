@@ -60,6 +60,141 @@ async fn artifact_usage_counts_live_links_and_pending_rows_only() {
 }
 
 #[tokio::test]
+async fn admission_diagnostic_counts_only_last_pins_in_the_cap_snapshot() {
+    let db = aq_server::test_support::TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (p, q) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = sealed::replica(&pool).await;
+    let stopped = sealed::attempt(&mut tx, true, Some("finished")).await;
+    let unsettled = sealed::attempt(&mut tx, false, Some("granted")).await;
+    let other = sealed::attempt(&mut tx, true, None).await;
+    let shared = sealed::artifact(&mut tx, p, NOW - 700_000).await;
+    let exclusive = sealed::artifact(&mut tx, p, NOW - 700_000).await;
+    let staged = sealed::artifact(&mut tx, p, NOW - 700_000).await;
+    let other_pin = sealed::artifact(&mut tx, q, NOW - 700_000).await;
+    let stage_only = sealed::artifact(&mut tx, q, NOW).await;
+    sqlx::query("UPDATE admission_artifacts SET offer_staged=true WHERE artifact_id=$1")
+        .bind(stage_only)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sealed::link_artifact(&mut tx, stopped, shared).await;
+    sealed::link_artifact(&mut tx, unsettled, shared).await;
+    sealed::link_artifact(&mut tx, stopped, exclusive).await;
+    sealed::link_artifact(&mut tx, stopped, staged).await;
+    sealed::link_artifact(&mut tx, other, other_pin).await;
+    for (project, artifact) in [(p, staged), (p, staged), (q, stage_only)] {
+        let stage = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO admission_offer_stages(stage_id,attempt_id,project_id,expires_at_ms)
+                     VALUES($1,gen_random_uuid(),$2,$3)",
+        )
+        .bind(stage)
+        .bind(project)
+        .bind(NOW + 60_000)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO admission_offer_stage_pins VALUES($1,$2)")
+            .bind(stage)
+            .bind(artifact)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    for (project, count) in [(p, 456_i64), (q, 447)] {
+        sqlx::query("INSERT INTO admission_artifacts(artifact_id,descriptor,content_digest,byte_length,owner_kind,owner_key,body,created_at_ms,retain_until_ms)
+                     SELECT id,'{}',encode(sha256(uuid_send(id)),'hex'),1,'graph_snapshot',$1,decode('78','hex'),$2,$2+86400000
+                     FROM (SELECT gen_random_uuid() AS id FROM generate_series(1,$3::bigint)) fresh")
+            .bind(project.to_string()).bind(NOW).bind(count).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let rows = aq_swarm::admission::read(&mut tx, &[p, q], NOW, true)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let summary = aq_swarm::admission::read(&mut tx, &[p, q], NOW, false)
+        .await
+        .unwrap();
+    assert_eq!(summary.len(), rows.len());
+    for (summary, detail) in summary.iter().zip(&rows) {
+        assert_eq!(summary.project_id, detail.project_id);
+        assert_eq!(summary.candidate_count, detail.candidate_count);
+        assert!(summary.candidates.is_empty());
+    }
+    for cap in &rows {
+        let expected: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT total_rows,total_bytes,scope_rows,scope_bytes FROM sealed_history_usage('admission_artifacts',$1,$2)",
+        ).bind(cap.project_id).bind(NOW).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(
+            (
+                cap.server.charged_artifacts,
+                cap.server.charged_bytes,
+                cap.project.charged_artifacts,
+                cap.project.charged_bytes
+            ),
+            expected
+        );
+    }
+    let first = rows.iter().find(|cap| cap.project_id == p).unwrap();
+    assert_eq!(first.project.charged_artifacts, 459);
+    assert_eq!(first.project.artifacts_needed, 11);
+    assert_eq!(first.recent_unattached, 456);
+    assert_eq!(first.live_offer_stage, 1);
+    assert_eq!(first.shared_between_attempts, 1);
+    assert_eq!(first.candidate_count, 2);
+    let stopped_candidate = first
+        .candidates
+        .iter()
+        .find(|c| c.attempt_id == stopped)
+        .unwrap();
+    assert_eq!(stopped_candidate.charged_artifacts, 3);
+    assert_eq!(stopped_candidate.releasable_artifacts, 1);
+    let unsettled_candidate = first
+        .candidates
+        .iter()
+        .find(|c| c.attempt_id == unsettled)
+        .unwrap();
+    assert!(!unsettled_candidate.holds_task && !unsettled_candidate.stopped);
+    assert_eq!(unsettled_candidate.releasable_artifacts, 0);
+    let second = rows.iter().find(|cap| cap.project_id == q).unwrap();
+    assert_eq!(second.candidates.len(), 1);
+    assert_eq!(second.candidates[0].attempt_id, other);
+    assert_eq!(second.project.artifacts_needed, 1);
+    assert_eq!(second.live_offer_stage, 1);
+    assert_eq!(second.recent_unattached, 447);
+    assert_eq!(
+        aq_swarm::admission::read(&mut tx, &[q], NOW, true)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = sealed::replica(&pool).await;
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(stopped)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sealed::usage(&pool, "admission_artifacts", Some(p), NOW, None)
+            .await
+            .2,
+        458
+    );
+}
+
+#[tokio::test]
 async fn offer_stage_pins_charge_once_and_release_independently() {
     use aq_history_caps::offer_stage;
 

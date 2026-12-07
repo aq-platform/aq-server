@@ -40,6 +40,8 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         fail(pool, run.id, Ended::Refused, cannot_deploy).await?;
         return Ok(());
     }
+    #[cfg(feature = "playbook_calls")]
+    let (_gate, callee_changes) = crate::calls::lock(pool).await?;
     let in_effect = active(pool, source).await?;
     let inputs = inputs_for(
         s,
@@ -48,9 +50,19 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         in_effect.as_ref(),
         previous_cases(pool, in_effect.as_ref()).await?,
     )?;
+    #[cfg(feature = "playbook_calls")]
+    let calls = crate::calls::Context::read(s, &inputs.record).await?;
     let markdown = inputs.markdown.clone();
     let claimed = claim.artifact;
-    let checked = check(config, claim.draft, claim.cases, inputs).await;
+    let checked = check(
+        config,
+        claim.draft,
+        claim.cases,
+        inputs,
+        #[cfg(feature = "playbook_calls")]
+        calls,
+    )
+    .await;
     let checked = match checked {
         Ok(checked) => checked,
         Err(refused) if !refused.regressed.is_empty() => {
@@ -66,7 +78,14 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         }
         Err(refused) => {
             tracing::warn!(source, detail = %refused.detail, "authored save refused");
-            fail(pool, run.id, Ended::Refused, &refused.owner).await?;
+            let finished = Finished {
+                status: Ended::Refused,
+                refusal: Some(refused.owner),
+                #[cfg(feature = "playbook_calls")]
+                refusal_code: refused.code,
+                ..Finished::default()
+            };
+            finish(pool, run.id, &finished).await?;
             return prune(s, source).await;
         }
     };
@@ -89,6 +108,8 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     if !finish(pool, run.id, &finished).await? {
         return Ok(());
     }
+    #[cfg(feature = "playbook_calls")]
+    callee_changes.commit().await?;
     // The run is active but not yet deployed: when this fails, every pass of
     // `tick` tries again until the engine has the artifact on the binding.
     if let Err(e) = deploy(s, run.id).await {
@@ -155,10 +176,18 @@ async fn check(
     draft: Value,
     cases: Vec<Case>,
     inputs: save::Inputs,
+    #[cfg(feature = "playbook_calls")] calls: crate::calls::Context,
 ) -> std::result::Result<save::Saved, save::Refusal> {
     let deadline = Duration::from_millis(config.check_deadline_ms);
     bounded(deadline, move || {
-        save::check_saved(&draft, &cases, &inputs, &config)
+        save::check_saved_inner(
+            &draft,
+            &cases,
+            &inputs,
+            &config,
+            #[cfg(feature = "playbook_calls")]
+            &calls,
+        )
     })
     .await
 }

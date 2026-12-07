@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod record;
-pub use record::{Recorded, record, recorded, replay};
+pub use record::{Exact, Recorded, exact, record, recorded, replay};
 
 type Result<T> = std::result::Result<T, DeliveryError>;
 

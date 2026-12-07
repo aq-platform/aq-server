@@ -669,14 +669,19 @@ async fn offers(
     } else {
         None
     };
+    let observed_at = now(state)?;
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),
         &config.enabled_projects(),
-        aq_history_caps::Snapshot::new(now(state)?, staging),
+        aq_history_caps::Snapshot::new(observed_at, staging),
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
+    #[cfg(feature = "supervisor_full_access")]
+    if gate.admission_held {
+        crate::stall::followthrough::wake_for_admission(state, &mut conn, observed_at).await;
+    }
     drop(conn);
     if let Some(h) = &gate.stop {
         diagnostics.record(None, "history_capacity_hold");

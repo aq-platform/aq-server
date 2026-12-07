@@ -96,6 +96,9 @@ struct Register {
     markdown: String,
     commands: BTreeSet<String>,
     events: BTreeSet<String>,
+    #[cfg(feature = "playbook_calls")]
+    #[serde(default)]
+    callees: Vec<String>,
 }
 
 fn name(what: &str, value: &str, max: usize) -> Result<(), Error> {
@@ -138,6 +141,8 @@ async fn register<S: Server, O, E: From<Error>>(
         events: body.events,
         capabilities,
         facts: vec![],
+        #[cfg(feature = "playbook_calls")]
+        callees: body.callees,
         revision: 0,
     };
     // Create only: a source that exists keeps its document, binding and
