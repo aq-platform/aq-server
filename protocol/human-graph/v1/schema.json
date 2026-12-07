@@ -2266,6 +2266,48 @@
           {
             "type": "object",
             "properties": {
+              "code": { "const": "delivery_ancestry_wait" },
+              "wait": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["graph_context_incomplete", "merge_evidence_unavailable", "main_sync_unavailable", "source_base_changed"] }
+                    },
+                    "required": ["reason"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["prerequisite_incomplete", "prerequisite_not_delivered"] },
+                      "prerequisite": { "type": "string", "format": "uuid" }
+                    },
+                    "required": ["reason", "prerequisite"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["ancestry_unavailable", "merge_missing_from_base"] },
+                      "prerequisite": { "type": "string", "format": "uuid" },
+                      "merge_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+                      "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+                    },
+                    "required": ["reason", "prerequisite", "merge_sha", "base"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "wait", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "code": { "enum": ["platform_text_missing"] },
               "environment": { "type": "string", "minLength": 1, "maxLength": 512 },
               "message": { "type": "string", "maxLength": 512 },
