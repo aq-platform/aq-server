@@ -148,6 +148,10 @@ fn route_constants() -> BTreeMap<(&'static str, &'static str), String> {
             ("api.rs", "PATH"),
             "/v1/worker/profiled/material/refresh".to_string(),
         ),
+        (
+            ("terminal_retention.rs", "contract::ROUTE"),
+            aq_profiled_state::terminal_retention::ROUTE.to_string(),
+        ),
         // `results.rs` mounts LIST, SHOW and PATCH: the agent routes of the
         // `result.review.*` commands, so a path that drifts from the
         // registry is not mounted under the name the registry gives.
