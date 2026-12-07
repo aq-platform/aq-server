@@ -25,7 +25,7 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
 
     /// Sync `scope`'s ref from the remote and retain its head under one new
     /// operation, waiting at most `wait_ms`, then record the head.
-    async fn retain(&self, scope: &Scope, wait_ms: u64) -> Result<MainSync> {
+    async fn retain(&self, scope: &Scope, wait_ms: u64) -> Result<(Uuid, MainSync)> {
         scope.validate()?;
         let context = OperationContext {
             operation_id: Uuid::new_v4(),
@@ -59,7 +59,7 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
             return Err(DeliveryError::Protocol);
         }
         record(self.pool, &synced, now).await?;
-        Ok(synced)
+        Ok((context.operation_id, synced))
     }
 
     /// The head an offer for `scope` starts from: the latest record while it is
@@ -84,11 +84,31 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
 
     /// Retain the remote head now, bypassing the freshness cache.
     pub async fn refresh(&self, scope: &Scope, limits: &DeliveryLimits) -> Result<MainSync> {
-        let synced = self.retain(scope, limits.git_transfer_timeout_ms).await?;
-        if !synced.fresh((self.now_ms)(), limits.main_freshness_ms) {
-            return Err(DeliveryError::Protocol);
+        let started = tokio::time::Instant::now();
+        let budget = Duration::from_millis(limits.git_transfer_timeout_ms);
+        let mut wait_ms = limits.git_transfer_timeout_ms;
+        for attempt in 1..=2 {
+            let (operation, synced) = self.retain(scope, wait_ms).await?;
+            let now = (self.now_ms)();
+            if synced.fresh(now, limits.main_freshness_ms) {
+                return Ok(synced);
+            }
+            if now < synced.synced_at_ms {
+                return Err(DeliveryError::Protocol);
+            }
+            tracing::warn!(
+                project = %scope.project_id, repository = %scope.repository_id, %operation,
+                attempt, age_ms = now - synced.synced_at_ms,
+                freshness_ms = limits.main_freshness_ms, "retained main observation expired before use"
+            );
+            // A queued pin can finish after the remote observation expires.
+            // A new operation obtains another observation within the original transfer budget.
+            wait_ms = budget.saturating_sub(started.elapsed()).as_millis() as u64;
+            if wait_ms == 0 {
+                break;
+            }
         }
-        Ok(synced)
+        Err(DeliveryError::Protocol)
     }
 
     /// The background loop: a pass now, then one every `main_sync_interval_ms`
