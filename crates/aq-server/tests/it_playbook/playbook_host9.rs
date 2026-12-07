@@ -3549,7 +3549,7 @@ mod delivery {
         #[tokio::test]
         async fn a_publication_hold_rejoins_delivery_when_the_forge_contains_the_result() {
             let (h, forge) = harness().await;
-            let (attempt, task, result, _branch) =
+            let (attempt, task, result, branch) =
                 seed_recoverable_hold(&h, "publish_conflict").await;
             let pool = h.pool().await;
 
@@ -3574,9 +3574,10 @@ mod delivery {
                 0,
                 "the queued event owns the resumed result"
             );
-            assert!(
-                forge.log.lock().unwrap().is_empty(),
-                "the sweep issues no write to either Git service"
+            assert_eq!(
+                *forge.log.lock().unwrap(),
+                [format!("observe {branch}"), format!("observe {branch}")],
+                "each scheduled probe reads the branch once without writing"
             );
             let hold: String =
                 sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
@@ -4116,8 +4117,9 @@ mod delivery {
             );
             // The first publication leases on an absent branch.
             assert_eq!(
-                fake.log.lock().unwrap()[..2],
+                *fake.log.lock().unwrap(),
                 [
+                    format!("observe {branch}"),
                     format!("publish {branch} lease absent"),
                     "open Task title".to_string()
                 ]
