@@ -8,6 +8,7 @@ use aq_admission::{
 };
 use aq_delivery::main_sync::{self, MainSync, Scope};
 use aq_server::{agent_access, source_retention::Runtime};
+use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -20,6 +21,8 @@ use tokio::{
     task::JoinHandle,
 };
 use uuid::Uuid;
+
+const PATCH: &[u8] = b"diff --git a/saved b/saved\nnew file mode 100644\n--- /dev/null\n+++ b/saved\n@@ -0,0 +1 @@\n+retained implementation\n";
 
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -200,6 +203,18 @@ impl Fixture {
                     reply["operation_id"] = operation.clone();
                 }
                 let result = match request["operation"].as_str().unwrap() {
+                    "capabilities" => json!({"operations":["diff.patch"],
+                        "limits":{"diff_patch_bytes":aq_delivery::diff_patch::MAX_PATCH_BYTES}}),
+                    "diff.patch" => {
+                        assert_eq!(request["repository_id"], json!(repository));
+                        assert_eq!(request["expected_binding_generation"], 1);
+                        assert_eq!(params["base"], oid(OLD));
+                        assert_eq!(params["target"], oid(MERGE));
+                        json!({"format":aq_delivery::diff_patch::FORMAT,
+                            "base":oid(OLD),"target":oid(MERGE),"size":PATCH.len(),
+                            "sha256":aq_admission::Digest::of(PATCH),
+                            "patch":{"encoding":"base64","value":base64::engine::general_purpose::STANDARD.encode(PATCH)}})
+                    }
                     "repo.observation" => {
                         assert_eq!(
                             params,
@@ -1074,8 +1089,9 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
 }
 
 /// Siblings exported from the same main; one published first and the other's
-/// fast-forward was rejected. Settlement/stop facts are synthetic, as in `fail`;
-/// the owner retry, source refresh, export and next offer use the mounted paths.
+/// fast-forward was rejected. Git/host replies and the unpublished settlement
+/// are synthetic; result recording, supervisor retry and recovery admission run
+/// through their real owners with a retained checkpoint and immutable patch.
 #[tokio::test]
 async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreating_task() {
     use aq_machine_control::fresh::UNPUBLISHED_HOLD;
@@ -1085,12 +1101,21 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
     let mut config = (*f.case.env.env.state.config).clone();
     config.delivery.as_mut().unwrap().task_allowlist = None;
     f.case.env.env.state.config = Arc::new(config);
-    let pool = &f.case.env.env.pool;
+    let pool = f.case.env.env.pool.clone();
+    // Recovery carries the original evidence as well as the ordinary startup.
+    crate::common::roles::save(
+        &pool,
+        f.case.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &crate::common::roles::execution(32768),
+    )
+    .await;
     let project = f.case.env.lineage.project_id;
     sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
         .bind(project)
         .bind(json!({"mode":"fast_forward","target":"refs/heads/main"}))
-        .execute(pool).await.unwrap();
+        .execute(&pool).await.unwrap();
     let first = super::node_slots::offered(&f.case, 1).await;
     let sibling = super::node_slots::offered(&f.case, 2).await;
     let task = f.case.env.lineage.task_id;
@@ -1113,10 +1138,19 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
         .json()
         .await
         .unwrap();
+    let report = super::handoff::unpublished(&mut f.case, &first, MERGE).await;
+    let original: Vec<u8> =
+        sqlx::query_scalar("SELECT report_bytes FROM profiled_result_reports WHERE report_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let original_source: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('manifest',manifest,'receipt',receipt,'central_receipt',central_receipt) FROM source_transfers WHERE attempt_id=$1",
+    ).bind(predecessor).fetch_one(&pool).await.unwrap();
     // The sibling won publication. Leave main's *fresh* cache on OLD: retry
     // must fetch NEW even though the ordinary cache freshness window has not elapsed.
     *f.remote.lock().unwrap() = NEW;
-    fail(&f.case, predecessor).await;
     let now = (f.case.env.env.state.clock)().timestamp_millis();
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
@@ -1124,7 +1158,7 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
         .await
         .unwrap();
     sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','delivery_unpublished',$3,$4,$4)")
-        .bind(Uuid::new_v4()).bind(predecessor)
+        .bind(report).bind(predecessor)
         .bind(json!({"delivery":{"state":"unpublished","reason":"target_moved","observed_target":NEW},"sibling_task":f.case.second_task}))
         .bind(now).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
@@ -1138,17 +1172,21 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
     assert_eq!(status, 422, "{refused}");
     assert!(refused["message"].as_str().unwrap().contains("fresh=true"));
     let operation = Uuid::new_v4();
+    let token =
+        crate::common::supervisor::supervisor_token(&f.case.env.env.state, &pool, Some(project))
+            .await;
+    let request = json!({"operation_id":operation,"reason":"sibling landed first",
+        "params":{"project_id":project,"task_id":task,"expected_version":"1","fresh":true}});
     for _ in 0..2 {
-        let (status, receipt) =
-            super::holds::retry_with(&f.case, operation, Some("sibling landed first"), true).await;
-        assert_eq!(status, 200, "{receipt}");
+        let receipt =
+            super::holds::supervisor_command(&f.case, &token, "task.retry", &request).await;
         assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
     }
     let records: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT released_attempt_id,hold_code,reason FROM task_fresh_starts WHERE operation_id=$1",
     )
     .bind(operation)
-    .fetch_all(pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(
@@ -1188,9 +1226,61 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
     assert_eq!(next.offered.lifecycle_binding.task_id, task);
     assert_ne!(next.offered.lifecycle_binding.attempt_id, predecessor);
     assert_eq!(f.granted_base(&next).await.as_deref(), Some(NEW));
+    let plan: aq_delivery::local_integration::Plan = serde_json::from_value(
+        sqlx::query_scalar::<_, Value>(
+            "SELECT plan FROM retained_local_integrations WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(plan.validate());
+    assert_eq!(plan.report, report);
+    assert_eq!(plan.predecessor, predecessor);
+    assert_eq!(plan.source_base, OLD);
+    assert_eq!(plan.source_head, MERGE);
+    assert_eq!(
+        plan.original_content,
+        aq_profiled_state::task_content::of(
+            &task.to_string(),
+            &before["node"],
+            before["edges"].as_array().unwrap(),
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&plan.patch_base64)
+            .unwrap(),
+        PATCH
+    );
+    let payload = super::launches::startup_text(&f.case, &next).await;
+    next.startup.verify_payload(payload.as_bytes()).unwrap();
+    assert!(payload.contains(&serde_json::to_string(&plan).unwrap()));
+    let attempts: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT attempt_id FROM retained_local_integration_attempts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, vec![next.offered.lifecycle_binding.attempt_id]);
+    let unchanged: Vec<u8> =
+        sqlx::query_scalar("SELECT report_bytes FROM profiled_result_reports WHERE report_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unchanged, original);
+    let unchanged_source: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('manifest',manifest,'receipt',receipt,'central_receipt',central_receipt) FROM source_transfers WHERE import_operation_id=$1",
+    ).bind(plan.source_operation).fetch_one(&pool).await.unwrap();
+    assert_eq!(unchanged_source, original_source);
     let bases: Vec<String> = sqlx::query_scalar("SELECT e.request_bytes FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING(operation_id) WHERE l.attempt_id=ANY($1)")
         .bind(vec![predecessor, next.offered.lifecycle_binding.attempt_id])
-        .fetch_all(pool).await.unwrap().into_iter().map(|bytes: Vec<u8>| {
+        .fetch_all(&pool).await.unwrap().into_iter().map(|bytes: Vec<u8>| {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             request["base"]["hex"].as_str().unwrap().to_owned()
         }).collect();
