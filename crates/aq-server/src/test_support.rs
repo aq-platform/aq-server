@@ -12,6 +12,17 @@ use uuid::Uuid;
 pub mod control_diagnostics;
 
 #[cfg(feature = "test-support")]
+pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit<'_> {
+    state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .bulk()
+        .try_acquire()
+        .unwrap()
+}
+
+#[cfg(feature = "test-support")]
 tokio::task_local! { static STORE_PROFILE: u32; }
 
 /// Build a fixture with a real registered migration prefix. The scope affects
