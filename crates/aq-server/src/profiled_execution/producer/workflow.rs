@@ -472,7 +472,13 @@ fn frozen_commit<'a>(
     observed: &'a source::Observation,
 ) -> Option<&'a str> {
     match (policy, &observed.admission.selection) {
-        (SourceSelection::Immutable { .. }, SourceSelection::Immutable { .. }) => None,
+        (SourceSelection::Immutable { .. }, SourceSelection::Immutable { .. }) => {
+            #[cfg(feature = "research_loops")]
+            if aq_research::base::Origin::from_observation(&observed.bytes).is_some() {
+                return Some(observed.admission.resolved_object.hex.as_str());
+            }
+            None
+        }
         _ => Some(observed.admission.resolved_object.hex.as_str()),
     }
 }

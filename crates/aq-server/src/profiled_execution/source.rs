@@ -186,6 +186,10 @@ impl<'a> Observer<'a> {
         context: &TaskContext,
         enrolled: bool,
     ) -> Result<Observation, AppError> {
+        #[cfg(feature = "research_loops")]
+        if let Some(fixed) = selection::research_base(self, context.revision.task_id).await? {
+            return self.observe(Some(fixed), enrolled, Some(context)).await;
+        }
         let fixed = self.unpublished_fresh_source(context).await?;
         self.observe(fixed, enrolled, Some(context)).await
     }
@@ -223,7 +227,7 @@ impl<'a> Observer<'a> {
             .refresh(&scope, &limits)
             .await
             .map_err(|_| refused())?;
-        let required = selection::offer_ancestry(self.state, (&scope).into(), context)
+        let required = selection::offer_ancestry(self.state, (&scope).into(), context, true)
             .await
             .map_err(|_| refused())?;
         required
