@@ -291,11 +291,14 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
     let pool = f.db.pool().await;
     let id = f.node.node_id;
     let sibling = seed_nodes(&pool, id, accounts, now).await;
-    sqlx::query("UPDATE nodes SET machine_key='recovery-test-machine' WHERE id=ANY($1)")
-        .bind(vec![id, sibling])
-        .execute(&pool)
-        .await
-        .unwrap();
+    for (node, machine_slot) in [(id, 1), (sibling, 2)] {
+        sqlx::query("UPDATE nodes SET machine_key='recovery-test-machine', slot=$2 WHERE id=$1")
+            .bind(node)
+            .bind(machine_slot)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     sqlx::query("UPDATE worker_settings SET max_agents=12 WHERE kind='node' AND id=$1")
         .bind(id.to_string())
         .execute(&pool)
