@@ -116,7 +116,7 @@ futures-util = "0.3"
 tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 nix = { workspace = true, features = ["signal", "process"] }
-aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5a841a3/crates/aq-playbooks-compiler", version = "=0.2.0" }
+aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
 aq-server = { path = ".", features = ["test-support"] }
 http-body-util.workspace = true
 rsa.workspace = true

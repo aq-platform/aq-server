@@ -29,7 +29,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     python3 -I /usr/local/libexec/aq-content-mtimes target/.aq-content-mtimes.json \
         Cargo.toml Cargo.lock rust-toolchain.toml crates vendor protocol \
     && cargo build --locked --release -p aq-supervisor-host --bins ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-    && cargo build --locked --release --manifest-path vendor/aq-playbooks-5a841a3/Cargo.toml \
+    && cargo build --locked --release --manifest-path vendor/aq-playbooks-5788331/Cargo.toml \
         --target-dir target/aq-playbooks -p aq-playbooks-cli --bin aq-playbooks \
     && mkdir /out && cp target/release/aq-supervisor-host \
         target/aq-playbooks/release/aq-playbooks /out/

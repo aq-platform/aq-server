@@ -5,12 +5,18 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/followthrough.rs"]
+mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
 use aq_server::profiled_execution::{
     human_results, replacement, settlement::publication::ancestry as observed,
 };
 use std::collections::HashMap;
 use tower::ServiceExt;
+
+#[path = "delivered_ancestry/reviewed_correction.rs"]
+mod reviewed_correction;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
@@ -103,6 +109,7 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 struct Git {
     repo: Arc<Mutex<Option<Repo>>>,
     contains: Arc<AtomicBool>,
+    ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -114,6 +121,7 @@ impl Git {
         let git = Self {
             repo: Arc::default(),
             contains: Arc::new(AtomicBool::new(true)),
+            ancestry: Arc::default(),
             patches: Arc::default(),
             path_reads: Arc::default(),
             requests: Arc::default(),
@@ -125,6 +133,7 @@ impl Git {
         );
         let path_reads = git.path_reads.clone();
         let repo = git.repo.clone();
+        let ancestry = git.ancestry.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -132,14 +141,30 @@ impl Git {
                 reader.read_line(&mut line).await.unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let p = &req["params"];
-                let result = match req["operation"].as_str().unwrap() {
+                let op = req["operation"].as_str().unwrap();
+                requests.lock().unwrap().push(req.clone());
+                let missing = |code: &str| {
+                    json!({"protocol_version":1,"request_id":req["request_id"],
+                    "ok":false,"error":{"code":code,"details":{}}})
+                };
+                let result = match op {
                     "capabilities" => {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
                     "contains" => {
                         let repo = repo.lock().unwrap();
                         let contains = repo.as_ref().map_or_else(
-                            || contains.load(Ordering::SeqCst),
+                            || {
+                                ancestry
+                                    .lock()
+                                    .unwrap()
+                                    .get(&(
+                                        p["ancestor"]["hex"].as_str().unwrap().to_owned(),
+                                        p["descendant"]["hex"].as_str().unwrap().to_owned(),
+                                    ))
+                                    .copied()
+                                    .unwrap_or_else(|| contains.load(Ordering::SeqCst))
+                            },
                             |repo| {
                                 let status = repo
                                     .command(&[
@@ -172,21 +197,22 @@ impl Git {
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
-                        let bytes =
-                            patches
-                                .lock()
-                                .unwrap()
-                                .get(&key)
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    repo.lock().unwrap().as_ref().unwrap().git(&[
-                                        "diff",
-                                        "--binary",
-                                        "--full-index",
-                                        &key.0,
-                                        &key.1,
-                                    ])
-                                });
+                        let bytes = patches.lock().unwrap().get(&key).cloned().or_else(|| {
+                            repo.lock().unwrap().as_ref().map(|repo| {
+                                repo.git(&["diff", "--binary", "--full-index", &key.0, &key.1])
+                            })
+                        });
+                        let Some(bytes) = bytes else {
+                            reader
+                                .get_mut()
+                                .write_all(
+                                    format!("{}\n", missing("object_unavailable")).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            continue;
+                        };
+
                         if bytes.len() > 4194304 {
                             let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":false,"error":{"code":"limit_exceeded","details":{"limit":4194304}}});
                             reader
@@ -202,7 +228,6 @@ impl Git {
                     }
                     other => panic!("unexpected aq-git operation {other}"),
                 };
-                requests.lock().unwrap().push(req.clone());
                 let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
                 let stream = reader.get_mut();
                 stream
@@ -610,7 +635,16 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
 /// with no publication operation, whose exact pushed head the owner merged
 /// outside AQ. Main has been synced at [`MAIN`].
 async fn granted() -> Held {
-    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+    Box::pin(granted_with(transport::ProcessOutcome::Success)).await
+}
+
+async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
+    Box::pin(granted_on(fixture().await, outcome)).await
+}
+
+async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
+    let (f, _, mut report) = Box::pin(prepare_on(
+        f,
         true,
         true,
         None,
@@ -619,6 +653,7 @@ async fn granted() -> Held {
         true,
     ))
     .await;
+    report.outcome = outcome;
     let env = Box::pin(finish_auto_env(
         f,
         report,

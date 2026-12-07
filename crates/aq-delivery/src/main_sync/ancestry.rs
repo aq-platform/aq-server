@@ -108,11 +108,16 @@ impl OfferAncestry {
                  SELECT task_id, merge_sha FROM delivery_merge_evidence \
                  WHERE task_id=ANY($1) AND target #>> '{git,repository_id}'=$2 \
                  UNION SELECT task_id, original_head FROM delivery_ancestry_receipts \
-                 WHERE task_id=ANY($1) AND repository_id::text=$2 AND evidence->>'kind'=$3) m \
+                 WHERE task_id=ANY($1) AND repository_id::text=$2 AND evidence->>'kind'=$4 \
+                 UNION SELECT d.task_id,d.merge_sha FROM reviewed_revision_deliveries d \
+                 JOIN profiled_auto_settlements s USING(report_id) \
+                 WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
+                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) m \
                  ORDER BY task_id, merge_sha",
             )
             .bind(blockers)
             .bind(repository.repository_id.to_string())
+            .bind(i64::try_from(repository.binding_generation).map_err(|_| Wait::MergeEvidenceUnavailable)?)
             .bind(crate::delivered_ancestry::KIND)
             .fetch_all(pool)
             .await
@@ -185,11 +190,16 @@ async fn undelivered(
                            AND m.target #>> '{git,repository_id}'=$3) \
            AND NOT EXISTS (SELECT 1 FROM delivery_ancestry_receipts d WHERE d.task_id=a.task_id \
                            AND d.repository_id=$2) \
+           AND NOT EXISTS (SELECT 1 FROM reviewed_revision_deliveries d \
+                           JOIN profiled_auto_settlements s USING(report_id) \
+                           WHERE d.task_id=a.task_id AND d.repository_id=$2 AND d.binding_generation=$4 \
+                           AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) \
          ORDER BY a.task_id LIMIT 1",
     )
     .bind(blockers)
     .bind(repository.repository_id)
     .bind(repository.repository_id.to_string())
+    .bind(i64::try_from(repository.binding_generation).unwrap_or_default())
     .fetch_optional(pool)
     .await
 }

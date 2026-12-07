@@ -18,7 +18,7 @@ pub(super) async fn exact_merge(
     scope: &Scope,
     r: &results::RecordedResult,
     s: &Subject<'_>,
-    o: &Observation,
+    head: &str,
 ) -> Result<Option<Exact>> {
     let target =
         aq_delivery::commands::onboarded_target(&state.store.pool, s.project, scope.into())
@@ -34,17 +34,32 @@ pub(super) async fn exact_merge(
         repository_id: scope.repository_id,
         binding_generation: scope.binding_generation,
         task_id: r.spec.task.task_id,
-        attempt_id: o.attempt_id,
+        attempt_id: r.report.binding.attempt_id,
         report_id: s.report,
         revision: s.revision.into(),
-        head: o.original_head.clone(),
+        head: head.to_owned(),
     };
     external_merge::exact(tx, &id, &target)
         .await
         .map_err(|_| unavailable())
 }
 
-pub(super) async fn verify(
+pub(super) async fn when_needed(
+    state: &AppState,
+    f: &Granted,
+    o: &Observation,
+    verdict: Verdict,
+) -> Result<(Verdict, Option<Value>)> {
+    if matches!(verdict, Verdict::Held(NOT_IN_MAIN, _))
+        && let Some(merge) = &f.exact_merge
+    {
+        let (survival, proof) = verify(state, f, o, merge).await?;
+        return Ok((survival, Some(proof)));
+    }
+    Ok((verdict, None))
+}
+
+async fn verify(
     state: &AppState,
     f: &Granted,
     o: &Observation,
