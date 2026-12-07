@@ -2,6 +2,7 @@
 //! only `git_grant` (spec 0016 §5.2) serves the server's `/v1/git` route.
 //! Policy callers supply retained receipt IDs; this module resolves all source
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
+pub mod alternate_integration;
 pub mod artifact_files;
 pub mod commands;
 pub mod delivered_ancestry;
@@ -34,8 +35,9 @@ pub mod source_checks;
 pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
-    BaseProtection, BranchDeletion, Checks, GitHubRepository, MergeMethod, MergeOutcome,
-    MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait, TaskPullRequest,
+    BaseProtection, BranchDeletion, Checks, CommitPullRequest, GitHubRepository, MergeMethod,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait,
+    TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,

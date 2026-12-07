@@ -666,6 +666,71 @@ fn protected_ancestry_precedes_publication_repair_and_can_observe_a_new_head() {
     }
 }
 
+/// Task 27bbf312: a result integrated through another pull request's branch
+/// is driven to its review; the refused ancestry operation is never
+/// resubmitted, even with the retained head in main's ancestry.
+#[test]
+fn an_integration_through_another_branch_goes_to_review_not_ancestry() {
+    let policy = Policy::v1();
+    let review = "result.delivery.correction.accept";
+    let mut obs = incident(T0 + 50 * MIN);
+    obs.transitions.retain(|t| t.task == A2);
+    obs.transitions[0].facts.extend([
+        catalog::INTEGRATED_ELSEWHERE.into(),
+        HEAD_IN_MAIN.into(),
+        catalog::GRANTED_HEAD_IN_MAIN.into(),
+    ]);
+
+    // Without the review grant the owner is asked for it, not for ancestry.
+    let mut l = Ledger::default();
+    let effects = step(&mut l, &obs, &policy);
+    assert!(
+        runs(&effects)
+            .iter()
+            .all(|(_, _, c)| c != "result.delivery.ancestry")
+    );
+
+    obs.grants
+        .extend(grants(Actor::ProjectSupervisor(SERVER), &[review]));
+    let mut l = Ledger::default();
+    let mut ran = Vec::new();
+    for _ in 0..6 {
+        let effects = step(&mut l, &obs, &policy);
+        ran.extend(runs(&effects));
+        for effect in &effects {
+            l.settle(effect.id(), Outcome::Done, obs.now_ms);
+        }
+        obs.now_ms = l.next_wake_ms(&obs).expect("wake");
+    }
+    assert_eq!(
+        ran[0],
+        (A2, Actor::ProjectSupervisor(SERVER), review.to_owned())
+    );
+    assert_eq!(
+        ran.iter().filter(|(_, _, c)| c == review).count(),
+        policy.attempts_per_path as usize,
+        "bounded review requests"
+    );
+    assert!(
+        ran.iter().all(|(_, _, c)| c != "result.delivery.ancestry"),
+        "{ran:?}"
+    );
+    let f = finding_of(&l, A2);
+    assert!(
+        f.failed_mechanisms
+            .contains(catalog::REVIEWED_INTEGRATION_MECHANISM)
+    );
+
+    // Without the fact, the same transition never selects the review.
+    let mut plain = incident(T0 + 50 * MIN);
+    plain.transitions.retain(|t| t.task == A2);
+    plain
+        .grants
+        .extend(grants(Actor::ProjectSupervisor(SERVER), &[review]));
+    let effects = step(&mut Ledger::default(), &plain, &policy);
+    assert!(runs(&effects).iter().all(|(_, _, c)| c != review));
+}
+
 #[test]
 fn backoff_is_bounded_and_the_policy_validated() {
     let policy = Policy::v1();

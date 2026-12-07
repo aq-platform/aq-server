@@ -191,6 +191,67 @@ async fn the_merged_task_pull_request_is_found_by_reads_only() {
     drop(mock);
 }
 
+/// Task 27bbf312: the merged pull requests that carry a commit, from any
+/// branch; one into another base and an unmerged one are not integrations.
+#[tokio::test]
+async fn commit_pull_requests_lists_merged_integrations_of_any_branch() {
+    let (app, mock) = ready().await;
+    let sha = "4".repeat(40);
+    let carried = |n: u64, branch: &str, base: &str, merged: bool| {
+        pull(
+            n,
+            json!({"state": "closed", "merged": merged, "merge_commit_sha": "e".repeat(40),
+            "head": {"ref": branch, "sha": moved(), "repo": {"full_name": "acme/widgets"}},
+            "base": {"ref": base, "sha": "c".repeat(40), "repo": {"full_name": "Acme/widgets"}}}),
+        )
+    };
+    mock.reply(
+        200,
+        vec![],
+        json!([
+            carried(438, "verify/449148a", "main", true),
+            carried(9, "verify/449148a", "release", true),
+            carried(10, "aq/task-2", "main", false)
+        ]),
+    );
+    mock.reply(200, vec![], carried(438, "verify/449148a", "main", true));
+    mock.reply(200, vec![], carried(10, "aq/task-2", "main", false));
+    let found = app
+        .commit_pull_requests(&repo(), &sha, "refs/heads/main")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].pull_request.number, found[0].head_branch.as_str()),
+        (438, "verify/449148a")
+    );
+    assert_eq!(found[0].head_repository.as_deref(), Some("acme/widgets"));
+    assert_eq!(found[0].merge_sha, Some("e".repeat(40)));
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", &format!("/commits/{sha}/pulls")),
+            req("GET", "/pulls/438"),
+            req("GET", "/pulls/10")
+        ]
+    );
+
+    // GitHub does not know the commit: no integration, not an error.
+    let (app, mock) = ready().await;
+    mock.reply(404, vec![], json!({"message": "Not Found"}));
+    assert!(
+        app.commit_pull_requests(&repo(), &sha, "main")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.commit_pull_requests(&repo(), "not-a-sha", "main")
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn base_protection_counts_classic_protection_and_rulesets() {
     for (rules, branch, protected, required) in [

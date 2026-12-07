@@ -9,6 +9,19 @@ use sqlx::{PgPool, Row};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
+/// Evidence prepared by one observation for the commands of the same sweep.
+#[derive(Default)]
+pub(super) struct Prepared {
+    /// `result.delivery.ancestry` parameters per report.
+    pub ancestry: BTreeMap<Uuid, Value>,
+    /// The verified integration through another pull request's branch that
+    /// a reviewer must judge, per report (task 27bbf312).
+    pub reviews: BTreeMap<Uuid, Value>,
+}
+
+/// The review path's command; see [`catalog::INTEGRATED_ELSEWHERE`].
+pub(super) const REVIEW_COMMAND: &str = "result.delivery.correction.accept";
+
 pub(super) struct Pending {
     pub attempt: Uuid,
     pub task: Uuid,
@@ -187,7 +200,7 @@ pub(super) async fn read(
     graph: &agent_access::Runtime,
     ledger: &Ledger,
     obs: &mut Observation,
-) -> Result<BTreeMap<Uuid, Value>> {
+) -> Result<Prepared> {
     let pool = &state.store.pool;
     let (limits, _) = aq_role_settings::supervisor_limits(pool).await?;
     let mut pending = pending(pool, None).await?;
@@ -200,6 +213,7 @@ pub(super) async fn read(
     let mut nodes = BTreeMap::new();
     let mut queue = VecDeque::new();
     let mut ancestry_params = BTreeMap::new();
+    let mut reviews = BTreeMap::new();
     let mut capacity = if pending.is_empty() {
         Vec::new()
     } else {
@@ -266,11 +280,15 @@ pub(super) async fn read(
                 continue;
             };
             if row.git_granted {
-                let authorized = obs.grants.iter().any(|g| {
-                    g.command == "result.delivery.ancestry"
-                        && (g.actor == Actor::GlobalSupervisor
-                            || g.actor == Actor::ProjectSupervisor(row.project))
-                });
+                let granted = |command: &str| {
+                    obs.grants.iter().any(|g| {
+                        g.command == command
+                            && (g.actor == Actor::GlobalSupervisor
+                                || g.actor == Actor::ProjectSupervisor(row.project))
+                    })
+                };
+                let authorized = granted("result.delivery.ancestry");
+                let review = granted(REVIEW_COMMAND);
                 if authorized {
                     match ancestry::granted_evidence(state, &row).await {
                         Ok(Ok(params)) => {
@@ -288,6 +306,29 @@ pub(super) async fn read(
                 } else {
                     t.evidence
                         .push("supervisor ancestry authority unavailable".into());
+                }
+                // Main's ancestry cannot deliver it: look for the exact
+                // retained commit integrated through another pull request.
+                if review && !t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN) {
+                    let key = (
+                        row.project,
+                        row.report,
+                        row.revision.as_str(),
+                        row.repository,
+                    );
+                    match crate::profiled_execution::human_results::alternate_review(state, key)
+                        .await
+                    {
+                        Ok(Ok(found)) => {
+                            t.facts.insert(catalog::INTEGRATED_ELSEWHERE.into());
+                            t.evidence.push(review_summary(&found));
+                            reviews.insert(row.report, found);
+                        }
+                        Ok(Err(_)) => {}
+                        Err(error) => {
+                            tracing::warn!(report = %row.report, error = ?error, "alternate integration evidence deferred");
+                        }
+                    }
                 }
             } else if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
                 match ancestry::evidence(state, &row).await {
@@ -446,5 +487,34 @@ pub(super) async fn read(
             state,
         });
     }
-    Ok(ancestry_params)
+    Ok(Prepared {
+        ancestry: ancestry_params,
+        reviews,
+    })
+}
+
+/// One line of a finding's evidence for a verified alternate integration.
+pub(super) fn review_summary(found: &Value) -> String {
+    let i = &found["integration"];
+    let paths: Vec<&str> = i["later_edits"]["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["path"].as_str())
+        .collect();
+    format!(
+        "the exact retained head {} reached protected main through pull request #{} (branch {}, merge {}); synced main {} passed CI; later edits: {}{}; review digest {}",
+        i["retained_head"].as_str().unwrap_or_default(),
+        i["pull_request"],
+        i["head_branch"].as_str().unwrap_or_default(),
+        i["merge_sha"].as_str().unwrap_or_default(),
+        i["main_head"].as_str().unwrap_or_default(),
+        i["later_edits"]["state"].as_str().unwrap_or_default(),
+        if paths.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", paths.join(", "))
+        },
+        found["review_digest"].as_str().unwrap_or_default(),
+    )
 }

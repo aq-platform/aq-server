@@ -296,4 +296,4 @@ pub fn replay_completion(command: &str, recorded: &Recorded) -> Option<Completio
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

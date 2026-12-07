@@ -427,6 +427,10 @@ fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
             || (t.mechanism == "forge_publication"
                 && matches!(path.mechanism, "forge_push" | "forge_observation"))
             || f.failed_mechanisms.contains(path.mechanism)
+            // An integration through another branch refuses main's ancestry
+            // delivery; its review is the path, never a resubmission.
+            || (t.facts.contains(catalog::INTEGRATED_ELSEWHERE)
+                && path.mechanism == catalog::ANCESTRY_MECHANISM)
         {
             continue;
         }
