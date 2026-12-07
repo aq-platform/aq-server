@@ -10,6 +10,8 @@
 //! The server gives stage names, scores and stop rules no meaning here: a
 //! stage is an opaque label, a score is a finite number ranked by the loop's
 //! [`summary::Direction`], and nothing here decides when a loop stops.
+#[cfg(feature = "research_loops")]
+pub mod base;
 pub mod output;
 pub mod plan;
 pub mod summary;
