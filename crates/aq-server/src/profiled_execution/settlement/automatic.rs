@@ -215,6 +215,80 @@ pub async fn record_replacement_facts(
     replacement_facts(state, report_id, false, None).await
 }
 
+/// Task b5e1c7a3: once a verified delivery completed the task (the result's
+/// settlement is confirmed), record the stopped attempt's retained source and
+/// its effects' quiescence, so `attempt.show` does not keep reporting them
+/// pending and unknown. Facts only: nothing is released, decided or retried
+/// here, and an unfinished effect ledger leaves the effects unknown.
+pub(crate) async fn record_delivered_facts(
+    state: &AppState,
+    report_id: Uuid,
+) -> Result<ReplacementFacts> {
+    use crate::execution::{
+        authority::hot::HotState,
+        profiled::{Effects, Retention},
+    };
+    let mut tx = begin(state).await?;
+    let r = results::load_locked(state, &mut tx, report_id).await?;
+    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
+        .await
+        .map_err(db)?;
+    authority::load_locked(
+        state,
+        &mut tx,
+        &r.report.binding.session,
+        Policy::IdentityOnly,
+    )
+    .await?;
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed')",
+    )
+    .bind(report_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    let attempt = r.report.binding.attempt_id;
+    let mut hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
+        .await
+        .map_err(db)?;
+    let current = |hot: &HotState, changed| ReplacementFacts {
+        source_retained: matches!(hot.retention, Retention::Retained { .. }),
+        effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
+        changed,
+    };
+    if !confirmed || !r.is_current_report_head || !hot.stop.known_stopped() {
+        let facts = current(&hot, false);
+        tx.commit().await.map_err(db)?;
+        return Ok(facts);
+    }
+    let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
+    // An unreadable effect ledger leaves the effects unknown without undoing
+    // the retained source: its reads run under their own savepoint.
+    let mut ledger = sqlx::Connection::begin(&mut *tx).await.map_err(db)?;
+    let before = hot.effects.clone();
+    match settle_replacement_effects_locked(state, &mut ledger, &r, &mut hot).await {
+        Ok(quiescent) => {
+            ledger.commit().await.map_err(db)?;
+            changed |= quiescent;
+        }
+        Err(error) => {
+            ledger.rollback().await.map_err(db)?;
+            hot.effects = before;
+            tracing::warn!(%report_id, ?error, "delivered attempt effects stay unknown");
+        }
+    }
+    if changed {
+        hot.validate_against(&r.report.binding)
+            .map_err(|_| AppError::Internal)?;
+        aq_profiled_state::result_reads::save_hot_state(&mut tx, attempt, &hot)
+            .await
+            .map_err(db)?;
+    }
+    let facts = current(&hot, changed);
+    tx.commit().await.map_err(db)?;
+    Ok(facts)
+}
+
 /// Reconcile the current delivery hold supported by its recorded worker and PR outcomes.
 /// Resolve the current report from the task so an earlier result cannot authorize a retry.
 pub async fn recover_held_for_retry(state: &AppState, task: Uuid) -> Result<()> {

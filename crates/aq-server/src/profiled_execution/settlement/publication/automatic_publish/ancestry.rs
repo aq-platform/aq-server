@@ -119,13 +119,56 @@ pub(crate) async fn observe(
     )
 }
 
-/// The receipt names this report's current head, attempt and assignment generation.
-fn bound(r: &results::RecordedResult, s: &Subject<'_>, o: &Observation) -> bool {
-    r.spec.source.project_id == s.project
-        && r.receipt.report_digest.as_str() == s.revision
-        && r.is_current_report_head
-        && r.report.binding.attempt_id == o.attempt_id
-        && r.report.binding.assignment_generation == o.assignment_generation
+/// The receipt names this report's current head, attempt and assignment
+/// generation; the refusal names the first precondition that differs.
+fn bound(r: &results::RecordedResult, s: &Subject<'_>, o: &Observation) -> Result<()> {
+    if r.spec.source.project_id != s.project {
+        return Err(refused("the report is not a result of this project"));
+    }
+    let generation = Some(o.assignment_generation);
+    match unbound(r, s.revision, o.attempt_id, generation) {
+        Some(why) => Err(refused(&why)),
+        None => Ok(()),
+    }
+}
+
+/// Why a delivery receipt does not name the exact current result: the first
+/// precondition that differs, with the expected and the supplied value. An
+/// attempt's assignment generation is readable with `attempt.show` and in
+/// `task.work`'s execution. `None`: the receipt names it exactly.
+pub(crate) fn unbound(
+    r: &results::RecordedResult,
+    revision: &str,
+    attempt: Uuid,
+    generation: Option<u64>,
+) -> Option<String> {
+    let binding = &r.report.binding;
+    let recorded = r.receipt.report_digest.as_str();
+    if recorded != revision {
+        return Some(format!(
+            "revision {revision} is not the report's recorded revision {recorded}"
+        ));
+    }
+    if !r.is_current_report_head {
+        return Some(format!(
+            "the report is not its attempt's current report: report {} superseded it",
+            r.head_report_id
+        ));
+    }
+    if binding.attempt_id != attempt {
+        return Some(format!(
+            "attempt_id {attempt} is not the report's attempt {}",
+            binding.attempt_id
+        ));
+    }
+    match generation {
+        Some(supplied) if supplied != binding.assignment_generation => Some(format!(
+            "assignment_generation {supplied} is not the attempt's assignment generation {} \
+             (attempt.show and task.work show it)",
+            binding.assignment_generation
+        )),
+        _ => None,
+    }
 }
 
 async fn delivery_row(
@@ -156,11 +199,7 @@ async fn latest(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, scope: &Scope) -
 async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Option<Frozen>> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let r = results::load_locked(state, &mut tx, s.report).await?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     let attempt = r.report.binding.attempt_id;
     if crate::profiled_execution::has_delivery_grant(&mut *tx, attempt).await? {
         return Err(refused(
@@ -336,11 +375,7 @@ async fn record(
     aq_profiled_state::result_reads::lock_settlement(&mut tx, s.report)
         .await
         .map_err(db)?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     let attempt = r.report.binding.attempt_id;
     let row = delivery_row(&mut tx, attempt, f.source_op).await?;
     if !pending(row.as_ref())? {

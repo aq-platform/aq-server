@@ -248,11 +248,7 @@ pub(crate) async fn fence_recovery_settlement(
 async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Freeze> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let r = results::load_locked(state, &mut tx, s.report).await?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     if let Some(delivery) = recorded(&mut tx, s.report, o).await? {
         tx.rollback().await.map_err(db)?;
         return Ok(Freeze::Recorded(delivery));
@@ -372,11 +368,7 @@ pub(crate) async fn recovery_candidate(
         published_head: String::new(),
         commands: Vec::new(),
     };
-    if !bound(&r, s, &observation) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, &observation)?;
     recovery_gate(&mut tx, &r, s.report).await?;
     let receipt: Option<Value> =
         sqlx::query_scalar("SELECT evidence FROM delivery_ancestry_receipts WHERE report_id=$1")
@@ -427,11 +419,7 @@ async fn record(
     aq_profiled_state::result_reads::lock_settlement(&mut tx, s.report)
         .await
         .map_err(db)?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     #[cfg(feature = "supervisor_full_access")]
     if recovering() {
         recovery_gate(&mut tx, &r, s.report).await?;
@@ -501,5 +489,18 @@ async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin) -> Result<Val
         .await
         .map_err(|_| unavailable())?;
     tx.commit().await.map_err(db)?;
+    if settled == Settled::Completed {
+        // The delivered attempt's retention and effects settle too (task
+        // b5e1c7a3). Best effort: a failure changes no settlement, and a
+        // replay of the same observation records them again.
+        match automatic::record_delivered_facts(state, report).await {
+            Ok(facts) if facts.changed => tracing::info!(%report,
+                source_retained = facts.source_retained,
+                effects_quiescent = facts.effects_quiescent,
+                "delivered attempt facts recorded"),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%report, ?error, "delivered attempt facts deferred"),
+        }
+    }
     Ok(json!({"settled":settled,"decision":decided}))
 }
