@@ -153,20 +153,32 @@ pub async fn in_flight(
     report: Uuid,
     superseded: Option<Uuid>,
 ) -> sqlx::Result<bool> {
+    Ok(in_flight_operation(db, report, superseded).await?.is_some())
+}
+
+/// The operation holding publication authority, used to identify the recovery blocker.
+pub async fn in_flight_operation(
+    db: &mut PgConnection,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations o
+        "SELECT operation_id FROM (
+         SELECT o.operation_id FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
-                OR o.command_name LIKE 'pull_request.%'))
-         OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
+                OR o.command_name LIKE 'pull_request.%')
+         UNION ALL
+         SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
                           WHERE d.authorization_id=q.operation_id)
            AND (q.publication_operation_id IS NOT NULL OR NOT EXISTS(
-                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id)))",
+                SELECT 1 FROM retained_publication_dispatches p WHERE p.report_id=q.report_id))
+         ) active ORDER BY operation_id LIMIT 1",
     )
     .bind(report)
     .bind(superseded)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await
 }
 

@@ -6,7 +6,7 @@ use aq_internal_work::{Affected, AgentWork, AnswerShape, Purpose, Request};
 use aq_playbooks_compiler::{docs, draft};
 use aq_playbooks_model::{Artifact, Registry};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What every authoring agent is told, whatever the source is about.
 pub const INSTRUCTIONS: &str = "\
@@ -63,7 +63,13 @@ pub fn engine_record(record: &SourceRecord, facts_version: &str) -> draft::Sourc
 /// every other. With spec 0017, 2.5.0 for the routing source and for a
 /// delivery record that asks the environment commands (keeping the 2.9.0
 /// `work.read` and 2.10.0's `branch.renumber_migrations`).
+/// With the feature `research_loops`, catalog 2.11.0 for a source that names
+/// any of its research commands or events ([`research_source`]).
 pub fn pinned_catalog(record: &SourceRecord) -> Result<Registry> {
+    #[cfg(feature = "research_loops")]
+    if research_source(&record.commands, &record.events) {
+        return catalog_2_11();
+    }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
         return catalog_2_5_delivery();
@@ -109,6 +115,56 @@ pub fn catalog_2_10() -> Result<Registry> {
         .map_err(|_| Error::Invalid("catalog 2.10.0 does not parse".into()))
 }
 
+/// The catalog a registration names its commands and events in, and its
+/// capabilities: the one its source will be authored against
+/// ([`pinned_catalog`]), catalog 2.11.0 when it names a research command or
+/// event and the pinned catalog 2.2.0 otherwise.
+pub fn registration_catalog(
+    commands: &BTreeSet<String>,
+    events: &BTreeSet<String>,
+) -> Result<(Registry, BTreeSet<String>)> {
+    #[cfg(feature = "research_loops")]
+    let catalog = match research_source(commands, events) {
+        true => catalog_2_11()?,
+        false => docs::catalog_registry(),
+    };
+    #[cfg(not(feature = "research_loops"))]
+    let catalog = docs::catalog_registry();
+    draft::retain_registry(&catalog, commands, events)
+        .map_err(|e| Error::Invalid(format!("{e}; name commands and events of the catalog")))
+}
+
+/// Catalog 2.11.0 (epic research-loops): 2.10.0 with the research loop
+/// commands `research.batch.start`, `research.round.start`,
+/// `research.loop.stop` and `research.policy.revise`, the trigger
+/// `aq.research.round_started` and the batch completion event.
+#[cfg(feature = "research_loops")]
+pub const CATALOG_2_11_REGISTRY: &str =
+    include_str!("../../../vendor/aq-host-catalog-2.11.0/registry.json");
+#[cfg(feature = "research_loops")]
+const CATALOG_2_11_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.11.0/notes.json");
+
+#[cfg(feature = "research_loops")]
+pub fn catalog_2_11() -> Result<Registry> {
+    serde_json::from_str(CATALOG_2_11_REGISTRY)
+        .map_err(|_| Error::Invalid("catalog 2.11.0 does not parse".into()))
+}
+
+/// Whether a source names any of catalog 2.11.0's research commands or events:
+/// such a source is authored against catalog 2.11.0, every other one as before.
+#[cfg(feature = "research_loops")]
+pub fn research_source(commands: &BTreeSet<String>, events: &BTreeSet<String>) -> bool {
+    const COMMANDS: [&str; 4] = [
+        "research.batch.start",
+        "research.round.start",
+        "research.loop.stop",
+        "research.policy.revise",
+    ];
+    const EVENTS: [&str; 2] = ["aq.research.round_started", "aq.research.batch_completed"];
+    commands.iter().any(|c| COMMANDS.contains(&c.as_str()))
+        || events.iter().any(|e| EVENTS.contains(&e.as_str()))
+}
+
 /// Catalog 2.5.0 (spec 0017).
 #[cfg(feature = "project_environments")]
 pub const CATALOG_2_5_REGISTRY: &str =
@@ -150,6 +206,12 @@ pub fn catalog_2_5_delivery() -> Result<Registry> {
 
 /// `CATALOG.md` of the catalog the workspace actually uses.
 fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
+    #[cfg(feature = "research_loops")]
+    if research_source(&record.commands, &record.events) {
+        let (commands, events) = (&record.commands, &record.events);
+        return docs::catalog_with_extensions(_catalog, CATALOG_2_11_NOTES, commands, events, &[])
+            .map_err(Error::Invalid);
+    }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
         // 2.5.0's notes, with 2.10.0's on the 2.9.0 work.read and on

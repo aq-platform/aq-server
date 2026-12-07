@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "source_repository": "aq-playbooks",
-  "source_revision": "5a841a3a1504796d424d91667daddd34ec11c617",
-  "publication_profile": "Exact aq-playbooks protected main source including authored wait-mode calls, simulator case stubs and caller/callee workspace examples. Supersedes 7e1d8b9.",
-  "archive_format": "git archive --format=tar 5a841a3a1504796d424d91667daddd34ec11c617 Cargo.toml Cargo.lock crates scripts contracts skills/aq-playbook-author docs/implementation/current-catalog-inspection-design.md docs/specs/0003-live-state-only.md docs/implementation/0003-live-state-only.md docs/implementation/0004-playbook-authoring.md docs/aq-host-integration.md",
-  "archive_sha256": "880a9e39625b5fe12b3b97ee9697aa1143225cc01252e69689b83ead01fdba52",
-  "vendor_root": "vendor/aq-playbooks-5a841a3",
+  "source_revision": "5788331e03c52f6d7855481eb7bd815b1dbf7e3e",
+  "publication_profile": "Exact aq-playbooks protected main source: 5a841a3 plus the playbook-owner CPU fix (each stored artifact is verified once per handle and State is encoded without artifacts). Supersedes 5a841a3.",
+  "archive_format": "git archive --format=tar 5788331e03c52f6d7855481eb7bd815b1dbf7e3e Cargo.toml Cargo.lock crates scripts contracts skills/aq-playbook-author docs/implementation/current-catalog-inspection-design.md docs/specs/0003-live-state-only.md docs/implementation/0003-live-state-only.md docs/implementation/0004-playbook-authoring.md docs/aq-host-integration.md",
+  "archive_sha256": "8476ba47be5bb286016109ee5eba8d616613a6c6c80c802325592333bd3ccf5b",
+  "vendor_root": "vendor/aq-playbooks-5788331",
   "files": [
     {
       "path": "Cargo.lock",
@@ -18,30 +18,6 @@
       "mode": "100644",
       "bytes": 1343,
       "sha256": "31ac19d4140dd2d99c7df823ed8e61f7f154d2e40972af42f85246fca039dd48"
-    },
-    {
-      "path": "contracts/aq-host/README.md",
-      "mode": "100644",
-      "bytes": 1808,
-      "sha256": "411c213fc025e52a9982d34ec3d0661d2d5b579174e38ec457a1b835b022be19"
-    },
-    {
-      "path": "contracts/aq-host/fixtures.json",
-      "mode": "100644",
-      "bytes": 7300,
-      "sha256": "865e234d827a9e1e1fa482d67d6ab252f211f48f420b690a8dab971861d1e21b"
-    },
-    {
-      "path": "contracts/aq-host/manifest.json",
-      "mode": "100644",
-      "bytes": 586,
-      "sha256": "90bfb254a9d5dd96509de9ab2cc0918184602d10e0328a4ba70ad708319b1227"
-    },
-    {
-      "path": "contracts/aq-host/registry.json",
-      "mode": "100644",
-      "bytes": 79253,
-      "sha256": "69c4e3482ecc522d0ba50ed78f00b77c0587e16b845bc4a93092381cea1d6d37"
     },
     {
       "path": "contracts/aq-host-2.0.0/README.md",
@@ -392,6 +368,30 @@
       "sha256": "4df929b20dee7ae33c39dfa01f3b74309e4f3badd4392b47d6e04db9060d9f3a"
     },
     {
+      "path": "contracts/aq-host/README.md",
+      "mode": "100644",
+      "bytes": 1808,
+      "sha256": "411c213fc025e52a9982d34ec3d0661d2d5b579174e38ec457a1b835b022be19"
+    },
+    {
+      "path": "contracts/aq-host/fixtures.json",
+      "mode": "100644",
+      "bytes": 7300,
+      "sha256": "865e234d827a9e1e1fa482d67d6ab252f211f48f420b690a8dab971861d1e21b"
+    },
+    {
+      "path": "contracts/aq-host/manifest.json",
+      "mode": "100644",
+      "bytes": 586,
+      "sha256": "90bfb254a9d5dd96509de9ab2cc0918184602d10e0328a4ba70ad708319b1227"
+    },
+    {
+      "path": "contracts/aq-host/registry.json",
+      "mode": "100644",
+      "bytes": 79253,
+      "sha256": "69c4e3482ecc522d0ba50ed78f00b77c0587e16b845bc4a93092381cea1d6d37"
+    },
+    {
       "path": "crates/aq-playbooks-cli/Cargo.toml",
       "mode": "100644",
       "bytes": 482,
@@ -402,6 +402,12 @@
       "mode": "100644",
       "bytes": 1882,
       "sha256": "c2bddb392ef248dce15b3711a34b2949c9b6937c5448ce5c146183fe39d417a7"
+    },
+    {
+      "path": "crates/aq-playbooks-cli/src/authoring.rs",
+      "mode": "100644",
+      "bytes": 10664,
+      "sha256": "b5f9a965a02550ccc09f74a809be73fb0ff2d9f58a73f08bb5ec0f4559f5629a"
     },
     {
       "path": "crates/aq-playbooks-cli/src/authoring/commands.rs",
@@ -426,12 +432,6 @@
       "mode": "100644",
       "bytes": 5042,
       "sha256": "8d2e0906a6bb6ec3d5b28b1cf79275d04c0d23d766b10fd554cbf3babe4135b1"
-    },
-    {
-      "path": "crates/aq-playbooks-cli/src/authoring.rs",
-      "mode": "100644",
-      "bytes": 10664,
-      "sha256": "b5f9a965a02550ccc09f74a809be73fb0ff2d9f58a73f08bb5ec0f4559f5629a"
     },
     {
       "path": "crates/aq-playbooks-cli/src/catalog.rs",
@@ -668,6 +668,12 @@
       "sha256": "6215e5f6400560293a688f2e81ed375306a0389df835af1a1e868d40b31ebceb"
     },
     {
+      "path": "crates/aq-playbooks-cli/tests/support/fake_host.rs",
+      "mode": "100644",
+      "bytes": 15040,
+      "sha256": "40c14633b2e3bff33c1ce195681a919de4afcaf6109aa0714d522d434cad1d19"
+    },
+    {
       "path": "crates/aq-playbooks-cli/tests/support/fake_host/communications.rs",
       "mode": "100644",
       "bytes": 7067,
@@ -702,12 +708,6 @@
       "mode": "100644",
       "bytes": 7822,
       "sha256": "8979bb59fd06c8c46fad2f47136087c8a98a3ee079adf85571f3cd71fdd17beb"
-    },
-    {
-      "path": "crates/aq-playbooks-cli/tests/support/fake_host.rs",
-      "mode": "100644",
-      "bytes": 15040,
-      "sha256": "40c14633b2e3bff33c1ce195681a919de4afcaf6109aa0714d522d434cad1d19"
     },
     {
       "path": "crates/aq-playbooks-cli/tests/support/fake_host_tests.rs",
@@ -1376,6 +1376,12 @@
       "sha256": "6052e876b107f583845fd944e70d01897e0f1023d4165dd8dfe5c13da10173e6"
     },
     {
+      "path": "crates/aq-playbooks-compiler/src/draft.rs",
+      "mode": "100644",
+      "bytes": 25294,
+      "sha256": "fb81581c9e47e4b8a3bf2ba73f41ab9d221688cd0f7fa1ea76f590657141f2b0"
+    },
+    {
       "path": "crates/aq-playbooks-compiler/src/draft/contracts.rs",
       "mode": "100644",
       "bytes": 12023,
@@ -1406,12 +1412,6 @@
       "sha256": "6884e57f89015b13929d700ce568e05bc13b5463a02ca0a1f7aa2f47cb831b7e"
     },
     {
-      "path": "crates/aq-playbooks-compiler/src/draft.rs",
-      "mode": "100644",
-      "bytes": 25294,
-      "sha256": "fb81581c9e47e4b8a3bf2ba73f41ab9d221688cd0f7fa1ea76f590657141f2b0"
-    },
-    {
       "path": "crates/aq-playbooks-compiler/src/lib.rs",
       "mode": "100644",
       "bytes": 40253,
@@ -1422,6 +1422,12 @@
       "mode": "100644",
       "bytes": 6096,
       "sha256": "303af324ecb195d7ba8822f7fe7a9c408c31fe3e8c744b6514c451e324ac28d7"
+    },
+    {
+      "path": "crates/aq-playbooks-compiler/tests/docs.rs",
+      "mode": "100644",
+      "bytes": 23962,
+      "sha256": "c99d2581241f5827d604f658a1b3223b1588e818431a1ea291ad962341f23c87"
     },
     {
       "path": "crates/aq-playbooks-compiler/tests/docs/bounds.rs",
@@ -1442,10 +1448,10 @@
       "sha256": "714a68c885c52e799410d63e77791aa8749b4192b4619403bdd9af102159450a"
     },
     {
-      "path": "crates/aq-playbooks-compiler/tests/docs.rs",
+      "path": "crates/aq-playbooks-compiler/tests/draft.rs",
       "mode": "100644",
-      "bytes": 23962,
-      "sha256": "c99d2581241f5827d604f658a1b3223b1588e818431a1ea291ad962341f23c87"
+      "bytes": 10583,
+      "sha256": "0414667c8ef632e8686115bc4f8613b90e920295be20f5a76f10d5e58963200f"
     },
     {
       "path": "crates/aq-playbooks-compiler/tests/draft/aliases.rs",
@@ -1490,10 +1496,10 @@
       "sha256": "708feb5322601683815920f8f8b2e3433edbfbf146350f2dca4cd01133914897"
     },
     {
-      "path": "crates/aq-playbooks-compiler/tests/draft.rs",
+      "path": "crates/aq-playbooks-compiler/tests/draft_cost.rs",
       "mode": "100644",
-      "bytes": 10583,
-      "sha256": "0414667c8ef632e8686115bc4f8613b90e920295be20f5a76f10d5e58963200f"
+      "bytes": 11443,
+      "sha256": "cfa929fd942400e842b953bcb55900eae4f2741f6b4fcf42e61e0c4f314eb7cc"
     },
     {
       "path": "crates/aq-playbooks-compiler/tests/draft_cost/bounds.rs",
@@ -1506,12 +1512,6 @@
       "mode": "100644",
       "bytes": 10843,
       "sha256": "055a279b3d1f9396dcb9e983f7e10282706feb97a02e6749025a3f33e9735327"
-    },
-    {
-      "path": "crates/aq-playbooks-compiler/tests/draft_cost.rs",
-      "mode": "100644",
-      "bytes": 11443,
-      "sha256": "cfa929fd942400e842b953bcb55900eae4f2741f6b4fcf42e61e0c4f314eb7cc"
     },
     {
       "path": "crates/aq-playbooks-model/Cargo.toml",
@@ -1538,10 +1538,22 @@
       "sha256": "0233e5a3483025948f0468f4d77fdc4bc6070a112e842b90c9b1fbf6f47ba0b4"
     },
     {
+      "path": "crates/aq-playbooks-model/src/draft.rs",
+      "mode": "100644",
+      "bytes": 25092,
+      "sha256": "2f002203b0be269458ffaf9f96d6944f2c40ad6753f27cef9ecd92a1e8555a53"
+    },
+    {
       "path": "crates/aq-playbooks-model/src/draft/expressions.rs",
       "mode": "100644",
       "bytes": 11288,
       "sha256": "16ada2e52c7143d011842cbccbf1604ab537a6e47900f20c1c6b815172dd1e24"
+    },
+    {
+      "path": "crates/aq-playbooks-model/src/draft/flow.rs",
+      "mode": "100644",
+      "bytes": 6879,
+      "sha256": "d49bd95b15fb84b58451f837955d09762a5ef073aea4a1072d0eec140e0e3f68"
     },
     {
       "path": "crates/aq-playbooks-model/src/draft/flow/analysis.rs",
@@ -1554,12 +1566,6 @@
       "mode": "100644",
       "bytes": 2313,
       "sha256": "ef55c78d3e3e32055fe04b1e0cb71d0d4f4739e80edc287110ba1c8063edb609"
-    },
-    {
-      "path": "crates/aq-playbooks-model/src/draft/flow.rs",
-      "mode": "100644",
-      "bytes": 6879,
-      "sha256": "d49bd95b15fb84b58451f837955d09762a5ef073aea4a1072d0eec140e0e3f68"
     },
     {
       "path": "crates/aq-playbooks-model/src/draft/reads.rs",
@@ -1586,22 +1592,16 @@
       "sha256": "489c40ad8274306fb57a4ba34306de9872a4c6f66174ddcbb21bca4945e2b5f7"
     },
     {
-      "path": "crates/aq-playbooks-model/src/draft.rs",
-      "mode": "100644",
-      "bytes": 25092,
-      "sha256": "2f002203b0be269458ffaf9f96d6944f2c40ad6753f27cef9ecd92a1e8555a53"
-    },
-    {
       "path": "crates/aq-playbooks-model/src/evaluation.rs",
       "mode": "100644",
       "bytes": 15176,
       "sha256": "c33791fc68e646aa5d5401f3a2b363f09eec48485448359728383e43fbd735ab"
     },
     {
-      "path": "crates/aq-playbooks-model/src/extensions/validation/constraints.rs",
+      "path": "crates/aq-playbooks-model/src/extensions.rs",
       "mode": "100644",
-      "bytes": 1989,
-      "sha256": "737997c4ea65db23c3254f9bd1751daa3d653b3350cef6311fad56aedad0ce47"
+      "bytes": 5054,
+      "sha256": "fa0482d59f0a7bb9756fa15fd5153a5187d2eab99fbef94a65a6055d5fdc42d8"
     },
     {
       "path": "crates/aq-playbooks-model/src/extensions/validation.rs",
@@ -1610,10 +1610,10 @@
       "sha256": "5ec735f9c6ca52ce73289bc1dc694445603371fb1eb6fc6aa9eed357f8dca824"
     },
     {
-      "path": "crates/aq-playbooks-model/src/extensions.rs",
+      "path": "crates/aq-playbooks-model/src/extensions/validation/constraints.rs",
       "mode": "100644",
-      "bytes": 5054,
-      "sha256": "fa0482d59f0a7bb9756fa15fd5153a5187d2eab99fbef94a65a6055d5fdc42d8"
+      "bytes": 1989,
+      "sha256": "737997c4ea65db23c3254f9bd1751daa3d653b3350cef6311fad56aedad0ce47"
     },
     {
       "path": "crates/aq-playbooks-model/src/inference.rs",
@@ -1652,6 +1652,12 @@
       "sha256": "a101751dd2ab4d1087034266b06e65073117f251aaa54e3af6331e41329c95cf"
     },
     {
+      "path": "crates/aq-playbooks-model/src/structure.rs",
+      "mode": "100644",
+      "bytes": 14695,
+      "sha256": "e8b1b99bc7eea9534d8a6a314925c847cb5e564dc215c99ad0ebbca5e97653bc"
+    },
+    {
       "path": "crates/aq-playbooks-model/src/structure/contracts.rs",
       "mode": "100644",
       "bytes": 6677,
@@ -1670,10 +1676,10 @@
       "sha256": "62c88c4e5e1824dd883679bec64c0c2445e4648471d5348b0ebff6102b6140fb"
     },
     {
-      "path": "crates/aq-playbooks-model/src/structure.rs",
+      "path": "crates/aq-playbooks-model/src/typing.rs",
       "mode": "100644",
-      "bytes": 14695,
-      "sha256": "e8b1b99bc7eea9534d8a6a314925c847cb5e564dc215c99ad0ebbca5e97653bc"
+      "bytes": 9429,
+      "sha256": "949d754152ef227888a90eb25a1370b5a9fe1e66453a75bc94a98924b63c654f"
     },
     {
       "path": "crates/aq-playbooks-model/src/typing/flow.rs",
@@ -1682,10 +1688,10 @@
       "sha256": "46bee7398551616bfd0fddece8eea45babc7825380efff10449b4d10b6a060d7"
     },
     {
-      "path": "crates/aq-playbooks-model/src/typing.rs",
+      "path": "crates/aq-playbooks-model/tests/async_answer.rs",
       "mode": "100644",
-      "bytes": 9429,
-      "sha256": "949d754152ef227888a90eb25a1370b5a9fe1e66453a75bc94a98924b63c654f"
+      "bytes": 17531,
+      "sha256": "b514510358840a30cd8d5c012a589d2e54a76bc5cf18445981e97b5d403a3b74"
     },
     {
       "path": "crates/aq-playbooks-model/tests/async_answer/aliases.rs",
@@ -1706,10 +1712,10 @@
       "sha256": "d827bf92c80614d68992d0a38a4711eef0085bf21fbd6106ff3559392f94c62b"
     },
     {
-      "path": "crates/aq-playbooks-model/tests/async_answer.rs",
+      "path": "crates/aq-playbooks-model/tests/draft_soundness.rs",
       "mode": "100644",
-      "bytes": 17531,
-      "sha256": "b514510358840a30cd8d5c012a589d2e54a76bc5cf18445981e97b5d403a3b74"
+      "bytes": 16374,
+      "sha256": "e310429acfdf5b43b6bfa8229df4cdd33a4631103f028be6c6be2d0f7571b79f"
     },
     {
       "path": "crates/aq-playbooks-model/tests/draft_soundness/bases.rs",
@@ -1728,12 +1734,6 @@
       "mode": "100644",
       "bytes": 13587,
       "sha256": "6ee46a4141e71269082946299a804bbfb28db085a18f319f367149e0c149fdd5"
-    },
-    {
-      "path": "crates/aq-playbooks-model/tests/draft_soundness.rs",
-      "mode": "100644",
-      "bytes": 16374,
-      "sha256": "e310429acfdf5b43b6bfa8229df4cdd33a4631103f028be6c6be2d0f7571b79f"
     },
     {
       "path": "crates/aq-playbooks-model/tests/fixtures/coding.artifact.json",
@@ -1816,8 +1816,8 @@
     {
       "path": "crates/aq-playbooks-postgres/examples/engine_growth.rs",
       "mode": "100644",
-      "bytes": 43722,
-      "sha256": "9be2d0f0f74bd0523800b8e45fea461dc78beaa49af046203f74fe0a3866aa0f"
+      "bytes": 44978,
+      "sha256": "2625a5663ee1de552f6accf33ba692382338a267762f6d2b22d50ff2ae7142b2"
     },
     {
       "path": "crates/aq-playbooks-postgres/examples/engine_growth_drain.rs",
@@ -1862,6 +1862,12 @@
       "sha256": "1715f86430dffae30cf9ffe6b449bd4d235db5d4c525bdf70a67ce3ee8ccbfa1"
     },
     {
+      "path": "crates/aq-playbooks-postgres/examples/rooted/tree.rs",
+      "mode": "100644",
+      "bytes": 12266,
+      "sha256": "2ad44259ea5aa396c6194807d2026a3587b6d2c071b8111244fd6acf439db4b2"
+    },
+    {
       "path": "crates/aq-playbooks-postgres/examples/rooted/tree/lookup.rs",
       "mode": "100644",
       "bytes": 4497,
@@ -1872,12 +1878,6 @@
       "mode": "100644",
       "bytes": 5250,
       "sha256": "1a177c546b1740c39398393de1cf6fbbe3ca694c13a9b7562cded9a6d2a61dbd"
-    },
-    {
-      "path": "crates/aq-playbooks-postgres/examples/rooted/tree.rs",
-      "mode": "100644",
-      "bytes": 12266,
-      "sha256": "2ad44259ea5aa396c6194807d2026a3587b6d2c071b8111244fd6acf439db4b2"
     },
     {
       "path": "crates/aq-playbooks-postgres/examples/rooted_admission_prototype.rs",
@@ -1946,6 +1946,12 @@
       "sha256": "c740ca1634eb7c8cd37f7fb04911b69a953f646183bfd90af9bde2e78e0d27a4"
     },
     {
+      "path": "crates/aq-playbooks-postgres/src/catalog.rs",
+      "mode": "100644",
+      "bytes": 2881,
+      "sha256": "71f93d79548966338799bcee5e26b691f90266d7d8c02eaabd56801c75e77ee5"
+    },
+    {
       "path": "crates/aq-playbooks-postgres/src/catalog/publish.rs",
       "mode": "100644",
       "bytes": 5646,
@@ -1956,12 +1962,6 @@
       "mode": "100644",
       "bytes": 5491,
       "sha256": "4b11ed54cbc8c04f164c717660062ce282520c0c415b2d46e8cb682930183ab2"
-    },
-    {
-      "path": "crates/aq-playbooks-postgres/src/catalog.rs",
-      "mode": "100644",
-      "bytes": 2881,
-      "sha256": "71f93d79548966338799bcee5e26b691f90266d7d8c02eaabd56801c75e77ee5"
     },
     {
       "path": "crates/aq-playbooks-postgres/src/catalog_tests.rs",
@@ -1982,6 +1982,12 @@
       "sha256": "2022439a60768654fab82f6ea8b3af4e4d101b90b37805a1ff7c098be6f6d99d"
     },
     {
+      "path": "crates/aq-playbooks-postgres/src/indexes.rs",
+      "mode": "100644",
+      "bytes": 10703,
+      "sha256": "bf313dc2a12271d32694195079de1bfe38477f9060fb5f09bb7802de78bfe63c"
+    },
+    {
       "path": "crates/aq-playbooks-postgres/src/indexes/projection_tests.rs",
       "mode": "100644",
       "bytes": 9415,
@@ -1994,12 +2000,6 @@
       "sha256": "49583736ce784da0f4e06f4723d419b335c781c5980158a2ea9a3440f7e2cdf0"
     },
     {
-      "path": "crates/aq-playbooks-postgres/src/indexes.rs",
-      "mode": "100644",
-      "bytes": 10703,
-      "sha256": "bf313dc2a12271d32694195079de1bfe38477f9060fb5f09bb7802de78bfe63c"
-    },
-    {
       "path": "crates/aq-playbooks-postgres/src/lease.rs",
       "mode": "100644",
       "bytes": 2934,
@@ -2008,8 +2008,8 @@
     {
       "path": "crates/aq-playbooks-postgres/src/lib.rs",
       "mode": "100644",
-      "bytes": 20773,
-      "sha256": "1e52f6be5b29c8f4f7987c5ae8873f85329d194220e11907101870bb1358437f"
+      "bytes": 21119,
+      "sha256": "9aed7fc8d38040419d2456b45cd42801729c8d1209b1ef89ace63da371e9751a"
     },
     {
       "path": "crates/aq-playbooks-postgres/src/profiling.rs",
@@ -2018,22 +2018,28 @@
       "sha256": "4df2b6d80e685e4aec309c277572bf8f99d2a6d4f57baf68b17902f5d361083b"
     },
     {
-      "path": "crates/aq-playbooks-postgres/src/projection/native.rs",
-      "mode": "100644",
-      "bytes": 7554,
-      "sha256": "9d496b375b9ad19a00dede19eaa7ecad3b443e11a34c26ab73c8743eb219910e"
-    },
-    {
       "path": "crates/aq-playbooks-postgres/src/projection.rs",
       "mode": "100644",
       "bytes": 5380,
       "sha256": "9c4cd460eb1e798895cb74b2624929a4182012361e38d73055817ec0541c42cb"
     },
     {
+      "path": "crates/aq-playbooks-postgres/src/projection/native.rs",
+      "mode": "100644",
+      "bytes": 7554,
+      "sha256": "9d496b375b9ad19a00dede19eaa7ecad3b443e11a34c26ab73c8743eb219910e"
+    },
+    {
       "path": "crates/aq-playbooks-postgres/src/protection.rs",
       "mode": "100644",
       "bytes": 9522,
       "sha256": "b6dc9ff1e1507d6210c4dfa4b7887753d420b3b211095d4f0d367ae6e4a44ea6"
+    },
+    {
+      "path": "crates/aq-playbooks-postgres/src/records.rs",
+      "mode": "100644",
+      "bytes": 23809,
+      "sha256": "fd463748d5d4a4f0693c711f7e66c201d57dbe2989f6aa3e2c7d3dd74db4c482"
     },
     {
       "path": "crates/aq-playbooks-postgres/src/records/evictions.rs",
@@ -2048,28 +2054,22 @@
       "sha256": "c0a78b6e8dc4782aa38b0d28629457dc5710711731c08dcaf4d03f9eed4f7dc1"
     },
     {
-      "path": "crates/aq-playbooks-postgres/src/records/staging/expiry.rs",
-      "mode": "100644",
-      "bytes": 3333,
-      "sha256": "cd166944bac1615764ff7ba2c310756cfcf878b19e36d6a238b2b857ac3eed73"
-    },
-    {
       "path": "crates/aq-playbooks-postgres/src/records/staging.rs",
       "mode": "100644",
       "bytes": 10481,
       "sha256": "26bb78c7c27160e942fb7de29f3d142ef70c8b5847eb824d8b17ac081557eda3"
     },
     {
+      "path": "crates/aq-playbooks-postgres/src/records/staging/expiry.rs",
+      "mode": "100644",
+      "bytes": 3333,
+      "sha256": "cd166944bac1615764ff7ba2c310756cfcf878b19e36d6a238b2b857ac3eed73"
+    },
+    {
       "path": "crates/aq-playbooks-postgres/src/records/write.rs",
       "mode": "100644",
       "bytes": 10056,
       "sha256": "f11517c9dca93088f8d933644ff0e68befc05f87c085100f1a874d45ba957377"
-    },
-    {
-      "path": "crates/aq-playbooks-postgres/src/records.rs",
-      "mode": "100644",
-      "bytes": 23809,
-      "sha256": "fd463748d5d4a4f0693c711f7e66c201d57dbe2989f6aa3e2c7d3dd74db4c482"
     },
     {
       "path": "crates/aq-playbooks-postgres/src/retention.rs",
@@ -2084,28 +2084,34 @@
       "sha256": "b8030d946f6795fbdf2a915f38d2cda190be3b10587ea5b5f4e69e32ac2894b1"
     },
     {
+      "path": "crates/aq-playbooks-postgres/src/snapshot.rs",
+      "mode": "100644",
+      "bytes": 10968,
+      "sha256": "0240aa5d630c422aa88f6acefc6d88464086eda721bcfa2c325f221d10da3ad5"
+    },
+    {
       "path": "crates/aq-playbooks-postgres/src/snapshot/artifacts.rs",
       "mode": "100644",
-      "bytes": 5677,
-      "sha256": "9a5b9687a1d3833822e4e48712f937f80f06b743c4b3cbcf02ba71620da9d3d4"
+      "bytes": 5728,
+      "sha256": "bcb18a015632641c89255d04da710b2146bd31dbdff0f9a4a9c04eda2096b20f"
     },
     {
       "path": "crates/aq-playbooks-postgres/src/snapshot/payload.rs",
       "mode": "100644",
-      "bytes": 4467,
-      "sha256": "facf859d2899f625881509de686f65bea5af4ee2f49db4a6cb31f69878e2be7b"
-    },
-    {
-      "path": "crates/aq-playbooks-postgres/src/snapshot.rs",
-      "mode": "100644",
-      "bytes": 10925,
-      "sha256": "d88230dc9210ba00923286f9d3ef212ecef8df7177603f661ac17dc2a08ce24e"
+      "bytes": 5362,
+      "sha256": "1b25af47eec3de795fbe5b6796acd8afdc0db3f50089d1d49bbece14b3b51774"
     },
     {
       "path": "crates/aq-playbooks-postgres/tests/keyed_admission.rs",
       "mode": "100644",
       "bytes": 4665,
       "sha256": "7a79262649ae721eabe97106fafd49e8d20051e591d7090227f6cbf4eb5adea9"
+    },
+    {
+      "path": "crates/aq-playbooks-postgres/tests/live_state.rs",
+      "mode": "100644",
+      "bytes": 19873,
+      "sha256": "c0f673e6e157acb557d46a0ded52199cf8bf1e24b55303174943177fe1e12a1d"
     },
     {
       "path": "crates/aq-playbooks-postgres/tests/live_state/commit_fences.rs",
@@ -2174,16 +2180,16 @@
       "sha256": "3d1c59e526e848f804ffb86f1a0b12f836196c53874feff9ba7631ab51bc339b"
     },
     {
-      "path": "crates/aq-playbooks-postgres/tests/live_state.rs",
-      "mode": "100644",
-      "bytes": 19873,
-      "sha256": "c0f673e6e157acb557d46a0ded52199cf8bf1e24b55303174943177fe1e12a1d"
-    },
-    {
       "path": "crates/aq-playbooks-postgres/tests/persistence.rs",
       "mode": "100644",
       "bytes": 9472,
       "sha256": "2f3687d93539f2d6b868b2ca0f4a9694f04b34f41a442b93883ce409dfb48c8d"
+    },
+    {
+      "path": "crates/aq-playbooks-postgres/tests/protected_indexes.rs",
+      "mode": "100644",
+      "bytes": 7137,
+      "sha256": "d4e1fba5754e7d49c9120a1643514e3b300684f8620e85bd8bca4e6762acf384"
     },
     {
       "path": "crates/aq-playbooks-postgres/tests/protected_indexes/catalog.rs",
@@ -2218,8 +2224,8 @@
     {
       "path": "crates/aq-playbooks-postgres/tests/protected_indexes/reuse.rs",
       "mode": "100644",
-      "bytes": 4675,
-      "sha256": "45b253bb77ad976ba0473938db56f5eea0306c1cd330d646c66ea7cfe2e07f4d"
+      "bytes": 7126,
+      "sha256": "81853fddf933f9394a15f04a6eb474a4c7424c09473f32dd48eaf58e7dd13208"
     },
     {
       "path": "crates/aq-playbooks-postgres/tests/protected_indexes/rotation.rs",
@@ -2232,12 +2238,6 @@
       "mode": "100644",
       "bytes": 3515,
       "sha256": "2b22352e47946ecc07b5295b568a5bc5d074d35a8b5b92586015998b726a77f3"
-    },
-    {
-      "path": "crates/aq-playbooks-postgres/tests/protected_indexes.rs",
-      "mode": "100644",
-      "bytes": 7137,
-      "sha256": "d4e1fba5754e7d49c9120a1643514e3b300684f8620e85bd8bca4e6762acf384"
     },
     {
       "path": "crates/aq-playbooks-postgres/tests/support/mod.rs",
@@ -2276,28 +2276,28 @@
       "sha256": "96da95e42dad9a18adc05d360cbe50aa15b0b83f437188466f35f949276723ae"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/catalog_inspection/projection.rs",
-      "mode": "100644",
-      "bytes": 3191,
-      "sha256": "d130c357c7afe5801a8dca15a8d86ce75ce2a91bf5df6b6bda15ab04b613e3af"
-    },
-    {
       "path": "crates/aq-playbooks-runner/src/catalog_inspection.rs",
       "mode": "100644",
       "bytes": 12521,
       "sha256": "cb80bff93d2256c7b2b720842dc3b875ae297605dc27d9baa2181f6707490c2b"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/clock_rebase/deadlines.rs",
+      "path": "crates/aq-playbooks-runner/src/catalog_inspection/projection.rs",
       "mode": "100644",
-      "bytes": 5452,
-      "sha256": "8164bacc2b5101c1519b9164ba6ca51f300efa8d4d79ec414d21197eb8693174"
+      "bytes": 3191,
+      "sha256": "d130c357c7afe5801a8dca15a8d86ce75ce2a91bf5df6b6bda15ab04b613e3af"
     },
     {
       "path": "crates/aq-playbooks-runner/src/clock_rebase.rs",
       "mode": "100644",
       "bytes": 5172,
       "sha256": "8381c9c74cfe3f7d38aea3d7d7147df914bd1eb943157bf84c0b73933c06f56e"
+    },
+    {
+      "path": "crates/aq-playbooks-runner/src/clock_rebase/deadlines.rs",
+      "mode": "100644",
+      "bytes": 5452,
+      "sha256": "8164bacc2b5101c1519b9164ba6ca51f300efa8d4d79ec414d21197eb8693174"
     },
     {
       "path": "crates/aq-playbooks-runner/src/commits.rs",
@@ -2330,16 +2330,22 @@
       "sha256": "e934d74cbe13dcb4386ca5782f0affb8f59529c98388128e18a520e0f6bf5f59"
     },
     {
+      "path": "crates/aq-playbooks-runner/src/effects.rs",
+      "mode": "100644",
+      "bytes": 6617,
+      "sha256": "2bf198e2cfff6ec28046fa4836fb1e6f108d41a6df705f8b4065a6bc3b7bf18d"
+    },
+    {
       "path": "crates/aq-playbooks-runner/src/effects/recovery.rs",
       "mode": "100644",
       "bytes": 5063,
       "sha256": "a203a2cf10e0219263885ba63705d5ef4771352446bab708823d455fddc579cb"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/effects.rs",
+      "path": "crates/aq-playbooks-runner/src/events.rs",
       "mode": "100644",
-      "bytes": 6617,
-      "sha256": "2bf198e2cfff6ec28046fa4836fb1e6f108d41a6df705f8b4065a6bc3b7bf18d"
+      "bytes": 7589,
+      "sha256": "ed3de059131299fe197f7923b0dfaacadaf0aa1537eefb44fe38b8db7ea22611"
     },
     {
       "path": "crates/aq-playbooks-runner/src/events/destinations.rs",
@@ -2348,10 +2354,10 @@
       "sha256": "11f6401de0fa33b7560b511980c7ad0366587869f298954a514d2241054046df"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/events.rs",
+      "path": "crates/aq-playbooks-runner/src/execution.rs",
       "mode": "100644",
-      "bytes": 7589,
-      "sha256": "ed3de059131299fe197f7923b0dfaacadaf0aa1537eefb44fe38b8db7ea22611"
+      "bytes": 8610,
+      "sha256": "e6226d2289dd9145ad74a6d1ceb5f5d15d8044535b25726f47960b59c6b275bc"
     },
     {
       "path": "crates/aq-playbooks-runner/src/execution/advance.rs",
@@ -2384,12 +2390,6 @@
       "sha256": "a46c3860f8206508efa746eb13e9fb76ff0e16f0da7d0d813efe64fdef903593"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/execution.rs",
-      "mode": "100644",
-      "bytes": 8610,
-      "sha256": "e6226d2289dd9145ad74a6d1ceb5f5d15d8044535b25726f47960b59c6b275bc"
-    },
-    {
       "path": "crates/aq-playbooks-runner/src/expressions.rs",
       "mode": "100644",
       "bytes": 1310,
@@ -2402,16 +2402,22 @@
       "sha256": "59e0b1e8a365f9098e6b75638844e307660a0ae533920f4af11b64ed8ec4e7cf"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/indexes/intents/completion.rs",
+      "path": "crates/aq-playbooks-runner/src/indexes.rs",
       "mode": "100644",
-      "bytes": 1798,
-      "sha256": "a13e83edd42862ce70e98d5d662814d205d3964e71fe47348026426f6bd9b241"
+      "bytes": 21933,
+      "sha256": "3c0296b012be44da8ca1b1468824ab621e4300f5b3e50c6a97ab40c549a6cd53"
     },
     {
       "path": "crates/aq-playbooks-runner/src/indexes/intents.rs",
       "mode": "100644",
       "bytes": 5723,
       "sha256": "71b6467abe25055385f2322c1cedb257b8f082c3b94dd2cc982a810fd8f4b5f6"
+    },
+    {
+      "path": "crates/aq-playbooks-runner/src/indexes/intents/completion.rs",
+      "mode": "100644",
+      "bytes": 1798,
+      "sha256": "a13e83edd42862ce70e98d5d662814d205d3964e71fe47348026426f6bd9b241"
     },
     {
       "path": "crates/aq-playbooks-runner/src/indexes/query.rs",
@@ -2426,16 +2432,16 @@
       "sha256": "8509f3aa7cd33288b87e69cda03a62923633441df057ed5b1dd96f6b26993c95"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/indexes.rs",
-      "mode": "100644",
-      "bytes": 21933,
-      "sha256": "3c0296b012be44da8ca1b1468824ab621e4300f5b3e50c6a97ab40c549a6cd53"
-    },
-    {
       "path": "crates/aq-playbooks-runner/src/inspection.rs",
       "mode": "100644",
       "bytes": 8953,
       "sha256": "876b54029708135e703486a911e67958c3a58ca7a3dda88fb5b6925ec10ea320"
+    },
+    {
+      "path": "crates/aq-playbooks-runner/src/lazy.rs",
+      "mode": "100644",
+      "bytes": 18050,
+      "sha256": "db09206f58d2f3fe34250fa3b7820b83ffe1c660d60385c8932d1eaef86863b4"
     },
     {
       "path": "crates/aq-playbooks-runner/src/lazy/maps.rs",
@@ -2454,12 +2460,6 @@
       "mode": "100644",
       "bytes": 6731,
       "sha256": "dbe28792ae49ab29f00f4808a4f423663604656ff68b7d4e2828ed87259a78a1"
-    },
-    {
-      "path": "crates/aq-playbooks-runner/src/lazy.rs",
-      "mode": "100644",
-      "bytes": 18050,
-      "sha256": "db09206f58d2f3fe34250fa3b7820b83ffe1c660d60385c8932d1eaef86863b4"
     },
     {
       "path": "crates/aq-playbooks-runner/src/lib.rs",
@@ -2496,6 +2496,12 @@
       "mode": "100644",
       "bytes": 7126,
       "sha256": "530b40d9dc499b907f3085d05f6f44b6b0ab0e0a99397ec3329501d3f58dc6dc"
+    },
+    {
+      "path": "crates/aq-playbooks-runner/src/retention.rs",
+      "mode": "100644",
+      "bytes": 38098,
+      "sha256": "4f8834a70bfb149dcc97a5c878067923ec9ae1e0487d8aa850028d865a38cc07"
     },
     {
       "path": "crates/aq-playbooks-runner/src/retention/artifacts.rs",
@@ -2552,12 +2558,6 @@
       "sha256": "e3ec61fc89d89878a8b3b6620124dba0ef1991df436b918867fac733202ec4f3"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/retention.rs",
-      "mode": "100644",
-      "bytes": 38098,
-      "sha256": "4f8834a70bfb149dcc97a5c878067923ec9ae1e0487d8aa850028d865a38cc07"
-    },
-    {
       "path": "crates/aq-playbooks-runner/src/run_transitions.rs",
       "mode": "100644",
       "bytes": 5476,
@@ -2584,8 +2584,8 @@
     {
       "path": "crates/aq-playbooks-runner/src/state.rs",
       "mode": "100644",
-      "bytes": 8602,
-      "sha256": "46a06f5c34f908bfb2e5c461494984e8863bb74168a97a4fb1ea6b2e0501ffcf"
+      "bytes": 11699,
+      "sha256": "d4b327b18df01a20878e863439bc77fcada68e207684cb6bb17f57af1779591b"
     },
     {
       "path": "crates/aq-playbooks-runner/src/storage.rs",
@@ -2594,16 +2594,16 @@
       "sha256": "d644689a13140f0b0aa919236735ec253fb02a0bc7740801f2d249e25c9923fd"
     },
     {
-      "path": "crates/aq-playbooks-runner/src/transition/patch_checks.rs",
-      "mode": "100644",
-      "bytes": 12200,
-      "sha256": "284fd4e5687554c45bc964d5803dc2fdaeb2eeb1c137ba01d8c96c90bc5dd612"
-    },
-    {
       "path": "crates/aq-playbooks-runner/src/transition.rs",
       "mode": "100644",
       "bytes": 25161,
       "sha256": "08a7be17cc984930f2afc0e72f87be806d60c8c5f02780ca577ab27e4470803b"
+    },
+    {
+      "path": "crates/aq-playbooks-runner/src/transition/patch_checks.rs",
+      "mode": "100644",
+      "bytes": 12200,
+      "sha256": "284fd4e5687554c45bc964d5803dc2fdaeb2eeb1c137ba01d8c96c90bc5dd612"
     },
     {
       "path": "crates/aq-playbooks-runner/tests/async_answer.rs",
@@ -2682,6 +2682,12 @@
       "mode": "100644",
       "bytes": 10463,
       "sha256": "5e14c2d4e7fa5be53506051b5eb8e99b945dee3bfb1796e81e72127f74608435"
+    },
+    {
+      "path": "crates/aq-playbooks-runner/tests/live_state.rs",
+      "mode": "100644",
+      "bytes": 15857,
+      "sha256": "872e9fb0fc9d9e903d28dd867fa98c98c2b3d3c451816045dfb32abe3dcb9584"
     },
     {
       "path": "crates/aq-playbooks-runner/tests/live_state/artifact_disposal.rs",
@@ -2830,14 +2836,14 @@
     {
       "path": "crates/aq-playbooks-runner/tests/live_state/vendored_upgrade.rs",
       "mode": "100644",
-      "bytes": 11899,
-      "sha256": "04aae75b13f6ae920be40feb5c412fa3e08b4e039ee3402864e57d916335f321"
+      "bytes": 12462,
+      "sha256": "0c111bcd9742d9601d80d4a1db62f3a8d45aae845fe71a3321aea1dc8fdc4fbc"
     },
     {
-      "path": "crates/aq-playbooks-runner/tests/live_state.rs",
+      "path": "crates/aq-playbooks-runner/tests/review_regressions.rs",
       "mode": "100644",
-      "bytes": 15857,
-      "sha256": "872e9fb0fc9d9e903d28dd867fa98c98c2b3d3c451816045dfb32abe3dcb9584"
+      "bytes": 12282,
+      "sha256": "8871d4159a6e5ffae563b595fe2074ca20abc30e7814174b5aa2d9eb14eaf4ba"
     },
     {
       "path": "crates/aq-playbooks-runner/tests/review_regressions/catalog.rs",
@@ -2870,10 +2876,10 @@
       "sha256": "1c144cf657ab65baf5a08fc327c45c3a3b877d0e87cafd40275998e5f9e5f6fa"
     },
     {
-      "path": "crates/aq-playbooks-runner/tests/review_regressions.rs",
+      "path": "crates/aq-playbooks-runner/tests/semantics.rs",
       "mode": "100644",
-      "bytes": 12282,
-      "sha256": "8871d4159a6e5ffae563b595fe2074ca20abc30e7814174b5aa2d9eb14eaf4ba"
+      "bytes": 8673,
+      "sha256": "1c41e2fde7abf98084d3899bab97e067fc095ef19db7e0d4504f9cc4957a3917"
     },
     {
       "path": "crates/aq-playbooks-runner/tests/semantics/activation.rs",
@@ -2900,12 +2906,6 @@
       "sha256": "d8254681a5bf7251cfe0cdba3584edba725906ec8ee2c568093a484b12be4c76"
     },
     {
-      "path": "crates/aq-playbooks-runner/tests/semantics.rs",
-      "mode": "100644",
-      "bytes": 8673,
-      "sha256": "1c41e2fde7abf98084d3899bab97e067fc095ef19db7e0d4504f9cc4957a3917"
-    },
-    {
       "path": "crates/aq-playbooks-runner/tests/transition_equivalence.rs",
       "mode": "100644",
       "bytes": 25765,
@@ -2916,6 +2916,12 @@
       "mode": "100644",
       "bytes": 404,
       "sha256": "5a7a26ecdfae695a9735681af773be0e47a280934d44cd4fe3fae4e29c8ccbe0"
+    },
+    {
+      "path": "crates/aq-playbooks-simulation/src/cases.rs",
+      "mode": "100644",
+      "bytes": 18609,
+      "sha256": "462f4c521e5d9a0410ada563f84faf4a936837ec16baa71916fa74e623f82bcb"
     },
     {
       "path": "crates/aq-playbooks-simulation/src/cases/format.rs",
@@ -2946,12 +2952,6 @@
       "mode": "100644",
       "bytes": 11160,
       "sha256": "e24836db0fa28050d2a7faca61dcd5668e3f2bf25cbff1e291c2e596078f04b3"
-    },
-    {
-      "path": "crates/aq-playbooks-simulation/src/cases.rs",
-      "mode": "100644",
-      "bytes": 18609,
-      "sha256": "462f4c521e5d9a0410ada563f84faf4a936837ec16baa71916fa74e623f82bcb"
     },
     {
       "path": "crates/aq-playbooks-simulation/src/lib.rs",

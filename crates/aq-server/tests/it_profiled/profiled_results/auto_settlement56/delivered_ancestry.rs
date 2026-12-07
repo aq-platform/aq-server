@@ -5,6 +5,9 @@
 //! peer here, serving real `git diff` output), records delivery once and lets
 //! the policy decide.
 use super::*;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/followthrough.rs"]
+mod followthrough;
 use aq_delivery::main_sync::{self, MainSync};
 use aq_server::profiled_execution::{
     human_results, replacement, settlement::publication::ancestry as observed,
@@ -597,7 +600,12 @@ async fn granted() -> Held {
 }
 
 async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
-    let (f, _, mut report) = Box::pin(prepare_with_policy_checks(
+    Box::pin(granted_on(fixture().await, outcome)).await
+}
+
+async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
+    let (f, _, mut report) = Box::pin(prepare_on(
+        f,
         true,
         true,
         None,
