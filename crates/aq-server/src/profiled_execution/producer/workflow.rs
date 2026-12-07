@@ -51,6 +51,29 @@ mod rotation {
         }
     }
 }
+/// Projects this process last saw skipped whole (a history-capacity hold, a
+/// pause), each with its reason, so the skip is logged once when it begins.
+mod project_skips {
+    use std::{collections::BTreeMap, sync::Mutex};
+    use uuid::Uuid;
+    static REPORTED: Mutex<BTreeMap<Uuid, &'static str>> = Mutex::new(BTreeMap::new());
+    /// Logs each project newly skipped for `reason` among `considered`; one
+    /// that is no longer skipped is forgotten, so a later skip logs again.
+    pub(super) fn report(considered: &[Uuid], skipped: &[(Uuid, &'static str)]) {
+        let Ok(mut reported) = REPORTED.lock() else {
+            return;
+        };
+        reported.retain(|id, _| {
+            !considered.contains(id) || skipped.iter().any(|(project, _)| project == id)
+        });
+        for (project, reason) in skipped {
+            if reported.insert(*project, reason) != Some(*reason) {
+                tracing::info!(project_id = %project, reason = *reason,
+                    "project skipped by the scheduler: its ready tasks are not offered");
+            }
+        }
+    }
+}
 mod inventory_renewal;
 const MAX_SKIPPED: usize = 8;
 use crate::error::db;
@@ -688,13 +711,6 @@ async fn offers(
         tracing::info!(node_id = %auth.id(), "{}; no new offers", h.log_line());
         return Ok(page);
     }
-    if config
-        .projects
-        .iter()
-        .any(|p| p.enabled && gate.is_held(p.project_id))
-    {
-        diagnostics.record(None, "project_history_capacity_hold");
-    }
     let mut candidates = config
         .projects
         .iter()
@@ -713,15 +729,51 @@ async fn offers(
     fairness::report_disabled(&ids, &off);
     candidates.retain(|c| !off.contains(&c.project_id));
     // A paused project admits no new attempt: skipped like a disabled one.
-
-    {
-        let held = crate::project_bindings::pause::paused_among(state, &ids).await?;
-        candidates.retain(|c| !held.contains(&c.project_id));
-    }
+    let paused = crate::project_bindings::pause::paused_among(state, &ids).await?;
+    candidates.retain(|c| !paused.contains(&c.project_id));
     let graph = state
         .agent_access
         .as_ref()
         .ok_or_else(|| refused("Graph access unavailable"))?;
+    // A project skipped whole names its ready tasks with the reason, so no
+    // ready task is skipped silently (2026-12-07: a held project's routed
+    // task was never offered and no record named it).
+    let considered: Vec<Uuid> = (config.projects.iter())
+        .filter(|p| p.enabled)
+        .map(|p| p.project_id)
+        .collect();
+    let whole: Vec<(Uuid, &'static str)> = (considered.iter())
+        .filter_map(|&project| match () {
+            _ if gate.is_held(project) => Some((project, "project_history_capacity_hold")),
+            _ if paused.contains(&project) => Some((project, "project_paused")),
+            _ => None,
+        })
+        .collect();
+    project_skips::report(&considered, &whole);
+    if diagnostics.capture.is_some() {
+        for &(project, reason) in &whole {
+            diagnostics.record(None, reason);
+            // A diagnostic read failure must not block other projects.
+            let Ok(record) = on_heap(|| crate::project_bindings::current(state, project)).await
+            else {
+                continue;
+            };
+            let ready = on_heap(|| {
+                graph.scheduling_ready_for_project(
+                    &record.binding,
+                    8,
+                    None,
+                    state.clock.as_ref(),
+                    &state.store.pool,
+                )
+            });
+            if let Ok(ready) = ready.await {
+                for task in ready.items {
+                    diagnostics.record(Some(task.revision.task_id), reason);
+                }
+            }
+        }
+    }
     let polled_at = now(state)?;
     let recorded = on_heap(|| fairness::recorded(&state.store.pool))
         .await
@@ -802,7 +854,10 @@ async fn offers(
                 let mut ready = match read {
                     Ok(ready) => ready,
                     // A cursor the graph no longer takes: start over next poll.
-                    Err(_) if further => {
+                    Err(error) if further => {
+                        diagnostics.record(None, "ready_page_unreadable");
+                        tracing::info!(project_id = %policy.project_id, ?error,
+                            "further ready page unreadable; rotation restarts next poll");
                         rotation::set(policy.project_id, None);
                         break;
                     }
