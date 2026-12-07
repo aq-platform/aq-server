@@ -49,6 +49,21 @@ pub struct ActiveAttempt {
     pub stall_rung: Option<String>,
     /// Whether telemetry was enrolled, rather than merely configured.
     pub observation_enrolled: bool,
+    /// The server's terminal refusal of the attempt's current observation
+    /// source, when it has one: its records are dropped from then on.
+    pub observation_refusal: Option<ObservationRefusal>,
+}
+
+/// A recorded `observation_source_refusals` row of an attempt's newest source
+/// generation. It stands: later records of that generation are dropped, so
+/// silence after it says nothing about whether the session still runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationRefusal {
+    /// `parser`, `binding`, `provenance` or `control_shape`.
+    pub reason: String,
+    /// The node sequence of the refused record.
+    pub sequence: i64,
+    pub refused_at_ms: i64,
 }
 
 /// Failures of one playbook step for one subject since it last succeeded.
@@ -492,6 +507,10 @@ fn project_findings(
                 ));
                 continue;
             }
+            if let Some(r) = &a.observation_refusal {
+                out.push(refused_observations(a, r, now));
+                continue;
+            }
             let cause = match &a.stall_rung {
                 Some(rung) => format!("no session event, commit or command; stall ladder {rung}"),
                 None => "no session event, commit or command".to_owned(),
@@ -514,6 +533,35 @@ fn project_findings(
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
+}
+
+/// An attempt whose observation source the server refused: an observation
+/// gap with the refusal's reason, not a task without progress. A parser
+/// refusal names the worker's parser drift and the deploy-time check.
+fn refused_observations(a: &ActiveAttempt, r: &ObservationRefusal, now: i64) -> Finding {
+    let reason = clean(&r.reason);
+    let hint = if reason == "parser" {
+        "; the worker stamped a parser the accounting catalog does not list (parser drift): \
+         run scripts/check-observation-parsers.py, see docs/operations/observation-parser-drift.md"
+    } else {
+        ""
+    };
+    finding(
+        Signal::ObservationGap,
+        format!("observation_refused: {reason}"),
+        Some(a.project),
+        a.task.to_string(),
+        (1, r.refused_at_ms),
+        format!(
+            "task {}, attempt {}: the server refused its observation source ({reason} refusal at node \
+             sequence {}, {} ago) and drops its records; whether the session still runs is unknown, \
+             it is not reported as stalled{hint}",
+            a.task,
+            a.attempt,
+            r.sequence,
+            age(now - r.refused_at_ms)
+        ),
+    )
 }
 
 /// Current heads only. Pending does not raise a red finding; a green head
