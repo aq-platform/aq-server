@@ -102,7 +102,9 @@ async fn fences(
     if retained_head(tx, r, s.report).await? != head {
         return Err(refused("original_head is not the retained result head"));
     }
-    use aq_delivery::retained_publication::{in_flight_operation, lock_publication, superseded_first};
+    use aq_delivery::retained_publication::{
+        in_flight_operation, lock_publication, superseded_first,
+    };
 
     lock_publication(tx, s.report).await.map_err(db)?;
     if aq_delivery::reviewed_revision::receipt(tx, s.report)
@@ -138,7 +140,10 @@ async fn fences(
             }
         }
     }
-    if let Some(operation) = in_flight_operation(tx, s.report, retired.map(|(retry, _)| retry)).await.map_err(db)? {
+    if let Some(operation) = in_flight_operation(tx, s.report, retired.map(|(retry, _)| retry))
+        .await
+        .map_err(db)?
+    {
         return Err(refused(&format!("{PUBLICATION_IN_FLIGHT}: {operation}")));
     }
     Ok(retired)

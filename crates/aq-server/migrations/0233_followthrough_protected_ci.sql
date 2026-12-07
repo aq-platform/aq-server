@@ -11,4 +11,4 @@ CREATE TABLE supervisor_protected_ci (
  PRIMARY KEY (project_id, repository_id, binding_generation, reference, head)
 );
 
-UPDATE meta SET value='232' WHERE key='state_format_version';
+UPDATE meta SET value='233' WHERE key='state_format_version';
