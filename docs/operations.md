@@ -18,6 +18,10 @@ To preview, apply and reconcile observation records whose source has no
 enrollment or whose final drain is over, see
 [Observation quarantine and recovery](operations/observation-quarantine.md).
 
+To list tasks that were completed from a failed or unsourced result, or to
+find results the delivery playbook refused to complete, see
+[Undeliverable completions](operations/undeliverable-completions.md).
+
 ## The pieces
 
 - **Images** on GHCR, always referenced by digest:

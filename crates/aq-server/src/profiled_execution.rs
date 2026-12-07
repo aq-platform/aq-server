@@ -52,6 +52,7 @@ pub mod started;
 
 pub mod disposition;
 pub mod stopped;
+pub mod terminal_retention;
 
 pub mod human_results;
 pub mod results;

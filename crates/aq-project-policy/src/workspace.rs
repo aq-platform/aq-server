@@ -65,19 +65,27 @@ pub fn valid_list(requirements: &[Requirement]) -> bool {
         })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Denial {
+    ShareNotGranted,
+    Ineligible(&'static str),
+}
+
 /// Eligibility shared by discovery and checkout requests. Source resolution and
 /// revision fencing happen later, after this sharing decision.
 pub fn request_disposition(
     home: &ProjectRecord,
     target: &ProjectRecord,
     access: Access,
-) -> Result<Disposition, &'static str> {
+) -> Result<Disposition, Denial> {
     if !home.binding.enabled {
-        return Err("workspace home is unavailable");
+        return Err(Denial::Ineligible("workspace home is unavailable"));
     }
     let decision = disposition(home.binding.project_id, target, access)?;
     if home.binding.repository_id == target.binding.repository_id {
-        return Err("sibling project aliases the home repository");
+        return Err(Denial::Ineligible(
+            "sibling project aliases the home repository",
+        ));
     }
     Ok(decision)
 }
@@ -94,13 +102,15 @@ pub fn disposition(
     home: Uuid,
     target: &ProjectRecord,
     access: Access,
-) -> Result<Disposition, &'static str> {
+) -> Result<Disposition, Denial> {
     let binding = &target.binding;
     if home.is_nil() || home == binding.project_id {
-        return Err("a sibling checkout requires a different home project");
+        return Err(Denial::Ineligible(
+            "a sibling checkout requires a different home project",
+        ));
     }
     if !binding.enabled {
-        return Err("workspace target project is disabled");
+        return Err(Denial::Ineligible("workspace target project is disabled"));
     }
     let scope = format!("project:{home}");
     let permits = |operation| {
@@ -118,7 +128,7 @@ pub fn disposition(
     if permits("workspace.share.request") {
         return Ok(Disposition::NeedsApproval);
     }
-    Err("target project has not enabled this workspace request")
+    Err(Denial::ShareNotGranted)
 }
 
 impl SourcePin {

@@ -17,6 +17,7 @@ aq-command-registry = { path = "../aq-command-registry" }
 aq-role-settings = { path = "../aq-role-settings" }
 aq-server = { path = "../aq-server" }
 aq-machine-control = { path = "../aq-machine-control" }
+aq-manual-sessions = { path = "../aq-manual-sessions" }
 aq-session-host.workspace = true
 aq-codex-mapper.workspace = true
 aq-responses-transport.workspace = true

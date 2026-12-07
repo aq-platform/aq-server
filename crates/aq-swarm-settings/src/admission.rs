@@ -217,6 +217,10 @@ impl Capacity {
                 measurement.provider_limit = provider;
                 measurement.cell_limit = class;
             }
+            measurement.credit_preference_ends_at_ms = self
+                .settings
+                .limits
+                .credit_preference(&measurement.provider, &measurement.account_reference);
             measurement.provider_running = active
                 .iter()
                 .filter(|(c, w)| !w && (c.provider == cell.provider || c.provider == "unknown"))

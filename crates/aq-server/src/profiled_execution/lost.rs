@@ -78,12 +78,7 @@ pub async fn release(
     let linked = super::source_exports::load_linked_locked(&mut tx, attempt)
         .await
         .map_err(|_| refused("lost_attempt_source_unknown: no verified export of its input"))?;
-    let export = linked.token().request().operation_id;
-    let manifest = linked.manifest();
-    let source = closure::reference(
-        format!("aq.source-export/{export}"),
-        &json!({"operation_id": export, "manifest_digest": manifest.manifest_digest, "bundle_digest": manifest.bundle_digest, "checkpoint": manifest.checkpoint}),
-    )?;
+    let source = linked.retention_reference()?;
     let record = json!({"attempt_id": attempt, "node_id": node.id(), "proof": request.proof,
         "reason": found.reason, "charged": found.charged});
     let stop = closure::reference(format!("aq.lost-attempt-release/{attempt}"), &record)?;

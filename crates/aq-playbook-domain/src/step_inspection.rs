@@ -224,7 +224,7 @@ mod tests {
 
     fn authored_example() -> Value {
         serde_json::from_str(include_str!(
-            "../../../vendor/aq-playbooks-7e1d8b9/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment/previous.artifact.json"
+            "../../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment/previous.artifact.json"
         )).unwrap()
     }
 
