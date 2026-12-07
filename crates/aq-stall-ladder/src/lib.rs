@@ -1,7 +1,10 @@
 //! The pure part of the H3 stall ladder: a deterministic [`ladder::step`]
 //! decides one rung at a time from [`evidence::Evidence`]. aq-server's
 //! `stall::engine` persists each intent before its effect and runs it.
+//! [`followthrough`] is the supervisors' counterpart across tasks and projects:
+//! stalled transitions, their downstream tasks and bounded recovery.
 pub mod evidence;
+pub mod followthrough;
 pub mod freshness;
 pub mod ladder;
 pub mod policy;

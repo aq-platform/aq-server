@@ -219,10 +219,16 @@ mod adapters {
     #[derive(Default)]
     pub(super) struct FakeGraph {
         pub nodes: Mutex<BTreeMap<Uuid, Value>>,
+        /// The graph gateway does not answer (as `GatewayGraph` after its
+        /// 3 s call timeout): every read is an unknown outcome.
+        pub unavailable: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
     impl WorkGraph for FakeGraph {
         async fn node(&self, _: Uuid, id: Uuid) -> Result<Option<Value>> {
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(Error::Unknown);
+            }
             Ok(self.nodes.lock().unwrap().get(&id).cloned())
         }
         async fn mutate(&self, _: Uuid, _: Value) -> Result<(u16, Value)> {
@@ -259,8 +265,16 @@ mod adapters {
         #[cfg(feature = "project_environments")]
         pub environments: Mutex<aq_server::playbooks::domain::host10::Environments>,
         /// Storage latency inside a command: each attempt-count read moves
+<<<<<<< HEAD
         /// this clock by that many ms (task 3132fa68).
         pub read_cost: Mutex<Option<(Arc<AtomicI64>, i64)>>,
+=======
+        /// this clock by that many ms.
+        pub read_cost: Mutex<Option<(Arc<AtomicI64>, i64)>>,
+        /// While set, the attempt-count read inside a command does not answer
+        /// (the transient `playbook_capacity_exhausted` of a busy store).
+        pub unavailable: Mutex<bool>,
+>>>>>>> refs/remotes/central/main
     }
     impl FakeRouting {
         /// The host's reads take `ms` of its clock from now on.
@@ -280,6 +294,12 @@ mod adapters {
             if let Some((clock, ms)) = self.read_cost.lock().unwrap().as_ref() {
                 clock.fetch_add(*ms, Ordering::SeqCst);
             }
+<<<<<<< HEAD
+=======
+            if *self.unavailable.lock().unwrap() {
+                return Err(Error::Overloaded);
+            }
+>>>>>>> refs/remotes/central/main
             Ok(*self.attempts.lock().unwrap())
         }
         async fn options(&self) -> Result<Options> {
@@ -396,6 +416,10 @@ mod adapters {
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
             read_cost: Mutex::default(),
+<<<<<<< HEAD
+=======
+            unavailable: Mutex::default(),
+>>>>>>> refs/remotes/central/main
         });
         let service = Service::new_host2(
             &f.state,
@@ -586,7 +610,11 @@ mod adapters {
         .unwrap()
     }
 
+<<<<<<< HEAD
     /// Task 3132fa68: the host took a `work.read` in time, but its storage
+=======
+    /// The host took a `work.read` in time, but its storage
+>>>>>>> refs/remotes/central/main
     /// reads outlast the command's 5 s deadline. The host used to refuse it
     /// at commit as `playbook_scope_refused` (the stale-authority class)
     /// and the run that asked failed. A read changes nothing: it settles
@@ -1326,7 +1354,7 @@ mod adapters {
         use aq_playbooks_compiler::draft;
         use aq_server::playbooks::driver::Driver;
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-7e1d8b9/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+            .join("../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
         let workspace = draft::Workspace::read(&example).unwrap();
         let artifact = draft::seal(&workspace).unwrap();
         let h = host(true, Some(Arc::new(LowRisk))).await;
@@ -2068,6 +2096,10 @@ mod delivery {
             #[cfg(feature = "project_environments")]
             environments: Mutex::default(),
             read_cost: Mutex::default(),
+<<<<<<< HEAD
+=======
+            unavailable: Mutex::default(),
+>>>>>>> refs/remotes/central/main
         });
         let port = Arc::new(Port::default());
         let settle = Arc::new(Settle::default());
@@ -2337,9 +2369,13 @@ mod delivery {
     }
 
     // `work.complete`, `work.return`, `work.hold` and `supervisor.notify`.
+<<<<<<< HEAD
     /// Task 3132fa68 on the delivery path, as AQ Worker task e7068341 met
     /// it: the result's `work.read` was rejected twice and delivery never
     /// decided. A read whose storage reads outlast its deadline settles once
+=======
+    /// A delivery read whose storage reads outlast its deadline settles once
+>>>>>>> refs/remotes/central/main
     /// and replays. Authority is unchanged: a read taken after its deadline
     /// (a delayed driver) is refused as a timeout before it reads, and a
     /// grant that expires while it reads refuses it as stale authority.
@@ -2388,6 +2424,148 @@ mod delivery {
         assert_eq!(rows.await, 0);
     }
 
+<<<<<<< HEAD
+=======
+    /// The supervisor notices raised for `task` by refused playbook commands.
+    async fn refusal_notices(pool: &sqlx::PgPool, task: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM internal_tasks WHERE purpose='playbook_call' AND affected_kind='task' AND affected_id=$1 AND escalate")
+            .bind(task.to_string())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Task c7a1e3f0, the 5e147a28 rollout: a delivery `work.read`
+    /// dispatched after a server restart, with seconds left, ends `rejected`
+    /// with no host warning. Reproduced: authority minted by the previous
+    /// boot is honoured, so stale authority is not the cause. The graph did
+    /// not answer, so the host's answer was `unknown`, which nothing logged.
+    /// At the deadline, delivery recovery closed the unsettled read as
+    /// `delivery_request_expired_before_admission`, and the engine records
+    /// that as a rejection with no reason of its own. The closure now keeps
+    /// the cause and the required action. An unavailable service is
+    /// recoverable (the result is announced again), so no supervisor is told.
+    #[tokio::test]
+    async fn a_read_left_unsettled_across_a_restart_is_closed_with_its_cause() {
+        use aq_playbook_host::runner::DispatchResult;
+        use aq_server::playbooks::domain::{Error, host_rejection, host_values};
+        let h = delivery(false).await;
+        let pool = h.pool().await;
+        let namespace = &h.service.namespace;
+        let (task, _) = h.stopped(h.scope.project_id, "success");
+        let input = json!({"subject": {"id": task.to_string(), "revision": 1}});
+        // The server restarts: a new runtime owner adopts the namespace.
+        let revision = h.service.runtime_revision().await.unwrap();
+        let runtime = (h.service.adopt_runtime(Uuid::new_v4(), revision).await).unwrap();
+        // The grant minted before the restart still authorizes a read.
+        let fresh = h.intent("fresh-read", "work.read", input.clone());
+        let read = h.service.host_dispatch(&runtime, h.grant, 1, &fresh).await;
+        assert_eq!(read.unwrap().outcome, "observed");
+        // The graph does not answer: the outcome is unknown, no row is kept.
+        h.graph.unavailable.store(true, Ordering::SeqCst);
+        let mut lost = h.intent("lost-read", "work.read", input);
+        let unknown = h.service.host_dispatch(&runtime, h.grant, 1, &lost).await;
+        assert_eq!(unknown.unwrap_err(), Error::Unknown);
+        let rows = super::adapters::effect_rows(&pool, namespace, "lost-read");
+        assert_eq!(rows.await, 0);
+        // The engine holds the read as unknown, with the host's reason.
+        lost.status = IntentStatus::Unknown;
+        lost.reason = Some(host_rejection::HOST_OUTCOME_UNKNOWN.into());
+        // Before its deadline recovery leaves it alone.
+        let early = h.service.host_retained(h.grant, 1, &lost).await;
+        assert_eq!(early.unwrap(), None);
+        // The graph answers again, but the deadline has passed: recovery
+        // closes the read, and the engine records a rejection.
+        h.graph.unavailable.store(false, Ordering::SeqCst);
+        h.later(5_000);
+        let closed = h.service.host_retained(h.grant, 1, &lost).await.unwrap();
+        let closed = closed.expect("an unsettled read is closed at its deadline");
+        assert!(matches!(
+            host_values::dispatch_result(closed.clone(), &lost),
+            DispatchResult::Rejected { reason }
+                if reason == aq_playbook_host::DELIVERY_ADMISSION_EXPIRED
+        ));
+        // The closure keeps the cause in operator-safe words.
+        let cause = host_rejection::view(&closed.output).expect("the closure keeps its cause");
+        assert_eq!(
+            (cause.class.as_str(), cause.code.as_str()),
+            ("unavailable", "outcome_unknown")
+        );
+        assert!(cause.required_action.starts_with("none:"), "{cause:?}");
+        assert!(!closed.output.to_string().contains(&task.to_string()));
+        // Inspection reads it back for the rejected effect.
+        let mut db = pool.acquire().await.unwrap();
+        let ids = ["lost-read".to_string()];
+        let causes = host_rejection::closed_causes(&mut db, namespace, &ids);
+        assert_eq!(causes.await.unwrap().get("lost-read"), Some(&cause));
+        // A repeated recovery returns the same closure; nothing more is kept.
+        let again = h.service.host_retained(h.grant, 1, &lost).await.unwrap();
+        assert_eq!(again, Some(closed));
+        let rows = super::adapters::effect_rows(&pool, namespace, "lost-read");
+        assert_eq!(rows.await, 1);
+        // Waiting helps (the result is announced again): no supervisor.
+        assert_eq!(refusal_notices(&pool, task).await, 0);
+    }
+
+    /// Task c7a1e3f0: a read the host cannot authorize (here the grant was
+    /// revoked, so the engine blocked it) gains nothing when recovery closes
+    /// it: no observed facts, only the closure with its cause. Waiting cannot
+    /// help, so a supervisor is told, once per cause for the task: a second
+    /// read refused for the same reason does not notify again (no spinning).
+    /// An expired grant is closed the same way.
+    #[tokio::test]
+    async fn an_unauthorized_read_is_closed_and_notifies_a_supervisor_once() {
+        use aq_server::playbooks::domain::{Error, host_rejection};
+        let h = delivery(false).await;
+        let pool = h.pool().await;
+        let (task, _) = h.stopped(h.scope.project_id, "success");
+        let input = json!({"subject": {"id": task.to_string(), "revision": 1}});
+        h.service.revoke(h.f.actor, h.grant).await.unwrap();
+        let mut refused = h.intent("revoked-read", "work.read", input.clone());
+        assert_eq!(h.try_run(&refused).await.unwrap_err(), Error::Forbidden);
+        refused.status = IntentStatus::Unknown;
+        refused.reason = Some("authority revoked".into());
+        let mut second = h.intent("revoked-read-2", "work.read", input.clone());
+        second.status = IntentStatus::Unknown;
+        second.reason = Some("authority revoked".into());
+        h.later(5_000);
+        // A failed supervisor write must leave the closure retryable.
+        sqlx::query("ALTER TABLE internal_tasks ADD CONSTRAINT simulate_notice_failure CHECK (FALSE) NOT VALID")
+            .execute(&pool).await.unwrap();
+        assert!(h.service.host_retained(h.grant, 1, &refused).await.is_err());
+        assert_eq!(
+            super::adapters::effect_rows(&pool, &h.service.namespace, "revoked-read").await,
+            0
+        );
+        sqlx::query("ALTER TABLE internal_tasks DROP CONSTRAINT simulate_notice_failure")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for intent in [&refused, &second] {
+            let closed = h.service.host_retained(h.grant, 1, intent).await.unwrap();
+            let closed = closed.expect("an unsettled read is closed at its deadline");
+            assert_eq!(closed.outcome, "expired");
+            assert!(closed.output.get("facts").is_none(), "{}", closed.output);
+            let cause = host_rejection::view(&closed.output).unwrap();
+            assert_eq!(
+                (cause.class.as_str(), cause.code.as_str()),
+                ("stale_authority", "authority_blocked")
+            );
+            assert!(cause.required_action.contains("grant"), "{cause:?}");
+            assert_eq!(refusal_notices(&pool, task).await, 1);
+        }
+        // A read refused at the host as out of scope is another cause.
+        let mut scope = h.intent("scope-read", "work.read", input);
+        scope.status = IntentStatus::Rejected;
+        scope.reason = Some(Error::Forbidden.to_string());
+        h.later(86_400_000);
+        let closed = h.service.host_retained(h.grant, 1, &scope).await.unwrap();
+        let cause = host_rejection::view(&closed.unwrap().output).unwrap();
+        assert_eq!(cause.code, "scope_refused");
+        assert_eq!(refusal_notices(&pool, task).await, 2);
+    }
+
+>>>>>>> refs/remotes/central/main
     mod decisions;
     mod publication_fixture;
 
@@ -2948,6 +3126,8 @@ mod delivery {
             github::GitHubResult,
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
+        // Task 6e732601: a rejected first read recovers on the timer to one publication.
+        mod read_recovery;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -2970,6 +3150,9 @@ mod delivery {
             remote: Mutex<Option<aq_delivery::migration_renumber::ForgeRemote>>,
             /// How many times the checks were read.
             check_reads: Mutex<u32>,
+            /// The operation runner cannot step a running operation (its
+            /// step fails and is retried next pass), as when the driver stalls.
+            stalled: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3165,6 +3348,17 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn replay_publication(
+                &self,
+                _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                _: &aq_server::playbooks::domain::host10::ResultReady,
+                _: &str,
+            ) -> Result<Option<aq_delivery::commands::Completion>> {
+                match *self.0.stalled.lock().unwrap() {
+                    true => Err(aq_server::playbooks::domain::Error::Unknown),
+                    false => Ok(None),
+                }
+            }
         }
 
         async fn harness() -> (D, Arc<Fake>) {
@@ -3199,6 +3393,7 @@ mod delivery {
                 parents: Mutex::new(vec![oid('a'), oid('b')]),
                 remote: Mutex::new(None),
                 check_reads: Mutex::default(),
+                stalled: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
@@ -3717,6 +3912,46 @@ mod delivery {
                 (refused.outcome.as_str(), &refused.output["reason"]),
                 ("refused", &json!("unknown_project"))
             );
+        }
+
+        #[tokio::test]
+        async fn paused_namespace_project_keeps_installation_delivery_available() {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            h.activated().await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET binding = binding || '{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (task, _) = h.stopped(h.other_project, "success");
+            assert_eq!(h.asked().await, 1);
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.read(task).await.outcome, "observed");
+            let publish = h.accepted("branch.publish", json!({"task":task})).await;
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(
+                h.completions().await,
+                [(
+                    publish,
+                    json!({"outcome":"published","output":{"head":oid('a')}})
+                )]
+            );
+            let binding: Value = sqlx::query_scalar(
+                "SELECT binding FROM project_execution_bindings WHERE project_id=$1",
+            )
+            .bind(h.scope.project_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(binding["enabled"], false);
+            h.service.installation_routing = false;
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            h.service.installation_routing = true;
+            sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
+                .bind(h.scope.project_id).execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
         }
 
         #[tokio::test]

@@ -1,0 +1,375 @@
+use super::{Result, ancestry, app_error};
+use crate::{AppState, agent_access};
+use aq_stall_ladder::followthrough::{
+    Actor, Edge, Ledger, Observation, Stage, Status, TaskState, TaskView, Transition, catalog,
+};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use uuid::Uuid;
+
+pub(super) struct Pending {
+    pub attempt: Uuid,
+    pub task: Uuid,
+    pub project: Uuid,
+    pub workspace: Uuid,
+    pub repository: Uuid,
+    pub report: Uuid,
+    pub revision: String,
+    pub git_granted: bool,
+    pub ancestry_dispatched: bool,
+    result_at: i64,
+    delivery_hold: Option<String>,
+    pub settlement_hold: Option<String>,
+    settlement_at: Option<i64>,
+    pub publication: Option<Uuid>,
+    pub dispatch: Option<Uuid>,
+    publication_status: Option<String>,
+    publication_at: Option<i64>,
+    publication_note: Option<String>,
+    pub held_event: Option<Uuid>,
+}
+
+impl Pending {
+    fn transition(&self, limits: &aq_role_settings::supervisor::SupervisorLimits) -> Transition {
+        let (stage, state, mechanism, since, window) = match (
+            self.publication_status.as_deref(),
+            self.delivery_hold.as_deref(),
+            self.settlement_hold.as_deref(),
+        ) {
+            (Some("running"), _, _) => (
+                Stage::Publication,
+                "publication_running",
+                "forge_push",
+                self.publication_at,
+                limits.digest_operation_running_ms,
+            ),
+            (_, Some("publication_stuck"), _) => (
+                Stage::Publication,
+                "publication_stuck",
+                "forge_observation",
+                self.publication_at,
+                limits.digest_operation_running_ms,
+            ),
+            (_, _, Some("delivery_indeterminate")) => (
+                Stage::Publication,
+                "delivery_indeterminate",
+                "forge_publication",
+                self.settlement_at,
+                limits.digest_operation_running_ms,
+            ),
+            (_, _, Some("delivery_unpublished")) => (
+                Stage::Publication,
+                "delivery_unpublished",
+                "forge_publication",
+                self.settlement_at,
+                limits.digest_operation_running_ms,
+            ),
+            (Some("refused"), _, _)
+                if self.publication_note.as_deref() == Some("remote_rejected") =>
+            {
+                (
+                    Stage::Publication,
+                    "branch_publication_refused",
+                    "forge_publication",
+                    self.publication_at,
+                    limits.digest_operation_running_ms,
+                )
+            }
+            _ => (
+                Stage::Attempt,
+                "result_ready",
+                if self.held_event.is_some() {
+                    "playbook_driver"
+                } else {
+                    "delivery_event"
+                },
+                None,
+                limits.digest_no_progress_ms,
+            ),
+        };
+        let since_ms = since.unwrap_or(self.result_at).max(0) as u64;
+        let mut facts = BTreeSet::new();
+        // The owner retry route performs the final applicability, retention and
+        // exact-predecessor checks. An indeterminate push alone proves neither.
+        if self.settlement_hold.as_deref() == Some("delivery_unpublished") {
+            facts.insert(catalog::RETAINED_PATCH.into());
+        }
+        Transition {
+            project: self.project,
+            task: self.task,
+            stage,
+            subject: self.report,
+            state: state.into(),
+            mechanism: mechanism.into(),
+            since_ms,
+            expected_by_ms: since_ms.saturating_add(window),
+            evidence: vec![format!(
+                "stopped attempt {} retained result {}; {state}",
+                self.attempt, self.report
+            )],
+            facts,
+        }
+    }
+}
+
+pub(super) async fn terminal_publication_refusal(state: &AppState, report: Uuid) -> Result<bool> {
+    use crate::profiled_execution::{results, settlement};
+    let mut tx = state.store.pool.begin().await?;
+    let result = results::load_locked(state, &mut tx, report)
+        .await
+        .map_err(app_error)?;
+    let terminal = result.is_current_report_head
+        && settlement::terminal_refusal(&mut tx, &result)
+            .await
+            .map_err(app_error)?
+            .is_some();
+    tx.rollback().await?;
+    Ok(terminal)
+}
+
+pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<Pending>> {
+    sqlx::query(include_str!("pending.sql"))
+        .bind(report)
+        .try_map(|row: sqlx::postgres::PgRow| {
+            Ok(Pending {
+                attempt: row.try_get("attempt")?,
+                task: row.try_get("task")?,
+                project: row.try_get("project")?,
+                workspace: row.try_get("workspace")?,
+                repository: row.try_get("repository")?,
+                report: row.try_get("report")?,
+                revision: row.try_get("revision")?,
+                git_granted: row.try_get("git_granted")?,
+                ancestry_dispatched: row.try_get("ancestry_dispatched")?,
+                result_at: row.try_get("result_at")?,
+                delivery_hold: row.try_get("delivery_hold")?,
+                settlement_hold: row.try_get("settlement_hold")?,
+                settlement_at: row.try_get("settlement_at")?,
+                publication: row.try_get("publication")?,
+                dispatch: row.try_get("dispatch")?,
+                publication_status: row.try_get("publication_status")?,
+                publication_at: row.try_get("publication_at")?,
+                publication_note: row.try_get("publication_note")?,
+                held_event: row.try_get("held_event")?,
+            })
+        })
+        .fetch_all(pool)
+        .await
+        .map_err(Into::into)
+}
+
+pub(super) async fn node(
+    graph: &agent_access::Runtime,
+    workspace: Uuid,
+    task: Uuid,
+) -> Result<Option<Value>> {
+    let raw = agent_access::settlement_node(graph, workspace, task)
+        .await
+        .map_err(app_error)?;
+    match raw {
+        Some(raw) if raw["workspace_id"] != json!(workspace) || raw["kind"] != "task" => {
+            anyhow::bail!("Graph returned a task outside the requested scope")
+        }
+        raw => Ok(raw),
+    }
+}
+
+pub(super) fn project_of(raw: &Value) -> Option<Uuid> {
+    raw["metadata"]["aq:project_id"].as_str()?.parse().ok()
+}
+
+type Task = (Uuid, Uuid); // Graph workspace and task UUID.
+
+pub(super) async fn read(
+    state: &AppState,
+    graph: &agent_access::Runtime,
+    ledger: &Ledger,
+    obs: &mut Observation,
+) -> Result<BTreeMap<Uuid, Value>> {
+    let pool = &state.store.pool;
+    let (limits, _) = aq_role_settings::supervisor_limits(pool).await?;
+    let pending = pending(pool, None).await?;
+    let bindings: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT project_id,(binding->>'graph_workspace_id')::uuid FROM project_execution_bindings",
+    )
+    .fetch_all(pool)
+    .await?;
+    let workspaces: BTreeMap<_, _> = bindings.into_iter().collect();
+    let mut nodes = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    let mut ancestry_params = BTreeMap::new();
+    for row in pending {
+        if workspaces.get(&row.project) != Some(&row.workspace) {
+            continue;
+        }
+        let mut t = row.transition(&limits);
+        if t.expected_by_ms <= obs.now_ms {
+            let raw = node(graph, row.workspace, row.task).await?;
+            let Some(raw) = raw.filter(|raw| {
+                raw["task_state"] == "active"
+                    && raw["retired"] == false
+                    && raw["deleted"] == false
+                    && project_of(raw).is_none_or(|project| project == row.project)
+            }) else {
+                continue;
+            };
+            if row.git_granted {
+                let authorized = obs.grants.iter().any(|g| {
+                    g.command == "result.delivery.ancestry"
+                        && (g.actor == Actor::GlobalSupervisor
+                            || g.actor == Actor::ProjectSupervisor(row.project))
+                });
+                if authorized {
+                    match ancestry::granted_evidence(state, &row).await {
+                        Ok(Ok(params)) => {
+                            t.facts.insert(catalog::HEAD_IN_MAIN.into());
+                            t.facts.insert(catalog::GRANTED_HEAD_IN_MAIN.into());
+                            ancestry_params.insert(row.report, params);
+                        }
+                        Ok(Err(reason)) => t.evidence.push(reason),
+                        Err(error) => {
+                            tracing::warn!(report = %row.report, %error, "granted ancestry evidence deferred");
+                            t.evidence
+                                .push("protected delivery evidence could not be read".into());
+                        }
+                    }
+                } else {
+                    t.evidence
+                        .push("supervisor ancestry authority unavailable".into());
+                }
+            } else if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
+                match ancestry::evidence(state, &row).await {
+                    Ok(Some(_)) => {
+                        t.facts.insert(catalog::HEAD_IN_MAIN.into());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(report = %row.report, %error, "ancestry evidence deferred")
+                    }
+                }
+            }
+            if t.state == "branch_publication_refused"
+                && terminal_publication_refusal(state, row.report).await?
+            {
+                t.facts.insert(catalog::TERMINAL_PUBLICATION_REFUSAL.into());
+            }
+            nodes.insert((row.workspace, row.task), raw);
+            queue.push_back(((row.workspace, row.task), t.since_ms));
+        }
+        obs.transitions.push(t);
+    }
+
+    // Traverse from the overdue roots, also retaining the identities already
+    // in verification after their cause leaves the pending-result read.
+    let mut traversed = BTreeMap::<Task, u64>::new();
+    let mut edges = BTreeSet::new();
+    while let Some(((workspace, task), since)) = queue.pop_front() {
+        if traversed
+            .get(&(workspace, task))
+            .is_some_and(|at| *at <= since)
+        {
+            continue;
+        }
+        traversed.insert((workspace, task), since);
+        for downstream in graph
+            .block_relationships(workspace, task, true, &*state.clock)
+            .await?
+        {
+            edges.insert((task, downstream));
+            queue.push_back(((workspace, downstream), since));
+        }
+    }
+    obs.edges = edges
+        .into_iter()
+        .map(|(upstream, downstream)| Edge {
+            upstream,
+            downstream,
+        })
+        .collect();
+
+    // Scope each affected task by its Graph metadata or the unique AQ
+    // project for a legacy workspace. Shared workspaces require metadata.
+    let mut affected = traversed;
+    for finding in ledger
+        .findings
+        .values()
+        .filter(|f| !matches!(f.status, Status::Resolved { .. } | Status::Grouped { .. }))
+    {
+        for (&task, a) in &finding.affected {
+            if let Some(workspace) = a.project.and_then(|p| workspaces.get(&p)) {
+                affected
+                    .entry((*workspace, task))
+                    .and_modify(|since| *since = (*since).max(finding.cause.since_ms))
+                    .or_insert(finding.cause.since_ms);
+            }
+        }
+    }
+    let ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
+    let attempts = sqlx::query(
+        "SELECT a.task_id, bool_or(a.holds_task) AS held,
+                max(performance_started_at(s.receipt_bytes)) AS started
+         FROM execution_attempts a LEFT JOIN profiled_started_receipts s USING(attempt_id)
+         WHERE a.task_id=ANY($1) GROUP BY a.task_id",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let execution: BTreeMap<Uuid, (bool, Option<i64>)> = attempts
+        .into_iter()
+        .map(|r| (r.get("task_id"), (r.get("held"), r.get("started"))))
+        .collect();
+
+    for ((workspace, task), since) in affected {
+        let raw = match nodes.remove(&(workspace, task)) {
+            Some(raw) => Some(raw),
+            None => node(graph, workspace, task).await?,
+        };
+        let Some(raw) = raw else { continue };
+        let mut projects = workspaces.iter().filter(|(_, ws)| **ws == workspace);
+        let project = project_of(&raw).or_else(|| {
+            let (&only, _) = projects.next()?;
+            projects.next().is_none().then_some(only)
+        });
+        let Some(project) = project.filter(|p| workspaces.get(p) == Some(&workspace)) else {
+            continue;
+        };
+        let (held, started) = execution.get(&task).copied().unwrap_or_default();
+        let state = if raw["task_state"] == "completed" {
+            TaskState::Completed
+        } else if started.is_some_and(|at| at > since as i64) {
+            TaskState::PickedUp
+        } else if !held
+            && raw["task_state"] == "active"
+            && raw["retired"] == false
+            && raw["deleted"] == false
+        {
+            let revision = aq_admission::TaskRevision {
+                workspace_id: workspace,
+                task_id: task,
+                version: raw["version"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("Graph task version absent"))?,
+                content_revision: raw["content_revision"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("Graph content revision absent"))?,
+            };
+            let readiness = graph
+                .scheduling_readiness_current(&revision, &*state.clock)
+                .await?;
+            if readiness.ready {
+                TaskState::Ready
+            } else {
+                TaskState::Waiting
+            }
+        } else {
+            TaskState::Waiting
+        };
+        obs.tasks.push(TaskView {
+            project,
+            task,
+            state,
+        });
+    }
+    Ok(ancestry_params)
+}

@@ -137,7 +137,45 @@ class UsageTests(unittest.TestCase):
             def send(self, method, params): pass
             def close(self): pass
         with patch.object(usage.catalog, "Rpc", Client):
-            self.assertEqual(usage.codex("/tmp"), ([{"id": "primary", "label": "Weekly", "used_percent": 52, "reset_at": 1800000000}], usage.reset_unknown()))
+            self.assertEqual(usage.codex("/tmp"), ([{"id": "primary", "label": "Weekly", "used_percent": 52, "reset_at": 1800000000}], usage.reset_unknown(), usage.credits_unknown()))
+
+    def test_codex_prepaid_credits_are_read_separately_and_bound_to_the_workers_account(self):
+        class Client:
+            def __init__(self, command, cwd): self.methods = []
+            def request(self, method, params):
+                self.methods.append(method)
+                if method == "initialize": return {}
+                if method == "account/read": return {"account": {"type": "chatgpt", "email": "Owner@example.test"}}
+                if method != "account/rateLimits/read": raise AssertionError(method)
+                return {"rateLimits": {"primary": {"usedPercent": 100}, "credits": {"hasCredits": True, "unlimited": False, "balance": "12.50"}},
+                        "rateLimitResetCredits": {"availableCount": 1, "credits": []}}
+            def send(self, method, params): pass
+            def close(self): pass
+        with patch.object(usage.catalog, "Rpc", Client):
+            windows, resets, credits = usage.codex("/tmp", "owner@example.test")
+            self.assertEqual(windows[0]["used_percent"], 100)
+            self.assertEqual(resets["available_count"], 1)
+            self.assertEqual(credits, {"state": "known", "has_credits": True, "unlimited": False, "balance": "12.50"})
+            with self.assertRaises(ValueError):
+                usage.codex("/tmp", "someone-else@example.test")
+        norm = lambda block: usage.codex_credits({"credits": block}, None)
+        self.assertEqual(norm({"hasCredits": False, "unlimited": False, "balance": "0"})["balance"], "0")
+        self.assertEqual(norm({"hasCredits": True, "unlimited": False, "balance": None})["state"], "known")
+        for bad in [None, {}, {"hasCredits": "yes", "unlimited": False}, {"hasCredits": True, "unlimited": False, "balance": "-1"},
+                    {"hasCredits": True, "unlimited": False, "balance": 12.5}, {"hasCredits": True, "unlimited": False, "balance": "1e9"}]:
+            self.assertEqual(norm(bad), usage.credits_unknown(), bad)
+        self.assertEqual(usage.codex_credits({}, {"credits": {"hasCredits": True, "unlimited": True}})["unlimited"], True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage.json"
+            known = {"state": "known", "has_credits": True, "unlimited": False, "balance": "3"}
+            reading = ([usage.window("primary", "Weekly", 100, None)], usage.reset_unknown(), known)
+            with patch.object(usage, "claude", side_effect=ValueError()), patch.object(usage, "codex", return_value=reading), patch.object(usage.time, "time", return_value=1700000000):
+                usage.refresh(settings(path, "owner"))
+            with patch.object(usage, "claude", side_effect=ValueError()), patch.object(usage, "codex", side_effect=ValueError()), patch.object(usage.time, "time", return_value=1700000050):
+                usage.refresh(settings(path, "owner"))
+            account = json.loads(path.read_text())["accounts"][0]
+            self.assertEqual(account["prepaid_credits"], dict(known, observed_at_ms=1700000000000))
+            self.assertEqual(account["reset_credits"]["state"], "unknown")
 
 
 if __name__ == "__main__": unittest.main()

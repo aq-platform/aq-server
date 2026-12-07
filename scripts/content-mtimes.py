@@ -9,14 +9,25 @@ when no source file is newer than the crate's last compile, so mtimes copied
 from another checkout can make it reuse a binary built from other sources.
 Touching every source fixes that but rebuilds every path crate, every time.
 
-This script keeps STATE (inside the cache) as path -> (content hash, mtime)
-for every file and directory under ROOT. On each run a path keeps its stored
-mtime while its content equals the stored hash, and gets the current time when
-its content is new or changed. Invariant: a stored mtime m for content c means
-every build in this cache since m saw exactly c, because any build that saw
-other content reset m. A cargo unit compiled at or after m therefore read c,
-and a unit compiled before m is stale by cargo's own check. Only crates whose
-inputs changed are rebuilt, whatever mtimes the checkout had.
+This script keeps STATE (at the top of the cache) as path -> (content hash,
+mtime) for every file and directory under ROOT. On each run a path keeps its
+stored mtime while its content equals the stored hash, and gets a new stamp
+when its content is new or changed: the current time, but never earlier than
+one nanosecond after the newest mtime of anything already in the cache.
+Invariant: a stored mtime m for content c means every build in this cache
+since m saw exactly c, because any build that saw other content reset m. A
+cargo unit compiled at or after m therefore read c, and a unit compiled before
+m is stale by cargo's own check. Only crates whose inputs changed are rebuilt,
+whatever mtimes the checkout had.
+
+Every mtime cargo compares a source against (its invocation timestamps,
+dep-info files and build script outputs) is a file in the cache. A new stamp
+is therefore newer than all of them even when the wall clock has stepped back
+since they were written, so cargo cannot reuse a unit built from other
+content. (A WSL2 host was seen stepping its clock back by 4.3 s every 30 s.)
+A clock step during a build can still make cargo rebuild a unit it did not
+need to; that is cargo's own mtime check and is safe. A file in the cache
+dated in the future makes every run a full rebuild until the clock passes it.
 
 A directory's content is its sorted entry list. A changed directory (an entry
 added or removed) also marks its direct files, or those of its nearest
@@ -28,7 +39,8 @@ first, against the same build path. Give the cache an id that only builds
 running this script use, and change that id if the scheme changes. STATE is
 written before cargo runs, so a failed build cannot leave units compiled from
 content the state does not record. Missing, unreadable or foreign STATE, and
-a clock that moved backwards, make every path new (a full rebuild).
+a clock that moved backwards behind a stored mtime, make every path new (a
+full rebuild).
 """
 
 import hashlib
@@ -78,6 +90,22 @@ def scan(roots):
     return entries
 
 
+def newest_mtime(directory):
+    """The newest mtime (ns) of any entry under directory, 0 if it has none."""
+    newest, pending = 0, [directory]
+    while pending:
+        try:
+            listing = os.scandir(pending.pop())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with listing:
+            for entry in listing:
+                newest = max(newest, entry.stat(follow_symlinks=False).st_mtime_ns)
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+    return newest
+
+
 def load_state(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -111,6 +139,11 @@ def main(argv):
     if any(m >= now for _, m in previous.values()):
         print("content-mtimes: stored mtime is in the future; treating every input as new")
         previous = {}
+    # After everything cargo recorded in this cache, whatever the clock says.
+    stamp = max(now, newest_mtime(os.path.dirname(os.path.abspath(state_path))) + 1)
+    if stamp > now:
+        print(f"content-mtimes: the clock is {(stamp - now) / 1e9:.3f} s behind this cache; "
+              "stamping changed inputs after its newest file")
     entries = scan(roots)
     changed = {p for p, (_, h) in entries.items() if previous.get(p, (None,))[0] != h}
     # An added or removed entry changes its directory; mark that directory's
@@ -130,7 +163,7 @@ def main(argv):
             changed.add(parent)
             directory = parent
     state = {
-        p: [h, now if p in changed else previous[p][1]] for p, (_, h) in entries.items()
+        p: [h, stamp if p in changed else previous[p][1]] for p, (_, h) in entries.items()
     }
     write_state(state_path, os.getcwd(), state)
     # Files first: setting a file's mtime does not touch its directory's.
