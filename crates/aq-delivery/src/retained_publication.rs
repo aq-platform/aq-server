@@ -521,6 +521,7 @@ async fn observe(
                 .await
         }
     };
+    let observation = settle(db, delivery, target, identity, observation).await?;
     // A proven publication of the exact commit lets ordinary delivery go on.
     let hold_cleared = observation["state"] == "published"
         && observation["head"] == json!(identity.head)
@@ -545,6 +546,60 @@ async fn clear_publication_hold(db: &mut PgConnection, identity: &Identity) -> R
     .await?
     .rows_affected()
         > 0)
+}
+/// An observation the publisher journal could not prove (unavailable, refused, held)
+/// still settles as published when the exact result commit is already proven: by a
+/// receipt AQ holds (the evidence `result.publication.redispatch` refuses as
+/// "already published"), or by the forge's task branch being at exactly that commit
+/// (a push that landed while its client saw a transport failure). A read; never pushes.
+async fn settle(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+    observation: Value,
+) -> Result<Value> {
+    if observation["state"] == "published" {
+        return Ok(observation);
+    }
+    let Some(receipt) = publication_proof(db, delivery, target, identity).await? else {
+        return Ok(observation);
+    };
+    Ok(
+        json!({"state":"published","head":identity.head,"caused_by_this_operation":false,
+        "receipt":receipt,"journal_observation":observation}),
+    )
+}
+async fn publication_proof(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+) -> Result<Option<&'static str>> {
+    if exact_published(db, identity.report_id, &identity.head).await? {
+        return Ok(Some("aq_receipt"));
+    }
+    Ok(delivery
+        .observe_task_branch(target, identity.task_id)
+        .await
+        .is_ok_and(|head| head.as_deref() == Some(identity.head.as_str()))
+        .then_some("forge_branch"))
+}
+/// Whether AQ already holds proof that the exact result commit is published: a
+/// recovered receipt, a recorded outside merge or the host's own completed publication.
+async fn exact_published(db: &mut PgConnection, report: Uuid, head: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
+           AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
+           AND receipt#>>'{identity,head}'=$2)
+         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
+           AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
+    )
+    .bind(report)
+    .bind(head)
+    .fetch_one(db)
+    .await
 }
 /// The refusal of a publication whose dispatch is not proven.
 fn reconciliation_required() -> Completion {
@@ -959,19 +1014,8 @@ pub async fn authorize_redispatch_for(
     if expected_dispatch.is_some_and(|expected| Some(expected) != dispatch) {
         return Err(DeliveryError::IdempotencyConflict);
     }
-    let published: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
-           AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
-         OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1
-           AND receipt#>>'{identity,head}'=$2)
-         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
-           AND status='published' AND request#>>'{result_ready,result_id}'=$1::text AND output->>'head'=$2)",
-    )
-    .bind(identity.report_id)
-    .bind(&identity.head)
-    .fetch_one(&mut *tx)
-    .await?;
-    if published {
+    if exact_published(&mut tx, identity.report_id, &identity.head).await? {
+        // `result.publication.reconcile` records the receipt and lifts the hold.
         return Err(DeliveryError::InvalidInput(
             "the exact result is already published",
         ));

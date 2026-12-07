@@ -124,13 +124,77 @@ responses containing both an unresolved outcome and a resolution remain uncertai
 A definitive rejection stays
 held with its bounded diagnostic and required operator action.
 
+### Settle a push that landed while the publisher was unreachable
+
+Incident 2026-12-07 (aq-git transport down about 10:10-11:15Z). A publish can
+land on the forge while its client sees only a transport failure, and the
+original journal can stay unreadable afterwards: `operation.show` fails, so
+the selected publisher reads `state: "unavailable"`. That evidence alone
+proves nothing, and before this change reconcile held every such operation as
+`publisher_inspection_required` while `result.publication.redispatch` refused
+the same result as "already published", so its `publication_stuck` hold never
+ended.
+
+When the publisher journal does not prove the publication (unavailable,
+refused, a definitive rejection or a held aq-git reconciliation), reconcile now
+settles it as `published` when the exact retained commit is already proven:
+
+- `observation.receipt: "aq_receipt"`: AQ already holds the proof that
+  redispatch refuses as "already published" (a published recovery receipt of
+  the exact head, a recorded outside merge of it, or the host's own completed
+  `published` `branch.publish` of the result at that head); or
+- `observation.receipt: "forge_branch"`: the forge's task branch `aq/<task>`
+  is at exactly the retained result commit (a read; nothing is pushed).
+
+The receipt keeps the journal-only answer under
+`observation.journal_observation` and makes no causation claim. Recording it
+lifts the result's `publication_stuck` hold, as a redispatch or a recorded
+merge does; other holds stay. The host's own duplicate `branch.publish`
+observation uses the same rule, so later announcements answer `published`
+without another push. A branch that is absent or at another commit, or a
+forge that cannot be read, stays held as before. An unavailable publisher
+now also names which read failed in a bounded `failure` field
+(`git_transport`: aq-git did not answer; `git_protocol`: the answer did not
+match the original request; `git_error`: aq-git answered with an error such
+as an unknown operation). A `git_transport` failure after the outage means
+the transport path is still faulty, not that the code is missing.
+
+**One-off step for aq-worker task `cd1a4561`** (result `666b3b3d`, revision
+`cc7b7eb2`, retained commit `67ae24b2` on
+`aq/cd1a4561-03c4-5988-a392-c403196b2f07`). The stall ladder does not run
+reconcile on its own for a `publication_stuck` hold (that hold's mechanism is
+the host's own forge observation), and this result was held before the
+upgrade. After the upgraded server is deployed, an owner or the aq-worker
+project supervisor runs reconcile once, with a fresh `operation_id`, against
+any of its refused publications (for example `1b4244a7`). Take the full
+project, repository, report, revision and operation UUIDs from
+`result.publication.show` for that result:
+
+```sh
+aq run result.publication.reconcile \
+  --param project_id=PROJECT --param repository_id=REPOSITORY \
+  --param report_id=RESULT --param revision=REVISION \
+  --param publication_operation_id=REFUSED_PUBLISH_OPERATION \
+  --param operation_id=$(uuidgen) --json
+```
+
+Expect `observation.state: "published"` with `receipt` set to `aq_receipt`
+(redispatch already refuses this result as published) or `forge_branch`. The
+hold is then gone, and the ordinary timer announces the result again, whose
+next `branch.publish` answers `published` from the receipt and goes on to the
+pull request. Task `3944b847` then stops waiting on it. If the run is not
+picked up, re-send `aq.work.result_ready` with `playbook.event.retry`. If the
+answer is still `held`, read `publisher.failure` and the forge branch before
+deciding anything else.
+
 Migration 0189 records immutable dispatch fences, frozen recovery requests and
 receipts. It fences existing publication intents before the upgraded driver runs.
 New dispatches are reserved only after read-only PR preflight succeeds. Historical refusals remain intact. New publication UUIDs cannot evade
 the exact-result dispatch fence. A recovered receipt can re-enter the existing
 result-ready/delivery path, where ordinary checks, review and settlement gates
 still apply. Recovery does not change source retention, report bytes, budgets,
-dependencies, holds or human decisions. There is no forced-publication or
+dependencies, holds or human decisions, except that a published receipt ends
+the result's `publication_stuck` hold. There is no forced-publication or
 permission-override parameter. A refused push is sent again only as described
 in "Re-dispatch a publication whose push never landed" below.
 An exact retained-result publication encountering `operation_indeterminate`

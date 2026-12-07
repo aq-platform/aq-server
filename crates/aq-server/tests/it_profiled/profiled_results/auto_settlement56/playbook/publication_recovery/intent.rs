@@ -305,3 +305,15 @@ async fn an_intent_resumes_only_for_its_exact_request_and_a_bounded_unique_histo
     assert!(c.pushes().is_empty());
     assert!(c.env.holds_task().await);
 }
+
+#[tokio::test]
+async fn exact_forge_head_supersedes_a_resumable_intent_without_another_push() {
+    let c = Box::pin(Case::new()).await;
+    let dispatch = c.intent(1).await;
+    *c.forge.branch.lock().unwrap() = Some(Some(c.id.head.clone()));
+    let receipt = c.recover(Uuid::new_v4(), dispatch).await.unwrap();
+    assert_eq!(receipt["observation"]["receipt"], "forge_branch");
+    assert_eq!(receipt["observation"]["head"], c.id.head);
+    assert!(c.pushes().is_empty());
+    assert!(c.env.holds_task().await);
+}

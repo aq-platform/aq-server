@@ -129,6 +129,12 @@ pub(super) async fn bound_dispatch(
     if !others_settled(db, delivery, target, identity, dispatch).await? {
         return Ok(None);
     }
+    if super::publication_proof(db, delivery, target, identity)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
     // The original aq-git request, under its own operation UUID and lease.
     let _ = delivery
         .branch_publish(

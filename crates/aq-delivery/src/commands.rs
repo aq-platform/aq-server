@@ -260,8 +260,8 @@ impl Delivery {
                 json!({"state":"absent","operation_id":operation,
                 "required_action":"aq-git holds no journal of this operation. It does not prove any other operation of the result never pushed."})
             }
-            Err(_) => {
-                json!({"state":"unavailable","required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
+            Err(failure) => {
+                json!({"state":"unavailable","failure":failure_diagnostic(&failure),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
             }
         }
     }
