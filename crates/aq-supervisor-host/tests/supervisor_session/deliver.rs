@@ -289,6 +289,15 @@ async fn owner_mail_bypasses_exhausted_budget_and_system_mail_waits_across_adopt
 
 #[tokio::test]
 async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
+    live_mail(false).await;
+}
+
+#[tokio::test]
+async fn settings_outage_blocks_restart_but_clean_stop_and_replacement_deliver_queued_mail() {
+    live_mail(true).await;
+}
+
+async fn live_mail(recover: bool) {
     use aq_server::{AppState, agent_access::supervisor_conversation as conversation};
     use chrono::TimeZone;
     use std::sync::Arc;
@@ -339,6 +348,106 @@ async fn dashboard_mail_is_read_and_answered_by_the_same_live_cli() {
     let status = response.status();
     let body = response.text().await.unwrap();
     assert!(status.is_success(), "{status}: {body}");
+    if recover {
+        // Fault the settings read without changing any owner setting values.
+        // Container actuation/retry/approval is covered by the manager tests;
+        // here the replacement really invokes the broker and reads queued mail.
+        let settings: Value = sqlx::query_scalar("SELECT to_jsonb(r) FROM role_settings r")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        let profile: Value =
+            sqlx::query_scalar("SELECT profile FROM supervisor_controls WHERE conversation_id=$1")
+                .bind(f.config.conversation_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let restart = Uuid::new_v4();
+        sqlx::query("UPDATE supervisor_controls SET restart_request=jsonb_build_object('operation_id',$2::uuid,'fresh',false,'requested_by',approved_by,'requested_at_ms',1001) WHERE conversation_id=$1")
+            .bind(f.config.conversation_id).bind(restart).execute(&f.pool).await.unwrap();
+        sqlx::query("ALTER TABLE role_settings RENAME TO unavailable_role_settings")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        for now in 1001..1004 {
+            assert!(c.step(now).await.is_err());
+            assert_eq!(c.pane_pid().await.unwrap(), pid);
+            assert_ne!(f.state()["last_restart_request"], json!(restart));
+        }
+        std::fs::write(
+            f.config.workspace.join("notes.md"),
+            "Retained recovery notes",
+        )
+        .unwrap();
+        f.stop(&mut c, 1004).await;
+        drop(c);
+        let queued: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM supervisor_inbox_receipts WHERE message_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(queued, "failed controller must leave pending mail intact");
+        sqlx::query("ALTER TABLE unavailable_role_settings RENAME TO role_settings")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut replacement = f.controller();
+        replacement.step(1005).await.unwrap();
+        f.wait_input(&f.start_line()).await;
+        f.wait_idle().await;
+        let inbox: Value =
+            serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
+                .unwrap();
+        assert!(
+            inbox["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["message_id"] == json!(id) && m["body"] == "Please reply.")
+        );
+        // Listing advances the delivery cursor, but only a body read (or an
+        // explicit acknowledgement) creates a read receipt. Have the native
+        // fixture follow the queued message through the live broker too.
+        let pointer = f.owner_pointer(id);
+        f.input(&pointer).await;
+        f.wait_input(&pointer).await;
+        f.wait_idle().await;
+        let read: Value =
+            serde_json::from_slice(&std::fs::read(f.home().join("message.body.json")).unwrap())
+                .unwrap();
+        assert_eq!(read["message_id"], json!(id));
+        assert_eq!(read["body"], "Please reply.");
+        let (enabled, after): (bool, Value) = sqlx::query_as(
+            "SELECT enabled,profile FROM supervisor_controls WHERE conversation_id=$1",
+        )
+        .bind(f.config.conversation_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(enabled);
+        assert_eq!(after, profile);
+        let after: Value = sqlx::query_scalar("SELECT to_jsonb(r) FROM role_settings r")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(after, settings);
+        assert_eq!(
+            std::fs::read_to_string(f.config.workspace.join("notes.md")).unwrap(),
+            "Retained recovery notes"
+        );
+        let (receipt, cursor, command): (String, i64, bool) = sqlx::query_as(
+            "SELECT r.disposition,s.delivered_cursor,EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.inbox' AND a.decision='allow') FROM supervisor_sessions s CROSS JOIN supervisor_inbox_receipts r WHERE s.conversation_id=$1 AND r.message_id=$2",
+        ).bind(f.config.conversation_id).bind(id).fetch_one(&f.pool).await.unwrap();
+        assert_eq!(receipt, "read");
+        assert!(cursor > 0);
+        assert!(command);
+        f.stop(&mut replacement, 1006).await;
+        server.abort();
+        let _ = server.await;
+        return;
+    }
     c.step(1001).await.unwrap();
     f.wait_input(&f.owner_pointer(id)).await;
     // The fixture writes Stop only after both broker commands have finished.

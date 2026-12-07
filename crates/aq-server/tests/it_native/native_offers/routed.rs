@@ -190,6 +190,48 @@ async fn routed_task_is_offered_on_the_level_document_of_its_class() {
     assert!(stored_route(&c).is_some(), "a placed route is kept");
 }
 
+/// A ready routed task with an eligible node is never skipped silently: while
+/// its project is skipped whole, each poll names the task with the reason;
+/// released, it is offered within one poll (2026-12-07: a held project's
+/// routed task had no attempt for hours and no record named it).
+#[tokio::test]
+async fn a_skipped_routed_task_is_named_with_its_reason_and_offered_once_released() {
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pause = "UPDATE project_execution_bindings SET paused=$2 WHERE project_id=$1";
+    let set = async |paused: Option<Value>| {
+        let query = sqlx::query(pause).bind(project).bind(paused);
+        query.execute(&c.env.env.pool).await.unwrap();
+    };
+    set(Some(json!({}))).await;
+    assert_eq!(not_offered(&c).await, 0, "a skip is not a refusal");
+    let named = decisions();
+    assert!(
+        named.contains(&(Some(task), "project_paused".to_owned())),
+        "every skipped poll names the ready task: {named:?}"
+    );
+    set(None).await;
+    c.request.operation_id = Uuid::new_v4();
+    let level = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let level = offered_on(&c).await;
+        assembled(&c).await;
+        level
+    })
+    .await
+    .expect("a released routed task with an eligible idle node is offered within one poll");
+    assert_eq!(level, LEVEL);
+    assert!(
+        !decisions()
+            .iter()
+            .any(|(_, reason)| reason == "project_paused"),
+        "released, the task is no longer skipped"
+    );
+}
+
 #[tokio::test]
 async fn unrouted_task_is_not_offered_when_routing_is_on_and_is_offered_when_off() {
     let mut c = setup().await;

@@ -1,5 +1,6 @@
 use aq_lifecycle_api::*;
 use uuid::Uuid;
+pub mod server;
 pub fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }

@@ -7,7 +7,7 @@ use std::{
     fs::OpenOptions,
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 #[derive(Deserialize)]
@@ -55,10 +55,7 @@ impl EndpointFile {
     }
 
     fn endpoint(&self) -> Result<Endpoint, &'static str> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
-            .open(&self.secret_file);
+        let file = open_secret(&self.secret_file);
         match file {
             Ok(file) => self.read(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Endpoint {
@@ -71,22 +68,8 @@ impl EndpointFile {
     }
 
     fn read(&self, file: std::fs::File) -> Result<Endpoint, &'static str> {
-        let metadata = file
-            .metadata()
-            .map_err(|_| "notification endpoint metadata unavailable")?;
-        if !protected(&metadata) {
-            return Err("notification endpoint must be an owner-only regular file");
-        }
-        let mut bytes = Vec::new();
-        file.take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "cannot read protected notification endpoint")?;
-        if bytes.is_empty() || bytes.len() > 4096 {
-            return Err("notification endpoint byte bound");
-        }
-        let secret = std::str::from_utf8(&bytes)
-            .map_err(|_| "invalid protected notification endpoint")?
-            .trim();
+        let bytes = read_secret(file)?;
+        let secret = bytes.trim();
         let webhook =
             Webhook::parse(secret).map_err(|_| "invalid protected notification endpoint")?;
         Ok(Endpoint {
@@ -95,6 +78,30 @@ impl EndpointFile {
             fingerprint: Some(Digest::of(secret.as_bytes()).as_str().to_owned()),
         })
     }
+}
+
+pub(crate) fn open_secret(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(path)
+}
+
+pub(crate) fn read_secret(file: std::fs::File) -> Result<String, &'static str> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| "protected secret metadata unavailable")?;
+    if !protected(&metadata) {
+        return Err("protected secret must be an owner-only regular file");
+    }
+    let mut contents = String::new();
+    file.take(4097)
+        .read_to_string(&mut contents)
+        .map_err(|_| "cannot read protected secret")?;
+    if contents.is_empty() || contents.len() > 4096 {
+        return Err("protected secret byte bound");
+    }
+    Ok(contents)
 }
 
 fn protected(metadata: &std::fs::Metadata) -> bool {

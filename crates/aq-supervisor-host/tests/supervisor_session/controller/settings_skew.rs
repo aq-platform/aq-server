@@ -27,6 +27,15 @@ impl Fixture {
         .await
         .unwrap()
     }
+    async fn controller_health(&self) -> (Option<i64>, Option<i64>, i64) {
+        sqlx::query_as(
+            "SELECT last_controller_step_at_ms,controller_error_since_ms,controller_errors FROM supervisor_sessions WHERE conversation_id=$1",
+        )
+        .bind(self.config.conversation_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
     async fn disable(&self) {
         sqlx::query("UPDATE supervisor_controls SET enabled=false WHERE conversation_id=$1")
             .bind(self.config.conversation_id)
@@ -86,6 +95,7 @@ async fn malformed_known_settings_degrade_visibly_recover_and_still_honor_disabl
     c.step(1000).await.unwrap();
     f.wait_idle().await;
     c.step(1001).await.unwrap();
+    assert_eq!(f.controller_health().await, (Some(1001), None, 0));
     let mut malformed: Value = serde_json::from_str(ADDITIVE).unwrap();
     malformed["inputs_per_hour"] = "private-marker".into();
     f.store_supervisor_settings(malformed.clone()).await;
@@ -103,14 +113,24 @@ async fn malformed_known_settings_degrade_visibly_recover_and_still_honor_disabl
     assert!(error.contains("2 steps in a row"), "{error}");
     assert!(!error.contains("private-marker"), "{error}");
     assert!(!error.contains("owner-github"), "{error}");
+    assert_eq!(f.controller_health().await, (Some(1001), Some(1002), 2));
+    // Adoption resets the process's diagnostics, but the manager's failure
+    // window and last successful pass must survive it.
+    drop(c);
+    let mut c = f.controller();
+    assert!(c.step(1003).await.is_err());
+    assert_eq!(f.controller_health().await, (Some(1001), Some(1002), 3));
     // A readable value again: the next step succeeds and clears the signal.
     f.store_supervisor_settings(serde_json::from_str(ADDITIVE).unwrap())
         .await;
     c.step(1004).await.unwrap();
     assert_eq!(f.last_error().await.0, None);
     assert_eq!(c.consecutive_failures(), 0);
+    assert_eq!(f.controller_health().await, (Some(1004), None, 0));
+    c.step(1005).await.unwrap();
+    assert_eq!(f.controller_health().await, (Some(1005), None, 0));
     // Disable is honored even while the Settings value cannot be read.
     f.store_supervisor_settings(malformed).await;
     f.disable().await;
-    f.step_until_stopped(&mut c, 1005).await;
+    f.step_until_stopped(&mut c, 1006).await;
 }

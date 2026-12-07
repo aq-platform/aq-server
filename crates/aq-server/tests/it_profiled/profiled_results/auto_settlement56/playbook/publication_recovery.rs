@@ -400,6 +400,95 @@ impl Case {
     }
 }
 #[tokio::test]
+async fn owner_publication_command_reads_retained_outcome_only_for_its_repository() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    let original = c.original().await;
+    let git = tempfile::tempdir().unwrap();
+    let socket = git.path().join("git.sock");
+    let calls = super::super::git_peer::silent_git(&socket);
+    let config = aq_server::source_retention::SourceRetentionConfig {
+        keep_per_task: 2,
+        max_age: 30 * 86400,
+        staging_root: git.path().join("staging"),
+        git_root: git.path().join("git"),
+        git_socket: socket,
+        bulk_concurrency: 2,
+        incomplete_ttl_secs: 60,
+        git_deadline_ms: 30_000,
+    };
+    let mut state = c.env.f.state.clone();
+    state.source_retention = Some(Arc::new(
+        aq_server::source_retention::Runtime::new(config).unwrap(),
+    ));
+    let app = aq_server::build_admin_router(state);
+    let params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+        "revision":c.id.revision,"repository_id":c.id.repository_id});
+    // Go through the mounted registry endpoint, including query construction
+    // and the handler's retained-result authorization, rather than inspect().
+    for repository in [c.id.repository_id, Uuid::new_v4()] {
+        let mut params = params.clone();
+        params["repository_id"] = json!(repository);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/commands/result.publication.show")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"params":params}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+        if repository == c.id.repository_id {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["identity"], json!(c.id));
+            let operations = body["operations"].as_array().unwrap();
+            assert_eq!(operations.len(), 1, "{body}");
+            assert_eq!(operations[0]["operation_id"], json!(original));
+            assert_eq!(operations[0]["status"], "refused");
+            assert_eq!(operations[0]["diagnostic"], "remote_rejected");
+            assert_eq!(operations[0]["reason"], "unreachable");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.get("identity").is_none() && body.get("operations").is_none(),
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "inspection sends nothing to aq-git"
+    );
+    // Inspection cannot create a publication dispatch or mutate the retained outcome.
+    let dispatches: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retained_publication_dispatches WHERE report_id=$1",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(dispatches, 0);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+            .bind(original)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "refused");
+}
+
+#[tokio::test]
 async fn exact_result_refusal_and_uncertain_success_recover_an_idempotent_receipt_without_republication()
  {
     let c = Box::pin(Case::new()).await;
@@ -950,4 +1039,135 @@ async fn an_owner_redispatch_lifts_the_hold_and_the_next_publication_pushes_once
     assert_eq!(c.pushes().len(), 1);
     assert!(c.decision().await.is_some());
     assert!(c.env.holds_task().await);
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[path = "publication_recovery/followthrough.rs"]
+mod followthrough;
+
+#[tokio::test]
+async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
+    use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+
+    let c = Box::pin(Case::new()).await;
+    let page = publication::inspect(&c.pool, &c.id, None).await.unwrap();
+    assert_eq!(page["operations"], json!([]));
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let port = delivery_store::PgDelivery(c.pool.clone());
+    let operations = ServerDelivery::new(c.env.f.state.clone());
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let plan = async |db: &mut sqlx::PgConnection| {
+        delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            1,
+            NOW as i64,
+            &limits,
+        )
+        .await
+        .unwrap()
+        .due
+    };
+    let mut db = c.pool.acquire().await.unwrap();
+    let old = plan(&mut db).await.pop().unwrap();
+    delivery_store::sent(&mut db, &old, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(plan(&mut db).await.is_empty());
+
+    let operation = Uuid::new_v4();
+    let authorize =
+        |operation| publication::authorize_redispatch(&c.pool, &c.id, operation, c.env.f.actor);
+    let receipt = authorize(operation).await.unwrap();
+    assert_eq!(receipt["state"], "queued");
+    assert!(receipt["publication_operation_id"].is_null(), "{receipt}");
+    assert_eq!(authorize(operation).await.unwrap(), receipt);
+    assert!(matches!(
+        authorize(Uuid::new_v4()).await,
+        Err(aq_delivery::DeliveryError::IdempotencyConflict)
+    ));
+    let fresh = plan(&mut db).await.pop().unwrap();
+    assert_eq!(fresh.pending, old.pending);
+    assert_ne!(fresh.facts, old.facts, "the new event has a distinct ID");
+    assert_eq!(fresh.redispatch, Some(operation));
+    assert_eq!(old.redispatch, None);
+    delivery_store::sent(&mut db, &fresh, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(plan(&mut db).await.is_empty());
+    drop(db);
+    assert!(c.pushes().is_empty(), "the request only queues delivery");
+
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    let (step, first) = c.duplicate_with_id().await;
+    retainable(&step);
+    assert_eq!(step.outcome, "published");
+    assert_eq!(authorize(operation).await.unwrap(), receipt);
+    c.journal.push_allowed.store(false, Ordering::SeqCst);
+    assert_eq!(c.duplicate().await.outcome, "published");
+    assert_eq!(c.pushes(), [(first, None, Some(c.id.head.clone()))]);
+    // `result.publication.show` names the operation that carried out the request.
+    let page = publication::inspect(&c.pool, &c.id, None).await.unwrap();
+    assert_eq!(page["redispatches"][0]["operation_id"], json!(operation));
+    assert_eq!(page["redispatches"][0]["state"], "dispatched");
+    assert_eq!(
+        page["redispatches"][0]["publication_operation_id"],
+        json!(first)
+    );
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
+    use crate::common::supervisor::{supervised, supervisor_token};
+    use axum::http::StatusCode;
+
+    let c = Box::pin(Case::new()).await;
+    let original = c.dispatch().await;
+    sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
+        .bind(Uuid::new_v4()).bind(c.env.f.actor).bind(c.id.project_id).bind(c.id.repository_id)
+        .bind(json!({"binding_generation":c.id.binding_generation,"request":{"github":c.target.github},
+            "default_branch":c.target.default_branch}))
+        .bind(NOW as i64).execute(&c.pool).await.unwrap();
+    let state = &c.env.f.state;
+    let token = supervisor_token(state, &c.pool, Some(c.id.project_id)).await;
+    let owner = aq_server::build_admin_router(state.clone());
+    let machine = aq_server::build_worker_router_with_owner_app(state.clone(), owner);
+    for kind in ["redispatch", "reconcile"] {
+        let command = format!("result.publication.{kind}");
+        let operation = Uuid::new_v4();
+        let mut params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+            "revision":c.id.revision,"repository_id":c.id.repository_id,"operation_id":operation});
+        let receipt = if kind == "reconcile" {
+            params["publication_operation_id"] = json!(original);
+            Some(c.recover(operation, original).await.unwrap())
+        } else {
+            None
+        };
+        let mut other = params.clone();
+        other["project_id"] = json!(Uuid::new_v4());
+        let (status, out) = supervised(&machine, &token, &command, other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        assert_eq!(
+            out["message"],
+            "Project supervisor can act only on its own project"
+        );
+        let (status, out) = supervised(&machine, &token, &command, params).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        if let Some(receipt) = receipt {
+            assert_eq!(out, receipt, "reconcile replays the retained observation");
+        } else {
+            assert_eq!(out["publication_operation_id"], json!(original));
+        }
+    }
+    assert!(c.pushes().is_empty());
 }

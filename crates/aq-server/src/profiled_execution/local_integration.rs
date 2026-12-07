@@ -27,20 +27,28 @@ fn canonical(value: &Value) -> Result<Vec<u8>, AppError> {
     value.sort_all_objects();
     serde_json::to_vec(&value).map_err(|_| AppError::Internal)
 }
+pub(super) enum Preparation {
+    NoReport(Uuid),
+    Retained(Box<Plan>),
+}
+
 /// Read-only preparation before taking release locks. Missing verified bytes
 /// refuse recovery rather than admitting another implementation from scratch.
 pub(super) async fn prepare(
     state: &AppState,
     predecessor: Uuid,
     operation: Uuid,
-) -> Result<Option<Plan>, AppError> {
+) -> Result<Option<Preparation>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
-    let report: Uuid =
+    let report: Option<Uuid> =
         sqlx::query_scalar("SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1")
             .bind(predecessor)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db)?;
+    let Some(report) = report else {
+        return Ok(Some(Preparation::NoReport(predecessor)));
+    };
     let result = results::load_locked(state, &mut tx, report).await?;
     let binding = crate::project_bindings::current(state, result.spec.source.project_id)
         .await?
@@ -121,12 +129,27 @@ pub(super) async fn prepare(
     if !plan.validate() {
         return Err(refused());
     }
-    Ok(Some(plan))
+    Ok(Some(Preparation::Retained(Box::new(plan))))
 }
 pub(super) async fn record(
     tx: &mut Transaction<'_, Postgres>,
-    plan: &Plan,
+    preparation: &Preparation,
 ) -> Result<(), AppError> {
+    let plan = match preparation {
+        Preparation::Retained(plan) => plan.as_ref(),
+        Preparation::NoReport(attempt) => {
+            // The release now holds the attempt lock. A result may have arrived
+            // after preparation, or recorded reports may lack a current head.
+            let has_report: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE attempt_id=$1)",
+            )
+            .bind(attempt)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+            return if has_report { Err(refused()) } else { Ok(()) };
+        }
+    };
     let head: Option<Uuid> = sqlx::query_scalar(
         "SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1 FOR SHARE",
     )

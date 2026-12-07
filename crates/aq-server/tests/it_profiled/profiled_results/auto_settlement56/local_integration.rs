@@ -6,7 +6,12 @@ use aq_server::profiled_execution::{human_results, replacement};
 use base64::Engine;
 use tower::ServiceExt;
 
-async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
+async fn unpublished() -> (
+    AutoEnv,
+    Value,
+    replacement::Replacement,
+    aq_machine_control::fresh::FreshStart,
+) {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
     ))
@@ -49,6 +54,61 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
         recorded_at_ms: NOW as i64,
         project_revision: 1,
     };
+    (original, profile, *release, fresh)
+}
+
+#[tokio::test]
+async fn fresh_retry_preserves_a_recorded_result_with_a_missing_head() {
+    let (original, _, release, fresh) = Box::pin(unpublished()).await;
+    let pool = original.f.db.pool().await;
+    // Simulate an inconsistent head index while retaining the immutable report.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM profiled_result_heads WHERE attempt_id=$1")
+            .bind(release.predecessor)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    tx.commit().await.unwrap();
+
+    let result = replacement::release_as(
+        &original.f.state,
+        original.f.selection.lineage.task_id,
+        &release,
+        Some(&fresh),
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(aq_server::error::AppError::Conflict(ref reason))
+            if reason == "retained local integration input changed or unavailable"
+    ));
+    let held: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(release.predecessor)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(held);
+}
+
+async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
+    // Run the original attempt on its own poll stack, as it runs before the recovery attempt.
+    let runtime = tokio::runtime::Handle::current();
+    let (original, profile, release, fresh) =
+        tokio::task::spawn_blocking(move || runtime.block_on(unpublished()))
+            .await
+            .unwrap();
+    let state = &original.f.state;
+    let task = original.f.selection.lineage.task_id;
     // The original fixture uses immutable source; inject only the newly
     // introduced retained-input seam, after the real fresh-release owner.
     replacement::release_as(state, task, &release, Some(&fresh), None)
@@ -86,10 +146,10 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
     sqlx::query("INSERT INTO retained_local_integrations(operation_id,predecessor,report_id,task_id,plan,plan_digest) VALUES($1,$2,$3,$4,$5,$6)")
         .bind(plan.operation).bind(plan.predecessor).bind(plan.report).bind(task).bind(&body)
         .bind(Digest::of(&serde_json::to_vec(&body).unwrap()).as_str()).execute(&pool).await.unwrap();
-    let mut f = common::profiled::fixture_on(
+    let mut f = Box::pin(common::profiled::fixture_on(
         original.f.db.clone(),
         Some((original.f.actor, original.f.selection.lineage.clone())),
-    )
+    ))
     .await;
     f.state.config = original.f.state.config.clone();
     f.profiled.source = original.f.profiled.source.clone();
@@ -125,12 +185,12 @@ async fn recovered(human: bool) -> (AutoEnv, AutoEnv, Plan) {
     let integrated = if human {
         human_env(f, report).await
     } else {
-        finish_auto_env(
+        Box::pin(finish_auto_env(
             f,
             report,
             axum::http::StatusCode::OK,
             ReportSource::Legacy { changed: true },
-        )
+        ))
         .await
     };
     super::replacement::seed_agent_binding(&integrated, &profile).await;

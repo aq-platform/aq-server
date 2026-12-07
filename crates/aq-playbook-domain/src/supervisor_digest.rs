@@ -9,7 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+#[cfg(feature = "project_environments")]
+pub mod environment_capacity;
 pub mod store;
+
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub projects: &'a aq_project_policy::ProjectConfig,
+    pub offline_after_secs: u64,
+}
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -49,6 +57,21 @@ pub struct ActiveAttempt {
     pub stall_rung: Option<String>,
     /// Whether telemetry was enrolled, rather than merely configured.
     pub observation_enrolled: bool,
+    /// The server's terminal refusal of the attempt's current observation
+    /// source, when it has one: its records are dropped from then on.
+    pub observation_refusal: Option<ObservationRefusal>,
+}
+
+/// A recorded `observation_source_refusals` row of an attempt's newest source
+/// generation. It stands: later records of that generation are dropped, so
+/// silence after it says nothing about whether the session still runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationRefusal {
+    /// `parser`, `binding`, `provenance` or `control_shape`.
+    pub reason: String,
+    /// The node sequence of the refused record.
+    pub sequence: i64,
+    pub refused_at_ms: i64,
 }
 
 /// Failures of one playbook step for one subject since it last succeeded.
@@ -169,6 +192,8 @@ pub struct CredentialNeedsReload {
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
+    /// Current node slot union and journal coverage, refreshed by every sweep.
+    pub worker_slots: Vec<(Uuid, String, String)>,
     pub default_branch_checks: Vec<aq_delivery::default_branch_checks::Observation>,
     pub active: Vec<ActiveAttempt>,
     pub failures: Vec<StepFailures>,
@@ -177,6 +202,8 @@ pub struct Sources {
     pub unstarted: Vec<UnstartedOffer>,
     /// Oldest first.
     pub capacity: Vec<CapacityMinute>,
+    #[cfg(feature = "project_environments")]
+    pub environments: Vec<environment_capacity::Observation>,
     /// Poll decisions in the newest scheduling minute, node ineligibility first.
     /// Counts are observations, including repeated polls, not ready tasks.
     /// The final field lists distinct observed task IDs (poll-level reasons have none).
@@ -203,6 +230,7 @@ pub enum Signal {
     NoProgress,
     ObservationGap,
     MergeQueue,
+    WorkerAvailability,
     IdleSlots,
     ThroughputDrop,
     RepeatedOverride,
@@ -222,6 +250,7 @@ impl Signal {
             Self::NoProgress => "Tasks without progress",
             Self::ObservationGap => "Observation gaps",
             Self::MergeQueue => "Merge queue and CI",
+            Self::WorkerAvailability => "Worker slot availability",
             Self::IdleSlots => "Idle slots while work is ready",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
@@ -251,6 +280,7 @@ impl Signal {
             Self::NoProgress => "tasks without progress",
             Self::MergeQueue if one => "result waiting to merge",
             Self::MergeQueue => "results waiting to merge",
+            Self::WorkerAvailability => "worker slot availability",
             Self::IdleSlots => "idle slots while work is ready",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
@@ -351,6 +381,14 @@ fn project_findings(
     mine: &impl Fn(Uuid) -> bool,
 ) {
     default_branch_findings(out, &sources.default_branch_checks, mine);
+    #[cfg(feature = "project_environments")]
+    for observation in sources.environments.iter().filter(|r| mine(r.project)) {
+        let fleet = sources
+            .capacity
+            .last()
+            .filter(|m| now.saturating_sub(m.minute_ms) <= 2 * MINUTE_MS);
+        out.push(observation.finding(fleet));
+    }
     for &(project, task, since) in sources.context_truncated.iter().filter(|r| mine(r.0)) {
         out.push(finding(
             Signal::NoProgress, "context_truncated", Some(project), task.to_string(),
@@ -487,6 +525,10 @@ fn project_findings(
                 ));
                 continue;
             }
+            if let Some(r) = &a.observation_refusal {
+                out.push(refused_observations(a, r, now));
+                continue;
+            }
             let cause = match &a.stall_rung {
                 Some(rung) => format!("no session event, commit or command; stall ladder {rung}"),
                 None => "no session event, commit or command".to_owned(),
@@ -509,6 +551,35 @@ fn project_findings(
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
+}
+
+/// An attempt whose observation source the server refused: an observation
+/// gap with the refusal's reason, not a task without progress. A parser
+/// refusal names the worker's parser drift and the deploy-time check.
+fn refused_observations(a: &ActiveAttempt, r: &ObservationRefusal, now: i64) -> Finding {
+    let reason = clean(&r.reason);
+    let hint = if reason == "parser" {
+        "; the worker stamped a parser the accounting catalog does not list (parser drift): \
+         run scripts/check-observation-parsers.py, see docs/operations/observation-parser-drift.md"
+    } else {
+        ""
+    };
+    finding(
+        Signal::ObservationGap,
+        format!("observation_refused: {reason}"),
+        Some(a.project),
+        a.task.to_string(),
+        (1, r.refused_at_ms),
+        format!(
+            "task {}, attempt {}: the server refused its observation source ({reason} refusal at node \
+             sequence {}, {} ago) and drops its records; whether the session still runs is unknown, \
+             it is not reported as stalled{hint}",
+            a.task,
+            a.attempt,
+            r.sequence,
+            age(now - r.refused_at_ms)
+        ),
+    )
 }
 
 /// Current heads only. Pending does not raise a red finding; a green head
@@ -583,6 +654,16 @@ fn throughput(
 }
 
 fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
+    for (node, key, detail) in &sources.worker_slots {
+        out.push(finding(
+            Signal::WorkerAvailability,
+            key,
+            None,
+            node.to_string(),
+            (1, now),
+            format!("node {node}: {detail}"),
+        ));
+    }
     for c in &sources.credentials {
         let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
         out.push(finding(

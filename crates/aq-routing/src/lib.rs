@@ -285,12 +285,37 @@ impl CompactRoute {
 
     pub fn limits(&self) -> RouteLimits {
         RouteLimits {
-            balancing: self.balancing.as_deref().cloned(),
+            balancing: self.policy(),
             harnesses: self.h.clone(),
             providers: self.p.clone(),
             prefer: self.pf.clone(),
             pinned: false,
         }
+    }
+
+    /// The balancing policy selection applies. An owner route's `harnesses`
+    /// and `providers` (`task.route.set`) are limits, so they become the
+    /// policy's requirements where it states none; a router's lists stay
+    /// legacy preferences (its playbook states requirements in `balancing`).
+    /// Read on every placement, so a stored owner route and its retries are
+    /// honored the same way.
+    fn policy(&self) -> Option<BalancingPolicy> {
+        let mut policy = self.balancing.as_deref().cloned();
+        // Only older route records carry Pinned. Their lists were preferences.
+        if self.i == ProviderIntent::Pinned
+            || self.s != Source::Owner
+            || (self.h.is_empty() && self.p.is_empty())
+        {
+            return policy;
+        }
+        let p = policy.get_or_insert_with(BalancingPolicy::default);
+        if p.required_harnesses.is_empty() {
+            p.required_harnesses = self.h.clone();
+        }
+        if p.required_providers.is_empty() {
+            p.required_providers = self.p.clone();
+        }
+        policy
     }
 }
 
@@ -470,13 +495,43 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_routes_lists_are_requirements_and_a_routers_are_not() {
+        let mut owner = route();
+        owner.source = Source::Owner;
+        owner.harnesses = vec!["claude".into()];
+        owner.providers = vec![];
+        let policy = owner.compact(1).unwrap().limits().balancing.unwrap();
+        assert_eq!(policy.required_harnesses, ["claude"]);
+        assert!(policy.required_providers.is_empty());
+        assert_eq!(policy.usage_weight, BalancingPolicy::default().usage_weight);
+        owner.harnesses = vec![];
+        owner.providers = vec!["anthropic".into()];
+        let policy = owner.compact(1).unwrap().limits().balancing.unwrap();
+        assert_eq!(policy.required_providers, ["anthropic"]);
+        // A stated requirement is kept; an owner route without lists adds none.
+        owner.balancing = Some(BalancingPolicy {
+            required_providers: vec!["openai".into()],
+            ..Default::default()
+        });
+        let policy = owner.compact(1).unwrap().limits().balancing.unwrap();
+        assert_eq!(policy.required_providers, ["openai"]);
+        owner.balancing = None;
+        owner.providers = vec![];
+        assert_eq!(owner.compact(1).unwrap().limits().balancing, None);
+        // The router's lists remain legacy preferences.
+        assert_eq!(route().compact(1).unwrap().limits().balancing, None);
+    }
+
+    #[test]
     fn legacy_pinned_metadata_retains_order_for_preferences() {
         let mut compact = route().compact(1).unwrap();
+        compact.s = Source::Owner;
         compact.i = ProviderIntent::Pinned;
         compact.h = vec!["claude".into(), "codex".into()];
         compact.pf = vec!["codex".into()];
         compact.p = vec!["openai".into(), "anthropic".into()];
         let snapshot = compact.limits();
+        assert!(snapshot.balancing.is_none());
         assert!(!snapshot.pinned);
         assert_eq!(snapshot.providers, ["openai", "anthropic"]);
         assert_eq!(compact.preferred_harnesses(), ["codex", "claude"]);

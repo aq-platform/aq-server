@@ -11,6 +11,7 @@ use aq_profiles::{
     GraphAccessPolicy, GraphAccessPolicyKind,
     roles::{self, Snapshot, StartupInput, StartupText},
 };
+#[cfg(feature = "project_environments")]
 use aq_role_settings::refusals;
 use aq_selection::{CapabilitySnapshot, PreparedLaunch};
 use aq_session_api::Permission;
@@ -266,7 +267,20 @@ pub async fn compile(
     let mut prepared = Vec::new();
     for harness in harnesses {
         let reporting = super::result_startup::for_adapter(state, &harness.adapter)?;
-        let assembled = roles::assemble_startup(
+        let gate = crate::owner_gates::StartupGate {
+            task: &context.revision,
+            project,
+            project_revision: record.revision,
+            predecessor,
+            environment: &environment,
+            harness: &harness.harness,
+            execution_profile: &execution.id,
+            profile_limit: execution.limits.startup_context_bytes,
+            ceiling: startup_limits.ceiling_bytes,
+        };
+        let startup = crate::owner_gates::resolve_startup(
+            state,
+            gate,
             &StartupInput {
                 platform,
                 role: launch.role,
@@ -277,22 +291,11 @@ pub async fn compile(
                 task_thread: thread.as_deref(),
                 reporting: reporting.as_ref().map(|r| r.text.as_str()),
             },
+            execution,
             limit,
-        );
-        let startup = match assembled {
-            Ok(startup) => startup,
-            Err(error) => {
-                let ceiling = startup_limits.ceiling_bytes;
-                let Some(refusal) = refusals::of_startup(&error, execution, ceiling, &environment)
-                else {
-                    return Err(refused("startup admission refused"));
-                };
-                let task = context.revision.task_id;
-                return Err(
-                    crate::role_settings::offer_refused(state, task, project, &refusal).await,
-                );
-            }
-        };
+        )
+        .await?;
+        let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
         let startup = if let Some(plan) = &integration {
             let text = plan
                 .startup(limit, startup.rendered.len())
@@ -331,7 +334,7 @@ pub async fn compile(
                 harness: harness.harness.clone(),
                 environment: environment.clone(),
                 startup_bytes: startup.rendered.len() as u64,
-                startup_limit_bytes: limit,
+                startup_limit_bytes: admitted_startup_limit,
             },
             startup,
             policy,

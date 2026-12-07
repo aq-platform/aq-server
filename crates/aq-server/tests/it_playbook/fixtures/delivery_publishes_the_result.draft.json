@@ -1,0 +1,217 @@
+{
+  "purpose": "Read the task whose result is ready and publish that result's branch",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "max_length": 4096
+          },
+          "project": {
+            "type": "string",
+            "max_length": 4096
+          },
+          "result": {
+            "type": "string",
+            "max_length": 4096
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        },
+        "required": [
+          "task",
+          "project",
+          "result",
+          "version"
+        ]
+      },
+      "outcomes": {
+        "delivered": {
+          "type": "null"
+        },
+        "ended": {
+          "type": "null"
+        },
+        "failed": {
+          "type": "null"
+        }
+      },
+      "start": "read"
+    }
+  },
+  "triggers": [
+    {
+      "id": "result-ready",
+      "event": "aq.work.result_ready",
+      "entry": "main",
+      "input": {
+        "op": "object",
+        "fields": {
+          "task": {
+            "op": "ref",
+            "root": "event",
+            "path": [
+              "task_id"
+            ]
+          },
+          "project": {
+            "op": "ref",
+            "root": "event",
+            "path": [
+              "project_id"
+            ]
+          },
+          "result": {
+            "op": "ref",
+            "root": "event",
+            "path": [
+              "result_id"
+            ]
+          },
+          "version": {
+            "op": "ref",
+            "root": "event",
+            "path": [
+              "version"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "steps": {
+    "read": {
+      "op": {
+        "kind": "invoke",
+        "command": "work.read",
+        "bind": "facts_of",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "subject": {
+              "op": "object",
+              "fields": {
+                "id": {
+                  "op": "ref",
+                  "root": "input",
+                  "path": [
+                    "task"
+                  ]
+                },
+                "revision": {
+                  "op": "ref",
+                  "root": "input",
+                  "path": [
+                    "version"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "edges": {
+        "observed": "publish",
+        "refused": "ended"
+      },
+      "on_error": "failed"
+    },
+    "publish": {
+      "op": {
+        "kind": "invoke",
+        "command": "branch.publish",
+        "bind": "pub_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "task": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "task"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_publish",
+        "published": "failed",
+        "conflict": "failed",
+        "refused": "failed"
+      },
+      "on_error": "failed"
+    },
+    "await_publish": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "pub_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "p"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "published"
+        ],
+        "deadline_ms": 300000,
+        "remaining": "track",
+        "bind": "pub"
+      },
+      "edges": {
+        "completed": "delivered",
+        "no_match": "failed",
+        "timeout": "failed"
+      },
+      "on_error": "failed"
+    },
+    "delivered": {
+      "op": {
+        "kind": "return",
+        "outcome": "delivered",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "ended": {
+      "op": {
+        "kind": "return",
+        "outcome": "ended",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "failed": {
+      "op": {
+        "kind": "return",
+        "outcome": "failed",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    }
+  }
+}

@@ -17,8 +17,11 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod deliverable;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
+mod reviewed_revision;
+pub(crate) use reviewed_revision::reviewed_revision_owner_gates;
 
 const OWNER: &str = "aq.settlement-owner.auto.1";
 const ACTOR: &str = "aq.settlement.default-policy@1";
@@ -570,8 +573,18 @@ async fn prepare_locked(
     let rt = state.agent_access.as_deref().ok_or_else(unavailable)?;
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
+    let reason = match evidence["reviewed_revision"].as_str() {
+        Some(review) => format!(
+            "Reviewed correction {review} fulfills the task of result {}",
+            r.report.report_id
+        ),
+        None => format!(
+            "{accepted_by} accepted retained result {}",
+            r.report.report_id
+        ),
+    };
     let payload = bytes(
-        &json!({"idempotency_key":format!("aq-auto-settlement-v1:{op}"),"reason":format!("{accepted_by} accepted retained result {}",r.report.report_id),"operations":[{"op":"update_node","id":task.task_id,"expected_version":task.version,"patch":{"task_state":"completed"}}]}),
+        &json!({"idempotency_key":format!("aq-auto-settlement-v1:{op}"),"reason":reason,"operations":[{"op":"update_node","id":task.task_id,"expected_version":task.version,"patch":{"task_state":"completed"}}]}),
     )?;
     if payload.len() > 8192 {
         return Err(unavailable());
@@ -765,14 +778,64 @@ async fn playbook_locked<'a>(
 /// A first completion expects the task's current Graph version when only its
 /// scheduling metadata (priority, route, labels) moved since the attempt
 /// started ([`rebase`]); a content edit keeps the pinned version.
+/// A result that is not deliverable (its process outcome is not success, or
+/// it has no source receipt) never completes its task, on any of these paths
+/// ([`deliverable`]): it is held with `delivery_result_not_deliverable`.
 pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<Settled> {
-    complete_at(state, report_id, None).await
+    complete_at(state, report_id, None, None, None, false).await
 }
 
-async fn complete_at(
+/// The squash receipt supplies delivery evidence for a successful result.
+/// Human review and any separate delivery hold still require their owner.
+pub(crate) async fn require_squash_eligible(
+    tx: &mut sqlx::PgConnection,
+    r: &results::RecordedResult,
+) -> Result<()> {
+    use aq_admission::outcome::ReviewRequirement;
+    use aq_delivery::retained_publication::PUBLICATION_HOLD;
+    let refused = |reason| {
+        crate::error::AppError::Conflict(format!("verified squash settlement refused: {reason}"))
+    };
+    if !outcome_acceptable(r.report.outcome) || r.report.platform_interrupted() {
+        return Err(refused(
+            aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE,
+        ));
+    }
+    if r.outcome.review == ReviewRequirement::HumanOwner {
+        return Err(refused("owner_review_required"));
+    }
+    let decision: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(r.report.report_id)
+            .fetch_optional(tx)
+            .await
+            .map_err(db)?;
+    match decision
+        .as_ref()
+        .map(|(state, reason)| (state.as_str(), reason.as_deref()))
+    {
+        None | Some(("held", Some(PUBLICATION_HOLD))) => Ok(()),
+        _ => Err(refused("delivery_decision_requires_owner")),
+    }
+}
+
+/// Complete from independently accepted delivery evidence with the normal
+/// playbook locks, Graph compare-and-set, receipt and claim release.
+pub(crate) async fn complete_reviewed_revision(
+    state: &AppState,
+    report_id: Uuid,
+    review: Uuid,
+) -> Result<Settled> {
+    complete_at(state, report_id, None, None, Some(review), false).await
+}
+
+pub(super) async fn complete_at(
     state: &AppState,
     report_id: Uuid,
     observed: Option<aq_admission::TaskRevision>,
+    _recovery: Option<&super::actor::ActorPin>,
+    review: Option<Uuid>,
+    verified_squash: bool,
 ) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
         AutoDisposition::Confirmed => Settled::Completed,
@@ -784,6 +847,29 @@ async fn complete_at(
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
     let prior = existing.as_ref().map(status).transpose()?;
+    #[cfg(feature = "supervisor_full_access")]
+    if let Some(actor) = _recovery
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
+    {
+        super::publication::ancestry::fence_recovery_settlement(state, &mut tx, &r, actor).await?;
+    }
+    let correction = reviewed_revision::receipt(&mut tx, report_id).await?;
+    match (&correction, review) {
+        (Some(receipt), Some(op)) if receipt["operation_id"] == json!(op) => {}
+        (None, None) => {}
+        _ => return Ok(Settled::Stale),
+    }
+    if verified_squash && deliverable::guards(prior.as_ref(), fenced) {
+        require_squash_eligible(&mut tx, &r).await?;
+    }
+    if correction.is_none()
+        && deliverable::guards(prior.as_ref(), fenced)
+        && let Some(cause) = deliverable::refusal(&mut tx, &r).await?
+    {
+        return deliverable::hold(state, tx, &r, prior.as_ref(), cause).await;
+    }
     match prior {
         Some(s)
             if s.disposition == AutoDisposition::Possible
@@ -809,19 +895,36 @@ async fn complete_at(
     if !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await? {
         return Ok(Settled::Pending);
     }
+    if let Some(receipt) = &correction {
+        reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
+    }
     let Some(observed) = observed else {
         // Read Graph without the locks, then decide again under them.
         let original = rebase::retained_context(&mut tx, &r).await;
         tx.rollback().await.map_err(db)?;
         let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
-        return Box::pin(complete_at(state, report_id, Some(task))).await;
+        return Box::pin(complete_at(
+            state,
+            report_id,
+            Some(task),
+            _recovery,
+            review,
+            verified_squash,
+        ))
+        .await;
     };
     let task = rebase::expected_for(&r, &observed).clone();
     let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.complete", "report": r.receipt_artifact});
     if task != r.spec.task {
         evidence["expected_task"] = json!(task);
     }
-    let row = prepare_locked(state, &mut tx, &r, &task, evidence, now(state)?, "Playbook").await?;
+    let acceptance = if let Some(operation) = review {
+        evidence["reviewed_revision"] = json!(operation);
+        "Reviewed correction"
+    } else {
+        "Playbook"
+    };
+    let row = prepare_locked(state, &mut tx, &r, &task, evidence, now(state)?, acceptance).await?;
     Ok(settled(&dispatch(state, tx, &row, &r).await?))
 }
 
@@ -851,6 +954,12 @@ pub async fn return_by_playbook(
 
 async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<Settled> {
     let (mut tx, r, existing, fenced) = playbook_locked(state, report_id).await?;
+    if reviewed_revision::receipt(&mut tx, report_id)
+        .await?
+        .is_some()
+    {
+        return Ok(Settled::Stale);
+    }
     let existing = existing.as_ref().map(status).transpose()?;
     let held = existing
         .as_ref()

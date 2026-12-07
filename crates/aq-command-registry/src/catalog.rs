@@ -151,6 +151,18 @@ pub fn catalog() -> Vec<CommandSpec> {
             ..owner
         });
     }
+    // Global only, as platform.diagnostics: the bridge refuses a project
+    // supervisor because these paths name no project.
+    for c in commands.iter_mut() {
+        let path = match c.name {
+            "supervisor.owner_escalate" => "/v1/supervisor/owner/api/owner-escalations",
+            "supervisor.owner_escalation.show" => {
+                "/v1/supervisor/owner/api/owner-escalations/{decision_id}/revisions/{revision}"
+            }
+            _ => continue,
+        };
+        c.supervisor = c.owner.map(|owner| Route { path, ..owner });
+    }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());
     for command in &mut commands {

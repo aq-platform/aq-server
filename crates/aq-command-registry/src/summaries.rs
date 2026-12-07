@@ -45,6 +45,9 @@ pub fn action_summary(kind: &str) -> Option<&'static str> {
         "playbook.run.cancel" => "Request cancellation of a playbook run",
         "playbook.run.start" => "Start a run of the active playbook on a binding",
         "question.answer" => "Answer an agent's question to the owner",
+        "question.comment_decide" => {
+            "Approve a checkpoint question, record requested changes or ask one clarifying question from the owner's exact Results comment revision"
+        }
         "result.comment" => "Comment on a result revision",
         "result.evidence_waive" => "Waive a result's missing evidence, with a reason",
         "result.follow" => "Follow or unfollow a result",

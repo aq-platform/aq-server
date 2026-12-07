@@ -15,6 +15,55 @@ to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
 
+## Owner escalations to Discord
+
+When a decision is the owner's, the global supervisor calls
+`supervisor.owner_escalate` (owner route `POST /api/owner-escalations`). The
+path names no project, so the owner bridge refuses a project supervisor; a
+project supervisor escalates to the global supervisor with
+`supervisor.escalate` instead. The request names the project, an optional task
+(and its title), a `decision_id` with its `revision`, the exact decision, two
+to six choices of the supervisor's own, the `recommended_choice` (one of them)
+and an optional rationale. AQ records one notification episode
+(`supervisor.owner_escalation`, migration 0221) per decision revision and sends
+it to the owner's notification routes of that project, so it reaches Discord
+through the same durable queue, rate-limit handling, retry budget and restart
+recovery as every other notification. The Discord text names the project, the
+task, the decision and revision, the numbered choices, the recommendation and
+the AQ link, and says that delivery is not an approval.
+
+- A retry with the same `decision_id` and `revision` replays the first answer
+  and sends nothing new. Different content under the same revision is refused
+  (`409 notification_conflict`); raise the revision instead. Escalations are
+  never collapsed into the one-minute flood summary.
+- Free text is scrubbed of credentials (`platform.diagnostics` scrubbing) and
+  of Discord webhook tokens before it is stored. Mentions never ping
+  (`allowed_mentions` is empty).
+- The answer, and `supervisor.owner_escalation.show`
+  (`GET /api/owner-escalations/{decision_id}/revisions/{revision}`), report
+  `route` (`configured`, `destination_unavailable` or `missing`), `delivery`
+  (`accepted`, `failed`, `unknown`, `pending` or `not_routed`), each delivery
+  with its status and, once Discord accepted it, its `transport_message_id`
+  (the Discord message a reply refers to), and `attention` when the owner may
+  not have been reached. `approval` is always `none`: only the owner's answer
+  in AQ decides.
+- `resolved: true` with the same decision and revision closes the episode
+  after the owner answered.
+- When `decision_id` is an open F5 owner question or startup exception, AQ
+  checks the project, task and revision against that decision, links the
+  escalation to it and has the Discord bot prompt the owner with buttons that
+  answer it directly. See
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions).
+
+Deployment: the webhook URL is a protected secret, never configuration. Put
+it in an owner-only regular file (mode 0600, owned by the server UID 10001,
+one link) in the vault directory and name it in the vault's `[notifications]`
+section (see `vault.production.example/config.toml`). A missing file leaves
+the destination unavailable and escalations report it. Then add a route per
+project with `POST /api/notifications/routes` (owner recipient,
+`endpoint_key` of the vault entry). Confirm the route with a controlled
+escalation and check its `transport_message_id` against the Discord channel.
+
 ## Local fleet manager
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
@@ -149,6 +198,16 @@ Tools expose current scoped reads, task creation, task editing, priority and
 dependencies. Project supervisors can only discover, read and mutate their own
 project; the global supervisor has access to every AQ command. Tools check
 the current owner identity, enabled control, session credential and scope.
+The owner bridge admits a project supervisor's request only when it names that
+project (a `/projects/{id}/` path segment, `payload.project_id` or a project
+subject), or a resource the bridge maps to it (for example `attempt.cancel` and
+`attempt.abandon` on an attempt launched in it). A read whose path names only
+a task does neither, so it is refused with `403 manual_session_refused`
+("Project supervisor can act only on its own project").
+`task.route.history` (`GET /api/tasks/{id}/routes`) is such a read: project
+supervisors cannot use it, while the owner and the global supervisor can. A
+project supervisor sees a task's current route in the `routing` object of
+`task.work` (with `prefer_harnesses` and `prefer_providers`) instead.
 Discover schemas with
 `aq-supervisor-host tool commands [NAME]`; invoke NAME with one CommandRequest
 JSON on stdin. Files attached to an owner message are read with
@@ -248,3 +307,179 @@ retains its audit intent with a null exit code. Execution is refused if the
 initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
+
+## Manager recovery and release preflight
+
+A fresh controller heartbeat is not proof that the controller can read settings
+or process restart/inbox work. The host reports `last_controller_step_at_ms` only
+after a whole successful pass, plus `controller_error_since_ms` and consecutive
+`controller_errors`. The independent fleet manager also samples sustained
+`last_error` and timestamps delivery cursor progress, so an older controller without
+these reports can be rescued. It never asks the failing supervisor to recover
+itself and never edits enable controls, selected profiles, owner settings,
+mail, notes, or worker attempts.
+Native inbox activity cannot hide a controller that persistently fails its
+settings/control pass, just as a fresh heartbeat cannot hide that failure.
+
+Install `supervisor_recovery.py` alongside `supervisor-service-manager.py`.
+Enable recovery in the existing private manager configuration with a `recovery`
+object containing:
+
+- `state_file`: an absolute journal path in a private persistent manager directory
+  owned by the manager user. Retain this file and the existing configuration lock
+  across manager restarts. Run only one manager for that configuration.
+- `server_container`: the deployed server container name.
+- `runtime`: the previously approved immutable pair: `server_image` and
+  `supervisor_image` (local `sha256:` image IDs), `revision` (the full source
+  commit), `features` (the exact shared `CARGO_FEATURES` build argument, empty
+  for defaults), and `harnesses` (a map of configured harness names `codex` and/or
+  `claude` to their approved executable SHA-256 digests).
+- Optional `failure_ms`, `stop_ms`, `verify_ms`: sustained failure, clean stop,
+  and canary evidence windows; defaults are 120000, 120000 and 180000 ms.
+
+Approval is an operator input in the private configuration. Recovery cannot
+create an approval or approve a product gate. Build both image closures from
+that commit and feature set. Pass `AQ_SOURCE_REVISION` and `CARGO_FEATURES` to
+both Dockerfiles; the final fleet image inherits the supervisor labels. The
+manager rejects an unlabelled legacy image, skewed server, different native
+closure, missing image, or absent approved runtime before stopping any scope.
+It hashes the native executables inside the immutable supervisor image with no
+network. It checks the deployed server identity on every reconciliation and
+revalidates image/native closures after manager restart or approval changes.
+
+Run the release preflight before enabling rollout:
+
+```sh
+python3 scripts/supervisor-service-manager.py /secure/fleet.json preflight
+```
+
+This command exits nonzero with an explicit blocked reason when the pair is
+unverified. Passing establishes runtime compatibility inputs; autonomous fleet
+promotion additionally requires a canary's **observed native delivery**. The
+manager chooses one previously enabled, failed scope with pending mail. A
+successful full controller pass, a read receipt for mail still pending after
+the old controller's clean stop, and an allowed native inbox/body/ack command
+after replacement are all required. Both receipt and command must follow the
+replacement request. Heartbeats, starts and cursor
+projection alone cannot open the gate. If no suitable queued mail exists, the
+journal reports why the canary is blocked. New scope provisioning also waits for
+this evidence; without recovery configuration it reports `No verified runtime`
+and creates no container. No owner message is fabricated to make it pass.
+A delivery journal may have advanced a cursor before an uncertain paste; a
+real queued-to-read transition qualifies that mail without replaying the paste.
+
+The manager journals a stable recovery operation ID and stable action IDs
+before effects. It removes automatic restart from the original container and
+sends **SIGTERM only**, allowing the existing controller shutdown path to revoke
+credentials and prove native termination even when its settings reader fails.
+It requires both a fresh stopped report and container exit code zero, then
+renames the original to `<scope-container>-recovery-backup`. The replacement
+uses the same scope state, workspace and native-home volumes and the configured
+read-only credential-profile mounts. An interrupted rename/create is resumed by
+inspecting those retained containers. No scope is enabled by recovery; a manual
+disable pauses an in-flight operation, and a profile/control revision change
+raises an incident before further actuation.
+
+A stop or verification deadline raises an actionable incident and holds fleet
+promotion. Verification failure requests a clean SIGTERM stop of the candidate
+and retains it for inspection, without forcing termination.
+Candidates start with Docker restart disabled; the normal restart
+policy is restored only after verification, so a bad replacement cannot escape
+the manager's retry budget through Docker restarts.
+Transient action errors have at most three durable attempts, with
+backoff. An incident is latched across manager restarts. Inspect `reason`,
+`events`, `deployment` (the exact approved pair and native digests),
+`original` (image, container, mounts and original restart policy), and
+retained Docker logs. Keep the journal and clean backup as rollback evidence;
+recovery never deletes the backup or automatically restarts a known bad image.
+Another recovery of the same scope pauses while a prior operation's backup
+remains; an operator must review and retire that backup first.
+Resolve the cause and review the retained scope before an operator retires or
+archives an incident journal. Do not delete an in-flight journal to reset its
+retry budget. No path uses Docker's timed stop, SIGKILL, owner settings changes,
+or gate approval to make qualification pass.
+
+Focused fault injection (simulated Docker/SQL, not a live native qualification):
+
+```sh
+python3 scripts/test-supervisor-service-manager.py
+python3 scripts/test-supervisor-recovery.py
+```
+
+The existing real broker/tmux/PostgreSQL delivery regression is
+`controller::deliver::dashboard_mail_is_read_and_answered_by_the_same_live_cli`
+in `aq-supervisor-host`'s `supervisor_session` test binary. The new
+`controller::deliver::settings_outage_blocks_restart_but_clean_stop_and_replacement_deliver_queued_mail`
+regression faults the settings read without editing settings values, checks that
+restart cannot run, then proves clean shutdown and a replacement's real broker
+inbox read using the retained state/workspace and unchanged profile/notes. These
+tests use the fixture CLI with real broker calls, not provider subscriptions.
+A deployed recovery
+qualification must retain the manager journal with the canary's actual receipt,
+command audit and cursor evidence, followed by fleet promotion evidence. A unit
+test's simulated snapshots do not substitute for that record.
+
+## Stall follow-through across projects
+
+`aq_stall_ladder::followthrough` is the deterministic engine that supervisors'
+stall follow-through runs on (task 8d3cdc30). It was written after aq-worker
+tasks waited on server fixes 75438711 and a55be1ae: both upstream attempts had
+stopped with `result_ready` while their task rows still said active. The
+digest did not show it, because a stopped attempt with a result and no
+delivery decision is neither an active attempt nor a `supervisor_hold_waits`
+row.
+
+- **Detection.** Each attempt, publication, CI or deployment transition still
+  in flight carries the deadline by which it should move on. `step` is
+  level-triggered over one observation (transitions, Graph `blocks` edges,
+  downstream task states, enabled supervisors, grants), so a missed event or a
+  restart delays a finding by at most one reconciliation. `next_wake_ms`
+  returns the earlier of the next check and the next deadline.
+- **Grouping.** An overdue transition whose task waits on another overdue
+  transition's task joins that finding as a symptom. Each waiting task belongs
+  to one finding, the earliest-due cause upstream of it. A finding records its
+  owner (the cause project's supervisor, else the global supervisor), its
+  evidence, next action and next check. Supervisors of other projects whose
+  tasks wait on it, and the global supervisor, are told once.
+- **Recovery.** Paths per stage are in `followthrough::catalog`. A path whose
+  mechanism is the stalled one, or already failed for the finding, is skipped:
+  a stalled push can be reconciled by observing its recorded dispatch. A
+  retained publication held after repeated observation failures can take one
+  exact-lease redispatch under the global supervisor's approval. Indeterminate
+  automatic delivery can use `result.delivery.ancestry` with existing passing
+  CI evidence for the exact synced main commit. A definitively unpublished
+  result can use `task.retry` with `fresh=true`. An exact terminal rejection
+  of a Git-granted publication can use ordinary `task.retry`. When a Git-granted result was merged outside AQ,
+  the supervisor can attest the exact synced main and its passing CI. AQ
+  verifies the retained head and settles through the delivery playbook once.
+  A running or queued publication returns `publication_in_flight`.
+  See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
+  supervisor acts only in its own project. The global supervisor can act when
+  the project supervisor lacks the grant. Each path runs at
+  most `attempts_per_path` times with backoff from `backoff_base_ms` doubling
+  up to `backoff_max_ms`. Action IDs derive from the finding, command and
+  ordinal and are the operation IDs, so a retry after a restart is
+  deduplicated by the server.
+- **Escalation.** The owner is asked only when no actor in scope holds a
+  required grant (`Missing::Permission`) or every applicable path failed
+  (`Missing::Decision`), once per missing item. A later grant resumes recovery
+  by itself.
+- **Durability.** The server saves the findings, next checks and effect outbox
+  in PostgreSQL before dispatch. Command replays reuse the frozen request and
+  operation ID. Inbox messages commit with their outbox receipt. PostgreSQL
+  changes to results, delivery, and worker starts wake the supervisor sweep.
+  The periodic sweep also reads Graph changes and covers missed wakeups.
+- **Follow-through.** When the cause clears, the finding verifies that every
+  waiting task becomes ready and is picked up. Late tasks are reported to
+  their own project's supervisor; the finding resolves at pickup.
+
+The incident replay is
+`followthrough::tests::incident_replay_detects_recovers_and_verifies_pickup_without_prompting`
+(`cargo test -p aq-stall-ladder followthrough`). The server integration regression
+runs with PostgreSQL in the existing `it_profiled` test binary. It uses the Graph
+adapter over HTTP, the real redispatch and settlement entry points, and three
+server-recorded worker starts.
+
+```sh
+cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
+```

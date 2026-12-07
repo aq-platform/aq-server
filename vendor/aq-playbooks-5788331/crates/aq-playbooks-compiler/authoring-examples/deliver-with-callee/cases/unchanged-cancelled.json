@@ -1,0 +1,116 @@
+{
+  "name": "unchanged-cancelled",
+  "situation": "unchanged cancelled",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "task": "task-24",
+      "project": "project-1",
+      "result": "result-1",
+      "version": 3
+    }
+  },
+  "returns": {
+    "work.read": [
+      {
+        "outcome": "observed",
+        "output": {
+          "reference": "task-24@3",
+          "subject": {
+            "id": "task-24",
+            "revision": 3
+          },
+          "facts": {
+            "kind": "",
+            "title": "Train the ranking model",
+            "description": "Needs a GPU.",
+            "origin": "owner",
+            "level_hint": "",
+            "charged_failures": 0,
+            "ended_attempts": 0,
+            "route": "none",
+            "outcome": "",
+            "changed": false,
+            "branch": "",
+            "head": "",
+            "base": "",
+            "main_head": "",
+            "returns": 0,
+            "pull_request": null,
+            "needs": [
+              "gpu"
+            ],
+            "default_environment": "rust-base",
+            "environments": [
+              {
+                "id": "rust-base",
+                "provides": [
+                  "rust",
+                  "git"
+                ]
+              },
+              {
+                "id": "rust-web",
+                "provides": [
+                  "rust",
+                  "git",
+                  "node"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "branch.publish": [
+      {
+        "outcome": "published",
+        "output": {
+          "head": "head-1"
+        }
+      }
+    ],
+    "environment.build": [
+      {
+        "outcome": "unchanged",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "failed",
+    "calls": [
+      {
+        "command": "work.read",
+        "input": {
+          "subject": {
+            "id": "task-24",
+            "revision": 3
+          }
+        }
+      },
+      {
+        "command": "branch.publish",
+        "input": {
+          "task": "task-24"
+        }
+      },
+      {
+        "command": "environment.build",
+        "input": {
+          "subject": {
+            "id": "task-24",
+            "revision": 3
+          }
+        }
+      }
+    ]
+  },
+  "calls": {
+    "land": {
+      "outcome": "cancelled",
+      "output": null
+    }
+  }
+}
