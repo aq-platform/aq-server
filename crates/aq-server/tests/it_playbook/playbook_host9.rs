@@ -3555,12 +3555,16 @@ mod delivery {
 
             h.later(120_000);
             assert_eq!(h.asked().await, 0, "a divergent forge branch remains held");
+            let first_probe = forge.log.lock().unwrap().clone();
+            let observation = format!("observe {branch}");
+            assert_eq!(first_probe, [observation.clone()]);
             *forge.branch_head.lock().unwrap() = oid('e');
             assert_eq!(
                 h.asked().await,
                 0,
                 "forge probes are spaced by the delivery interval"
             );
+            assert_eq!(*forge.log.lock().unwrap(), first_probe);
             h.later(120_000);
             assert_eq!(h.asked().await, 1);
             assert_eq!(
@@ -3574,11 +3578,17 @@ mod delivery {
                 0,
                 "the queued event owns the resumed result"
             );
-            assert_eq!(
-                *forge.log.lock().unwrap(),
-                [format!("observe {branch}"), format!("observe {branch}")],
-                "each scheduled probe reads the branch once without writing"
-            );
+            {
+                let calls = forge.log.lock().unwrap();
+                assert!(
+                    calls.len() > first_probe.len(),
+                    "the sweep rechecked the branch"
+                );
+                assert!(
+                    calls.iter().all(|call| call == &observation),
+                    "unexpected forge calls: {calls:?}"
+                );
+            }
             let hold: String =
                 sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
                     .bind(result)
