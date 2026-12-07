@@ -416,7 +416,7 @@ pub async fn recover_step(
     // exact result whose operation completed after its run stopped waiting
     // (task 2c3d4e5f) is reused by the next run, which then opens the pull
     // request. Nothing is observed or pushed again.
-    if let Some(operation) = None::<Uuid> {
+    if let Some(operation) = host_published(db, request).await? {
         tracing::info!(target: "aq_delivery_dispatch", %operation, duplicate = %frozen.operation,
             reason = HOST_RECEIPT, "delivery reused a completed publication of the exact result; no push");
         return Ok(published());
