@@ -123,6 +123,26 @@ impl Shared {
                 });
                 let _ = reply.send(result);
             }
+            #[cfg(feature = "playbook_calls")]
+            Envelope::ActiveArtifacts { bindings, reply } => {
+                let result = engine.snapshot().map_err(engine_error).and_then(|state| {
+                    let selected = bindings.into_iter().filter_map(|binding| {
+                        let activation = state.bindings.get(&binding)?;
+                        Some((binding, state.artifacts.get(&activation.artifact)))
+                    });
+                    let artifacts = selected
+                        .map(|(binding, artifact)| Ok((binding, artifact.ok_or(Error::Unknown)?)))
+                        .collect::<Result<std::collections::BTreeMap<_, _>, Error>>()?;
+                    if !bounded_json(&artifacts, self.limits.response_bytes) {
+                        return Err(Error::Unknown);
+                    }
+                    Ok(artifacts
+                        .into_iter()
+                        .map(|(binding, artifact)| (binding, artifact.clone()))
+                        .collect())
+                });
+                let _ = reply.send(result);
+            }
             Envelope::Catalog { query, reply } => {
                 let result = engine
                     .inspect_catalog(&query)

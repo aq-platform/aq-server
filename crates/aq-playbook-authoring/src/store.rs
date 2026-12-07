@@ -6,6 +6,9 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow, types::Json};
 use std::collections::BTreeSet;
 
+#[cfg(feature = "playbook_calls")]
+const COLUMNS: &str = "id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,callees";
+#[cfg(not(feature = "playbook_calls"))]
 const COLUMNS: &str =
     "id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision";
 const BINDING_KEY: &str = "playbook_sources_binding_key";
@@ -29,6 +32,8 @@ fn decode(row: &PgRow) -> Result<SourceRecord> {
         events: names("events")?,
         capabilities: names("capabilities")?,
         facts: row.try_get::<Json<Vec<String>>, _>("facts")?.0,
+        #[cfg(feature = "playbook_calls")]
+        callees: row.try_get::<Json<Vec<String>>, _>("callees")?.0,
         revision: u64::try_from(revision).map_err(|_| Error::Corrupt)?,
     })
 }
@@ -92,6 +97,8 @@ pub async fn register(pool: &PgPool, record: &SourceRecord, markdown: &str) -> R
 
 async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
+    #[cfg(feature = "playbook_calls")]
+    validate_callees(&mut tx, record).await?;
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS},markdown,deleted_at_ms FROM playbook_sources WHERE id=$1 FOR UPDATE"
     ))
@@ -111,7 +118,40 @@ async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> 
         return Err(binding_used(&record.binding, &other));
     }
     upsert(&mut tx, record, markdown, revision).await?;
+    #[cfg(feature = "playbook_calls")]
+    sqlx::query("UPDATE playbook_sources SET callees=$2 WHERE id=$1")
+        .bind(&record.id)
+        .bind(Json(&record.callees))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+#[cfg(feature = "playbook_calls")]
+async fn validate_callees(tx: &mut Transaction<'_, Postgres>, record: &SourceRecord) -> Result<()> {
+    if record.callees.is_empty() {
+        return Ok(());
+    }
+    let known: Vec<String> = sqlx::query_scalar(
+        "SELECT binding FROM playbook_sources
+         WHERE binding=ANY($1) AND id<>$2 AND binding<>$3 AND deleted_at_ms IS NULL",
+    )
+    .bind(&record.callees)
+    .bind(&record.id)
+    .bind(&record.binding)
+    .fetch_all(&mut **tx)
+    .await?;
+    let known: BTreeSet<_> = known.into_iter().collect();
+    if let Some(binding) = record
+        .callees
+        .iter()
+        .find(|binding| !known.contains(*binding))
+    {
+        return Err(Error::Invalid(format!(
+            "Callee {binding} must be the binding of another registered or built-in source"
+        )));
+    }
     Ok(())
 }
 
