@@ -22,7 +22,8 @@ permissions:
 
 concurrency:
   group: server-image-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Let an active main build publish its immutable tag while newer merges queue.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/aq-platform/aq-server
