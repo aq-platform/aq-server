@@ -323,5 +323,34 @@ pub(super) async fn run(
             status.canonical_reason().unwrap_or("command refused")
         })));
     }
+    if command == "playbook.driver.recover" {
+        return driver_recovery_outcome(&body);
+    }
     Ok(Outcome::Done)
+}
+
+fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
+    match body["reconciled"].as_u64() {
+        Some(0) => Ok(refused("the driver found no operations to reconcile")),
+        Some(_) => Ok(Outcome::Done),
+        None => anyhow::bail!("driver recovery receipt omitted its count"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_requires_a_driver_receipt_showing_work() {
+        assert!(matches!(
+            driver_recovery_outcome(&json!({"reconciled":0})).unwrap(),
+            Outcome::Refused { .. }
+        ));
+        assert_eq!(
+            driver_recovery_outcome(&json!({"reconciled":1})).unwrap(),
+            Outcome::Done
+        );
+        assert!(driver_recovery_outcome(&json!({})).is_err());
+    }
 }
