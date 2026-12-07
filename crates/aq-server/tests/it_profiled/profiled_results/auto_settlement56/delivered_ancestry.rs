@@ -15,6 +15,8 @@ use aq_server::profiled_execution::{
 use std::collections::HashMap;
 use tower::ServiceExt;
 
+#[path = "delivered_ancestry/retained.rs"]
+mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
 mod reviewed_correction;
 
@@ -107,6 +109,12 @@ struct Git {
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
+    pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
+}
+#[derive(Default)]
+struct GitPause {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 impl Git {
     fn start(socket: &std::path::Path) -> Self {
@@ -118,6 +126,7 @@ impl Git {
             patches: Arc::default(),
             path_reads: Arc::default(),
             requests: Arc::default(),
+            pause_contains: Arc::default(),
         };
         let (contains, patches, requests) = (
             git.contains.clone(),
@@ -126,6 +135,7 @@ impl Git {
         );
         let path_reads = git.path_reads.clone();
         let ancestry = git.ancestry.clone();
+        let pause_contains = git.pause_contains.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = BufReader::new(stream);
@@ -144,6 +154,11 @@ impl Git {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
                     "contains" => {
+                        let pause = pause_contains.lock().unwrap().take();
+                        if let Some(pause) = pause {
+                            pause.entered.notify_one();
+                            pause.resume.notified().await;
+                        }
                         let get = |key: &str| p[key]["hex"].as_str().unwrap().to_owned();
                         let found = ancestry
                             .lock()
@@ -464,8 +479,8 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(body["verdict"], "delivered");
     assert_eq!(body["settlement"]["disposition"], "confirmed", "{body}");
-    let (state, evidence) = held.delivery_row().await;
-    assert_eq!(state, "published");
+    let evidence = body["landing"].clone();
+    assert_eq!(held.delivery_row().await.0, "indeterminate");
     assert_eq!(evidence["kind"], aq_delivery::delivered_ancestry::KIND);
     assert_eq!(evidence["published_head"], MAIN);
     assert_eq!(evidence["original_head"], env.checkpoint);
@@ -473,7 +488,7 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
     assert_eq!(evidence["attempt_id"], json!(env.report.binding.attempt_id));
     assert_eq!(evidence["commands"][0]["exit_code"], 0);
     assert_eq!(
-        evidence["previous"]["evidence"]["publisher"],
+        held.delivery_row().await.1["publisher"],
         "synthetic-delivery-owner"
     );
     assert_eq!(env.writes.load(Ordering::SeqCst), 1, "one Graph completion");
@@ -487,9 +502,10 @@ async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(body["verdict"], "delivered");
         assert_eq!(body["settlement"]["disposition"], "confirmed");
+        assert_eq!(body["landing"], evidence);
     }
     assert_eq!(held.git.operations(), reads);
-    assert_eq!(held.delivery_row().await.1, evidence);
+    assert_eq!(retained::landings(&held).await, vec![evidence]);
     assert_eq!(
         settlement::settle_after_record(&env.f.state, env.report.report_id)
             .await
@@ -578,7 +594,7 @@ async fn an_owner_checkpoint_gate_is_never_auto_approved() {
         assert!(body["settlement"].is_null(), "{body}");
     }
     // The delivery fact is recorded; the human decision is still open.
-    assert_eq!(held.delivery_row().await.0, "published");
+    assert_eq!(retained::landings(&held).await.len(), 1);
     assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 0);
     let evaluations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM profiled_settlement_evaluations WHERE attempt_id=$1",

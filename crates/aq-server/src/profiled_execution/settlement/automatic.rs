@@ -82,7 +82,8 @@ fn applicable(state: &AppState, r: &results::RecordedResult) -> Option<Delivery>
 }
 
 /// Runs after a result is durably recorded (new or duplicate POST) and on
-/// explicit replay. Idempotent per report; a confirmed or rework row is final.
+/// explicit replay. A confirmed row is final. Verified delivery can resolve
+/// rework that was required solely because publication failed.
 pub async fn settle_after_record(
     state: &AppState,
     report_id: Uuid,
@@ -112,6 +113,7 @@ async fn settle_after_record_at(
         .await
         .map_err(db)?;
     let mut conflict = None;
+    let mut publication_rework = None;
     if let Some(row) = &existing {
         let s = status(row)?;
         match s.disposition {
@@ -121,10 +123,37 @@ async fn settle_after_record_at(
             }
             // A replay of a final rework also (re)records the B4 replacement
             // facts, which a first evaluation may have found incomplete.
+            AutoDisposition::ReworkRequired
+                if s.reason.as_deref() == Some("delivery_unpublished")
+                    && s.operation_id.is_none() =>
+            {
+                publication_rework = Some(s);
+            }
             AutoDisposition::ReworkRequired => {
                 tx.commit().await.map_err(db)?;
                 Box::pin(replacement_facts_after_rework(state, report_id)).await;
                 return Ok(Some(s));
+            }
+            AutoDisposition::Prepared if !s.evidence["delivery"]["landing"].is_null() => {
+                // The Graph service may have been unavailable at preparation.
+                // Re-evaluate before sending the frozen CAS for the first time.
+                let (verdict, mut evidence) = evaluate_locked(state, &mut tx, &r, delivery).await?;
+                if verdict != Verdict::Complete
+                    || evidence["delivery"]["landing"].is_null()
+                    || !crate::task_workspace_delivery::gate(state, &mut tx, &r, true).await?
+                {
+                    return Err(AppError::Conflict(
+                        super::publication::ancestry::LANDING_CHANGED.into(),
+                    ));
+                }
+                if let Some(expected) = s.evidence.get("expected_task") {
+                    evidence["expected_task"] = expected.clone();
+                }
+                let refreshed = sqlx::query(
+                    "UPDATE profiled_auto_settlements SET evidence=$2 WHERE report_id=$1 RETURNING *",
+                )
+                .bind(report_id).bind(evidence).fetch_one(&mut *tx).await.map_err(db)?;
+                return dispatch(state, tx, &refreshed, &r).await.map(Some);
             }
             // Once possibly dispatched, only the SAME payload is replayed.
             AutoDisposition::Prepared | AutoDisposition::Possible => {
@@ -148,6 +177,13 @@ async fn settle_after_record_at(
     } else {
         verdict
     };
+    if let Some(s) = publication_rework
+        && (verdict != Verdict::Complete || evidence["delivery"]["landing"].is_null())
+    {
+        tx.commit().await.map_err(db)?;
+        Box::pin(replacement_facts_after_rework(state, report_id)).await;
+        return Ok(Some(s));
+    }
     let time = now(state)?;
     let (disposition, reason) = match verdict {
         Verdict::Rework(reason) => ("rework_required", reason),
@@ -529,7 +565,7 @@ async fn evaluate_locked(
         delivery,
         delivery_state: g.delivery_state,
     });
-    let evidence = json!({
+    let mut evidence = json!({
         "policy_actor": ACTOR,
         "policy": r.outcome.validation_policy,
         "report": r.receipt_artifact,
@@ -538,6 +574,9 @@ async fn evaluate_locked(
         "checks": g.check_evidence,
         "delivery": {"policy": delivery, "state": g.delivery_state},
     });
+    if let Some(landing) = g.landing {
+        evidence["delivery"]["landing"] = landing;
+    }
     Ok((verdict, evidence))
 }
 

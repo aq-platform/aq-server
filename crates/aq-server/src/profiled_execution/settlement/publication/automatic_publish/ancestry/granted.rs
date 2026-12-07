@@ -64,6 +64,16 @@ async fn recorded(
     report: Uuid,
     o: &Observation,
 ) -> Result<Option<Value>> {
+    let no_grant: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_delivery_landings WHERE operation_id=$1)",
+    )
+    .bind(o.operation_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if no_grant {
+        return Err(refused("operation ID already used"));
+    }
     let used: Option<Uuid> = sqlx::query_scalar(
         "SELECT report_id FROM delivery_ancestry_receipts WHERE operation_id=$1",
     )
@@ -311,14 +321,23 @@ async fn current_scope(
     r: &results::RecordedResult,
     project: Uuid,
 ) -> Result<Scope> {
+    let binding = crate::project_bindings::current(state, project)
+        .await?
+        .binding;
+    scope_for(state, r, project, binding).await
+}
+
+async fn scope_for(
+    state: &AppState,
+    r: &results::RecordedResult,
+    project: Uuid,
+    binding: crate::project_bindings::domain::ProjectBinding,
+) -> Result<Scope> {
     let admitted = &r.spec.source;
     let identity = (
         admitted.repository_id,
         admitted.repository_binding_generation,
     );
-    let binding = crate::project_bindings::current(state, project)
-        .await?
-        .binding;
     if !binding.enabled
         || (binding.repository_id, binding.repository_binding_generation) != identity
         || binding.graph_workspace_id != r.spec.task.workspace_id
@@ -342,18 +361,16 @@ async fn current_scope(
     Ok(Scope::new(project, identity.0, identity.1, &target))
 }
 
-async fn locked_scope(
+pub(super) async fn locked_scope(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     r: &results::RecordedResult,
     project: Uuid,
 ) -> Result<Scope> {
-    sqlx::query("SELECT 1 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE")
-        .bind(project)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
-    current_scope(state, r, project).await
+    let binding = crate::project_bindings::current_locked(tx, project)
+        .await?
+        .binding;
+    scope_for(state, r, project, binding).await
 }
 
 #[cfg(feature = "supervisor_full_access")]
@@ -436,6 +453,7 @@ async fn record(
     if recovering() {
         recovery_gate(&mut tx, &r, s.report).await?;
     }
+    lock_operation(&mut tx, o.operation_id).await?;
     if let Some(delivery) = recorded(&mut tx, s.report, o).await? {
         tx.rollback().await.map_err(db)?;
         return Ok(delivery);
