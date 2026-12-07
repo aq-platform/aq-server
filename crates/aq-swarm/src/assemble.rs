@@ -210,6 +210,7 @@ pub fn assemble(input: SwarmInput) -> Result<Swarm, TimeError> {
         waiting: SwarmWaiting {
             reasons,
             agents: Vec::new(),
+            admission_capacity: Vec::new(),
         },
     })
 }
