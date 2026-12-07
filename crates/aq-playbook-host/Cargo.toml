@@ -7,6 +7,8 @@ publish.workspace = true
 [features]
 # Spec 0017: admits the environment commands of host catalog 2.5.0.
 project_environments = []
+# Epic research-loops: admits the research commands and events of host catalog 2.11.0.
+research_loops = []
 
 [dependencies]
 aq-playbooks-model = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-model", version = "=0.2.0" }

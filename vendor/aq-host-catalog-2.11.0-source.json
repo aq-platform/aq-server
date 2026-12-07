@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "source_repository": "aq-playbooks",
+  "source_revision": "unpublished",
+  "publication_profile": "Exact AQ host catalog 2.11.0 data bundle. The delivery lineage of 2.10.0 with the research loop commands research.batch.start (asynchronous, joined on one handle per batch), research.round.start, research.loop.stop and research.policy.revise 1.0.0, the trigger event aq.research.round_started and the completion event aq.research.batch_completed (epic research-loops); scores are integers in millionths; supersedes 2.10.0; admitted only with the cargo feature research_loops.",
+  "catalog_version": "2.11.0",
+  "catalog_fingerprint": "sha256:c1bf27daad290a3ad57b5c16c57f90cf2d6f1c808a65dcb1f8a58c7f77de7554",
+  "vendor_root": "vendor/aq-host-catalog-2.11.0",
+  "files": [
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "bytes": 2477,
+      "sha256": "a0078e33228abb72e534b0fefc9b2f8204018d8da56c31d9836684f941e32b37"
+    },
+    {
+      "path": "fixtures.json",
+      "mode": "100644",
+      "bytes": 10872,
+      "sha256": "ab10d488b0c4b1e2927774c017e9dfbd88e0d1170c9795daa3229f784a1098b4"
+    },
+    {
+      "path": "manifest.json",
+      "mode": "100644",
+      "bytes": 958,
+      "sha256": "801122a19be6420c5efb7fa344477282e1e6c3c3e7c6c60194271ed8249a2e89"
+    },
+    {
+      "path": "notes.json",
+      "mode": "100644",
+      "bytes": 51415,
+      "sha256": "3303e140725231e15b1551865efddf48b1d1e2f6e753c38740557b103a46f688"
+    },
+    {
+      "path": "registry.json",
+      "mode": "100644",
+      "bytes": 344584,
+      "sha256": "92654938447ef01ab2b1b5afe614012986fc38a03917395123440e4af30677a6"
+    }
+  ]
+}

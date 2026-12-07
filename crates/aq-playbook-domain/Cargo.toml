@@ -8,6 +8,8 @@ description = "Playbook fixed host contracts, typed grant scope and the HTTP err
 [features]
 # Spec 0017: host catalog 2.5.0 (profile 12).
 project_environments = ["aq-playbook-host/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments"]
+# Epic research-loops: host catalog 2.11.0.
+research_loops = ["aq-playbook-host/research_loops"]
 
 [dependencies]
 async-trait.workspace = true

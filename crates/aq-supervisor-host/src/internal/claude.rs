@@ -15,7 +15,7 @@ use crate::{
     subscription::{Identity, native_command},
 };
 use aq_intelligence_config::material::normalize_claude_token;
-use aq_internal_work::{Reason, Usage, validate};
+use aq_internal_work::{Reason, Usage, diagnostic::launch, validate};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -62,11 +62,11 @@ async fn attempt(
     let Run {
         claimed, session, ..
     } = run;
-    let setup = || failure(Reason::ProviderError, "native run could not be prepared");
+    let setup = || failure(Reason::ProviderError, launch::NOT_PREPARED);
     let token = protected_read(&h.secret_file, 65536)
         .map(Zeroizing::new)
         .and_then(normalize_claude_token)
-        .map_err(|_| failure(Reason::ProviderUnavailable, "login file unusable"))?;
+        .map_err(|_| failure(Reason::ProviderUnavailable, launch::LOGIN_UNUSABLE))?;
     // Printable ASCII, as `normalize_claude_token` checked.
     let secret = std::str::from_utf8(&token).map_err(|_| setup())?;
     let command = native(executable, place, run, &token)?;
@@ -79,7 +79,7 @@ async fn attempt(
     let secrets = run.secrets();
     let redact = |text: &str| scrub(text.replace(secret, agent::REDACTED), &secrets);
     match ran {
-        Err(_) => Err(failure(Reason::ProviderError, "native run could not start")),
+        Err(_) => Err(failure(Reason::ProviderError, launch::NOT_STARTED)),
         Ok((status, stdout)) => outcome(status, &stdout, redact),
     }
 }
@@ -92,7 +92,7 @@ fn native(
 ) -> Result<std::process::Command, Failure> {
     let claimed = run.claimed;
     let (home, cwd, identity) = (&place.home, &place.cwd, run.identity);
-    let setup = || failure(Reason::ProviderError, "native run could not be prepared");
+    let setup = || failure(Reason::ProviderError, launch::NOT_PREPARED);
     let work = claimed.request.agent.as_ref();
     // An agent's settings are the host's, beside its home, not in it.
     let settings = place.root.join("settings.json");
@@ -165,7 +165,7 @@ async fn agent_reply(
     let secrets = run.secrets();
     let redact = |text: &str| scrub(text.replace(secret, agent::REDACTED), &secrets);
     run.keep(transcript.finish(|text| Some(redact(text))));
-    let status = ran.map_err(|_| failure(Reason::ProviderError, "native run could not start"))?;
+    let status = ran.map_err(|_| failure(Reason::ProviderError, launch::NOT_STARTED))?;
     // The harness's own failure counts only when there is no outcome.
     let failed = match &result {
         Some(result) => outcome(status, result.to_string().as_bytes(), redact).err(),

@@ -15,7 +15,9 @@ pub struct FailureCause<'a> {
 }
 
 impl FailureCause<'_> {
-    fn request(&self, detail: &str) -> Request {
+    /// The request of the recorded run: what a retry asks a model, with
+    /// [`crate::RETRY_MIN_DEADLINE_MS`] to answer it.
+    pub(crate) fn request(&self, detail: &str) -> Request {
         Request {
             purpose: self.purpose,
             instructions: format!(
@@ -28,7 +30,7 @@ impl FailureCause<'_> {
             },
             blocking: false,
             affected: self.affected.clone(),
-            deadline_ms: *crate::DEADLINE_MS.start(),
+            deadline_ms: crate::RETRY_MIN_DEADLINE_MS,
             max_output_bytes: 4096,
             escalate: true,
             profile_override: None,
