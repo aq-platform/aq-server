@@ -9,7 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+#[cfg(feature = "project_environments")]
+pub mod environment_capacity;
 pub mod store;
+
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub projects: &'a aq_project_policy::ProjectConfig,
+    pub offline_after_secs: u64,
+}
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -179,6 +187,8 @@ pub struct Sources {
     pub unstarted: Vec<UnstartedOffer>,
     /// Oldest first.
     pub capacity: Vec<CapacityMinute>,
+    #[cfg(feature = "project_environments")]
+    pub environments: Vec<environment_capacity::Observation>,
     /// Poll decisions in the newest scheduling minute, node ineligibility first.
     /// Counts are observations, including repeated polls, not ready tasks.
     /// The final field lists distinct observed task IDs (poll-level reasons have none).
@@ -356,6 +366,14 @@ fn project_findings(
     mine: &impl Fn(Uuid) -> bool,
 ) {
     default_branch_findings(out, &sources.default_branch_checks, mine);
+    #[cfg(feature = "project_environments")]
+    for observation in sources.environments.iter().filter(|r| mine(r.project)) {
+        let fleet = sources
+            .capacity
+            .last()
+            .filter(|m| now.saturating_sub(m.minute_ms) <= 2 * MINUTE_MS);
+        out.push(observation.finding(fleet));
+    }
     for &(project, task, since) in sources.context_truncated.iter().filter(|r| mine(r.0)) {
         out.push(finding(
             Signal::NoProgress, "context_truncated", Some(project), task.to_string(),

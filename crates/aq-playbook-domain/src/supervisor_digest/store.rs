@@ -184,7 +184,12 @@ fn bound(value: u64) -> i64 {
 }
 
 /// The source rows of every signal at `now`, read in one snapshot.
-pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Result<Sources> {
+pub async fn gather(
+    pool: &PgPool,
+    now: i64,
+    limits: &SupervisorLimits,
+    worker_scope: WorkerScope<'_>,
+) -> Result<Sources> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -323,6 +328,10 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
     .bind(ROWS)
     .fetch_all(&mut *db)
     .await?;
+    #[cfg(feature = "project_environments")]
+    let environments = environment_observations(db, worker_scope, now).await?;
+    #[cfg(not(feature = "project_environments"))]
+    let _ = worker_scope;
     let waiting = sqlx::query_as(WAITING)
         .bind(now)
         .fetch_all(&mut *db)
@@ -419,6 +428,8 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         holds,
         unstarted,
         capacity,
+        #[cfg(feature = "project_environments")]
+        environments,
         waiting,
         context_truncated,
         completions,
@@ -426,6 +437,48 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         retries,
         credentials,
     })
+}
+
+#[cfg(feature = "project_environments")]
+async fn environment_observations(
+    db: &mut sqlx::PgConnection,
+    worker_scope: WorkerScope<'_>,
+    now: i64,
+) -> Result<Vec<environment_capacity::Observation>> {
+    use aq_project_policy::ProjectBinding;
+    use sqlx::types::Json;
+
+    let rows: Vec<(Uuid, Uuid, String, i64, Json<ProjectBinding>)> = sqlx::query_as(
+        "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding
+         FROM task_offer_refusals r JOIN project_execution_bindings p USING (project_id)
+         WHERE r.refusal->>'code'='no_node_has_environment'
+           AND p.binding->'enabled' = 'true'::jsonb
+           AND p.binding->'allowed_environments' ? (r.refusal->>'environment')
+           AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=r.task_id AND a.holds_task)
+         ORDER BY r.recorded_at_ms,r.task_id LIMIT $1",
+    )
+    .bind(ROWS)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut capacities = BTreeMap::new();
+    let mut observations = Vec::with_capacity(rows.len());
+    for (project, task, environment, since_ms, Json(binding)) in rows {
+        let key = (project, environment.clone());
+        let capacity = match capacities.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                environment_capacity::read(db, &binding, worker_scope, &environment, now).await?,
+            ),
+        };
+        observations.push(environment_capacity::Observation {
+            project,
+            task,
+            environment,
+            since_ms,
+            capacity: capacity.clone(),
+        });
+    }
+    Ok(observations)
 }
 
 /// What one tick did.
@@ -444,6 +497,7 @@ pub struct Tick {
 pub async fn tick<E: Debug>(
     pool: &PgPool,
     now: i64,
+    worker_scope: WorkerScope<'_>,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -466,7 +520,7 @@ pub async fn tick<E: Debug>(
             limits: limits.clone(),
             longest_merge_queue_wait_ms: delivery.longest_merge_queue_wait_ms,
         };
-        let sources = gather(pool, now, &limits).await?;
+        let sources = gather(pool, now, &limits, worker_scope).await?;
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =

@@ -348,9 +348,17 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
         "unreported"
     );
     let limits = aq_role_settings::supervisor::SupervisorLimits::default();
-    let sources = supervisor_digest::store::gather(&pool, (now + 1_000) as i64, &limits)
-        .await
-        .unwrap();
+    let sources = supervisor_digest::store::gather(
+        &pool,
+        (now + 1_000) as i64,
+        &limits,
+        supervisor_digest::WorkerScope {
+            projects: &Default::default(),
+            offline_after_secs: 60,
+        },
+    )
+    .await
+    .unwrap();
     let settings = supervisor_digest::Settings {
         limits: limits.clone(),
         longest_merge_queue_wait_ms: 0,
