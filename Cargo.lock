@@ -674,6 +674,7 @@ dependencies = [
  "aq-machine-control",
  "aq-playbook-host",
  "aq-playbooks-compiler",
+ "aq-project-policy",
  "aq-role-settings",
  "aq-routing",
  "aq-session-protocol",
