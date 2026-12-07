@@ -164,11 +164,13 @@ async fn a_project_supervisor_discovers_native_results_in_both_reads() {
             .0,
         StatusCode::FORBIDDEN
     );
+    // A global supervisor reads a native report's revision without naming
+    // the profile, as a project supervisor does.
+    let (status, global_found) = supervised(&app, &global, "result.show", exact.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{global_found}");
     assert_eq!(
-        supervised(&app, &global, "result.show", exact.clone())
-            .await
-            .0,
-        StatusCode::NOT_FOUND
+        global_found["items"][0]["report_id"],
+        serde_json::json!(report.report_id)
     );
     let mut legacy = exact;
     legacy["profile"] = serde_json::json!("recorded_legacy_native_only");
@@ -188,7 +190,7 @@ async fn a_project_supervisor_discovers_native_results_in_both_reads() {
     assert!(legacy["items"].as_array().unwrap().is_empty(), "{legacy}");
     let (status, defaults) = supervised(&app, &global, "result.list", serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK, "{defaults}");
-    assert_eq!(defaults["coverage"], api::COVERAGE);
+    assert_eq!(defaults["coverage"], api::NATIVE_V2_COVERAGE);
     for params in [
         serde_json::json!({}),
         serde_json::json!({"scope":"project","project_id":project,"task_id":task}),
@@ -224,6 +226,131 @@ async fn a_project_supervisor_discovers_native_results_in_both_reads() {
     .await;
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(empty["data"]["items"], serde_json::json!([]), "{empty}");
+}
+
+/// Supervisor result reads in the forms supervisors send (task ea1d9c95):
+/// `result.show` with and without the profile, a revision that is not the
+/// report digest refused with the accepted form named, and `result.list` with
+/// the feeds' `after "0"`, a limit above 25 and a limit of 20, by the result's
+/// project supervisor, a second project's supervisor and the global one.
+#[tokio::test]
+async fn supervisor_result_reads_accept_the_forms_supervisors_send() {
+    let (f, report) = Box::pin(ready()).await;
+    let env = &f.c.env.env;
+    let (state, pool) = (&env.state, &env.pool);
+    let auth = terminal::auth(&f).await;
+    let receipt = results::record(state, &auth, &report).await.unwrap();
+    let project: Uuid =
+        sqlx::query_scalar("SELECT project_id FROM result_revision_pins WHERE report_id=$1")
+            .bind(report.report_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let other = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')",
+    )
+    .bind(other)
+    .bind(serde_json::json!({"name":"Second","enabled":true}))
+    .execute(pool)
+    .await
+    .unwrap();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let app = aq_server::build_worker_router(state.clone());
+    #[cfg(feature = "supervisor_full_access")]
+    let app = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state.clone()),
+    );
+    let own = supervisor_token(state, pool, Some(project)).await;
+    let second = supervisor_token(state, pool, Some(other)).await;
+    let global = supervisor_token(state, pool, None).await;
+    let digest = receipt.report_digest.as_str();
+    for token in [&own, &global] {
+        for profile in [None, Some("recorded_native_v2")] {
+            let mut params = serde_json::json!({"project_id":project,"result_id":report.report_id,"revision":digest});
+            if let Some(profile) = profile {
+                params["profile"] = serde_json::json!(profile);
+            }
+            let (status, found) = supervised(&app, token, "result.show", params).await;
+            assert_eq!(status, StatusCode::OK, "{profile:?} {found}");
+            assert_eq!(found["items"][0]["report_id"], json!(report.report_id));
+            assert_eq!(found["items"][0]["revision"], digest);
+            // An ordinal or mis-shaped revision names the accepted form.
+            for revision in ["1", "ABC", &digest.to_uppercase()] {
+                let mut params = serde_json::json!({"project_id":project,"result_id":report.report_id,"revision":revision});
+                if let Some(profile) = profile {
+                    params["profile"] = serde_json::json!(profile);
+                }
+                let (status, refused) = supervised(&app, token, "result.show", params).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{revision} {refused}");
+                let text = refused.to_string();
+                assert!(text.contains("64 lowercase hex"), "{refused}");
+                assert!(!text.contains("invalid result metadata query"), "{refused}");
+            }
+        }
+        // An unknown well-formed revision is not found, not malformed.
+        let unknown = "0".repeat(64);
+        let (status, missing) = supervised(
+            &app,
+            token,
+            "result.show",
+            serde_json::json!({"project_id":project,"result_id":report.report_id,"revision":unknown}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    }
+    let tokens = [own.as_str(), global.as_str()];
+    for params in [
+        serde_json::json!({"project_id":project,"after":"0","limit":50}),
+        serde_json::json!({"project_id":project,"limit":20}),
+        serde_json::json!({"project_id":project,"after":"0"}),
+        serde_json::json!({"project_id":project,"limit":1}),
+    ] {
+        for token in tokens {
+            let (status, list) = supervised(&app, token, "result.list", params.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{params} {list}");
+            assert_eq!(list["coverage"], api::NATIVE_V2_COVERAGE, "{params} {list}");
+            assert_eq!(list["items"][0]["report_id"], json!(report.report_id), "{list}");
+            assert!(list.get("next_after").is_some(), "{list}");
+        }
+    }
+    // A cursor after the only report is an empty last page.
+    let after = serde_json::json!({"project_id":project,"after":report.report_id,"limit":20});
+    for token in tokens {
+        let (status, list) = supervised(&app, token, "result.list", after.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"], json!([]), "{list}");
+        assert!(list["next_after"].is_null(), "{list}");
+    }
+    // A second project's supervisor pages its own project, not this one's.
+    for params in [
+        serde_json::json!({"project_id":other,"limit":20}),
+        serde_json::json!({"project_id":other,"after":"0","limit":50}),
+    ] {
+        let (status, list) = supervised(&app, &second, "result.list", params.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{params} {list}");
+        assert_eq!(list["items"], json!([]), "{list}");
+        assert!(list.get("next_after").is_some(), "{list}");
+    }
+    let (status, refused) = supervised(
+        &app,
+        &second,
+        "result.list",
+        serde_json::json!({"project_id":project,"limit":20}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    // A cursor that is not a report UUID names the accepted form.
+    let (status, refused) = supervised(
+        &app,
+        &own,
+        "result.list",
+        serde_json::json!({"project_id":project,"after":"1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused.to_string().contains("next_after"), "{refused}");
 }
 
 #[tokio::test]
