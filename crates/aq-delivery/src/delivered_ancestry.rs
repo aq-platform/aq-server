@@ -15,12 +15,15 @@
 //!   unrelated and kept (another file, or a mode change after a content edit);
 //! - a later change that puts a changed attribute back to its exact pre-change
 //!   value is a revert;
+//! - disjoint text edits in the same regular file retain the original change;
 //! - any other later change of a changed attribute (a different edit of the
 //!   same file, a deletion or move, a value Git did not print) is ambiguous,
 //!   and so is a patch this reader cannot parse exactly: unverifiable, never
 //!   delivered.
 
+mod text_edits;
 use std::collections::BTreeMap;
+use text_edits::TextEdits;
 
 /// The evidence kind recorded when delivery is proven by observed ancestry.
 pub const KIND: &str = "aq.delivered-by-ancestry.v1";
@@ -54,6 +57,7 @@ struct Transition {
     post: Side,
     /// The path is a rename source or a rename/copy destination.
     moved: bool,
+    edits: Option<TextEdits>,
 }
 /// One path as two sections, `away` (a deletion or rename away) then `into`
 /// (a creation there): a type change, or a new file at a moved path.
@@ -63,6 +67,7 @@ fn compose(away: Transition, into: Transition) -> Option<Transition> {
         pre: away.pre,
         post: into.post,
         moved: away.moved || into.moved,
+        edits: None,
     })
 }
 type Paths = BTreeMap<Vec<u8>, Transition>;
@@ -147,7 +152,8 @@ fn utf8(bytes: &[u8]) -> Result<&str, &'static str> {
 
 /// One `diff --git` section's extended header.
 #[derive(Default)]
-struct Section {
+struct Section<'a> {
+    body: Vec<&'a [u8]>,
     path: Option<Vec<u8>>,
     from: Option<(bool, Vec<u8>)>,
     to: Option<(bool, Vec<u8>)>,
@@ -157,7 +163,7 @@ struct Section {
     deleted: bool,
     index: Option<(String, String, Option<String>)>,
 }
-impl Section {
+impl Section<'_> {
     fn start(rest: &[u8]) -> Self {
         Self {
             path: header_paths(rest),
@@ -215,7 +221,7 @@ impl Section {
         Ok(true)
     }
     /// The section as per-path transitions.
-    fn finish(self, paths: &mut Paths) -> Result<(), Refusal> {
+    fn finish(self, paths: &mut Paths, complete: bool) -> Result<(), Refusal> {
         let (pre_blob, post_blob, same_mode) = match self.index {
             Some((pre, post, mode)) => (Some(pre), Some(post), mode),
             None => (None, None, None),
@@ -249,6 +255,7 @@ impl Section {
                             pre,
                             post: Side::default(),
                             moved: true,
+                            edits: None,
                         },
                     )?;
                 }
@@ -259,6 +266,7 @@ impl Section {
                         pre: Side::default(),
                         post,
                         moved: true,
+                        edits: None,
                     },
                 )
             }
@@ -273,13 +281,23 @@ impl Section {
                         pre: Side::default(),
                         post: side(post_blob, new_mode),
                         moved: false,
+                        edits: None,
                     },
                     (false, true) if absent(&post_blob) || post_blob.is_none() => Transition {
                         pre: side(pre_blob, old_mode),
                         post: Side::default(),
                         moved: false,
+                        edits: None,
                     },
                     (false, false) if old_mode.is_some() && new_mode.is_some() => Transition {
+                        edits: if complete
+                            && old_mode == new_mode
+                            && matches!(old_mode.as_deref(), Some("100644" | "100755"))
+                        {
+                            TextEdits::parse(&path, &self.body)
+                        } else {
+                            None
+                        },
                         pre: side(pre_blob, old_mode),
                         post: side(post_blob, new_mode),
                         moved: false,
@@ -298,17 +316,20 @@ fn transitions(patch: &[u8]) -> Result<Paths, Refusal> {
     let mut paths = Paths::new();
     let mut section: Option<Section> = None;
     let mut in_header = false;
+    let complete = patch.ends_with(b"\n");
     let patch = patch.strip_suffix(b"\n").unwrap_or(patch);
     for line in patch.split(|b| *b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             if let Some(done) = section.replace(Section::start(rest)) {
-                done.finish(&mut paths)?;
+                done.finish(&mut paths, complete)?;
             }
             in_header = true;
             continue;
         }
         if !in_header {
-            if section.is_none() && !line.is_empty() {
+            if let Some(current) = section.as_mut() {
+                current.body.push(line);
+            } else if !line.is_empty() {
                 return Err(("text outside a file section", None));
             }
             continue;
@@ -317,9 +338,12 @@ fn transitions(patch: &[u8]) -> Result<Paths, Refusal> {
         in_header = current
             .line(line)
             .map_err(|why| (why, current.path.clone()))?;
+        if !in_header {
+            current.body.push(line);
+        }
     }
     if let Some(done) = section {
-        done.finish(&mut paths)?;
+        done.finish(&mut paths, complete)?;
     }
     Ok(paths)
 }
@@ -392,6 +416,12 @@ fn judge(then: &Transition, later: &Transition) -> Result<Judged, &'static str> 
                 (&then.pre.blob, &at_head.blob),
                 (&later.pre.blob, &now.blob),
             );
+            let content = match (&content, &then.edits, &later.edits) {
+                (Judged::Ambiguous(_), Some(first), Some(next)) if first.disjoint_from(next) => {
+                    Judged::Intact
+                }
+                _ => content,
+            };
             let mode = attribute(
                 (&then.pre.mode, &at_head.mode),
                 (&later.pre.mode, &now.mode),

@@ -205,6 +205,11 @@ by raising the budget. Raising a budget needs the owner's review, as for
   `Dockerfile.supervisor-host`. It needs a cache id that only builds running
   the script use (change the id when the scheme changes);
   `python3 scripts/test-content-mtimes.py` checks it against real cargo.
+  MS1 release builds use a cache id that `scripts/supervisor-release-cache.py`
+  derives from the toolchain, features, build recipe and scheme
+  ([`docs/operations/supervisor-release-cache.md`](docs/operations/supervisor-release-cache.md)).
+  Never name an `aq-supervisor-host-protected-*` id in a Dockerfile: those
+  caches are for protected main builds only.
 - **Release-only settings stay out of CI images.** ThinLTO and opt-level 3
   live only in `[profile.release]`. CI, smoke and test images build with
   `--build-arg CARGO_PROFILE=ci-image`: no LTO, workspace crates at

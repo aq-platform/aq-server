@@ -356,9 +356,16 @@ impl Held {
 #[tokio::test]
 async fn an_ancestor_with_ci_on_the_published_main_settles_once() {
     let held = Box::pin(held(false)).await;
-    // Main moved on with an unrelated change after the original head, one
-    // that a blob-only match took for a revert.
-    held.history(intact());
+    // The same document has two independent edits, including a line shift.
+    let repo = Repo::new();
+    let base = repo.write("f", "one\ntwo\nthree\nfour\nfive\n").commit();
+    let head = repo
+        .write("f", "one\nTWO\nnew\nthree\nfour\nfive\n")
+        .commit();
+    let main = repo
+        .write("f", "one\nTWO\nnew\nthree\nfour\nFIVE\n")
+        .commit();
+    held.history(repo.history(&base, &head, &main));
     let env = &held.env;
     // The existing recovery paths leave it held: no replacement (fresh or
     // ordinary) is admitted, and a D1 replay neither publishes nor settles.

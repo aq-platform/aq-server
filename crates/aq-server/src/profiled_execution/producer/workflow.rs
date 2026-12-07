@@ -51,6 +51,7 @@ mod rotation {
         }
     }
 }
+mod inventory_renewal;
 const MAX_SKIPPED: usize = 8;
 use crate::error::db;
 async fn runtime(
@@ -590,7 +591,7 @@ async fn offers(
     supports_workspace: bool,
 ) -> Result<PollDelivery, AppError> {
     let diagnostics = PollDiagnostics::new(state, request);
-    let (runtime, snapshot, modes) =
+    let (runtime, mut snapshot, modes) =
         on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
     if request.available.slots == 0 {
         return Ok(page);
@@ -1221,8 +1222,27 @@ async fn offers(
         };
         let source_operation = token.request().operation_id;
         if !aq_machine_control::offer_assembly::deliverable(&snapshot, now(state)?) {
-            diagnostics.record(Some(task.task_id), "stale_capacity");
-            return Ok(page);
+            // Source retention can outlive the poll's initial inventory report.
+            // Read the worker's real heartbeat before recompiling and selecting.
+            let minimum = i64::try_from(request.inventory_sequence)
+                .map_err(|_| refused("inventory sequence overflow"))?;
+            let read = || async {
+                let report = sqlx::query_scalar::<_, sqlx::types::Json<CapabilitySnapshot>>(
+                    "SELECT snapshot FROM intelligence_node_snapshots
+                     WHERE node_id=$1 AND boot_id=$2 AND sequence >= $3",
+                )
+                .bind(auth.id())
+                .bind(request.identity.boot_id)
+                .bind(minimum)
+                .fetch_optional(&state.store.pool)
+                .await
+                .map_err(db)?;
+                Ok((report.map(|row| row.0), now(state)?))
+            };
+            if let Some(reason) = inventory_renewal::wait(&mut snapshot, read).await? {
+                diagnostics.record(Some(task.task_id), reason);
+                return Ok(page);
+            }
         }
         let ready = on_heap(|| graph.scheduling_task_ready_current(&task, state.clock.as_ref()))
             .await

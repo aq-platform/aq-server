@@ -1,0 +1,30 @@
+{
+  "name": "open-timeout",
+  "situation": "open timeout",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "task": "task-24",
+      "expected_head_sha": "head-1"
+    }
+  },
+  "returns": {
+    "pull_request.open": [
+      {
+        "pending": true
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "failed",
+    "calls": [
+      {
+        "command": "pull_request.open",
+        "input": {
+          "task": "task-24"
+        }
+      }
+    ]
+  }
+}
