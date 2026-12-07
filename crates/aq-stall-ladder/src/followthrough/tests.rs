@@ -197,6 +197,66 @@ fn set(obs: &mut Observation, id: Uuid, state: TaskState) {
 }
 
 #[test]
+fn recovery_notice_suggests_until_the_operation_is_recorded() {
+    let mut obs = incident(T0 + 50 * MIN);
+    obs.transitions.retain(|t| t.task == A2);
+    // The owner differs from the actor authorized to run this operation.
+    obs.grants.retain(|g| g.actor == Actor::GlobalSupervisor);
+    let mut ledger = Ledger::default();
+    let effects = step(&mut ledger, &obs, &Policy::v1());
+    let f = finding_of(&ledger, A2);
+    assert_eq!(f.owner, Actor::ProjectSupervisor(SERVER));
+    let action = f.actions.last().unwrap().clone();
+    let text = describe(f);
+    assert!(text.contains("next action: run playbook.driver.recover:"));
+    assert!(!f.next_action.contains("ran"));
+    assert!(!f.next_action.contains("supervisor"));
+    assert!(effects.iter().any(|effect| matches!(effect, Effect::Notify { body, .. } if body.contains("next action: run playbook.driver.recover:"))));
+
+    ledger.settle(action.id, Outcome::Done, obs.now_ms);
+    let text = describe(finding_of(&ledger, A2));
+    assert!(text.contains(&format!(
+        "next action: global supervisor ran playbook.driver.recover (operation {})",
+        action.id
+    )));
+}
+
+#[test]
+fn old_pending_notice_is_repaired_when_the_ledger_is_loaded() {
+    let mut obs = incident(T0 + 50 * MIN);
+    obs.transitions.retain(|t| t.task == A2);
+    let mut ledger = Ledger::default();
+    step(&mut ledger, &obs, &Policy::v1());
+    let f = ledger.findings.values_mut().next().unwrap();
+    let path = &catalog::paths(Stage::Attempt)[1];
+    let old = format!(
+        "{} ran {}: {}; check again",
+        path_actor(f.actions[0].actor),
+        path.command,
+        path.does
+    );
+    let suggested = f.next_action.clone();
+    f.next_action = old.clone();
+    for effect in &mut ledger.outbox {
+        if let Effect::Notify { body, .. } = effect {
+            *body = body.replace(&suggested, &old);
+        }
+    }
+    let restored = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    assert_eq!(finding_of(&restored, A2).next_action, suggested);
+    assert!(
+        restored
+            .outbox
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Notify { body, .. } => Some(body),
+                _ => None,
+            })
+            .all(|body| body.contains(&format!("next action: {suggested};")))
+    );
+}
+
+#[test]
 fn incident_replay_detects_recovers_and_verifies_pickup_without_prompting() {
     let policy = Policy::v1();
     let now = T0 + 50 * MIN;
