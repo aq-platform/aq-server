@@ -246,6 +246,17 @@ impl Driver {
         }
     }
 
+    #[cfg(feature = "playbook_calls")]
+    pub(crate) async fn active_artifacts(
+        &self,
+        bindings: &[String],
+    ) -> Result<std::collections::BTreeMap<String, aq_playbook_host::model::Artifact>> {
+        self.owner
+            .active_artifacts(bindings, self.deadline)
+            .await
+            .map_err(host_error)
+    }
+
     /// D9: the binding's active artifact digest; `None` if never activated.
     pub(crate) async fn binding_artifact(&self, binding: String) -> Result<Option<String>> {
         match self

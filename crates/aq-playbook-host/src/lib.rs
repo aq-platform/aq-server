@@ -318,6 +318,11 @@ enum Envelope {
         request: Request,
         reply: oneshot::Sender<Result<Value, Error>>,
     },
+    #[cfg(feature = "playbook_calls")]
+    ActiveArtifacts {
+        bindings: Vec<String>,
+        reply: oneshot::Sender<Result<std::collections::BTreeMap<String, Artifact>, Error>>,
+    },
     Catalog {
         query: runner::CatalogQuery,
         reply: oneshot::Sender<Result<runner::CatalogPage, CatalogCallError>>,
@@ -561,6 +566,37 @@ impl Owner {
             .map_err(|_| Error::Unknown)?
             .map_err(|_| Error::Stopped)?
     }
+    /// Reads the artifacts selected by the requested bindings in one engine snapshot.
+    #[cfg(feature = "playbook_calls")]
+    pub async fn active_artifacts(
+        &self,
+        bindings: &[String],
+        deadline: Duration,
+    ) -> Result<std::collections::BTreeMap<String, Artifact>, Error> {
+        if !bounded_json(&bindings, self.shared.limits.request_bytes) {
+            return Err(Error::Invalid);
+        }
+        let (reply, receiver) = oneshot::channel();
+        {
+            let mut q = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closing {
+                return Err(Error::Stopped);
+            }
+            if q.work.len() >= self.shared.limits.work_queue {
+                return Err(Error::Overloaded);
+            }
+            q.work.push_back(Envelope::ActiveArtifacts {
+                bindings: bindings.to_vec(),
+                reply,
+            });
+            self.shared.wake.notify_one();
+        }
+        tokio::time::timeout(deadline, receiver)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .map_err(|_| Error::Stopped)?
+    }
+
     /// Interface support established once by an actual acquired bounded query.
     /// It does not cache metadata or promise later profile/ownership availability.
     pub fn catalog_supported(&self) -> bool {
