@@ -8,6 +8,9 @@
 //! node lists waits (`no_node_has_environment`). The fixture node lists only
 //! `confined-worktree`, which provides nothing; the other environments are
 //! definitions with `provides` that no node runs.
+#[path = "environments/eligibility.rs"]
+mod eligibility;
+
 use super::holds::full_work;
 use crate::common::native_offer::{Case, fail_and_release, poll, poll_offered, setup};
 use crate::common::{profiled, roles, selection};

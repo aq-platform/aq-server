@@ -68,7 +68,9 @@ async fn project_body(
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
-    if attempts::authorize(pool, project, method, uri.path()).await? {
+    if attempts::authorize(pool, project, method, uri.path()).await?
+        || attempts::authorize_routes(pool, project, method, uri.path()).await?
+    {
         return Ok(body);
     }
     if !names_only(project, method, uri.path(), json.as_ref()) {

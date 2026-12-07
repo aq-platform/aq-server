@@ -17,6 +17,10 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                 if let Err(error) = aq_playbook_domain::supervisor_digest::store::tick(
                     &state.store.pool,
                     (state.clock)().timestamp_millis(),
+                    aq_playbook_domain::supervisor_digest::WorkerScope {
+                        projects: &state.config.projects,
+                        offline_after_secs: state.config.workers.offline_after_secs,
+                    },
                     crate::agent_access::supervisor_conversation::digest_in,
                 ).await {
                     tracing::warn!(?error, "supervisor digest deferred");
