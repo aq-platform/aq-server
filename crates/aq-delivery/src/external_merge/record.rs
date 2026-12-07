@@ -17,6 +17,55 @@ pub struct Recorded {
     pub merge_sha: String,
 }
 
+/// The immutable forge receipt for a protected-base merge of the exact
+/// retained PR head. The merge evidence row must corroborate its destination
+/// and commit before the receipt can be used for a squash proof.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Exact {
+    pub merge_operation_id: Uuid,
+    pub pull_request: i64,
+    pub merge_sha: String,
+}
+
+pub async fn exact(
+    db: &mut PgConnection,
+    identity: &Identity,
+    target: &DeliveryTarget,
+) -> Result<Option<Exact>> {
+    let reference = format!("refs/heads/{}", target.default_branch);
+    let row = sqlx::query_as(
+        "SELECT x.operation_id,m.pull_request,m.merge_sha
+         FROM delivery_external_merges x JOIN delivery_merge_evidence m USING(operation_id)
+         WHERE x.report_id=$1 AND x.task_id=$2 AND x.attempt_id=$3 AND m.result_id=$1
+           AND m.task_id=$2 AND m.attempt_id=$3 AND m.project_id=$4 AND m.target=$5
+           AND m.target_ref=$6 AND m.expected_head_sha=$7
+           AND x.receipt->'identity'=$8 AND x.receipt @> $9
+           AND x.receipt->'operation_id'=to_jsonb(x.operation_id)
+           AND x.receipt->'actor_id'=to_jsonb(x.actor_id)
+           AND x.receipt#>'{merged,pull_request}'=to_jsonb(m.pull_request)
+           AND x.receipt#>'{merged,merge_sha}'=to_jsonb(m.merge_sha)",
+    )
+    .bind(identity.report_id)
+    .bind(identity.task_id)
+    .bind(identity.attempt_id)
+    .bind(identity.project_id)
+    .bind(serde_json::to_value(target)?)
+    .bind(&reference)
+    .bind(&identity.head)
+    .bind(serde_json::to_value(identity)?)
+    .bind(json!({"kind":KIND,"state":"recorded","target_ref":reference,
+        "merged":{"fit":"exact","pull_request_head":identity.head,"base_branch":target.default_branch}}))
+    .fetch_optional(db)
+    .await?;
+    Ok(
+        row.map(|(merge_operation_id, pull_request, merge_sha)| Exact {
+            merge_operation_id,
+            pull_request,
+            merge_sha,
+        }),
+    )
+}
+
 /// The receipt of `operation`, or of the result's earlier recovery under
 /// another operation: a result's merge is recorded at most once. The same
 /// operation must name the same result and actor.

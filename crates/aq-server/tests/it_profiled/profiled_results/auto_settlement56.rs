@@ -136,6 +136,7 @@ enum ReportSource {
     Pushed {
         changed: bool,
     },
+    PushedAt(String),
     /// An enrolled attempt that reported without pushing its task ref and
     /// names no source receipt (its copy-back was refused).
     Unpushed,
@@ -145,6 +146,7 @@ impl ReportSource {
         match self {
             Self::Legacy { changed } => *changed,
             Self::Pushed { changed } => *changed,
+            Self::PushedAt(_) => true,
             Self::Unpushed => false,
         }
     }
@@ -159,14 +161,24 @@ async fn finish_auto_env(
     let auth = context(&f).await;
     let task_ref = match report_source {
         ReportSource::Pushed { changed } => {
-            Some(record_push(&mut f, &mut report, &auth, changed).await)
+            let head = if changed {
+                "4".repeat(40)
+            } else {
+                f.profiled.source.base.hex.clone()
+            };
+            Some(record_push(&mut f, &mut report, &auth, &head).await)
+        }
+        ReportSource::PushedAt(ref head) => {
+            Some(record_push(&mut f, &mut report, &auth, head).await)
         }
         ReportSource::Unpushed => Some(record_unpushed(&mut f, &mut report, &auth).await),
         ReportSource::Legacy { .. } => None,
     };
     let source = match report_source {
         ReportSource::Legacy { .. } => record_legacy(&f, &mut report, &auth).await,
-        ReportSource::Pushed { .. } | ReportSource::Unpushed => report.report_id,
+        ReportSource::Pushed { .. } | ReportSource::PushedAt(_) | ReportSource::Unpushed => {
+            report.report_id
+        }
     };
 
     let checkpoint = retained_checkpoint(&f, &report, source, changed).await;
@@ -210,18 +222,14 @@ async fn record_push(
     f: &mut Fixture,
     report: &mut ResultReport,
     auth: &aq_server::worker_api::AuthenticatedNode,
-    changed: bool,
+    head: &str,
 ) -> super::pushed_ref::TaskRef {
     let task_ref = super::pushed_ref::task_ref(f, report).await;
-    let head = if changed {
-        "4".repeat(40)
-    } else {
-        f.profiled.source.base.hex.clone()
-    };
-    *task_ref.at.lock().unwrap() = Some(head.clone());
+    let changed = head != f.profiled.source.base.hex;
+    *task_ref.at.lock().unwrap() = Some(head.to_owned());
     let pushed = aq_delivery::git_grant::Pushed::At(aq_delivery::git_grant::PushedRef {
         reference: task_ref.task_ref.clone(),
-        head,
+        head: head.to_owned(),
     });
     let headers = super::pushed_ref::headers(&pushed);
     results::record_pushed(&f.state, auth, report, &headers)

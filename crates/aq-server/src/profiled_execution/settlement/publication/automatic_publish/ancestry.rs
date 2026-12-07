@@ -225,6 +225,17 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
         Ok(false) => return Ok(Verdict::Held(NOT_IN_MAIN, Value::Null)),
         Err(_) => return Err(unavailable()),
     }
+    verify_survival(socket, git, base, o, &o.original_head).await
+}
+
+/// Judge the original patch against the edits since its integration commit.
+async fn verify_survival(
+    socket: &std::path::Path,
+    git: &GitTarget,
+    base: &str,
+    o: &Observation,
+    integrated_head: &str,
+) -> Result<Verdict> {
     let repository = diff_patch::Repository {
         repository_id: git.repository_id,
         binding_generation: git.binding_generation,
@@ -240,10 +251,10 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
         }
     };
     let original = read(base, &o.original_head).await;
-    let later = if o.original_head == o.published_head {
+    let later = if integrated_head == o.published_head {
         Ok(None)
     } else {
-        read(&o.original_head, &o.published_head).await.map(Some)
+        read(integrated_head, &o.published_head).await.map(Some)
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),

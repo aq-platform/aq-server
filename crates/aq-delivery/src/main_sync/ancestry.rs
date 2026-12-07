@@ -101,18 +101,19 @@ impl OfferAncestry {
             {
                 return Err(Wait::PrerequisiteNotDelivered { prerequisite });
             }
-            // A result delivered outside AQ (`result.delivery.ancestry`)
-            // requires its exact original head.
+            // An ancestry proof requires its original head. A squash proof
+            // relies on the merge SHA already in delivery_merge_evidence.
             sqlx::query_as(
                 "SELECT DISTINCT task_id, merge_sha FROM ( \
                  SELECT task_id, merge_sha FROM delivery_merge_evidence \
                  WHERE task_id=ANY($1) AND target #>> '{git,repository_id}'=$2 \
                  UNION SELECT task_id, original_head FROM delivery_ancestry_receipts \
-                 WHERE task_id=ANY($1) AND repository_id::text=$2) m \
+                 WHERE task_id=ANY($1) AND repository_id::text=$2 AND evidence->>'kind'=$3) m \
                  ORDER BY task_id, merge_sha",
             )
             .bind(blockers)
             .bind(repository.repository_id.to_string())
+            .bind(crate::delivered_ancestry::KIND)
             .fetch_all(pool)
             .await
             .map_err(|error| {

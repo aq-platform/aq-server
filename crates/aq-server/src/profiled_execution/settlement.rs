@@ -22,6 +22,7 @@ pub use automatic::{
     reworked_without_facts,
 };
 pub use automatic::{complete_by_playbook, recover_held_for_retry, return_by_playbook};
+pub(crate) use automatic::{complete_verified_squash, require_squash_eligible};
 pub use facts::record_facts;
 
 /// The review requirement an offer must name for this validation policy body:
