@@ -1129,6 +1129,7 @@ async fn live_stream_preserves_bytes_and_fences_input(
     let message = stream_frame(&mut node).await.into_text().unwrap();
     let attach: Value = serde_json::from_str(&message).unwrap();
     assert_eq!(attach["kind"], "attach");
+    assert_eq!(attach["protocol"], 1, "the server announces stream v1");
     if fixed {
         assert!(attach.get("columns").is_none() && attach.get("rows").is_none());
         assert_eq!(attach["read_only"], false);
@@ -1148,12 +1149,16 @@ async fn live_stream_preserves_bytes_and_fences_input(
     let ready: Value =
         serde_json::from_str(&stream_frame(&mut browser).await.into_text().unwrap()).unwrap();
     assert_eq!(ready["kind"], "ready");
-    if fixed {
-        assert_eq!(
-            (&ready["columns"], &ready["rows"]),
-            (&json!(120), &json!(40))
-        );
-    }
+    // Stream v1 (protocol/terminal-stream/v1): every pane kind gets its exact
+    // size and a full-repaint signal.
+    assert_eq!(
+        (&ready["columns"], &ready["rows"]),
+        (&json!(120), &json!(40))
+    );
+    assert_eq!(
+        (&ready["version"], &ready["repaint"], &ready["reason"]),
+        (&json!(1), &json!(true), &json!("attach"))
+    );
     // A viewer of a queued attempt's pane is recorded for the stall ladder.
     let viewers: i64 =
         sqlx::query_scalar("SELECT count(*) FROM attempt_terminal_viewers WHERE attempt_id=$1")
@@ -1179,7 +1184,18 @@ async fn live_stream_preserves_bytes_and_fences_input(
         .send(Message::Binary(b"\r".as_slice().into()))
         .await
         .unwrap();
-    for expected in [json!([97]), json!([13])] {
+    // The viewer emulator's terminal replies are dropped; only keys remain.
+    browser
+        .send(Message::Binary(b"\x1b[?1;2c".as_slice().into()))
+        .await
+        .unwrap();
+    browser
+        .send(Message::Binary(
+            b"\x1b]11;rgb:0000/0000/0000\x07b".as_slice().into(),
+        ))
+        .await
+        .unwrap();
+    for expected in [json!([97]), json!([13]), json!([98])] {
         let v: Value =
             serde_json::from_str(&stream_frame(&mut node).await.into_text().unwrap()).unwrap();
         assert_eq!(v["kind"], "input");
@@ -1223,6 +1239,21 @@ async fn live_stream_preserves_bytes_and_fences_input(
             json!({"kind":"resize","columns":100,"rows":30,
                 "connection_id":connection,"generation":generation})
         );
+        // This legacy worker answers no ready, so the server announces the size.
+        let announced: Value =
+            serde_json::from_str(&stream_frame(&mut browser).await.into_text().unwrap()).unwrap();
+        assert_eq!(
+            (
+                &announced["kind"],
+                &announced["columns"],
+                &announced["rows"]
+            ),
+            (&json!("ready"), &json!(100), &json!(30))
+        );
+        assert_eq!(
+            (&announced["repaint"], &announced["reason"]),
+            (&json!(true), &json!("resize"))
+        );
     } else {
         browser
             .send(Message::Text(
@@ -1235,6 +1266,16 @@ async fn live_stream_preserves_bytes_and_fences_input(
         let resized: Value =
             serde_json::from_str(&stream_frame(&mut node).await.into_text().unwrap()).unwrap();
         assert_eq!(resized["columns"], 90);
+        let announced: Value =
+            serde_json::from_str(&stream_frame(&mut browser).await.into_text().unwrap()).unwrap();
+        assert_eq!(
+            (
+                &announced["columns"],
+                &announced["rows"],
+                &announced["reason"]
+            ),
+            (&json!(90), &json!(31), &json!("resize"))
+        );
     }
     let other = Uuid::new_v4();
     let takeover = call(
