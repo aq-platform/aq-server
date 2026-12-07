@@ -281,13 +281,15 @@ async fn synced(mut env: AutoEnv, head: String) -> Held {
 
 /// A result behind the owner's human review gate (no D3 policy actor).
 async fn human_gated() -> AutoEnv {
-    let (mut f, _, mut report) = Box::pin(prepare_with_policy_checks(
+    let (mut f, _, mut report) = Box::pin(prepare_on_checks(
+        fixture().await,
         true,
         true,
         None,
         false,
         Some(settlement_owner39::policy()),
         false,
+        Some((vec![], true)),
     ))
     .await;
     let source = Uuid::new_v4();
@@ -846,3 +848,6 @@ async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge
 
 #[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
+
+#[path = "delivered_ancestry/external_settlement.rs"]
+mod external_settlement;

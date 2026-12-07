@@ -20,7 +20,9 @@ use aq_delivery::{
 };
 use serde::{Deserialize, Serialize};
 
+mod external;
 mod granted;
+pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
 
 /// The owner's receipt: the exact original result it binds, the published main
@@ -212,14 +214,23 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
     if !ci::passed(&o.commands) {
         return Ok(Verdict::Held(CI_FAILED, Value::Null));
     }
+    verify_history(state, base, git, &o.original_head, &o.published_head).await
+}
+
+async fn verify_history(
+    state: &AppState,
+    base: &str,
+    git: &GitTarget,
+    original_head: &str,
+    published_head: &str,
+) -> Result<Verdict> {
     let socket = &state
         .source_retention
         .as_ref()
         .ok_or_else(unavailable)?
         .config
         .git_socket;
-    let contained =
-        main_sync::commit_contains(socket, git, &o.original_head, &o.published_head).await;
+    let contained = main_sync::commit_contains(socket, git, original_head, published_head).await;
     match contained {
         Ok(true) => {}
         Ok(false) => return Ok(Verdict::Held(NOT_IN_MAIN, Value::Null)),
@@ -239,22 +250,17 @@ async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) 
             diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
         }
     };
-    let original = read(base, &o.original_head).await;
-    let later = if o.original_head == o.published_head {
+    let original = read(base, original_head).await;
+    let later = if original_head == published_head {
         Ok(None)
     } else {
-        read(&o.original_head, &o.published_head).await.map(Some)
+        read(original_head, published_head).await.map(Some)
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),
         (Ok(original), Err(PatchError::LimitExceeded { .. })) => {
-            return match diff_patch::unchanged_paths(
-                socket,
-                repository,
-                &original,
-                &o.published_head,
-            )
-            .await
+            return match diff_patch::unchanged_paths(socket, repository, &original, published_head)
+                .await
             {
                 Ok(Some(proof)) => Ok(Verdict::Delivered {
                     patches: json!({"original_sha256":original.sha256,"later_path_proof":proof}),

@@ -91,7 +91,7 @@ async fn recorded(
 
 /// A queued or authorized dispatch not yet sent, or a publication command of
 /// this result still running.
-async fn in_flight(
+pub(super) async fn in_flight(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     report: Uuid,
     superseded: Option<Uuid>,

@@ -30,6 +30,7 @@ pub enum AppError {
     BadRequest(String),
     InputDeadline,
     Conflict(String),
+    ExternalSettlementRefused(&'static str, String),
     DefinitionIdentityConflict,
     RepositoryAdoptionUnavailable(&'static str),
     /// Fixed endpoint diagnostic; never includes database or terminal payloads.
@@ -63,6 +64,7 @@ impl AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
+            | AppError::ExternalSettlementRefused(..)
             | AppError::ExecutionCancelled
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -95,6 +97,7 @@ impl AppError {
                 aq_terminal_relay::Error::InputDeadline.to_string(),
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
+            AppError::ExternalSettlementRefused(code, detail) => (*code, detail.clone()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),

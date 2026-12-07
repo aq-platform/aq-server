@@ -48,7 +48,7 @@ impl Identity {
 }
 /// The admitted repository, report digest and centrally retained commit must all agree.
 pub async fn identity(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     report: Uuid,
     revision: &str,
@@ -70,7 +70,7 @@ pub async fn identity(
     .bind(revision)
     .bind(repository)
     .bind(project)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?
     .ok_or(DeliveryError::InvalidInput(
         "exact retained result not found",
