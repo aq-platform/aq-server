@@ -265,7 +265,11 @@ async fn machine(
     let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
     aq_swarm::machine::record(&state.store.pool, node.id, &report, now)
         .await
-        .map_err(|_| AppError::Internal)?;
+        .map_err(|e| match e {
+            sqlx::Error::Protocol(message) => bad(&message),
+            _ => AppError::Internal,
+        })?;
+    aq_machine_control::recent::forget(node.id).await;
     Ok(Json(serde_json::json!({"recorded": true})))
 }
 

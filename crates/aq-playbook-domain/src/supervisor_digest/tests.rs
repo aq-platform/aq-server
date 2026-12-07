@@ -943,3 +943,55 @@ fn a_provider_login_needing_reload_is_a_global_finding_without_secrets() {
     let text = render(Scope::Global, NOW, &global(&s));
     assert!(text.contains("Provider logins needing a reload"));
 }
+
+#[test]
+fn worker_journal_observations_refresh_without_owner_action() {
+    let (node, boot) = (Uuid::from_u128(12), Uuid::from_u128(13));
+    let journal = serde_json::json!({
+        "node_id": node, "boot_id": boot, "observed_at_ms": NOW,
+        "unavailable": (1..=7).map(|slot| serde_json::json!({"slot":slot,"code":"local_recovery","since_ms":NOW-9_000})).collect::<Vec<_>>()
+    });
+    let view = |journal, now| {
+        aq_machine_control::slots::assemble(
+            12,
+            vec![],
+            false,
+            aq_machine_control::slot_availability::observation(
+                node,
+                Some(boot),
+                Some(serde_json::from_value(journal).unwrap()),
+                NOW as u64,
+                now,
+            ),
+        )
+    };
+    let slots = view(journal.clone(), (NOW + 1_000) as u64);
+    let mut sources = Sources::default();
+    sources
+        .worker_slots
+        .push((node, slots.observation_key(), slots.observation_detail()));
+    let settings = settings();
+    let findings = compose(Scope::Global, NOW, &settings, &sources);
+    let finding = findings
+        .iter()
+        .find(|f| f.signal == Signal::WorkerAvailability)
+        .unwrap();
+    assert!(finding.detail.contains("7 occupied/unavailable, 5 idle"));
+    assert!(finding.detail.contains("local_recovery for 9000ms"));
+    let aged = view(journal.clone(), (NOW + 2_000) as u64);
+    assert_eq!(aged.observation_key(), slots.observation_key());
+    let mut journal = journal;
+    journal["unavailable"] = serde_json::json!([]);
+    let slots = view(journal, (NOW + 2_000) as u64);
+    sources.worker_slots[0] = (node, slots.observation_key(), slots.observation_detail());
+    let clear = compose(Scope::Global, NOW + 2_000, &settings, &sources);
+    let original = finding_set(&findings).unwrap();
+    let cleared = finding_set(&clear).unwrap();
+    assert_ne!(original, cleared);
+    assert!(should_deliver(&clear, &cleared, Some(&original)));
+    assert!(
+        clear
+            .iter()
+            .any(|f| f.signal == Signal::WorkerAvailability && f.detail.contains("12 idle slots"))
+    );
+}
