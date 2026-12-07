@@ -73,6 +73,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "project.delete",
+        "project.admin",
+        "Delete a disabled project (owner or global supervisor): it leaves project.list, task.overview and the dashboard, and its project supervisor stops. Refused with typed blockers (project_enabled, live_attempts, held_attempts, pending_deliveries, open_operations) until none is left. Its task, result and audit history and its revisions stay readable by ID; the GitHub repository is never deleted. Retry with the same operation_id",
+        post_route(
+            "/api/projects/{id}/delete",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is deleted; recorded with who deleted it and when"}}}"#,
+        ),
+    ),
+    owner_write(
         "project.pause",
         "project.admin",
         "Pause a project: it admits no new attempt and runs no delivery merge until it is resumed; running attempts continue",
