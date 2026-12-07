@@ -290,7 +290,7 @@ pub async fn inspect(
         "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,
     });
-    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 237;
+    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 238;
     if state_format >= PHASE_PREPARE_FAILURE_FORMAT
         && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT failure FROM profiled_phase_prepare_failures WHERE attempt_id=$1",
