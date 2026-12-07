@@ -232,6 +232,17 @@ question, `asked_at_ms` and `expires_at_ms`. `answer`, `answered_at_ms` and
 dashboard-actions-1 kind `question.answer`. Fixtures:
 `question-inbox-{open,closed}.json` and `question-detail.json`.
 
+`questions.result_link@1` (enabled with `questions.read`) adds three item
+fields, null for a free-text question without a link (older servers omit
+them): `options`, the 2..10 creator-defined `{option_id, label}` in display
+order; `selected_option_id`, the chosen option once a choice question is
+answered (`answer` then holds its label); and `result`, the one exact result
+revision the question is linked to, `{result_id, revision}`. The list takes
+`result_id` with `result_revision` (both or neither; 422 otherwise) and then
+returns only questions linked to exactly that revision; the cursor is bound to
+the filter. A choice question is answered with `question.answer` payload
+`{operation_id, expected_revision, option_id}`.
+
 Provider usage may include `reset_credits` per account. Its state is `known`,
 `unknown`, or `unavailable`; a known count of zero is distinct from a null
 count. `grants: null` means details were not supplied and `[]` means an empty

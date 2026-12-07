@@ -120,6 +120,7 @@ fn outcome(error: Error) -> Outcome {
         Error::Invalid
         | Error::Forbidden
         | Error::DeadlineExpired
+        | Error::DeadlineElapsed
         | Error::RollbackUnavailable(_) => Disposition::Rejected,
         Error::Conflict | Error::Fenced => Disposition::Conflict,
         Error::Overloaded | Error::Unknown => Disposition::Unknown,

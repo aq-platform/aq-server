@@ -18,6 +18,7 @@ use common::profiled::{Fixture, NOW, artifact, fixture, insert};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
+mod cumulative;
 fn text(s: &str) -> Text {
     Text::new(s).unwrap()
 }

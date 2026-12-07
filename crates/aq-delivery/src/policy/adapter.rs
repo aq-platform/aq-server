@@ -33,6 +33,25 @@ pub struct PullRequest {
     pub mergeability: Mergeability,
 }
 
+/// A task branch's pull request into a base branch, as the forge's detail
+/// read reports it: the branch it came from and, once merged, its merge commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskPullRequest {
+    pub pull_request: PullRequest,
+    /// The short head branch name (`aq/<task>`).
+    pub head_branch: String,
+    /// GitHub's `merge_commit_sha` of a merged pull request.
+    pub merge_sha: Option<String>,
+}
+
+/// Whether a branch is protected (classic protection or an active ruleset),
+/// and the check names that protection requires before a merge.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseProtection {
+    pub protected: bool,
+    pub required_checks: Vec<String>,
+}
+
 /// Check results for a PR's current head.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Checks {
@@ -164,8 +183,36 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<PullRequest>;
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// The one merged pull request from `head_branch` into `base_branch`,
+    /// read without any write. `None` when none of them merged; more than one
+    /// merged pull request for the same branch is a protocol error.
+    async fn merged_task_pull_request(
+        &self,
+        _repo: &GitHubRepository,
+        _head_branch: &str,
+        _base_branch: &str,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Whether `branch` is protected, and the checks its protection requires.
+    async fn base_protection(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<BaseProtection> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Every reported check and commit status on the default branch head.
     async fn default_branch_checks(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// All reported checks, including the required App-pinned checks, on the
+    /// current protected base. Used when reviewing an integrated revision.
+    async fn protected_branch_checks(
         &self,
         _repo: &GitHubRepository,
         _branch: &str,

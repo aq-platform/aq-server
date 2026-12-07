@@ -125,3 +125,67 @@ async fn global_supervisor_and_owner_keep_access_to_questions_across_projects() 
     assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
 }
+
+/// The supervisor reaches the same decision as the Decisions and Results
+/// pages: it filters by the exact result revision and answers one choice.
+#[tokio::test]
+async fn project_supervisor_answers_a_choice_question_linked_to_a_result_revision() {
+    let o = project_owner().await;
+    let linked = question(&o, o.project).await;
+    let legacy = question(&o, o.project).await;
+    let (result, revision) = (Uuid::new_v4(), "ab".repeat(32));
+    let choices = json!([
+        {"option_id":"restore_branch","label":"Restore branch"},
+        {"option_id":"publish_new_branch","label":"Publish new branch"},
+        {"option_id":"drop_change","label":"Drop change"},
+    ]);
+    sqlx::query("UPDATE question_decisions SET options=$2,result_id=$3,result_revision=$4 WHERE decision_id=$1")
+        .bind(linked).bind(&choices).bind(result).bind(&revision).execute(&o.f.pool).await.unwrap();
+    let filter = |revision: &str| json!({"params":{"result_id":result,"result_revision":revision}});
+    let (status, list) = o.command("question.list", filter(&revision)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["items"][0]["decision_id"], json!(linked));
+    assert_eq!(list["items"][0]["options"], choices);
+    assert_eq!(
+        list["items"][0]["result"],
+        json!({"result_id":result,"revision":revision})
+    );
+    let (status, other) = o.command("question.list", filter(&"cd".repeat(32))).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert!(other["items"].as_array().unwrap().is_empty(), "{other}");
+    // Text for a choice question, or a choice for a free-text one, is refused.
+    let choice = |id: Uuid, option: &str| json!({"operation_id":Uuid::new_v4(),"params":{"decision_id":id,"expected_revision":"1","option_id":option}});
+    for request in [
+        answer(linked),
+        choice(legacy, "drop_change"),
+        choice(linked, "maybe"),
+    ] {
+        let (status, out) = o.command("question.answer", request).await;
+        assert!(status.is_client_error(), "{status}: {out}");
+    }
+    let (status, out) = o
+        .command("question.answer", choice(linked, "publish_new_branch"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
+    let (status, show) = o
+        .command("question.show", json!({"params":{"decision_id":linked}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{show}");
+    assert_eq!(show["item"]["selected_option_id"], "publish_new_branch");
+    assert_eq!(show["item"]["answer"], "Publish new branch");
+    assert_eq!(show["item"]["decision_revision"], "2");
+    let (status, out) = o
+        .command("question.answer", choice(linked, "drop_change"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["disposition"], "conflict", "{out}");
+    let revision: i64 =
+        sqlx::query_scalar("SELECT decision_revision FROM question_decisions WHERE decision_id=$1")
+            .bind(legacy)
+            .fetch_one(&o.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(revision, 1, "the free-text question was not answered");
+}

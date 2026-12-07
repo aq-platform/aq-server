@@ -9,10 +9,11 @@ when no source file is newer than the crate's last compile, so mtimes copied
 from another checkout can make it reuse a binary built from other sources.
 Touching every source fixes that but rebuilds every path crate, every time.
 
-This script keeps STATE (inside the cache) as path -> (content hash, mtime)
-for every file and directory under ROOT. On each run a path keeps its stored
-mtime while its content equals the stored hash, and gets the current time when
-its content is new or changed. Invariant: a stored mtime m for content c means
+This script keeps STATE (CACHE/.aq-content-mtimes.json, CACHE being the
+cargo target directory) as path -> (content hash, mtime) for every file and
+directory under ROOT. On each run a path keeps its stored mtime while its
+content equals the stored hash, and gets the current time when its content
+is new or changed. Invariant: a stored mtime m for content c means
 every build in this cache since m saw exactly c, because any build that saw
 other content reset m. A cargo unit compiled at or after m therefore read c,
 and a unit compiled before m is stale by cargo's own check. Only crates whose
@@ -27,18 +28,30 @@ Soundness requires that every cargo build using the cache runs this script
 first, against the same build path. Give the cache an id that only builds
 running this script use, and change that id if the scheme changes. STATE is
 written before cargo runs, so a failed build cannot leave units compiled from
-content the state does not record. Missing, unreadable or foreign STATE, and
-a clock that moved backwards, make every path new (a full rebuild).
+content the state does not record. Missing, unreadable or foreign STATE makes
+every path new: each then carries the current time, which is newer than every
+cached unit, so cargo rebuilds every path crate.
+
+That last step, and the invariant, hold only while the clock is ahead of the
+cache. A clock that moved backwards (a stored mtime, or any file or directory
+in CACHE, at or after the current time) leaves cached units that look newer
+than any mtime this script could give a changed input, so cargo would reuse
+units compiled from old content. When the cache bears the ownership marker
+created on its first empty build, the script clears its contents before
+it marks every path new: a cold build instead of a stale binary. If CACHE
+is unowned or cannot be cleared, the script stops before cargo runs.
 """
 
 import hashlib
 import json
 import os
+import shutil
 import stat
 import sys
 import time
 
 FORMAT = "aq-content-mtimes/1"
+STATE = ".aq-content-mtimes.json"
 
 
 def digest_file(path):
@@ -89,6 +102,54 @@ def load_state(path):
         return {}
 
 
+def check_cache(cache, roots):
+    """Refuse a CACHE that this script must not clear: a symlink, a file, or one overlapping the inputs."""
+    if os.path.islink(cache) or (os.path.lexists(cache) and not os.path.isdir(cache)):
+        raise SystemExit(f"content-mtimes: CACHE must be a directory, not a symlink or file: {cache}")
+    real = os.path.realpath(cache)
+    cwd = os.path.realpath(os.getcwd())
+    if real == os.path.dirname(real) or real == cwd or cwd.startswith(real + os.sep):
+        raise SystemExit(f"content-mtimes: CACHE must not contain the build directory: {cache}")
+    for root in roots:
+        r = os.path.realpath(root)
+        if real == r or real.startswith(r + os.sep) or r.startswith(real + os.sep):
+            raise SystemExit(f"content-mtimes: CACHE must not overlap the input {root}: {cache}")
+
+
+def cache_ahead(cache, now):
+    """Whether any file or directory inside cache has an mtime at or after now (symlinks not followed)."""
+    try:
+        with os.scandir(cache) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=False)
+                if st.st_mtime_ns >= now:
+                    return True
+                if stat.S_ISDIR(st.st_mode) and cache_ahead(entry.path, now):
+                    return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def clear_cache(cache):
+    """Delete everything inside cache, keeping the directory itself (it may be a mount point)."""
+    try:
+        with os.scandir(cache) as it:
+            entries = list(it)
+        for entry in entries:
+            if entry.name == ".aq-build-cache-owner":
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)  # Unlinks symlinks inside; never follows them.
+            else:
+                os.unlink(entry.path)
+    except OSError as error:
+        raise SystemExit(
+            f"content-mtimes: cannot clear {cache}, whose cached builds are ahead of the clock ({error}). "
+            "Do not build from it: delete the cache (or select a fresh build-owned target), then build again."
+        ) from error
+
+
 def write_state(path, cwd, entries):
     tmp = path + ".tmp"
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -103,13 +164,31 @@ def main(argv):
     if len(argv) < 3:
         raise SystemExit("usage: content-mtimes.py STATE ROOT...")
     state_path, roots = argv[1], argv[2:]
+    cache = os.path.dirname(os.path.abspath(state_path))
+    target = os.environ.get("CARGO_TARGET_DIR") or "target"
+    if os.path.basename(state_path) != STATE or os.path.abspath(target) != cache:
+        raise SystemExit("content-mtimes: CACHE must be the build's Cargo target directory and state must be " + STATE)
     for root in roots:
         if os.path.isabs(root) or os.path.normpath(root).startswith(".."):
             raise SystemExit(f"content-mtimes: ROOT must be relative to the build directory: {root}")
+    check_cache(cache, roots)
+    os.makedirs(cache, exist_ok=True)
+    owner = os.path.join(cache, ".aq-build-cache-owner")
+    identity = os.path.realpath(os.getcwd()) + "\n" + os.path.realpath(cache) + "\n"
+    if not os.listdir(cache):
+        with open(owner, "x", encoding="utf-8") as marker:
+            marker.write(identity)
     now = time.time_ns()
     previous = load_state(state_path)
-    if any(m >= now for _, m in previous.values()):
-        print("content-mtimes: stored mtime is in the future; treating every input as new")
+    if any(m >= now for _, m in previous.values()) or cache_ahead(cache, now):
+        print(f"content-mtimes: the cache is ahead of the clock; clearing {cache} and treating every input as new")
+        if os.path.islink(owner) or not os.path.isfile(owner):
+            raise SystemExit("content-mtimes: unowned future-dated cache; select a fresh build-owned target cache")
+        with open(owner, encoding="utf-8") as marker:
+            if marker.read() != identity:
+                raise SystemExit("content-mtimes: cache owner changed; select a fresh build-owned target cache")
+        clear_cache(cache)
+        os.utime(owner, ns=(now, now))
         previous = {}
     entries = scan(roots)
     changed = {p for p, (_, h) in entries.items() if previous.get(p, (None,))[0] != h}

@@ -68,6 +68,20 @@ git_socket = "/run/aq-git/central.sock"
 [updates]
 spool_dir = "/updater"
 
+# Owner notifications to Discord (supervisor owner escalations and attention
+# episodes). The webhook URL is a credential: keep it only in the secret file,
+# an owner-only regular file (mode 0600, owned by the server UID 10001, one
+# link) in the vault directory. A missing file leaves the destination
+# unavailable, which escalations report. Raise `revision` when the file
+# changes. Each project then needs a route (POST /api/notifications/routes)
+# naming endpoint_key "discord-owner"; see docs/operations/supervisors.md.
+# [notifications]
+# revision = 1
+# [[notifications.endpoints]]
+# key = "discord-owner"
+# revision = 1
+# secret_file = "/vault/discord-owner-webhook"
+
 # Intelligence registry (optional; shown for the docker-local Claude and Codex
 # executors). Keep it commented until the values below are your installation's.
 #

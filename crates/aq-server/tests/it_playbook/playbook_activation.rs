@@ -303,9 +303,12 @@ async fn get(base: &str, path: &str) -> Value {
 
 async fn get_when(base: &str, path: &str, observed: impl Fn(&Value) -> bool) -> Value {
     // Inspection reads queue on the single owner thread behind a drive quantum
-    // (up to 8 transitions, ~1-2s in unoptimized test builds) and report 503
-    // playbook_storage_unknown when that outlasts the 2s inspect deadline.
-    // Re-reading is idempotent; every other status still fails immediately.
+    // (up to 8 transitions, ~1-2s in unoptimized test builds). When that
+    // outlasts the 2s inspect deadline the owner is busy: 429
+    // playbook_capacity_exhausted, retryable. It was 503
+    // playbook_storage_unknown, which a reader cannot tell from a broken
+    // server (task c7a1e3f0); a 503 now fails at once, like any other status.
+    // Re-reading is idempotent.
     for attempt in 1.. {
         let r = client()
             .get(format!("{base}{path}"))
@@ -315,7 +318,7 @@ async fn get_when(base: &str, path: &str, observed: impl Fn(&Value) -> bool) -> 
             .unwrap();
         let status = r.status();
         let body: Value = r.json().await.unwrap();
-        if status == 503 && body["code"] == "playbook_storage_unknown" && attempt < 5 {
+        if status == 429 && body["code"] == "playbook_capacity_exhausted" && attempt < 5 {
             continue;
         }
         assert!(status.is_success(), "{status}: {body}");
@@ -981,6 +984,22 @@ async fn inspection_discovers_actual_admissions_runs_and_public_timeline() {
     assert!(detail["run"]["waiting"].is_null());
     let (parallel_list, parallel_detail) =
         tokio::join!(get(&base, list_path), get(&base, &detail_path));
+    // Task c7a1e3f0: a host command holds the namespace row lock while it
+    // reads the graph (seconds when a service is slow). Inspection reads,
+    // per run and the bounded list, do not wait on it: it used to take the
+    // same lock and fail after the 500 ms lock timeout.
+    let pool = s.f.db.pool().await;
+    let mut host_command = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM playbook_namespaces WHERE namespace_id=$1 FOR UPDATE")
+        .bind(s.namespace)
+        .execute(&mut *host_command)
+        .await
+        .unwrap();
+    let (locked_list, locked_detail) =
+        tokio::join!(get(&base, list_path), get(&base, &detail_path));
+    host_command.rollback().await.unwrap();
+    assert_eq!(locked_list["items"][0]["id"], json!(run));
+    assert_eq!(locked_detail["run"]["id"], run);
     assert_eq!(parallel_list["api_version"], "playbooks-inspection-1");
     assert_eq!(parallel_detail["run"]["id"], run);
     assert!(detail["receipts"]["revision"].is_string());

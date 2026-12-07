@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 mod ancestry;
 mod follower;
-pub use ancestry::OfferAncestry;
+pub use ancestry::{OfferAncestry, commit_contains};
 pub use follower::{MainFollower, sync_bound};
 
 /// The named ref of one repository binding that a project follows.
