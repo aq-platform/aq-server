@@ -194,8 +194,11 @@ new `operation_id` and a `target` containing `machine_id`, `node_id`, the
 launch's `boot_id`, the runtime `slot`, `expected_attempt_id` and
 `expected_generation`. The server resolves the project's identity from the
 sealed launch and slot assignment. The current receiver boot can differ from
-the launch boot when a hold survives a restart. The slot must be held in a
-fresh report from the current boot.
+the launch boot when a hold survives a restart. For a cancelling attempt with
+an unreleased compute claim, the supervisor can also request a fresh diagnosis
+when the slot appears available. This read requires the receiver boot to match
+the launch boot. The receiver looks up the requested generation's journal,
+including its retained history if a new attempt occupies the slot.
 
 Repeat the operation ID with the same target to retry. Poll
 `worker.hold_diagnosis.show` with that operation ID. A completed diagnosis can
@@ -205,6 +208,12 @@ for a server-side evidence gap, including an offline or older receiver. The
 server accepts evidence for 60 seconds after the request and fences it against
 changes in boot, hold and slot assignment. Request a new operation after the
 window expires.
+
+For an available slot, inspect `result.diagnosis.available_slot`. A stopped
+state includes a local stop-proof digest for the exact launch. A running state
+records a live observation. An unknown state names the evidence gap. The
+diagnostic receipt is read-only. Source custody, effects and settlement still
+use their normal owners.
 
 The worker uses the same diagnostic endpoint and empty v1 poll body, with
 `X-AQ-Receiver-Version: 2` and

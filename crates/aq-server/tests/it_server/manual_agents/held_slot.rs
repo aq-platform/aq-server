@@ -334,10 +334,84 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
         .unwrap();
     let mut old_boot_ack = ack;
     old_boot_ack["operation_id"] = json!(reboot_id);
-    assert_eq!(receipt(old_boot_ack).await.0, StatusCode::CONFLICT);
+    assert_eq!(receipt(old_boot_ack.clone()).await.0, StatusCode::CONFLICT);
     let stale_boot = read(&supervisor, show).await.1;
     assert_eq!(stale_boot["reason"], "stale_boot");
     assert!(stale_boot["result"].is_null());
+
+    // The same-boot receiver now reports this cancelling claim's slot available.
+    sqlx::query("UPDATE held_slot_diagnostics SET expires_at_ms=$1 WHERE operation_id=$2")
+        .bind(now as i64 - 1)
+        .bind(reboot_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE delegated_node_boots SET boot_id=$2 WHERE node_id=$1")
+        .bind(node)
+        .bind(boot)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fresh = chrono::Utc::now().timestamp_millis() as u64;
+    report.observed_at_ms = fresh;
+    let inventory = report.slot_availability.as_mut().unwrap();
+    inventory.boot_id = boot;
+    inventory.observed_at_ms = fresh;
+    inventory.unavailable.clear();
+    aq_swarm::machine::record(&pool, node, &report, fresh)
+        .await
+        .unwrap();
+    compatible_poll(&worker, &f.credential).await;
+    let denied = queue(
+        &supervisor,
+        json!({"operation_id":Uuid::new_v4(),"target":target}),
+    )
+    .await;
+    assert_eq!(denied.1["reason"], "slot_not_reported_held");
+    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{status}',to_jsonb('cancelling'::text)) WHERE attempt_id=$1")
+        .bind(attempt).execute(&pool).await.unwrap();
+    let available_id = Uuid::new_v4();
+    let req = json!({"operation_id":available_id,"target":target});
+    assert_eq!(queue(&outside, req.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(queue(&supervisor, req).await.1["status"], "queued");
+    assert_eq!(
+        compatible_poll(&worker, &f.credential).await["operation_id"],
+        json!(available_id)
+    );
+    let replacement = Uuid::new_v4();
+    let mut available_ack = old_boot_ack;
+    available_ack["operation_id"] = json!(available_id);
+    let observed = &mut available_ack["report"]["details"]["diagnosis"];
+    observed["observed_at_ms"] = json!(fresh);
+    for key in [
+        "hold_code",
+        "hold_attempt_id",
+        "journal_attempt",
+        "missing_evidence",
+    ] {
+        observed[key] = Value::Null;
+    }
+    observed["available_slot"] = json!({"state":"stopped","reason":null,"launched":true,
+        "boot_id":boot,"generation":generation,"journal_revision":22,"stop_proof_digest":"c".repeat(64),
+        "reused_by_attempt_id":replacement,"inventory_stale":null});
+    let mut forged = available_ack.clone();
+    forged["report"]["details"]["diagnosis"]["available_slot"]["boot_id"] = json!(current_boot);
+    assert_eq!(receipt(forged).await.0, StatusCode::CONFLICT);
+    assert_eq!(receipt(available_ack).await.0, StatusCode::OK);
+    let result = read(&supervisor, json!({"operation_id":available_id}))
+        .await
+        .1;
+    let evidence = &result["result"]["diagnosis"]["available_slot"];
+    assert_eq!(evidence["state"], "stopped");
+    assert_eq!(evidence["slot_reused"], true);
+    assert!(evidence.get("reused_by_attempt_id").is_none());
+    let held: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(held);
 }
 
 #[test]
