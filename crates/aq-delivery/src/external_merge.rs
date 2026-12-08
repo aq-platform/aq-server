@@ -77,6 +77,14 @@ pub struct Claim<'a> {
 pub trait Lineage: Send + Sync {
     /// Whether `ancestor` is `descendant` or one of its ancestors.
     async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool>;
+    /// Exact later patch restricted to all original paths, with the verified selection digest.
+    async fn original_paths_patch(
+        &self,
+        _original: &Patch,
+        _target: &str,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        Err(PatchError::Unsupported)
+    }
     /// The exact full-index patch from `base` to `target`.
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError>;
 }
@@ -90,6 +98,22 @@ pub struct CentralLineage<'a> {
 impl Lineage for CentralLineage<'_> {
     async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         crate::main_sync::commit_contains(self.socket, &self.git, ancestor, descendant).await
+    }
+    async fn original_paths_patch(
+        &self,
+        original: &Patch,
+        target: &str,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        diff_patch::selected_patch(
+            self.socket,
+            diff_patch::Repository {
+                repository_id: self.git.repository_id,
+                binding_generation: self.git.binding_generation,
+            },
+            original,
+            target,
+        )
+        .await
     }
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
         let repository = diff_patch::Repository {
