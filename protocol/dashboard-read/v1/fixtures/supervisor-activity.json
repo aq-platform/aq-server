@@ -1,0 +1,23 @@
+{
+  "api_version": "supervisor-activity-1",
+  "server_time_ms": 1765151341000,
+  "scope": {
+    "kind": "project_supervisor",
+    "conversation_id": "6f0d9a52-3b7e-4c1a-9d2f-8e4b5c6a7d10",
+    "project_id": "c2a4e6f8-1b3d-4f5a-8c7e-9d0b1a2c3e4f"
+  },
+  "session_instance_id": "0b8e7c6d-5a4f-4e3d-9c2b-1a0f9e8d7c6b",
+  "phase": "running",
+  "activity": "reading",
+  "tool_name": null,
+  "observed_at_ms": 1765151339000,
+  "freshness": "fresh",
+  "fresh_until_ms": 1765151460000,
+  "source": "inferred",
+  "recent_actions": [
+    {"command_name": "message.inbox", "at_ms": 1765151339000, "outcome": "ok"},
+    {"command_name": "gh", "at_ms": 1765151200000, "outcome": "failed"},
+    {"command_name": null, "at_ms": 1765151100000, "outcome": "refused"},
+    {"command_name": "supervisor.post", "at_ms": 1765150900000, "outcome": "ok"}
+  ]
+}
