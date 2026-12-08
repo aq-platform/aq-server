@@ -672,6 +672,23 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
     }
 }
 
+/// A current owner route (`task.route.set` stores `i: any`) limits the harnesses: the
+/// preferred open cell on another harness is not chosen, and with no capacity on the
+/// required harness the task waits instead of taking the alternate.
+#[tokio::test]
+async fn provider_capacity_honors_a_current_owner_harness_route() {
+    let owner = |h: &str| json!({"c":"standard-high","h":[h],"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner("claude")});
+    limits(&c, 1, 1).await;
+    provider_offer(&c, "anthropic", "model-b").await;
+
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner("opencode")});
+    limits(&c, 0, 1).await;
+    assert_capacity_wait(&c).await;
+}
+
 #[tokio::test]
 async fn provider_capacity_wait_does_not_charge_a_blocked_successor() {
     let c = two_provider_capacity_case().await;
