@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """content-mtimes.py against real cargo: a shared target, branch switches with misleading mtimes."""
+import hashlib
 import json
 import os
 import re
@@ -179,7 +180,7 @@ class ContentMtimesTests(unittest.TestCase):
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= self.run_build()[0])
         data = json.loads(state.read_text())
         data["entries"] = {p: [h, time.time_ns() + 10**12] for p, (h, _) in data["entries"].items()}
-        state.write_text(json.dumps(data))
+        self.write_coherent_state(data)
         self.checkout(mtime=OLD)
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= self.run_build()[0])
 
@@ -203,6 +204,14 @@ class ContentMtimesTests(unittest.TestCase):
         self.assertTrue({"app", "lib", "other", "scan", "tool"} <= rebuilt)
 
 
+    def write_coherent_state(self, data):
+        """Adjust saved timestamps while keeping the record bound to this cache."""
+        payload = json.dumps(data).encode()
+        (self.cache / ".aq-content-mtimes.json").write_bytes(payload)
+        owner = self.cache / ".aq-build-cache-owner"
+        identity = b"".join(owner.read_bytes().splitlines(keepends=True)[:2])
+        owner.write_bytes(identity + hashlib.sha256(payload).hexdigest().encode() + b"\n")
+
     def advance_cache(self, ns, state=True):
         """Move the cache ahead of the clock: its files' and directories' mtimes, and (state) the stored ones."""
         path = self.cache / ".aq-content-mtimes.json"
@@ -210,7 +219,7 @@ class ContentMtimesTests(unittest.TestCase):
             data = json.loads(path.read_text())
             for entry in data["entries"].values():
                 entry[1] += ns
-            path.write_text(json.dumps(data))
+            self.write_coherent_state(data)
         for path in sorted(self.cache.rglob("*"), key=lambda p: -len(p.parts)):  # Files before their directories.
             if state or path.name != ".aq-content-mtimes.json":
                 st = os.lstat(path)
@@ -254,6 +263,38 @@ class ContentMtimesTests(unittest.TestCase):
         self.checkout(mtime=OLD)  # Switching back after the recovery rebuilds only what changed.
         self.assertEqual(self.run_build(), ({"lib", "app"}, ("lib-a other 2 2", "tool-a")))
 
+    def test_invalid_entry_with_a_populated_cache_never_yields_old_source(self):
+        self.checkout()
+        self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+        source = "crates/lib/src/lib.rs"
+        lib_b = 'pub const NAME: &str = "lib-b";\n'
+        self.checkout({source: lib_b}, mtime=OLD)
+        state = self.cache / ".aq-content-mtimes.json"
+        data = json.loads(state.read_text())
+        data["entries"][source] = [hashlib.sha256(b"f\0" + lib_b.encode()).hexdigest(), False]
+        state.write_text(json.dumps(data))
+
+        self.assertEqual(self.run_build()[1], ("lib-b other 2 2", "tool-a"))
+        self.assertEqual(self.run_build(), (set(), ("lib-b other 2 2", "tool-a")))
+
+    def test_future_artifacts_with_missing_or_malformed_state_recover(self):
+        lib_b = {"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}
+        for index, bad_state in enumerate((None, "[]", '{"format":"aq-content-mtimes/1"}')):
+            with self.subTest(bad_state=bad_state):
+                self.cache = self.tmp / f"cache-{index}"
+                self.env["CARGO_TARGET_DIR"] = str(self.cache)
+                self.checkout(mtime=OLD)
+                self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+                self.advance_cache(3600 * 10**9, state=False)
+                state = self.cache / ".aq-content-mtimes.json"
+                if bad_state is None:
+                    state.unlink()
+                else:
+                    state.write_text(bad_state)
+                self.checkout(lib_b, mtime=OLD)
+                self.assertEqual(self.run_build()[1], ("lib-b other 2 2", "tool-a"))
+                self.assertEqual(self.run_build(), (set(), ("lib-b other 2 2", "tool-a")))
+
     def test_refuses_a_cache_it_must_not_clear(self):
         self.checkout()
         for cache in ("crates", "crates/lib", ".", "..", str(self.build / "Cargo.toml")):
@@ -267,14 +308,31 @@ class ContentMtimesTests(unittest.TestCase):
     def test_unowned_future_cache_keeps_its_contents(self):
         self.checkout()
         self.run_build()
-        (self.cache / ".aq-build-cache-owner").unlink()
         self.advance_cache(3600 * 10**9)
+        (self.cache / ".aq-build-cache-owner").unlink()
         binary = self.cache / "debug/app"
         original = binary.read_bytes()
         with self.assertRaises(subprocess.CalledProcessError) as refused:
             self.run_build()
         self.assertIn(b"select a fresh build-owned target", refused.exception.stderr)
         self.assertEqual(binary.read_bytes(), original)
+
+    def test_unowned_cache_without_state_keeps_its_contents(self):
+        self.checkout()
+        self.assertEqual(self.run_build()[1], ("lib-a other 2 2", "tool-a"))
+        (self.cache / ".aq-build-cache-owner").unlink()
+        state = self.cache / ".aq-content-mtimes.json"
+        state.unlink()
+        binary = self.cache / "debug/app"
+        original = binary.stat()
+        self.checkout({"crates/lib/src/lib.rs": 'pub const NAME: &str = "lib-b";\n'}, mtime=OLD)
+
+        with self.assertRaises(subprocess.CalledProcessError) as refused:
+            self.run_build()
+        self.assertIn(b"select a fresh build-owned target", refused.exception.stderr)
+        self.assertEqual(binary.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(binary.stat().st_ino, original.st_ino)
+        self.assertFalse(state.exists())
 
 
 if __name__ == "__main__":
