@@ -54,6 +54,12 @@ in-flight step that the next run finishes or rolls back, and a hard stop
 6. Wait up to `ready_timeout_secs` for `aq-server readiness` to report the
    image's revision and state format with `database: ok`, and for
    `dependency-readiness` to report `ready`. Migrations run in this window.
+   With `[deploy] playbook_namespace` set, also wait the same time for
+   `aq playbook status` to name that installation playbook namespace with
+   `automatic_driver_state` `active`. A 503 `playbooks_unavailable` (its
+   message names the refused namespace, the project binding revision and the
+   remedy), another namespace or a driver that never becomes active fails the
+   release. Rollback readiness does not wait for the driver.
 7. Wait up to `reconnect_timeout_secs` for every worker node that was online to
    report again. One sleeping machine only logs a warning; none at all is a
    failure.
@@ -223,6 +229,7 @@ poll_secs = 5
 backups_keep = 5
 command_timeout_secs = 120
 backup_timeout_secs = 1800      # pg_dump, pg_restore, docker pull
+playbook_namespace = "<[playbooks.namespace] namespace_id of the installation routing namespace>"
 
 [compose]
 project_name = "aq-ms1"

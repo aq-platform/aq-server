@@ -49,6 +49,7 @@ REVISION = "org.opencontainers.image.revision"
 STATE_FORMAT = "io.agent-q.state-format"
 # The Compose server image exposes its worker HTTP listener here.
 WORKER_PORT = "8081/tcp"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 PG_ENV = 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec "$@"'
 
 
@@ -77,6 +78,7 @@ class Config:
     project_dir: Path
     files: tuple
     env_files: tuple
+    playbook_namespace: str = ""
 
     @staticmethod
     def load(path):
@@ -94,7 +96,10 @@ class Config:
             backup_timeout_secs=deploy.get("backup_timeout_secs", 1800),
             project_name=compose["project_name"], project_dir=Path(compose["project_dir"]),
             files=tuple(compose["files"]), env_files=tuple(compose.get("env_files", ())),
+            playbook_namespace=deploy.get("playbook_namespace", ""),
         )
+        if cfg.playbook_namespace and not re.fullmatch(UUID, cfg.playbook_namespace):
+            raise ValueError("playbook_namespace must be the installation playbook namespace's UUID")
         if cfg.backups_keep < 1:
             raise ValueError("backups_keep must be at least 1: the newest backup is the rollback")
         if not cfg.state_dir.is_absolute() or not cfg.project_dir.is_absolute():
@@ -315,6 +320,10 @@ class Host:
     def supervisors(self):
         return self.aq("supervisor", "list")["supervisors"]
 
+    def playbook_status(self):
+        # A refused owner startup answers 503; its message (in the error) names the namespace and remedy.
+        return self.aq("playbook", "status")
+
     def set_availability(self, available, generation):
         self.aq("swarm", "availability", "set", "--available", str(available).lower(),
                 "--expected-generation", str(generation), "--operation-id", str(uuid.uuid4()),
@@ -415,6 +424,18 @@ class Deployer:
         return {n["node"]["id"]: n["last_seen_at"] for m in self.host.swarm()["machines"]
                 for n in m["nodes"] if n.get("health") == "online"}
 
+    def installation_driver_ready(self):
+        """The installation playbook namespace is served and its automatic driver is active."""
+        expected = self.cfg.playbook_namespace
+        status = self.host.playbook_status()
+        found = (status.get("namespace") or {}).get("namespace_id")
+        if found != expected:
+            raise Failure(f"playbook status names namespace {found}, not the installation namespace {expected}")
+        driver = status.get("automatic_driver_state")
+        if driver != "active":
+            raise Failure(f"installation playbook driver is {driver}: {status.get('automatic_driver_reason')}")
+        return True
+
     def ready(self, rel):
         if self.host.running_image() != rel["id"]:
             return False
@@ -428,6 +449,10 @@ class Deployer:
         while True:
             eventually(self.host, self.cfg.ready_timeout_secs, lambda: self.ready(rel), f"readiness of {rel['revision'][:12]}")
             log(f"server ready at {rel['revision'][:12]}, state format {rel['state_format']}")
+            if self.cfg.playbook_namespace:
+                eventually(self.host, self.cfg.ready_timeout_secs, self.installation_driver_ready,
+                           f"installation playbook driver of {self.cfg.playbook_namespace}")
+                log("installation playbook driver active")
             try:
                 eventually(self.host, self.cfg.ready_timeout_secs,
                            lambda: self.host.worker_listener_ready(rendered), "host-published worker listener")
