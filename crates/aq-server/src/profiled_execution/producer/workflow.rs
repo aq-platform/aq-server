@@ -23,7 +23,7 @@ use aq_admission::{
     control::NativePollPage,
     transport::{Poll, TransportDocument},
 };
-use aq_machine_control::{hold_memo, holds};
+use aq_machine_control::{hold_memo, holds, skip_memo};
 use aq_profiled_state::git_author::PollDelivery;
 use aq_role_settings::refusals::{OfferRefusal, RefusedTask, SlotResources as Slot, SourceFailure};
 use aq_routing::Placement;
@@ -369,6 +369,8 @@ struct PollDiagnostics<'a> {
     known: std::sync::atomic::AtomicBool,
     /// Held tasks answered from memory this poll: they record no decision of their own.
     unchanged: std::sync::Mutex<Vec<Uuid>>,
+    /// Each task's latest reason this poll, kept with capture off too ([`skip_memo`]).
+    reasons: std::sync::Mutex<std::collections::BTreeMap<Uuid, &'static str>>,
 }
 
 impl<'a> PollDiagnostics<'a> {
@@ -379,6 +381,7 @@ impl<'a> PollDiagnostics<'a> {
             operation: request.operation_id,
             known: Default::default(),
             unchanged: Default::default(),
+            reasons: Default::default(),
         }
     }
 
@@ -392,6 +395,9 @@ impl<'a> PollDiagnostics<'a> {
     }
 
     fn record(&self, task: Option<Uuid>, reason: &'static str) {
+        if let (Some(task), Ok(mut reasons)) = (task, self.reasons.lock()) {
+            reasons.insert(task, reason);
+        }
         if let Some(capture) = self.capture {
             self.known.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(task) = task
@@ -413,6 +419,43 @@ impl<'a> PollDiagnostics<'a> {
             self.record(Some(task), "context_truncated");
         }
         truncated
+    }
+
+    /// Remembers the tasks this poll skipped after choosing them, each for this node and with
+    /// its reason, so the node's next polls pass over them and reach the ready tasks behind.
+    /// Only a scan that exhausted its skip budget needs this across polls.
+    /// A sibling assembling a task or exporting its source may finish at any time.
+    fn reached_skip_limit(
+        &self,
+        node: Uuid,
+        skipped: &std::collections::BTreeSet<Uuid>,
+        at: u64,
+    ) -> bool {
+        if !skips_spent(skipped) {
+            return false;
+        }
+        let Ok(reasons) = self.reasons.lock() else {
+            return true;
+        };
+        for &task in skipped {
+            if let Some(&reason) = reasons.get(&task)
+                && !matches!(
+                    reason,
+                    "task_assembly_contention" | "source_export_in_flight"
+                )
+            {
+                skip_memo::remember(node, task, reason, at);
+            }
+        }
+        true
+    }
+
+    // The durable handoff counter needs a fresh observation on each poll.
+    // Its diagnostic has already been emitted to the scheduling log.
+    fn counted_handoff(&self, task: Uuid) {
+        if let Ok(mut reasons) = self.reasons.lock() {
+            reasons.remove(&task);
+        }
     }
 
     fn empty(&self) {
@@ -447,6 +490,9 @@ fn export_error(error: AppError) -> AppError {
         AppError::UpdatesUnavailable(_) => {
             AppError::SourceObservation(SourceFailure::ExportUnavailable)
         }
+        // A sibling reserving this source is a scheduling wait. Preserve it
+        // for the poll loop before classifying verification conflicts.
+        AppError::Conflict(ref reason) if reason.starts_with(source_exports::IN_FLIGHT) => error,
         AppError::Conflict(_) => AppError::SourceObservation(SourceFailure::ExportMismatch),
         other => other,
     }
@@ -494,6 +540,7 @@ async fn refused_successor(
     diagnostics.record(Some(s.task), "successor_selection_refused");
     let (pool, reasons) = (&state.store.pool, &decision.outcome.reason_codes);
     holds::selection_refused(pool, s, reasons, (state.clock)()).await;
+    diagnostics.counted_handoff(s.task);
     skipped.insert(s.task)
 }
 /// The route reason selection refused a routed task for: no candidate can serve its route
@@ -839,7 +886,7 @@ async fn offers(
     let mut skipped = std::collections::BTreeSet::new();
     let mut retry_pages = std::collections::BTreeMap::new();
     loop {
-        if skips_spent(&skipped) {
+        if diagnostics.reached_skip_limit(auth.id(), &skipped, polled_at) {
             diagnostics.record(None, "poll_skip_limit");
             return Ok(page);
         }
@@ -959,9 +1006,13 @@ async fn offers(
                 .await?;
                 let workspace_tasks = &workspace_tasks;
                 let (placed, items, role_held) = (&placements, &ready.items, &role_held);
-                let polled = &diagnostics;
+                let (polled, node) = (&diagnostics, auth.id());
                 if let Some((task, assessment)) = on_heap(|| {
                     first_eligible_task(&ready, &skipped, Some(&diagnostics), |task| async move {
+                        // Skipped by this node's recent poll: the tasks behind it come first.
+                        if let Some(reason) = skip_memo::recall(node, task, polled_at) {
+                            return Ok(Assessment::Blocked(reason));
+                        }
                         if let Some(code) = role_held.get(&task) {
                             return Ok(Assessment::Blocked(code));
                         }
@@ -1372,6 +1423,7 @@ async fn offers(
                         && let Some(s) = successor
                     {
                         holds::skipped(&state.store.pool, s, reason.code(), (state.clock)()).await;
+                        diagnostics.counted_handoff(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
@@ -1388,6 +1440,7 @@ async fn offers(
                     let why = format!("successor export refused: {error:?}");
                     if let Some(s) = successor {
                         holds::skipped(&state.store.pool, s, &why, (state.clock)()).await;
+                        diagnostics.counted_handoff(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
@@ -1652,6 +1705,7 @@ async fn offers(
             %source_operation,
             "offer assembly: offer published"
         );
+        skip_memo::forget(task.task_id);
         if crate::role_settings::tables(state) {
             aq_role_settings::refusals::clear(&state.store.pool, task.task_id).await;
         }
@@ -1867,6 +1921,7 @@ mod tests {
                 operation,
                 known: Default::default(),
                 unchanged: Default::default(),
+                reasons: Default::default(),
             };
             let selected =
                 first_eligible_task(&ready, &Default::default(), Some(&diagnostics), |task| {
@@ -1903,6 +1958,7 @@ mod tests {
             operation,
             known: Default::default(),
             unchanged: Default::default(),
+            reasons: Default::default(),
         };
         assert!(!diagnostics.context_truncated(task, false));
         assert!(receiver.try_recv().is_err());
@@ -1915,6 +1971,108 @@ mod tests {
             receiver.try_recv().is_err(),
             "no anonymous unknown decision"
         );
+    }
+
+    #[test]
+    fn a_concurrent_source_export_survives_reservation_error_classification() {
+        let pending = format!("{}{}", source_exports::IN_FLIGHT, Uuid::new_v4());
+        assert!(matches!(
+            export_error(AppError::Conflict(pending.clone())),
+            AppError::Conflict(reason) if reason == pending
+        ));
+        assert!(matches!(
+            export_error(AppError::Conflict("different reservation".into())),
+            AppError::SourceObservation(SourceFailure::ExportMismatch)
+        ));
+    }
+
+    /// rm CP5/G3 (2026-12-07): a poll spent its skips on the head page's tasks, which only
+    /// failed after they were chosen, and ended; the next poll chose the same tasks again, so a
+    /// ready task on a further page was never assessed while the node had an idle slot.
+    #[tokio::test]
+    async fn skips_on_one_poll_let_the_next_poll_reach_the_ready_task_behind_them() {
+        let clock = crate::system_clock();
+        let (laptop, desktop) = (Uuid::new_v4(), Uuid::new_v4());
+        let head = ready(MAX_SKIPPED);
+        let further = ready(1);
+        let behind = further.items[0].revision.clone();
+        let diagnostics = |operation| PollDiagnostics {
+            capture: None,
+            clock: &clock,
+            operation,
+            known: Default::default(),
+            unchanged: Default::default(),
+            reasons: Default::default(),
+        };
+        // What the poll asks first of every ready task (`offers`).
+        let assess = |node| {
+            move |task| {
+                std::future::ready(Ok(match skip_memo::recall(node, task, 2_000) {
+                    Some(reason) => Assessment::Blocked(reason),
+                    None => Assessment::Fresh,
+                }))
+            }
+        };
+        // First poll from the laptop's idle slot: every head task is chosen, then skipped
+        // (no candidate serves its route on the laptop), until the poll's skips are spent.
+        let first = diagnostics(Uuid::new_v4());
+        let mut skipped = std::collections::BTreeSet::new();
+        while !skips_spent(&skipped) {
+            let (task, _) = first_eligible_task(&head, &skipped, Some(&first), assess(laptop))
+                .await
+                .unwrap()
+                .expect("a head task is chosen");
+            first.record(Some(task.task_id), "route_unserved");
+            skipped.insert(task.task_id);
+        }
+        assert!(first.reached_skip_limit(laptop, &skipped, 1_000));
+        // The laptop's next poll passes over the head page and offers the task behind it.
+        let next = diagnostics(Uuid::new_v4());
+        let (empty, none) = (Default::default(), Some(&next));
+        assert_eq!(
+            first_eligible_task(&head, &empty, none, assess(laptop))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            first_eligible_task(&further, &empty, none, assess(laptop))
+                .await
+                .unwrap(),
+            Some((behind.clone(), Assessment::Fresh))
+        );
+        // Each passed-over task still names why in the poll's scheduling decisions.
+        let reasons = next.reasons.lock().unwrap().clone();
+        assert!(
+            head.items
+                .iter()
+                .all(|t| reasons[&t.revision.task_id] == "route_unserved")
+        );
+        // The skips are the laptop's: the other node still assesses the head page in full.
+        assert_eq!(
+            first_eligible_task(&head, &empty, None, assess(desktop))
+                .await
+                .unwrap(),
+            Some((head.items[0].revision.clone(), Assessment::Fresh))
+        );
+        // A sibling's assembly says nothing about this node, and an offer ends every skip.
+        let contended = Uuid::new_v4();
+        first.record(Some(contended), "context_truncated");
+        assert!(!first.reached_skip_limit(laptop, &[contended].into(), 1_000));
+        assert_eq!(skip_memo::recall(laptop, contended, 2_000), None);
+        skipped.insert(contended);
+        for reason in ["task_assembly_contention", "source_export_in_flight"] {
+            first.record(Some(contended), reason);
+            assert!(first.reached_skip_limit(laptop, &skipped, 1_000));
+            assert_eq!(skip_memo::recall(laptop, contended, 2_000), None);
+        }
+        for task in &head.items {
+            skip_memo::forget(task.revision.task_id);
+            assert_eq!(
+                skip_memo::recall(laptop, task.revision.task_id, 2_000),
+                None
+            );
+        }
     }
 
     #[test]
