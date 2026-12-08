@@ -507,7 +507,126 @@ async fn replay_supervisor_recovery() {
 
 #[test]
 fn supervisor_relief_rechecks_last_pins_before_a_new_start() {
-    common::on_large_stack(admission_relief);
+    // The setup fixture needs extra stack in debug builds. Requests, offer
+    // assembly and recovery run on the runtime's default-sized worker stacks.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(admission_relief());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+struct AdmissionListeners {
+    http: reqwest::Client,
+    admin: String,
+    worker: String,
+    stop: tokio::sync::watch::Sender<bool>,
+    servers: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl AdmissionListeners {
+    async fn start(admin: Router, worker: Router) -> Self {
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let mut servers = Vec::new();
+        let mut urls = Vec::new();
+        for app in [admin, worker] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", listener.local_addr().unwrap()));
+            let mut rx = rx.clone();
+            servers.push(tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = rx.wait_for(|stopped| *stopped).await;
+                })
+                .await
+            }));
+        }
+        let [admin, worker] = urls.try_into().unwrap();
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+            admin,
+            worker,
+            stop,
+            servers,
+        }
+    }
+
+    async fn read(&self, path: &str) -> Value {
+        json_response(self.http.get(format!("{}{path}", self.admin))).await
+    }
+
+    async fn diagnostics(&self) {
+        let (diagnostics, swarm) = tokio::join!(
+            self.read("/api/worker-diagnostics"),
+            self.read("/api/v1/swarm"),
+        );
+        assert!(diagnostics["jobs"].is_array());
+        assert!(swarm["data"]["machines"].is_array());
+    }
+
+    async fn poll(&self, worker: &common::native_offer::Case) -> Value {
+        json_response(
+            self.http
+                .post(format!("{}/v1/worker/profiled/poll", self.worker))
+                .bearer_auth(&worker.env.env.credential)
+                .json(&worker.request),
+        )
+        .await
+    }
+
+    async fn worker_diagnostic(&self, credential: &str, body: Value) -> Value {
+        json_response(
+            self.http
+                .post(format!("{}/v1/worker/diagnostics", self.worker))
+                .bearer_auth(credential)
+                .json(&body),
+        )
+        .await
+    }
+
+    async fn sweep(&self, held: &Held, admin: &Router) {
+        let state = held.env.f.state.clone();
+        let admin = admin.clone();
+        let (result, ()) = tokio::join!(
+            tokio::spawn(async move { followthrough::sweep(&state, &admin).await }),
+            self.diagnostics(),
+        );
+        result.unwrap().unwrap();
+    }
+
+    async fn stop(self) {
+        self.stop.send(true).unwrap();
+        for server in self.servers {
+            server.await.unwrap().unwrap();
+        }
+    }
+}
+
+async fn json_response(request: reqwest::RequestBuilder) -> Value {
+    let response = request.send().await.unwrap();
+    let (status, path) = (response.status(), response.url().path().to_owned());
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 async fn admission_relief() {
@@ -563,37 +682,75 @@ async fn admission_relief() {
         .bind(now).bind(4043 - base).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
 
-    let (status, reply) = common::native_offer::poll(&worker).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
+    let admin = build_admin_router(env.f.state.clone());
+    let machine =
+        aq_server::build_worker_router_with_owner_app(worker.env.env.state.clone(), admin.clone());
+    let listeners = AdmissionListeners::start(admin.clone(), machine).await;
+    let update = Uuid::new_v4();
+    let job = json!({"operation_id":update,"kind":"receiver_update_v1","installer_sha256":"b".repeat(64)});
+    let url = format!(
+        "{}/api/worker-diagnostics/{}",
+        listeners.admin, worker.env.env.node
+    );
+    assert_eq!(
+        json_response(
+            listeners
+                .http
+                .post(url)
+                .header("x-aq-request", "1")
+                .json(&job)
+        )
+        .await["operation_id"],
+        json!(update)
+    );
+    let credential = &worker.env.env.credential;
+    assert_eq!(
+        listeners.worker_diagnostic(credential, json!({})).await["operation_id"],
+        json!(update)
+    );
+    let receipt = json!({"operation_id":update,"report":{"ok":true,"phase":"installed"}});
+    let (reply, _, receipt_result) = tokio::join!(
+        listeners.poll(&worker),
+        listeners.diagnostics(),
+        listeners.worker_diagnostic(credential, receipt.clone()),
+    );
+    assert_eq!(receipt_result["operation_id"], Value::Null);
     assert_eq!(reply["body"]["offers"], json!([]));
     common::native_offer::assembled(&worker).await;
 
     let token = common::supervisor::supervisor_token(&env.f.state, &pool, Some(project)).await;
-    let machine = aq_server::build_worker_router_with_owner_app(
-        env.f.state.clone(),
-        build_admin_router(env.f.state.clone()),
-    );
-    let command = "project.admission.capacity";
-    let (status, capacity) =
-        common::supervisor::supervised(&machine, &token, command, json!({"project_id":project}))
-            .await;
-    assert_eq!(status, StatusCode::OK, "{capacity}");
+    let command = |id| {
+        listeners
+            .http
+            .post(format!(
+                "{}/api/v1/commands/project.admission.capacity",
+                listeners.worker
+            ))
+            .bearer_auth(&token)
+            .json(&json!({"params":{"project_id":id}}))
+    };
+    let capacity = json_response(command(project)).await;
     assert_eq!(capacity["project_id"], json!(project));
     assert_eq!(capacity["server"]["artifacts_needed"], 11);
     assert!(capacity["candidates"].as_array().unwrap().iter().any(|c| {
         c["attempt_id"] == json!(attempt) && c["stopped"] == true && c["releasable_artifacts"] == 0
     }));
-    let (status, _) = common::supervisor::supervised(
-        &machine,
-        &token,
-        command,
-        json!({"project_id":worker.env.lineage.project_id}),
-    )
-    .await;
+    let status = command(worker.env.lineage.project_id)
+        .send()
+        .await
+        .unwrap()
+        .status();
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     for _ in 0..2 {
-        sweep(&held).await;
+        let ((), reply, cap) = tokio::join!(
+            listeners.sweep(&held, &admin),
+            listeners.poll(&worker),
+            json_response(command(project)),
+        );
+        assert_eq!(reply["body"]["offers"], json!([]));
+        assert_eq!(cap["server"]["artifacts_needed"], 11);
+        common::native_offer::assembled(&worker).await;
         assert!(ledger(&pool).await.outbox.is_empty());
     }
     assert_eq!(held.receipts().await, 0);
@@ -626,7 +783,7 @@ async fn admission_relief() {
     );
 
     env.recovery.write_status.store(503, Ordering::SeqCst);
-    sweep(&held).await;
+    listeners.sweep(&held, &admin).await;
     assert!(env.holds_task().await);
     let cap = aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
         .await
@@ -642,7 +799,7 @@ async fn admission_relief() {
     env.recovery.active.lock().unwrap()["task_state"] = json!("completed");
     env.recovery.has_receipt.store(true, Ordering::SeqCst);
     env.f.time.store(next_check + 1, Ordering::SeqCst);
-    sweep(&held).await;
+    listeners.sweep(&held, &admin).await;
     assert!(!env.holds_task().await);
     assert_eq!(held.decision().await.as_deref(), Some("completed"));
     assert_eq!(held.receipts().await, 1);
@@ -657,13 +814,19 @@ async fn admission_relief() {
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].outcome, Outcome::Done);
 
-    let (status, body) = tokio::time::timeout(
-        Duration::from_secs(10),
-        common::native_offer::poll_offered(&worker),
-    )
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (body, ()) = tokio::join!(listeners.poll(&worker), listeners.diagnostics());
+            if body["body"]["offers"]
+                .as_array()
+                .is_some_and(|offers| !offers.is_empty())
+            {
+                break body;
+            }
+        }
+    })
     .await
     .expect("the worker should receive an offer after the cap clears");
-    assert_eq!(status, StatusCode::OK, "{body}");
     let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
     else {
         panic!("{body}");
@@ -675,6 +838,33 @@ async fn admission_relief() {
         offer.offered.lifecycle_binding.task_id,
         worker.env.lineage.task_id
     );
+    let new_attempt = offer.offered.lifecycle_binding.attempt_id;
+    for _ in 0..3 {
+        let source = listeners
+            .http
+            .get(format!(
+                "{}/v1/worker/profiled/source/{new_attempt}",
+                listeners.worker
+            ))
+            .bearer_auth(credential)
+            .header(
+                aq_server::profiled_execution::source_api::VERSION_HEADER,
+                "1",
+            );
+        let (redelivery, source, (), receipt_result) = tokio::join!(
+            listeners.poll(&worker),
+            json_response(source),
+            listeners.diagnostics(),
+            listeners.worker_diagnostic(credential, receipt.clone()),
+        );
+        assert_eq!(redelivery["body"]["offers"], body["body"]["offers"]);
+        assert_eq!(source["attempt"]["attempt_id"], json!(new_attempt));
+        assert_eq!(receipt_result["operation_id"], Value::Null);
+    }
+    let diagnostics = listeners.read("/api/worker-diagnostics").await;
+    assert!(diagnostics["jobs"].as_array().unwrap().iter().any(|job| {
+        job["id"] == json!(update) && job["status"] == "completed" && job["result"]["ok"] == true
+    }));
     let started_attempt = start_new_offer(&mut worker, offer).await;
     assert_ne!(attempt, started_attempt);
     assert!(
@@ -686,6 +876,7 @@ async fn admission_relief() {
         .await
         .unwrap()
     );
+    listeners.stop().await;
 }
 
 async fn start_new_offer(
