@@ -26,6 +26,7 @@ const PATCH: &[u8] = b"diff --git a/saved b/saved\nnew file mode 100644\n--- /de
 
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PARTIAL: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const SECOND_MERGE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const UNRELATED: &str = "ffffffffffffffffffffffffffffffffffffffff";
@@ -104,6 +105,7 @@ impl Fixture {
         let edges = vec![
             edge(first, task, "blocks"),
             edge(second, task, "blocks"),
+            edge(first, second, "blocks"),
             edge(other_repo, task, "blocks"),
             edge(report, task, "blocks"),
             edge(parent, task, "parent-child"),
@@ -274,7 +276,10 @@ impl Fixture {
                         assert_eq!(request["expected_binding_generation"], 1);
                         let ancestor = params["ancestor"]["hex"].as_str().unwrap();
                         let base = params["descendant"]["hex"].as_str().unwrap();
-                        assert!(matches!(ancestor, MERGE | SECOND_MERGE), "{request}");
+                        assert!(
+                            matches!(ancestor, MERGE | SECOND_MERGE | UNRELATED),
+                            "{request}"
+                        );
                         assert_eq!(
                             params,
                             &json!({"ancestor":oid(ancestor), "descendant":oid(base)})
@@ -286,7 +291,8 @@ impl Fixture {
                             write_reply(stream, &reply).await;
                             continue;
                         }
-                        json!({"contains":base == NEW,"semantics":"strict_commit_ancestry_v1"})
+                        json!({"contains":(base == NEW && ancestor != UNRELATED)
+                            || (base == PARTIAL && ancestor == MERGE),"semantics":"strict_commit_ancestry_v1"})
                     }
                     // The common fake's repository, which may also publish to main (a
                     // fast_forward binding's target).
@@ -323,11 +329,11 @@ impl Fixture {
                             "release_operation":null,"release_reason":null})
                     }
                     "retention.inspect"
-                        if [OLD, NEW]
+                        if [OLD, PARTIAL, NEW]
                             .into_iter()
                             .any(|head| params["handle_id"] == json!(handle(repository, head))) =>
                     {
-                        let head = [OLD, NEW]
+                        let head = [OLD, PARTIAL, NEW]
                             .into_iter()
                             .find(|head| params["handle_id"] == json!(handle(repository, head)))
                             .unwrap();
@@ -1244,13 +1250,11 @@ async fn a_completed_blocker_whose_pushed_result_is_not_merged_keeps_its_depende
     let reason = f.refusal().await.unwrap();
     assert_eq!(reason["code"], "delivery_ancestry_wait");
     assert_eq!(reason["wait"]["reason"], "prerequisite_not_delivered");
-    // Both blockers are undelivered; the wait names the lowest task id
-    // (`undelivered` orders by `task_id`, and PostgreSQL and `Uuid` both
-    // order UUIDs bytewise). The ids are random, so `first` alone is flaky.
+    // Both blockers are undelivered; the wait names the lowest task id.
     assert_eq!(reason["wait"]["prerequisite"], json!(first.min(second)));
     assert!(
-        f.operations("contains").is_empty(),
-        "no ancestry check runs for an undelivered result"
+        !f.operations("contains").is_empty(),
+        "an unreceipted result must be checked against main"
     );
 
     // Once the merges are recorded and the base contains them, it starts.
@@ -1263,6 +1267,70 @@ async fn a_completed_blocker_whose_pushed_result_is_not_merged_keeps_its_depende
     );
     assert_eq!(f.granted_base(&offered).await.as_deref(), Some(NEW));
     assert!(f.refusal().await.is_none());
+}
+
+#[tokio::test]
+async fn pr_merged_prerequisite_chain_repairs_persisted_waits_without_edge_removal() {
+    use aq_role_settings::refusals::{
+        self, DeliveryAncestryWait as Wait, OfferRefusal, RefusedTask,
+    };
+    let f = Fixture::new(true, false).await;
+    let [first, second, ..] = f.blockers;
+    // Graph has first -> second -> dependent, plus first -> dependent.
+    // Model supervisor task.complete citing externally merged PRs: Graph marks
+    // both completed without recording an AQ delivery receipt. An earlier
+    // attempt's unmerged head was superseded when the first PR was rebased.
+    f.insert_pushed_result(first, UNRELATED).await;
+    sqlx::query("UPDATE delivery_pushed_results SET created_at=now()-interval '1 day' WHERE attempt_id IN (SELECT attempt_id FROM execution_attempts WHERE task_id=$1)")
+        .bind(first).execute(&f.case.env.env.pool).await.unwrap();
+    f.insert_pushed_result(first, MERGE).await;
+    f.insert_pushed_result(second, SECOND_MERGE).await;
+    let state = &f.case.env.env.state;
+    let task = f.case.env.lineage.task_id;
+    refusals::record(
+        &f.case.env.env.pool,
+        RefusedTask {
+            task,
+            project: f.case.env.lineage.project_id,
+        },
+        &OfferRefusal::DeliveryAncestry {
+            wait: Wait::PrerequisiteNotDelivered {
+                prerequisite: first,
+            },
+        },
+        (state.clock)().timestamp_millis(),
+    )
+    .await;
+    // Repair runs without an offer or Graph revision change. Delivery of only
+    // the first PR must move the wait to the second, preserving every edge.
+    *f.remote.lock().unwrap() = PARTIAL;
+    let mut sweep = agent_access::human::offer_waits::Sweep::default();
+    sweep.tick(state).await.unwrap();
+    let reason = f.refusal().await.unwrap();
+    assert_eq!(reason["wait"]["reason"], "prerequisite_not_delivered");
+    assert_eq!(reason["wait"]["prerequisite"], json!(second));
+    assert!(f.operations("artifact.export").is_empty());
+
+    *f.remote.lock().unwrap() = NEW;
+    sweep.tick(state).await.unwrap(); // finish the bounded pass
+    sweep.tick(state).await.unwrap(); // retry the remaining prerequisite
+    assert!(f.refusal().await.is_none());
+    let offer = f.offer().await;
+    assert_eq!(offer.offered.lifecycle_binding.task_id, task);
+    assert_eq!(f.granted_base(&offer).await.as_deref(), Some(NEW));
+    for head in [MERGE, SECOND_MERGE] {
+        assert!(
+            f.operations("contains")
+                .contains(&json!({"ancestor":oid(head),"descendant":oid(NEW)}))
+        );
+    }
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM delivery_merge_evidence WHERE task_id=ANY($1)")
+            .bind(vec![first, second])
+            .fetch_one(&f.case.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(receipts, 0, "admission does not invent a delivery receipt");
 }
 
 #[tokio::test]
@@ -1354,6 +1422,25 @@ async fn a_replacement_after_a_blocker_merge_gets_a_base_containing_the_merge() 
         checked.iter().any(|c| c["descendant"] == oid(OLD)),
         "{checked:?}"
     );
+}
+
+#[tokio::test]
+async fn replacement_refreshes_for_pr_merged_blockers_without_delivery_receipts() {
+    let f = Fixture::new(true, false).await;
+    let first = f.offer().await;
+    assert_eq!(f.granted_base(&first).await.as_deref(), Some(OLD));
+    f.insert_pushed_result(f.blockers[0], MERGE).await;
+    f.insert_pushed_result(f.blockers[1], SECOND_MERGE).await;
+    *f.remote.lock().unwrap() = NEW;
+    fail_and_release(&f.case, first.offered.lifecycle_binding.attempt_id).await;
+    let branch = f.task_branch();
+    let second = f.offer().await;
+    assert_eq!(
+        second.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+    assert_eq!(f.grant(&second).await, (NEW.into(), Some(branch), true));
+    assert!(f.refusal().await.is_none());
 }
 
 /// A replacement whose retained base already contains every blocker merge keeps it: the exact

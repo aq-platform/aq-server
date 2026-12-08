@@ -11,7 +11,9 @@ use super::owner::*;
 use serde_json::Value;
 use uuid::Uuid;
 mod automatic_publish;
-pub use automatic_publish::{ancestry, awaits_delivery, deliver_then_settle};
+pub use automatic_publish::{
+    Resumed, ancestry, awaits_delivery, deliver_then_settle, resume_waiters,
+};
 
 pub use aq_delivery::source_checks::SourceHead;
 
