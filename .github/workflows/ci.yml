@@ -325,6 +325,8 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
+      CI_SCOPE: ${{ needs.postgres-only.outputs.scope }}
+      CI_DOMAINS: ${{ needs.postgres-only.outputs.domains }}
       DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -345,25 +347,25 @@ jobs:
             exit 1
           fi
       - name: cargo nextest run -p aq-updater --features test-verifier
-        run: cargo nextest run -p aq-updater --locked --no-fail-fast --profile ci --features test-verifier
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-updater --locked --no-fail-fast --profile ci --features test-verifier
       # One aq-server build with the sandbox environments flag (spec 0017).
       - name: Delivery document activation, result decisions, PR operations and environments
-        run: cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
       - name: Playbook calls feature integration
-        run: cargo nextest run --locked --profile ci -p aq-server --features playbook_calls --test it_playbook
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features playbook_calls --test it_playbook
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
-        run: cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
       - name: Research loops host catalog 2.11.0
-        run: cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring --lib --features research_loops
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring --lib --features research_loops
       - name: Recovery authority and reserved control capacity regressions
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
       - name: Supervisor full-access command registry, control, internal work and host
-        run: cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access,project_environments
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access,project_environments
       - name: Supervisor full-access server commands
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_server -E 'test(/^commands::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_server -E 'test(/^commands::/)'
       - name: Supervisor full-access turns
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access,project_environments --test it_dashboard -E 'test(/^supervisor_turns::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access,project_environments --test it_dashboard -E 'test(/^supervisor_turns::/)'
 
   # nextest does not run doctests.
   tests-doc:
