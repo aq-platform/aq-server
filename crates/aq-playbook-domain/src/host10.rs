@@ -310,8 +310,8 @@ pub fn result_ready_wake(
 /// Whether the last `aq.work.result_ready` for a result, still outstanding on
 /// record (queued, fanning out, or a run of it not in the engine's run
 /// history), holds the result back. It does for as long as it is outstanding,
-/// except when `bounded`: an operator queued the result's first publication
-/// (`result.publication.redispatch`) and no run requested it yet. Such a run
+/// except when `bounded`: fanout completed or an operator queued first
+/// publication, and no run has requested publication yet. Such a run
 /// holds the result only within `run_bound_ms` (Settings' longest check wait
 /// and decision repeat) of the send, because its end may never reach the run
 /// history (an engine restart, a rolling history) and the queued publication

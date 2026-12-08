@@ -273,6 +273,45 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Resume a dispatch that stopped at its pre-dispatch intent
+
+Task 118ca164 (live 2026-12, worker task cd1a4561, result 666b3b3d): the
+result's first dispatch reached aq-git, which journaled the publish intent
+(`status: pending`, `phase: intent`) and stopped before the push. Six later
+publications were refused `reconciliation_required`, and the result was held
+as `publication_stuck`. The supervisor reconciled the latest operation, which
+had no journal. Only an operator's replay of the original aq-git request
+(the same operation UUID, source and target ref, commit and absent-branch lease)
+completed it. Even then no pull request was opened until the operator opened one.
+
+Journal reads now report `phase: "intent"`, and an aq-git `operation_not_found`
+reads as `state: "absent"` instead of `unavailable`. When the selected journal
+proves nothing (a pre-dispatch intent, absent or unreadable), the host's
+duplicate `branch.publish` and `result.publication.reconcile` read the journal of
+the result's **current dispatch** instead:
+
+- An applied receipt there (for example after an operator's own replay) is
+  consumed as the receipt. Nothing is pushed.
+- A pre-dispatch intent there is resumed by sending that dispatch's original
+  aq-git request again: its own operation UUID, the target's repository and
+  binding generation, the task branch, the exact commit and the dispatch's
+  recorded lease. The journal must name exactly these. Every other
+  `branch.publish` of the result (at most 25) must have no aq-git journal or a
+  definitive rejection. A second intent, a dispatched, indeterminate, unreadable
+  or published peer, or more operations than the bound, leaves the result
+  refused as before. aq-git's idempotency key and its own durable `dispatched`
+  phase still apply, so a dispatched intent is never sent again. Nothing is
+  forced. Only the journal's applied receipt, read back afterwards, proves the
+  publication.
+
+Each observation names this evidence under `dispatch` (`operation_id`, `resumed`,
+the `intent` journal and the resulting `journal`). An observation that proves the
+exact commit is published lifts the result's `publication_stuck` hold
+(`hold_cleared: true`). The ordinary timer then announces the result again, and
+its run reuses the receipt and opens or finds the task's pull request.
+Concurrent reconciliations of the result serialize on its attempt lock, and
+only the first resumes the intent.
+
 ## A published result whose pull request was never opened
 
 Task 2c3d4e5f (live 2026-12-06, canary result 1ae25abf): a publication
@@ -301,6 +340,52 @@ operation and commit. The operation runner logs each answer under
 outcome and diagnostic code), and a reused publication logs
 `reason=published_by_host_operation`; `platform.diagnostics` returns both under
 `delivery_dispatch`.
+
+## A new result on a branch whose earlier pull request already finished
+
+Task 5e6ef613 (live 2026-12-08, task 25a7152b, result 4986698e): an earlier
+attempt's pull request #442 for `aq/<task>` was merged on 2026-12-06. A later
+retained result of the same task was frozen for `branch.publish` with that
+pull request and a lease (`expected_old`) that was not the forge branch's
+head. The read-only preflight saw a merged pull request at another head and
+refused `no_branch` with diagnostic `publication_not_dispatched` on every run,
+18 times or more. Those refusals never reached aq-git, so the dispatch bound
+above did not count them. `branch.renumber_migrations` then answered
+`head_changed`, and `pull_request.await_checks` waited on #442, which could
+never match.
+
+Now the host checks the task's recorded pull request on the forge when it
+accepts `branch.publish`. A pull request that is merged or closed and is at
+neither the result head nor a refresh AQ recorded for it is **retired**:
+
+- The frozen request names no pull request. It leases on the head the forge
+  branch is at now (or creates the branch when the forge deleted it), and it
+  records `retired_pull_request`. The push replaces the branch under that exact
+  lease. The old pull request's commits are already merged or abandoned.
+- `pull_request.open` freezes `retired_pull_requests` and does not reuse those
+  numbers. It finds an open pull request of the branch or opens a new one. The
+  new pull request replaces the task's `delivery_pull_requests` row, and later
+  checks and merges use it.
+- If either forge read fails, the request is frozen as before, and a later
+  acceptance tries again.
+
+Repeated identical refusals before dispatch are bounded. When one exact
+result's `branch.publish` has been refused before dispatch with the same reason
+Settings `delivery-limits.publication_refusal_limit` times since its last
+`result.publication.redispatch`, the host records the delivery hold
+`publication_refused`. That stops the result's announcements and so its
+delivery events, and the hold reaches the project supervisor. The supervisor's
+task read names the latest refused operation, the reason, the frozen pull
+request and lease, and the count and window. `result.publication.show` lists
+every publication operation of the result (`diagnostic:
+publication_not_dispatched`, `reason`) and its `delivery_decision`.
+
+Recovery is `result.publication.redispatch` on the result. It lifts a
+`publication_refused` hold as it lifts `publication_stuck`, and queues the
+first publication again. That publication is frozen afresh, so it retires the
+finished pull request as above. `result.publication.redispatch` takes no
+branch name: delivery always publishes to the task branch `aq/<task>` and opens
+a new pull request for it, so a fresh branch name is not needed.
 
 ## Record a pull request merged outside delivery
 

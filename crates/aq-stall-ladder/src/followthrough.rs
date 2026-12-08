@@ -80,6 +80,44 @@ pub enum TaskState {
     Completed,
 }
 
+/// What was read of a waiting task, for [`TaskState::of`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaiterFacts {
+    pub completed: bool,
+    /// An attempt started after the cause began.
+    pub started: bool,
+    /// An attempt holds the task.
+    pub held: bool,
+    /// Active, not retired or deleted: a draft is not open.
+    pub open: bool,
+    /// An owner gate or decision keeps it from being offered.
+    pub gated: bool,
+    /// Graph reports no unsatisfied blocker. Only read for an open,
+    /// unheld, ungated task.
+    pub unblocked: bool,
+}
+
+impl TaskState {
+    /// Only a genuinely ready and unplaced task is [`TaskState::Ready`]; a
+    /// draft, a gated task or one with another blocker is waiting.
+    pub fn of(f: WaiterFacts) -> Self {
+        if f.completed {
+            Self::Completed
+        } else if f.started {
+            Self::PickedUp
+        } else if f.open && !f.held && !f.gated && f.unblocked {
+            Self::Ready
+        } else {
+            Self::Waiting
+        }
+    }
+
+    /// Whether [`WaiterFacts::unblocked`] decides the state.
+    pub fn needs_readiness(f: WaiterFacts) -> bool {
+        !f.completed && !f.started && f.open && !f.held && !f.gated
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskView {
     pub project: Uuid,
@@ -112,6 +150,11 @@ pub struct Observation {
     /// Projects with an enabled supervisor of their own.
     pub supervised: BTreeSet<Uuid>,
     pub grants: Vec<Grant>,
+    /// Cause tasks whose own work is not settled: an attempt still holds the
+    /// task (a held result, an active or replacement attempt) or the task is
+    /// still open. Their waiting tasks cannot be expected to be picked up.
+    #[serde(default)]
+    pub unsettled: BTreeSet<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +294,10 @@ pub struct Finding {
     /// Ordinals of notices and escalations, for their stable IDs.
     pub notices: u32,
     pub escalations: u32,
+    /// Waiting tasks already reported as ready but not picked up, so a
+    /// repeat of the same (cause, waiting task) is not mailed again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reported_late: BTreeSet<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,10 +361,43 @@ impl Ledger {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
-        let ledger: Self =
+        let mut ledger: Self =
             serde_json::from_slice(bytes).map_err(|_| "followthrough_ledger_invalid")?;
         if ledger.format != FORMAT {
             return Err("followthrough_ledger_format");
+        }
+        // Older ledgers wrote a past-tense claim when an action was only
+        // planned. Repair both the finding and any notice awaiting replay.
+        for f in ledger.findings.values_mut() {
+            for action in f.actions.iter().rev() {
+                let Some(path) = catalog::paths(f.cause.stage)
+                    .iter()
+                    .find(|p| p.command == action.command && p.mechanism == action.mechanism)
+                else {
+                    continue;
+                };
+                let old = format!(
+                    "{} ran {}: {}; check again",
+                    path_actor(action.actor),
+                    action.command,
+                    path.does
+                );
+                let suggestion = suggested_action(path);
+                if f.next_action == old {
+                    f.next_action = action_text(action, path);
+                }
+                for effect in &mut ledger.outbox {
+                    if let Effect::Notify { finding, body, .. } = effect
+                        && *finding == f.id
+                    {
+                        *body = body.replace(
+                            &format!("next action: {old};"),
+                            // Old notices have no operation ID to disambiguate retries.
+                            &format!("next action: {suggestion};"),
+                        );
+                    }
+                }
+            }
         }
         Ok(ledger)
     }
@@ -334,6 +414,7 @@ impl Ledger {
         let Some(f) = self.findings.get_mut(&finding) else {
             return;
         };
+        let latest = f.actions.last().is_some_and(|action| action.id == id);
         if let Some(record) = f.actions.iter_mut().find(|a| a.id == id) {
             match &outcome {
                 Outcome::Refused { .. } => {
@@ -344,6 +425,14 @@ impl Ledger {
                 _ => {}
             }
             record.outcome = outcome;
+            if latest
+                && let Some(path) = catalog::paths(f.cause.stage)
+                    .iter()
+                    .find(|p| p.command == record.command && p.mechanism == record.mechanism)
+                && f.next_action == suggested_action(path)
+            {
+                f.next_action = action_text(record, path);
+            }
         }
     }
 
@@ -521,6 +610,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         escalation: None,
         notices: 0,
         escalations: 0,
+        reported_late: BTreeSet::new(),
     }
 }
 
@@ -574,7 +664,17 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
         if roots.contains(id) {
             continue;
         }
+        let holder = holding(f, obs).map(finding_id);
         match (&f.status, present.get(id)) {
+            // The same result still blocks under another stage: the cause
+            // has not cleared, it follows that transition's finding.
+            (Status::Recovering | Status::Escalated | Status::Grouped { .. }, None)
+                if holder.is_some() =>
+            {
+                let into = holder.expect("checked above");
+                f.status = Status::Grouped { into };
+                f.next_action = format!("follow finding {into}");
+            }
             (Status::Recovering | Status::Escalated, None) => {
                 f.status = Status::Verifying { cleared_at_ms: now };
                 f.next_check_ms = now.saturating_add(policy.pickup_ms);
@@ -694,12 +794,7 @@ fn recover(
             f.status = Status::Recovering;
             f.escalation = None;
             f.next_check_ms = now.saturating_add(policy.backoff(ordinal));
-            f.next_action = format!(
-                "{} ran {}: {}; check again",
-                path_actor(actor),
-                path.command,
-                path.does
-            );
+            f.next_action = suggested_action(path);
             out.push(Effect::Run {
                 id,
                 finding: f.id,
@@ -751,35 +846,114 @@ fn path_actor(actor: Actor) -> String {
     }
 }
 
+fn suggested_action(path: &catalog::Path) -> String {
+    format!("run {}: {}; check again", path.command, path.does)
+}
+
+fn action_text(action: &ActionRecord, path: &catalog::Path) -> String {
+    if action.outcome == Outcome::Done {
+        format!(
+            "{} ran {} (operation {}): {}; check again",
+            path_actor(action.actor),
+            action.command,
+            action.id,
+            path.does
+        )
+    } else {
+        suggested_action(path)
+    }
+}
+
+/// A transition showing the finding's result still blocks its task: the
+/// same task and result in any stage. The result stops blocking only when it
+/// is delivered or settled, or its attempt is released.
+fn holding<'a>(f: &Finding, obs: &'a Observation) -> Option<&'a Transition> {
+    obs.transitions
+        .iter()
+        .filter(|t| t.task == f.cause.task && t.subject == f.cause.subject)
+        .min_by_key(|t| (t.expected_by_ms, finding_id(t)))
+}
+
 fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Effect>) {
     let now = obs.now_ms;
+    // Pickup alone never resolves a finding whose result still blocks; an
+    // empty waiter list is not evidence that anything was delivered.
+    if holding(f, obs).is_some() {
+        let next = format!(
+            "wait until result {} of task {} is delivered, settled or released",
+            f.cause.subject, f.cause.task
+        );
+        if f.next_action != next || now >= f.next_check_ms {
+            f.next_action = next;
+            f.next_check_ms = now.saturating_add(policy.pickup_ms);
+        }
+        return;
+    }
     if f.affected.values().all(Affected::picked_up) {
         f.status = Status::Resolved { at_ms: now };
         f.next_action = "none: the waiting tasks were picked up".into();
         notify(f, f.owner, "resolved", out);
         return;
     }
+    if obs.unsettled.contains(&f.cause.task) {
+        // A held result or an active or replacement attempt of the cause
+        // task: its waiting tasks are still legitimately blocked.
+        let next = format!(
+            "wait until task {} settles: an attempt still holds it or it is still open",
+            f.cause.task
+        );
+        if f.next_action != next || now >= f.next_check_ms {
+            f.next_action = next;
+            f.next_check_ms = now.saturating_add(policy.pickup_ms);
+        }
+        return;
+    }
     if now < f.next_check_ms {
         return;
     }
-    // Not picked up in time: tell whoever owns each waiting task's project.
     f.next_check_ms = now.saturating_add(policy.pickup_ms);
-    let late: Vec<String> = f
+    // Only a task that is ready now and still unplaced is late. A draft, a
+    // gated task or one with another unsatisfied blocker is waiting.
+    let ready: BTreeSet<Uuid> = obs
+        .tasks
+        .iter()
+        .filter(|v| v.state == TaskState::Ready)
+        .map(|v| v.task)
+        .collect();
+    let late: Vec<(Uuid, Option<Uuid>)> = f
         .affected
         .iter()
-        .filter(|(_, a)| !a.picked_up())
-        .map(|(task, a)| format!("{task} ({:?})", a.state))
+        .filter(|(task, a)| !a.picked_up() && ready.contains(task))
+        .map(|(task, a)| (*task, a.project))
         .collect();
-    f.next_action = format!("check why tasks are not picked up: {}", late.join(", "));
-    let owners: BTreeSet<Actor> = f
-        .affected
-        .values()
-        .filter(|a| !a.picked_up())
-        .map(|a| {
-            a.project
-                .map_or(Actor::GlobalSupervisor, |p| owner_for(p, &obs.supervised))
+    if late.is_empty() {
+        let waiting: Vec<String> = f
+            .affected
+            .iter()
+            .filter(|(_, a)| !a.picked_up())
+            .map(|(task, a)| format!("{task} ({:?})", a.state))
+            .collect();
+        f.next_action = format!(
+            "wait: the waiting tasks are not ready yet: {}",
+            waiting.join(", ")
+        );
+        return;
+    }
+    let names: Vec<String> = late
+        .iter()
+        .map(|(task, _)| format!("{task} (Ready)"))
+        .collect();
+    f.next_action = format!("check why tasks are not picked up: {}", names.join(", "));
+    // Not picked up in time: tell whoever owns each newly late task's
+    // project, once per (cause, waiting task).
+    let owners: BTreeSet<Actor> = late
+        .iter()
+        .filter(|(task, _)| !f.reported_late.contains(task))
+        .map(|(_, project)| {
+            project.map_or(Actor::GlobalSupervisor, |p| owner_for(p, &obs.supervised))
         })
         .collect();
+    f.reported_late.extend(late.iter().map(|(task, _)| *task));
     for to in owners {
         notify(
             f,

@@ -217,6 +217,49 @@ explicit state and message. Only files of messages received by that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
 identities and receipts are retained across uncertain responses.
 
+### Checking a worker attempt before recovering a stall
+
+A project supervisor cannot read `session.events`, `session.usage` or
+`session.operations` (they name only an attempt or session, so the bridge
+refuses them with `manual_session_refused`). It reads `attempt.activity`
+(`GET /api/projects/{project}/attempt-activity`) instead. The read names the
+project, and the server selects attempts by their launch's project (the same
+ownership `attempt.cancel` uses). Another project's attempt, a manual session
+or an unknown ID given as `attempt_id` answers 404. Another project's path is
+refused with 403. Without a filter the read lists the attempts that hold a
+task now. `task_id` lists that task's attempts, stopped ones included, and
+`attempt_id` reads one. `limit` is 1 to 50 (default 20).
+
+Each attempt carries:
+
+- `assessment`: `working`, `declared_wait`, `quiet`, `telemetry_missing` or
+  `ended`. It is computed from the observation ledger with the stall ladder's
+  windows (`windows` in the reply) and from declared waits only.
+- `activity`: the ledger `state` and `reason`, `telemetry` (`fresh`,
+  `expired` or `missing`), last progress and observation times with their
+  ages, the terminal's last output time (`output_recent` when inside the
+  evidence window) and the terminal peer's last contact. Peer contact shows a
+  connected worker. It never counts as progress, and neither it nor terminal
+  output changes the assessment.
+- `declared_waits`: open agent waits and pending owner questions, with their
+  due times. Neither the wait's predicate nor the question text is read.
+- `recovery`: stall ladder rung, nudge count and last nudge, the stop request,
+  the stopped receipt time and an abandonment.
+- `replacement`: for an attempt that no longer holds its task, the attempt
+  that holds it or started after it, with its `started_at_ms`.
+- `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
+  needs, and the worker's node, machine slot and last contact.
+
+No terminal bytes, message bodies or credentials are read. A supervisor reads
+this before `session.nudge` or `attempt.cancel`. After a stop it checks the
+stopped receipt, the retained source of the work (`task.work`, `result.show`)
+and the replacement's actual start. The project supervisor's role text says
+so. The PostgreSQL regression runs in the `it_access` test binary:
+
+```sh
+cargo nextest run -p aq-server --test it_access -E 'test(/^observation_activity::/)'
+```
+
 ### Recovering a confirmed source import
 
 Use `source.transfer.show` with `project_id` and `transfer_id` to inspect
@@ -329,6 +372,33 @@ retains its audit intent with a null exit code. Execution is refused if the
 initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
+
+### Reconcile obsolete merge queue runs
+
+When a queue rebuild leaves old runs waiting for runners, run
+`gh queue-cleanup OWNER/REPO` from the native supervisor. The selected GitHub
+profile needs repository Contents read and Actions write access. AQ checks
+GitHub's current advertised branches, including the default branch and queue
+refs, and reads the active workflow runs. It cancels only a `merge_group` run
+for the default branch's queue when the synthetic branch is absent and its SHA
+is neither advertised nor an ancestor of the default branch, main, or a live
+queue ref. AQ repeats the ref inventory and reads the exact run immediately
+before sending each cancellation.
+
+An HTTP 202 records GitHub's acceptance. The command reads the run attempt once
+and returns, including its audit ID and any terminal conclusion. Continue
+project work while a run is pending and run the same command at the next queue
+check to record its terminal conclusion. If an accepted normal cancellation
+still has work queued or running after five minutes, use
+`gh queue-cleanup OWNER/REPO --force` to repeat the safety checks before one
+force-cancellation request. Incomplete, stale, or unavailable inventories
+stop the sweep.
+
+The supervisor action log retains the pre-cancellation evidence, GitHub
+receipt, errors, and terminal status under the run's audit ID. A missing
+receipt after recorded intent means the request is uncertain. Later sweeps
+read its status without replaying that request. Runs and their logs remain
+available under the retained GitHub run URL.
 
 ## Manager recovery and release preflight
 
@@ -505,3 +575,45 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+## Relay technical evidence
+
+Use a technical handoff when a task needs to send evidence to its Graph
+parent or receive a versioned fixture from a partner task. The source
+task publishes its evidence with the existing `task.comment.add` grant.
+Start the comment body with `AQ technical evidence v1` on its own line,
+followed by one JSON object with these fields.
+
+| Field | Value |
+| --- | --- |
+| `recipient` | Object with the receiving `project_id` and `task_id` |
+| `evidence` | The technical findings or versioned fixture as a UTF-8 string, up to 14,000 bytes |
+| `sha256` | Lowercase hexadecimal SHA-256 of the decoded `evidence` string's UTF-8 bytes |
+
+Use the comment's operation UUID as its comment ID. For a pending fixture,
+the task briefs can pin the source comment UUID and initial revision
+so the requester can ask before the partner publishes.
+
+The asking task submits a free-text `question.ask` starting with
+`AQ technical handoff v1` on its own line, followed by one JSON object.
+
+| Field | Value |
+| --- | --- |
+| `transfer` | `{"kind":"to_parent","parent_task_id":"…"}` from a child or `{"kind":"from_partner","partner":{"project_id":"…","task_id":"…"}}` from the receiving task |
+| `comment_id` | Source comment UUID |
+| `revision` | Positive integer comment revision |
+| `sha256` | Optional expected digest when the asking task already has it |
+
+The supervisor reconciler checks the current project bindings and the
+parent edge for parent delivery. Across projects it acts under the
+approved receiving project supervisor or global supervisor. The source
+publication must name the exact recipient. Publishing the pinned comment
+wakes a pending transfer. An edited or deleted source comment, wrong
+recipient, or digest mismatch prevents delivery of that revision.
+
+After delivery, `question.show` includes a `technical_handoff` receipt
+with the receiving project, task, comment ID and revision. The decision
+inbox shows the same receipt, and AQ resumes eligible work through the
+original wait. Repeated requests for the same publication revision share
+one recipient comment. Approval questions, retry holds, and retained
+source custody continue through their own flows.
