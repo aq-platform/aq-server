@@ -249,6 +249,28 @@ impl DeliveryService {
         intent.params["candidate"] = serde_json::to_value(candidate)?;
         self.execute(&op, intent).await
     }
+    /// The canonical key a publication holds `target` under.
+    pub fn destination_key(target: &str) -> String {
+        destination_key(target)
+    }
+    /// The publish operation holding this destination now, if any.
+    pub async fn destination_owner(
+        &self,
+        repository_id: Uuid,
+        target: &str,
+    ) -> Result<Option<Uuid>> {
+        let key = destination_key(target);
+        let held: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT target,operation_id FROM delivery_destinations WHERE repository_id=$1",
+        )
+        .bind(repository_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(held
+            .into_iter()
+            .find(|(held, _)| destination_key(held) == key)
+            .map(|(_, operation)| operation))
+    }
     pub async fn candidate_show(&self, r: ObservationRequest) -> Result<Receipt<CandidateResult>> {
         self.observe(r, "candidate.show", "candidate_id").await
     }
