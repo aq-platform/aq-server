@@ -64,6 +64,7 @@ fn unavailable_accounts(f: &mut common::profiled::Fixture) {
     use std::sync::Arc;
     let mut config = (*f.state.config).clone();
     let credential = AuthorizedCredential {
+        kind: Default::default(),
         allowed_backends: aq_selection::default_allowed_backends(),
         profile: ArtifactRef {
             id: Text::new("profile").unwrap(),

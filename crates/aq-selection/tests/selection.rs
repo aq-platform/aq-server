@@ -163,3 +163,6 @@ fn project_environment_allowlist_cannot_be_widened_by_installed_qualified_adapte
             .any(|r| r == "project_environment_denied")
     }));
 }
+
+#[path = "selection/antigravity.rs"]
+mod antigravity;

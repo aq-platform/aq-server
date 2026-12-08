@@ -95,6 +95,7 @@ mod tests {
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: aq_selection::AuthorizedCredential {
+                    kind: Default::default(),
                     profile: lease.credential_profile.clone(),
                     provider: lease.provider.as_str().into(),
                     account_reference: lease.account_reference.as_str().into(),
