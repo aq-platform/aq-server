@@ -3649,6 +3649,7 @@ mod delivery {
                 report_id: result,
                 revision: oid('f'),
                 head: oid('a'),
+                checkpoint: None,
             };
             let merged = merge::Merged {
                 pull_request: 7,
