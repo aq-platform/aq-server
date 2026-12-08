@@ -1,6 +1,9 @@
-//! Read and verify the integrated revision of an amended task branch.
+//! Read and verify the integrated revision of an amended task branch, or,
+//! when the task branch has no merged pull request, the integration of the
+//! exact retained commit through another pull request's branch
+//! ([`crate::alternate_integration`]).
 use crate::{
-    ChecksState, DeliveryError, PullRequestState, Result,
+    ChecksState, DeliveryError, PullRequestState, Result, alternate_integration,
     commands::{Delivery, DeliveryTarget},
     delivered_ancestry::{self, Survival},
     diff_patch::Patch,
@@ -23,6 +26,10 @@ fn invalid(reason: &'static str) -> DeliveryError {
 
 /// Verify protection, distinct commits from the task base, survival on the
 /// protected branch, and forge CI on both the amended PR and integrated main.
+/// Without a merged pull request of the task branch, verify an integration
+/// of the exact retained commit through another branch instead: its
+/// `reviewed` patch is then the original change and its `correction` patch
+/// every later edit on synced main.
 pub async fn observe(
     delivery: &Delivery,
     target: &DeliveryTarget,
@@ -31,11 +38,26 @@ pub async fn observe(
     main: &str,
     lineage: &dyn Lineage,
 ) -> Result<Candidate> {
-    let Verdict::Merged(merged) = external_merge::find(delivery, target, identity, None).await?
-    else {
-        return Err(invalid(
-            "no scoped pull request merged into the protected branch",
-        ));
+    let merged = match external_merge::find(delivery, target, identity, None).await? {
+        Verdict::Merged(merged) => merged,
+        Verdict::Refused {
+            reason: external_merge::NO_MERGED_PULL_REQUEST,
+            ..
+        } => {
+            let found =
+                alternate_integration::observe(delivery, target, identity, base, main, lineage)
+                    .await?;
+            return Ok(Candidate {
+                change: found.original,
+                correction: found.later,
+                evidence: found.evidence,
+            });
+        }
+        Verdict::Refused { .. } => {
+            return Err(invalid(
+                "no scoped pull request merged into the protected branch",
+            ));
+        }
     };
     let head = merged.pull_request_head.as_str();
     if head == identity.head || !lineage.contains(base, head).await? {

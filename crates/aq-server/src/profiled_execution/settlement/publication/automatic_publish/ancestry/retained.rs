@@ -4,7 +4,8 @@ use crate::execution::authority::{self, Policy};
 use sqlx::{Postgres, Transaction};
 
 enum Prepared {
-    Verify(Basis),
+    Refresh(Scope),
+    Verify(Basis, MainSync),
     Recorded(Value),
 }
 
@@ -12,16 +13,78 @@ struct Basis {
     source: Uuid,
     original: String,
     base: String,
-    main: MainSync,
+    scope: Scope,
 }
 
 impl Basis {
     fn git(&self) -> GitTarget {
         GitTarget {
-            repository_id: self.main.repository_id,
-            binding_generation: self.main.binding_generation,
+            repository_id: self.scope.repository_id,
+            binding_generation: self.scope.binding_generation,
         }
     }
+
+    fn follows_named_ref(&self, state: &AppState) -> Result<bool> {
+        let policy = state.config.profiled_execution.as_ref().and_then(|config| {
+            config
+                .projects
+                .iter()
+                .find(|p| p.project_id == self.scope.project_id)
+        });
+        let Some(policy) = policy else {
+            return Ok(false);
+        };
+        match &policy.source {
+            aq_admission::SourceSelection::NamedRef { reference } => {
+                if !policy.enabled || reference.as_str() != self.scope.reference {
+                    return Err(refused(
+                        "the delivery target is not an enabled named source ref",
+                    ));
+                }
+                Ok(true)
+            }
+            aq_admission::SourceSelection::Immutable { .. } => Ok(false),
+        }
+    }
+
+    async fn main(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        refreshed: Option<&MainSync>,
+    ) -> Result<MainSync> {
+        if refreshed.is_some_and(|main| main.scope() != self.scope) {
+            return Err(refused(SYNC_CHANGED));
+        }
+        main_sync::lock_scope(tx, &self.scope)
+            .await
+            .map_err(|_| unavailable())?;
+        let main = latest(tx, &self.scope).await?;
+        if refreshed.is_some_and(|refreshed| refreshed.head != main.head) {
+            return Err(refused(PUBLISHED_HEAD_CHANGED));
+        }
+        Ok(main)
+    }
+}
+
+/// Use the source-retention socket and the bound ref. This fetches and pins
+/// central Git's head, independently of the grant to publish through GitHub.
+async fn refresh(state: &AppState, scope: &Scope) -> Result<MainSync> {
+    let runtime = state.source_retention.as_ref().ok_or_else(|| {
+        AppError::UpdatesUnavailable(
+            "cannot refresh published main: central Git is not configured".into(),
+        )
+    })?;
+    let pool = &state.store.pool;
+    let clock = || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
+    let result = async {
+        let limits = main_sync::limits(pool).await?;
+        main_sync::MainFollower::new(pool, &runtime.config.git_socket, clock)
+            .refresh(scope, &limits)
+            .await
+    };
+    result.await.map_err(|error| {
+        AppError::UpdatesUnavailable(format!("cannot refresh published main: {error}"))
+    })
 }
 
 pub(super) async fn observe(
@@ -30,20 +93,22 @@ pub(super) async fn observe(
     s: &Subject<'_>,
     o: &Observation,
 ) -> Result<Value> {
-    let mut tx = state.store.pool.begin().await.map_err(db)?;
-    let r = load(state, &mut tx, s, o).await?;
-    let frozen = prepare(state, &mut tx, &r, o).await?;
-    if matches!(&frozen, Prepared::Recorded(_)) {
+    let mut refreshed = None;
+    let (delivery, reason) = loop {
+        let mut tx = state.store.pool.begin().await.map_err(db)?;
+        let r = load(state, &mut tx, s, o).await?;
+        let prepared = prepare(state, &mut tx, &r, o, refreshed.as_ref()).await?;
         actor.fence(&mut tx).await?;
-    }
-    tx.rollback().await.map_err(db)?;
+        tx.rollback().await.map_err(db)?;
 
-    let (delivery, reason) = match frozen {
-        Prepared::Verify(frozen) => {
-            let verdict = verify(state, &frozen.base, &frozen.git(), o).await?;
-            record(state, actor, s, o, &frozen, verdict).await?
+        match prepared {
+            Prepared::Refresh(scope) => refreshed = Some(refresh(state, &scope).await?),
+            Prepared::Verify(frozen, main) => {
+                let verdict = verify(state, &frozen.base, &frozen.git(), o).await?;
+                break record(state, actor, s, o, &frozen, &main, verdict).await?;
+            }
+            Prepared::Recorded(evidence) => break (evidence, None),
         }
-        Prepared::Recorded(evidence) => (evidence, None),
     };
     let settlement = if reason.is_none() {
         settle_after_record(state, s.report).await?
@@ -71,7 +136,17 @@ async fn load(
     o: &Observation,
 ) -> Result<results::RecordedResult> {
     let r = results::load_locked(state, tx, s.report).await?;
-    bound(&r, s, o)?;
+    lock_no_grant(tx, &r, s, o).await?;
+    Ok(r)
+}
+
+async fn lock_no_grant(
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+    s: &Subject<'_>,
+    o: &Observation,
+) -> Result<()> {
+    bound(r, s, o)?;
     aq_profiled_state::result_reads::lock_settlement(tx, s.report)
         .await
         .map_err(db)?;
@@ -80,7 +155,7 @@ async fn load(
             "a Git-granted attempt settles through its playbook",
         ));
     }
-    Ok(r)
+    Ok(())
 }
 
 /// Fresh observations are allowed for a held result, or the specific rework
@@ -173,10 +248,6 @@ async fn basis(
         return Err(refused("the retained result has no source changes"));
     }
     let scope = granted::locked_scope(state, tx, r, r.spec.source.project_id).await?;
-    main_sync::lock_scope(tx, &scope)
-        .await
-        .map_err(|_| unavailable())?;
-    let main = latest(tx, &scope).await?;
     if publication_row(tx, attempt, source)
         .await?
         .is_some_and(|(state, evidence)| {
@@ -189,7 +260,7 @@ async fn basis(
         source,
         original,
         base,
-        main,
+        scope,
     })
 }
 
@@ -249,6 +320,7 @@ async fn prepare(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     o: &Observation,
+    refreshed: Option<&MainSync>,
 ) -> Result<Prepared> {
     let report = r.report.report_id;
     let replay = exact_receipt(tx, report, o).await?;
@@ -289,9 +361,6 @@ async fn prepare(
     if f.original != o.original_head {
         return Err(refused("original_head is not the retained head"));
     }
-    if f.main.head != o.published_head {
-        return Err(refused(PUBLISHED_HEAD_CHANGED));
-    }
     if publication_row(tx, o.attempt_id, f.source)
         .await?
         .is_some_and(|(s, _)| s == "published")
@@ -300,16 +369,23 @@ async fn prepare(
             "the retained source already has published delivery evidence",
         ));
     }
+    if refreshed.is_none() && f.follows_named_ref(state)? {
+        return Ok(Prepared::Refresh(f.scope));
+    }
+    let main = f.main(tx, refreshed).await?;
+    if main.head != o.published_head {
+        return Err(refused(PUBLISHED_HEAD_CHANGED));
+    }
     if let Some(receipt) = replay {
         if receipt["source_operation_id"] != json!(f.source)
             || receipt["source_base"] != f.base
-            || receipt["main_sync"]["reference"] != f.main.reference
+            || receipt["main_sync"]["reference"] != main.reference
         {
             return Err(refused("the retained source or delivery target changed"));
         }
         return Ok(Prepared::Recorded(receipt));
     }
-    Ok(Prepared::Verify(f))
+    Ok(Prepared::Verify(f, main))
 }
 
 async fn record(
@@ -318,6 +394,7 @@ async fn record(
     s: &Subject<'_>,
     o: &Observation,
     f: &Basis,
+    main: &MainSync,
     verdict: Verdict,
 ) -> Result<(Value, Option<&'static str>)> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
@@ -325,25 +402,21 @@ async fn record(
     // The per-report lock handles competing observations of this result.
     // The operation lock also handles reuse of the ID across reports.
     lock_operation(&mut tx, o.operation_id).await?;
-    let prepared = prepare(state, &mut tx, &r, o).await?;
+    let prepared = prepare(state, &mut tx, &r, o, Some(main)).await?;
     actor.fence(&mut tx).await?;
-    let current = match prepared {
-        Prepared::Verify(current) => current,
+    let (current, main) = match prepared {
+        Prepared::Verify(current, main) => (current, main),
         Prepared::Recorded(evidence) => return Ok((evidence, None)),
+        Prepared::Refresh(_) => return Err(refused(SYNC_CHANGED)),
     };
-    if current.source != f.source
-        || current.original != f.original
-        || current.base != f.base
-        || current.main.scope() != f.main.scope()
-        || current.main.head != f.main.head
-    {
+    if current.source != f.source || current.original != f.original || current.base != f.base {
         return Err(refused(SYNC_CHANGED));
     }
     let mut evidence = json!({"kind":KIND,"operation_id":o.operation_id,"actor_id":actor.id(),
         "report_id":s.report,"revision":s.revision,"attempt_id":o.attempt_id,
         "assignment_generation":o.assignment_generation,"source_operation_id":f.source,
         "original_head":o.original_head,"published_head":o.published_head,"source_base":f.base,
-        "main_sync":current.main,"commands":o.commands});
+        "main_sync":main,"commands":o.commands});
     let time = now(state)?;
     match verdict {
         Verdict::Delivered { patches } => {
@@ -378,26 +451,40 @@ pub(crate) async fn recovery_candidate(
     s: &Subject<'_>,
     attempt: Uuid,
 ) -> Result<(Observation, Option<MainSync>)> {
-    let mut tx = state.store.pool.begin().await.map_err(db)?;
-    let r = results::load_locked(state, &mut tx, s.report).await?;
     let mut o = Observation {
         operation_id: Uuid::nil(),
         attempt_id: attempt,
-        assignment_generation: r.report.binding.assignment_generation,
+        assignment_generation: 0,
         original_head: String::new(),
         published_head: String::new(),
         commands: Vec::new(),
     };
-    bound(&r, s, &o)?;
-    if r.outcome.review != aq_admission::outcome::ReviewRequirement::PolicyActor {
-        return Err(refused("an explicit human decision is required"));
-    }
-    let f = basis(state, &mut tx, &r).await?;
-    tx.rollback().await.map_err(db)?;
+    let mut refreshed = None;
+    let (f, main) = loop {
+        let mut tx = state.store.pool.begin().await.map_err(db)?;
+        let r = results::load_locked(state, &mut tx, s.report).await?;
+        if refreshed.is_none() {
+            o.assignment_generation = r.report.binding.assignment_generation;
+        }
+        lock_no_grant(&mut tx, &r, s, &o).await?;
+        if r.outcome.review != aq_admission::outcome::ReviewRequirement::PolicyActor {
+            return Err(refused("an explicit human decision is required"));
+        }
+        let f = basis(state, &mut tx, &r).await?;
+        if refreshed.is_none() && f.follows_named_ref(state)? {
+            // The follower records under the scope lock in its own transaction.
+            tx.rollback().await.map_err(db)?;
+            refreshed = Some(refresh(state, &f.scope).await?);
+        } else {
+            let main = f.main(&mut tx, refreshed.as_ref()).await?;
+            tx.rollback().await.map_err(db)?;
+            break (f, main);
+        }
+    };
     o.original_head.clone_from(&f.original);
-    o.published_head.clone_from(&f.main.head);
+    o.published_head.clone_from(&main.head);
     match verify_change(state, &f.base, &f.git(), &o).await? {
-        Verdict::Delivered { .. } => Ok((o, Some(f.main))),
+        Verdict::Delivered { .. } => Ok((o, Some(main))),
         Verdict::Held(reason, detail) => Err(refused(&format!("{reason}: {detail}"))),
     }
 }
@@ -431,6 +518,11 @@ pub(in crate::profiled_execution::settlement) async fn current_landing(
     if f.source != source || f.original != checkpoint {
         return Ok(None);
     }
+    let main = match f.main(tx, None).await {
+        Ok(main) => main,
+        Err(AppError::Conflict(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     sqlx::query_scalar(
         "SELECT evidence FROM profiled_delivery_landings WHERE report_id=$1 AND attempt_id=$2
          AND source_operation_id=$3 AND original_head=$4 AND published_head=$5
@@ -442,10 +534,10 @@ pub(in crate::profiled_execution::settlement) async fn current_landing(
     .bind(r.report.binding.attempt_id)
     .bind(source)
     .bind(checkpoint)
-    .bind(&f.main.head)
+    .bind(&main.head)
     .bind(&f.base)
-    .bind(&f.main.reference)
-    .bind(json!(f.main.binding_generation))
+    .bind(&main.reference)
+    .bind(json!(main.binding_generation))
     .fetch_optional(&mut **tx)
     .await
     .map_err(db)

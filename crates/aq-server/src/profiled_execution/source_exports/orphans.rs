@@ -26,6 +26,26 @@ pub async fn own_operation(
     Ok(tx)
 }
 
+/// [`own_operation`] for a reconciler, which never waits behind a live owner:
+/// `None` while a producer or another reconciler holds the operation.
+pub(crate) async fn try_own_operation(
+    state: &AppState,
+    operation: Uuid,
+) -> Result<Option<Transaction<'static, Postgres>>, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout=0")
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    let owned: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
+            .bind(operation.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(crate::error::db)?;
+    Ok(owned.then_some(tx))
+}
+
 /// Keep deterministic offer retries usable after a terminal release, without
 /// reviving an old token. Each immutable receipt selects a fresh operation ID.
 /// Lock every selected ID before inspecting it so cleanup cannot race admission.

@@ -33,8 +33,7 @@ use uuid::Uuid;
 /// Bounded Graph reads per poll while looking for a project with ready work.
 const MAX_PROJECTS_PER_POLL: usize = 4;
 
-/// Where each project's further ready page starts on the next poll (in this
-/// process only: after a restart the rotation starts behind the head page).
+/// Resume each project's ready scan after the last page considered.
 mod rotation {
     use std::{collections::BTreeMap, sync::Mutex};
     use uuid::Uuid;
@@ -42,12 +41,30 @@ mod rotation {
     pub(super) fn get(project: Uuid) -> Option<String> {
         NEXT.lock().ok()?.get(&project).cloned()
     }
-    pub(super) fn set(project: Uuid, cursor: Option<String>) {
-        if let Ok(mut next) = NEXT.lock() {
+    pub(super) fn advance(project: Uuid, observed: Option<&str>, cursor: Option<String>) {
+        if let Ok(mut next) = NEXT.lock()
+            && next.get(&project).map(String::as_str) == observed
+        {
             match cursor {
                 Some(cursor) => next.insert(project, cursor),
                 None => next.remove(&project),
             };
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn seven_continuously_eligible_pages_wrap_without_rewinding_on_racing_reads() {
+        let project = Uuid::new_v4();
+        for _ in 0..2 {
+            for page in 0..7 {
+                let cursor = get(project);
+                assert_eq!(cursor, (page > 0).then(|| page.to_string()));
+                let next = (page < 6).then(|| (page + 1).to_string());
+                advance(project, cursor.as_deref(), next.clone());
+                advance(project, cursor.as_deref(), None);
+                assert_eq!(get(project), next);
+            }
         }
     }
 }
@@ -851,6 +868,7 @@ async fn offers(
     // Review I5: a successor refused at a backstop is skipped and selection
     // goes on with the next eligible task, at most MAX_SKIPPED times a poll.
     let mut skipped = std::collections::BTreeSet::new();
+    let mut retry_pages = std::collections::BTreeMap::new();
     loop {
         diagnostics.remember_skips(auth.id(), &skipped, now(state)?);
         if skips_spent(&skipped) {
@@ -896,12 +914,13 @@ async fn offers(
                 }
                 continue;
             }
-            // The head page first, as ever. When nothing on it can be offered
-            // and more tasks are ready, one further page a poll, rotating
-            // through the rest: tasks that wait (for a route, or held) at the
-            // head never hide the ready tasks behind them for good.
-            let mut cursor: Option<String> = None;
-            for further in [false, true] {
+            // The shared cursor serves the next worker poll. If this poll
+            // rejected a candidate during assembly, exhaust the other eligible
+            // tasks on its page before moving on.
+            let mut cursor = retry_pages
+                .remove(&policy.project_id)
+                .unwrap_or_else(|| rotation::get(policy.project_id));
+            for _ in 0..2 {
                 let read = on_heap(|| {
                     graph.scheduling_ready_for_project(
                         &record.binding,
@@ -915,16 +934,17 @@ async fn offers(
                 let mut ready = match read {
                     Ok(ready) => ready,
                     // A cursor the graph no longer takes: start over next poll.
-                    Err(error) if further => {
+                    Err(error) if cursor.is_some() => {
                         diagnostics.record(None, "ready_page_unreadable");
                         tracing::info!(project_id = %policy.project_id, ?error,
                             "further ready page unreadable; rotation restarts next poll");
-                        rotation::set(policy.project_id, None);
+                        rotation::advance(policy.project_id, cursor.as_deref(), None);
                         break;
                     }
                     Err(_) => return Err(refused("Graph ready page read")),
                 };
                 let next = ready.next_cursor.clone();
+                rotation::advance(policy.project_id, cursor.as_deref(), next.clone());
                 for candidate in &mut ready.items {
                     if !aq_machine_control::launch::eligible(
                         &state.store.pool,
@@ -1062,14 +1082,11 @@ async fn offers(
                         Some(Placement::Routed(route)) => Some(route.clone()),
                         _ => None,
                     };
+                    retry_pages.insert(policy.project_id, cursor);
                     chosen = Some((policy, record, ready, task, assessment, route));
                     break 'projects;
                 }
-                if further {
-                    rotation::set(policy.project_id, next);
-                    break;
-                }
-                cursor = rotation::get(policy.project_id).or(next);
+                cursor = next;
                 if cursor.is_none() {
                     break;
                 }
@@ -1360,6 +1377,15 @@ async fn offers(
             }
             .await;
             match fresh {
+                // Another live owner exports exactly this source: no second
+                // reservation; the task waits for a later poll.
+                Err(AppError::Conflict(reason))
+                    if reason.starts_with(source_exports::IN_FLIGHT) =>
+                {
+                    diagnostics.record(Some(task.task_id), "source_export_in_flight");
+                    skipped.insert(task.task_id);
+                    continue;
+                }
                 Err(AppError::SourceObservation(reason)) => {
                     record_source_failure(
                         state,

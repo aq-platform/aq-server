@@ -2,12 +2,25 @@ use super::{Result, admission, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
     Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
-    catalog,
+    WaiterFacts, catalog,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
+
+/// Evidence prepared by one observation for the commands of the same sweep.
+#[derive(Default)]
+pub(super) struct Prepared {
+    /// `result.delivery.ancestry` parameters per report.
+    pub ancestry: BTreeMap<Uuid, Value>,
+    /// The verified integration through another pull request's branch that
+    /// a reviewer must judge, per report (task 27bbf312).
+    pub reviews: BTreeMap<Uuid, Value>,
+}
+
+/// The review path's command; see [`catalog::INTEGRATED_ELSEWHERE`].
+pub(super) const REVIEW_COMMAND: &str = "result.delivery.correction.accept";
 
 pub(super) struct Pending {
     pub attempt: Uuid,
@@ -30,6 +43,27 @@ pub(super) struct Pending {
     publication_at: Option<i64>,
     publication_note: Option<String>,
     pub held_event: Option<Uuid>,
+    /// A result waiting for a publication destination another operation holds.
+    destination: Option<Waiting>,
+}
+
+/// The owning operation, or else the next reconciliation of a waiting result.
+struct Waiting {
+    owner: Option<Uuid>,
+    next_check_ms: i64,
+}
+impl Waiting {
+    fn evidence(&self) -> String {
+        match self.owner {
+            Some(owner) => format!(
+                "publication destination is held by operation {owner}; the result resumes when it is released"
+            ),
+            None => format!(
+                "publication destination is free; the waiting result resumes at the reconciliation due at {} ms",
+                self.next_check_ms
+            ),
+        }
+    }
 }
 
 impl Pending {
@@ -119,10 +153,12 @@ impl Pending {
             mechanism: mechanism.into(),
             since_ms,
             expected_by_ms: since_ms.saturating_add(window),
-            evidence: vec![format!(
+            evidence: std::iter::once(format!(
                 "stopped attempt {} retained result {}; {state}",
                 self.attempt, self.report
-            )],
+            ))
+            .chain(self.destination.as_ref().map(Waiting::evidence))
+            .collect(),
             facts,
         }
     }
@@ -168,6 +204,15 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 publication_at: row.try_get("publication_at")?,
                 publication_note: row.try_get("publication_note")?,
                 held_event: row.try_get("held_event")?,
+                destination: row
+                    .try_get::<bool, _>("destination_waiting")?
+                    .then(|| -> std::result::Result<_, sqlx::Error> {
+                        Ok(Waiting {
+                            owner: row.try_get("destination_owner")?,
+                            next_check_ms: row.try_get("destination_next_check")?,
+                        })
+                    })
+                    .transpose()?,
             })
         })
         .fetch_all(pool)
@@ -202,7 +247,7 @@ pub(super) async fn read(
     graph: &agent_access::Runtime,
     ledger: &Ledger,
     obs: &mut Observation,
-) -> Result<BTreeMap<Uuid, Value>> {
+) -> Result<Prepared> {
     let pool = &state.store.pool;
     let (limits, _) = aq_role_settings::supervisor_limits(pool).await?;
     let mut pending = pending(pool, None).await?;
@@ -215,6 +260,7 @@ pub(super) async fn read(
     let mut nodes = BTreeMap::new();
     let mut queue = VecDeque::new();
     let mut ancestry_params = BTreeMap::new();
+    let mut reviews = BTreeMap::new();
     let mut capacity = if pending.is_empty() {
         Vec::new()
     } else {
@@ -280,12 +326,14 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-            let authorized = obs.grants.iter().any(|g| {
-                g.command == "result.delivery.ancestry"
-                    && (g.actor == Actor::GlobalSupervisor
-                        || g.actor == Actor::ProjectSupervisor(row.project))
-            });
-            if authorized {
+            let granted = |command: &str| {
+                obs.grants.iter().any(|g| {
+                    g.command == command
+                        && (g.actor == Actor::GlobalSupervisor
+                            || g.actor == Actor::ProjectSupervisor(row.project))
+                })
+            };
+            if granted("result.delivery.ancestry") {
                 match ancestry::evidence(state, &row).await {
                     Ok(Ok(params)) => {
                         t.facts.insert(catalog::HEAD_IN_MAIN.into());
@@ -304,6 +352,29 @@ pub(super) async fn read(
             } else {
                 t.evidence
                     .push("supervisor ancestry authority unavailable".into());
+            }
+            if overdue
+                && row.git_granted
+                && granted(REVIEW_COMMAND)
+                && !t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN)
+            {
+                let key = (
+                    row.project,
+                    row.report,
+                    row.revision.as_str(),
+                    row.repository,
+                );
+                match crate::profiled_execution::human_results::alternate_review(state, key).await {
+                    Ok(Ok(found)) => {
+                        t.facts.insert(catalog::INTEGRATED_ELSEWHERE.into());
+                        t.evidence.push(review_summary(&found));
+                        reviews.insert(row.report, found);
+                    }
+                    Ok(Err(reason)) => t.evidence.push(reason),
+                    Err(error) => {
+                        tracing::warn!(report = %row.report, error = ?error, "alternate integration evidence deferred");
+                    }
+                }
             }
             if let Some((_, candidate)) = early {
                 let project_matches = project_of(&raw).map_or_else(
@@ -385,7 +456,26 @@ pub(super) async fn read(
             }
         }
     }
-    let ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
+    // The causes in verification: their waiting tasks are only expected to
+    // be picked up once the cause task itself is settled.
+    let causes: BTreeSet<(Uuid, Uuid)> = ledger
+        .findings
+        .values()
+        .filter(|f| matches!(f.status, Status::Verifying { .. }))
+        .filter_map(|f| Some((*workspaces.get(&f.cause.project)?, f.cause.task)))
+        .collect();
+    let mut ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
+    ids.extend(causes.iter().map(|(_, task)| *task));
+    // An open owner gate or decision on a waiting task keeps it waiting.
+    let gated: BTreeSet<Uuid> = sqlx::query_scalar(
+        "SELECT task_id FROM task_offer_refusals WHERE task_id=ANY($1)
+         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     let attempts = sqlx::query(
         "SELECT a.task_id, bool_or(a.holds_task) AS held,
                 max(performance_started_at(s.receipt_bytes)) AS started
@@ -399,6 +489,19 @@ pub(super) async fn read(
         .into_iter()
         .map(|r| (r.get("task_id"), (r.get("held"), r.get("started"))))
         .collect();
+
+    for (workspace, task) in causes {
+        let held = execution.get(&task).is_some_and(|(held, _)| *held);
+        let open = match node(graph, workspace, task).await? {
+            Some(raw) => {
+                raw["task_state"] == "active" && raw["retired"] == false && raw["deleted"] == false
+            }
+            None => false,
+        };
+        if held || open {
+            obs.unsettled.insert(task);
+        }
+    }
 
     for ((workspace, task), since) in affected {
         let raw = match nodes.remove(&(workspace, task)) {
@@ -415,15 +518,17 @@ pub(super) async fn read(
             continue;
         };
         let (held, started) = execution.get(&task).copied().unwrap_or_default();
-        let state = if raw["task_state"] == "completed" {
-            TaskState::Completed
-        } else if started.is_some_and(|at| at > since as i64) {
-            TaskState::PickedUp
-        } else if !held
-            && raw["task_state"] == "active"
-            && raw["retired"] == false
-            && raw["deleted"] == false
-        {
+        let mut facts = WaiterFacts {
+            completed: raw["task_state"] == "completed",
+            started: started.is_some_and(|at| at > since as i64),
+            held,
+            open: raw["task_state"] == "active"
+                && raw["retired"] == false
+                && raw["deleted"] == false,
+            gated: gated.contains(&task),
+            unblocked: false,
+        };
+        if TaskState::needs_readiness(facts) {
             let revision = aq_admission::TaskRevision {
                 workspace_id: workspace,
                 task_id: task,
@@ -434,22 +539,46 @@ pub(super) async fn read(
                     .as_u64()
                     .ok_or_else(|| anyhow::anyhow!("Graph content revision absent"))?,
             };
-            let readiness = graph
+            facts.unblocked = graph
                 .scheduling_readiness_current(&revision, &*state.clock)
-                .await?;
-            if readiness.ready {
-                TaskState::Ready
-            } else {
-                TaskState::Waiting
-            }
-        } else {
-            TaskState::Waiting
-        };
+                .await?
+                .ready;
+        }
+        let state = TaskState::of(facts);
         obs.tasks.push(TaskView {
             project,
             task,
             state,
         });
     }
-    Ok(ancestry_params)
+    Ok(Prepared {
+        ancestry: ancestry_params,
+        reviews,
+    })
+}
+
+/// One line of a finding's evidence for a verified alternate integration.
+pub(super) fn review_summary(found: &Value) -> String {
+    let i = &found["integration"];
+    let paths: Vec<&str> = i["later_edits"]["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["path"].as_str())
+        .collect();
+    format!(
+        "the exact retained head {} reached protected main through pull request #{} (branch {}, merge {}); synced main {} passed CI; later edits: {}{}; review digest {}",
+        i["retained_head"].as_str().unwrap_or_default(),
+        i["pull_request"],
+        i["head_branch"].as_str().unwrap_or_default(),
+        i["merge_sha"].as_str().unwrap_or_default(),
+        i["main_head"].as_str().unwrap_or_default(),
+        i["later_edits"]["state"].as_str().unwrap_or_default(),
+        if paths.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", paths.join(", "))
+        },
+        found["review_digest"].as_str().unwrap_or_default(),
+    )
 }

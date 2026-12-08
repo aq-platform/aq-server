@@ -14,6 +14,9 @@
 //! move anything: no manual retry, forced publication or owner decision.
 use super::*;
 use aq_playbook_authoring::{builtin, request};
+use aq_playbook_host::{
+    Error as HostError, postgres_client as pg, postgres_storage as store, protected,
+};
 use aq_playbooks_compiler::draft;
 use aq_server::playbooks::{
     domain::Error,
@@ -94,26 +97,33 @@ async fn install_draft(
 }
 
 async fn open_driver(h: &D) -> Driver {
-    use aq_playbook_host::{Error, postgres_client as pg, postgres_storage as store, protected};
-    use std::time::Duration;
     h.service.retire_runtime(&h.runtime).await.unwrap();
-    let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
-    url.set_path(h.f.db.options().get_database().unwrap());
+    let url = engine_database(h);
     Driver::start(h.service.clone(), Default::default(), move || {
-        let config: pg::Config = url.as_str().parse().unwrap();
-        let client = config.connect(pg::NoTls).map_err(|_| Error::Unknown)?;
-        let keys =
-            store::ProtectionKeyring::new("test", BTreeMap::from([("test".into(), [9; 32])]))
-                .unwrap();
-        protected::storage(
-            client,
-            keys,
-            Duration::from_secs(5),
-            Duration::from_millis(500),
-        )
+        engine_storage(&url)
     })
     .await
     .unwrap()
+}
+
+fn engine_database(h: &D) -> reqwest::Url {
+    let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+    url.set_path(h.f.db.options().get_database().unwrap());
+    url
+}
+
+fn engine_storage(url: &reqwest::Url) -> std::result::Result<store::PostgresStorage, HostError> {
+    use std::time::Duration;
+    let config: pg::Config = url.as_str().parse().unwrap();
+    let client = config.connect(pg::NoTls).map_err(|_| HostError::Unknown)?;
+    let keys =
+        store::ProtectionKeyring::new("test", BTreeMap::from([("test".into(), [9; 32])])).unwrap();
+    protected::storage(
+        client,
+        keys,
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+    )
 }
 
 /// One `branch.publish` operation: its run, status, frozen request and output.

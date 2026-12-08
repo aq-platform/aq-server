@@ -103,7 +103,7 @@ impl Runtime {
     fn git_wait(&self) -> Duration {
         Duration::from_millis(self.config.git_deadline_ms + 5_000)
     }
-    pub(crate) fn bulk(&self) -> &Semaphore {
+    pub fn bulk(&self) -> &Semaphore {
         &self.bulk
     }
 }
