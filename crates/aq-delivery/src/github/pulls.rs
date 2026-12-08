@@ -93,6 +93,17 @@ impl WirePull {
             mergeability: self.mergeability(state),
         })
     }
+    fn delivery_pull(&self) -> GitHubResult<TaskPullRequest> {
+        Ok(TaskPullRequest {
+            pull_request: self.pull()?,
+            head_branch: self.head.name.clone(),
+            merge_sha: self
+                .merge_commit_sha
+                .as_deref()
+                .and_then(|sha| commit_sha(sha).ok())
+                .map(str::to_owned),
+        })
+    }
     fn mergeability(&self, state: PullRequestState) -> Mergeability {
         if state != PullRequestState::Open {
             return Mergeability::Blocked;
@@ -310,6 +321,29 @@ impl GitHubAdapter for GitHubApp {
         s.pull(pr).await?.pull()
     }
 
+    async fn delivery_pull_request(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        let s = Session::new(self, repo).await?;
+        let detail = match s.pull(pr).await {
+            Ok(detail) => detail,
+            Err(GitHubApiError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let full_name = format!("{}/{}", repo.owner, repo.name);
+        if [&detail.head, &detail.base].iter().any(|endpoint| {
+            endpoint
+                .repo
+                .as_ref()
+                .is_none_or(|r| !r.full_name.eq_ignore_ascii_case(&full_name))
+        }) {
+            return Ok(None);
+        }
+        detail.delivery_pull().map(Some)
+    }
+
     async fn merged_task_pull_request(
         &self,
         repo: &GitHubRepository,
@@ -353,8 +387,8 @@ impl GitHubAdapter for GitHubApp {
             {
                 continue;
             }
-            let pull_request = detail.pull()?;
-            if pull_request.state != PullRequestState::Merged {
+            let pull = detail.delivery_pull()?;
+            if pull.pull_request.state != PullRequestState::Merged {
                 continue;
             }
             if merged.is_some() {
@@ -362,16 +396,7 @@ impl GitHubAdapter for GitHubApp {
                     "more than one merged pull request for the task branch".into(),
                 ));
             }
-            let merge_sha = detail
-                .merge_commit_sha
-                .as_deref()
-                .and_then(|sha| commit_sha(sha).ok())
-                .map(str::to_owned);
-            merged = Some(TaskPullRequest {
-                pull_request,
-                head_branch: detail.head.name.clone(),
-                merge_sha,
-            });
+            merged = Some(pull);
         }
         Ok(merged)
     }

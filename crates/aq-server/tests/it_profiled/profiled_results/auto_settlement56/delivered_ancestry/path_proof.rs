@@ -7,7 +7,14 @@ fn name(s: &str) -> Value {
     json!({"encoding":"utf8","value":s})
 }
 
-fn history(held: &Held, revert: bool, truncate: bool) {
+pub(super) enum LaterPath {
+    Intact,
+    Reverted,
+    #[cfg(feature = "supervisor_full_access")]
+    Edited,
+}
+
+pub(super) fn history(held: &Held, later: LaterPath, truncate: bool) {
     let repo = Repo::new();
     std::fs::create_dir(repo.0.path().join("sub")).unwrap();
     let base = repo
@@ -19,8 +26,15 @@ fn history(held: &Held, revert: bool, truncate: bool) {
     std::fs::rename(repo.0.path().join("old"), repo.0.path().join("renamed")).unwrap();
     std::fs::remove_file(repo.0.path().join("deleted")).unwrap();
     let head = repo.write("sub/edit", "new").mode("exec", 0o755).commit();
-    if revert {
-        repo.mode("exec", 0o644);
+    match later {
+        LaterPath::Intact => {}
+        LaterPath::Reverted => {
+            repo.mode("exec", 0o644);
+        }
+        #[cfg(feature = "supervisor_full_access")]
+        LaterPath::Edited => {
+            repo.write("sub/edit", "later edit");
+        }
     }
     let main = repo.write("unrelated", &"text\n".repeat(900_000)).commit();
     let patches = repo.history(&base, &head, &main);
@@ -75,14 +89,14 @@ fn history(held: &Held, revert: bool, truncate: bool) {
 #[tokio::test]
 async fn oversized_later_diff_checks_original_paths_and_settles_once() {
     let held = Box::pin(granted()).await;
-    history(&held, true, false);
+    history(&held, LaterPath::Reverted, false);
     held.refused(held.receipt(Uuid::new_v4(), 0), observed::UNVERIFIABLE)
         .await;
-    history(&held, false, true);
+    history(&held, LaterPath::Intact, true);
     held.refused(held.receipt(Uuid::new_v4(), 0), observed::UNVERIFIABLE)
         .await;
     assert_eq!(held.receipts().await, 0);
-    history(&held, false, false);
+    history(&held, LaterPath::Intact, false);
     let body = held.receipt(Uuid::new_v4(), 0);
     let (a, b) = tokio::join!(held.observe(body.clone()), held.observe(body.clone()));
     assert!([&a, &b].iter().any(|r| r.0.is_success()), "{a:?}, {b:?}");

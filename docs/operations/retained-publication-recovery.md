@@ -407,9 +407,10 @@ aq run result.delivery.merged \
   --param pull_request=32 --param operation_id=$(uuidgen) --json
 ```
 
-`pull_request` is optional. AQ itself reads the forge (no write): the one
-merged pull request from `aq/<task>` into the onboarded default branch, and
-that branch's protection. It refuses unless all of these hold:
+AQ reads the forge and the onboarded default branch's protection. Omit
+`pull_request` to find the merged pull request from `aq/<task>`. Supply its
+number to identify a merge from another branch in the same repository
+(for example, `recover/<task>`). All of these conditions apply:
 
 - the exact current result of a stopped Git-granted attempt that still holds
   its task, at the named attempt and assignment generation, with no
@@ -417,15 +418,18 @@ that branch's protection. It refuses unless all of these hold:
 - the project's current delivery target is the result's repository and
   binding generation;
 - the base is protected (classic protection or an active ruleset)
-  (`base_not_protected`), the pull request merged from the task branch into it
-  (`wrong_target`, `no_merged_pull_request`, `pull_request_differs`) and
+  (`base_not_protected`), the pull request merged into it
+  (`wrong_target`, `no_merged_pull_request`) and
   GitHub reports its merge commit (`no_merge_commit`);
-- the merged head is the exact retained commit, or, for a branch updated
-  with main, central aq-git proves that the merge is on the synced main
-  (`merge_not_in_synced_main`), that the merged head contains the retained
-  commit (`retained_head_not_merged`) and that every change of the retained
-  result survived the update, judged as `result.delivery.ancestry` judges
-  it (`delivered_change_reverted`, `delivery_unverifiable`).
+- for the task branch, the merged head is the exact retained commit. If the
+  branch was updated with main, central aq-git verifies that the merge is on
+  synced main (`merge_not_in_synced_main`), the merged head contains the
+  retained commit (`retained_head_not_merged`) and the retained change
+  survived the update (`delivered_change_reverted`, `delivery_unverifiable`);
+- for a named pull request from another branch, central aq-git proves that
+  its head and merge commit both contain the exact retained commit and that
+  its merge commit is on synced main. The receipt records the named pull
+  request and its merge SHA with `fit: alternate_branch`.
 
 A verified merge is recorded once per result: the same
 `delivery_merge_evidence` the playbook's own merge records (with the retained

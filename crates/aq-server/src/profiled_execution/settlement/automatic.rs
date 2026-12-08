@@ -952,7 +952,7 @@ pub(super) async fn complete_at(
     state: &AppState,
     report_id: Uuid,
     observed: Option<aq_admission::TaskRevision>,
-    _recovery: Option<&super::actor::ActorPin>,
+    recovery: Option<&super::actor::ActorPin>,
     review: Option<Uuid>,
     verified_squash: bool,
 ) -> Result<Settled> {
@@ -966,8 +966,7 @@ pub(super) async fn complete_at(
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
     let prior = existing.as_ref().map(status).transpose()?;
-    #[cfg(feature = "supervisor_full_access")]
-    if let Some(actor) = _recovery
+    if let Some(actor) = recovery
         && prior
             .as_ref()
             .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
@@ -1039,7 +1038,7 @@ pub(super) async fn complete_at(
             state,
             report_id,
             Some(task),
-            _recovery,
+            recovery,
             review,
             verified_squash,
         ))
