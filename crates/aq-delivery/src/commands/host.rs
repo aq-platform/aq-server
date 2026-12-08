@@ -136,6 +136,9 @@ pub struct Accepting<'a> {
     pub target: Option<DeliveryTarget>,
     /// The latest attempt/result for merge evidence.
     pub result_ids: Option<(Uuid, Uuid)>,
+    /// `branch.publish`: the task's recorded pull request, when an earlier
+    /// result finished it ([`super::retirement`]).
+    pub retired: Option<super::RetiredPullRequest>,
 }
 
 /// The request the host freezes when it accepts a command from the playbook's
@@ -177,6 +180,18 @@ pub async fn frozen_request(
             }
             request["pull_request"] = json!(known.as_ref().map(number));
             request["result_head"] = json!(accepting.head);
+            // An earlier result's finished pull request cannot carry this one.
+            // Lease on the forge branch as it is now, and let `pull_request.open`
+            // open a new pull request (task 5e6ef613).
+            if let Some(retired) = accepting
+                .retired
+                .as_ref()
+                .filter(|r| known.as_ref().map(number) == Some(r.number))
+            {
+                request["expected_old"] = json!(retired.lease);
+                request["pull_request"] = Value::Null;
+                request["retired_pull_request"] = json!(retired.number);
+            }
         }
         "pull_request.open" => {
             let (title, body) = accepting
@@ -185,6 +200,18 @@ pub async fn frozen_request(
             request["title"] = json!(title);
             request["body"] = json!(body);
             request["pull_request"] = json!(known.as_ref().map(number));
+            if let Some(task) = task {
+                let retired = super::retired::retired_numbers(pool, task).await?;
+                if known
+                    .as_ref()
+                    .is_some_and(|k| k.1 != "open" && retired.contains(&number(k)))
+                {
+                    request["pull_request"] = Value::Null;
+                }
+                if !retired.is_empty() {
+                    request["retired_pull_requests"] = json!(retired);
+                }
+            }
         }
         "pull_request.merge" => {
             if let Err(reason) =
@@ -520,6 +547,16 @@ pub async fn run_step(
                         && completion.outcome == "refused"
                     {
                         completion.diagnostic = Some("publication_not_dispatched");
+                        if let Some(reason) = completion.output["reason"].as_str() {
+                            super::retired::hold_repeated_refusal(
+                                pool,
+                                db,
+                                (operation, request),
+                                reason,
+                                now_ms,
+                            )
+                            .await?;
+                        }
                     }
                     step
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
