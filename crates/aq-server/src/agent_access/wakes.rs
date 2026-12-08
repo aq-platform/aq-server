@@ -191,19 +191,17 @@ pub async fn schedule(state: &AppState, limit: i64) -> Result<Scheduled> {
     } else {
         BTreeMap::new()
     };
-    let priority = |project: Uuid| {
-        state
-            .config
-            .profiled_execution
-            .as_ref()
-            .and_then(|c| c.projects.iter().find(|p| p.project_id == project))
-            .map_or(0, |p| p.priority)
-    };
+    let priorities: BTreeMap<_, _> =
+        crate::profiled_execution::config::effective::projects(state, pool)
+            .await?
+            .into_iter()
+            .map(|project| (project.project_id, project.priority))
+            .collect();
     let candidates: Vec<fairness::Candidate> = queues
         .keys()
         .map(|&project_id| fairness::Candidate {
             project_id,
-            priority: priority(project_id),
+            priority: priorities.get(&project_id).copied().unwrap_or_default(),
         })
         .collect();
     let order = fairness::order(&candidates, &served, now);

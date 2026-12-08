@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+pub(crate) mod effective;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QualifiedRuntime {
@@ -34,6 +36,32 @@ pub struct ProjectPolicy {
     pub agent_grants: Option<aq_agent_grants::resolve::ProjectGrants>,
 }
 impl ProjectPolicy {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.project_id.is_nil()
+            || self.retention_handle.is_nil()
+            || !(-1_000_000..=1_000_000).contains(&self.priority)
+        {
+            return Err("project source policy bounds".into());
+        }
+        self.source
+            .validate()
+            .map_err(|_| "explicit immutable object or safe source ref required")?;
+        if let Some(grants) = &self.agent_grants {
+            grants.validate().map_err(|e| e.to_string())?;
+        }
+        if let Some(placement) = &self.placement {
+            placement.validate()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "research_loops")]
+    fn stored_record(&self, revision: u64) -> Result<ProjectPolicyRecord, String> {
+        let anchor = aq_selection::digest(&("aq.stored-project-execution/v1", self))
+            .map_err(|_| "stored project policy digest")?;
+        Ok(self.record(revision, anchor))
+    }
+
     /// The retained source-policy record for this project at one configuration.
     pub(crate) fn record(
         &self,
@@ -123,7 +151,7 @@ impl ProfiledConfig {
         if self.revision == 0
             || self.revision > i64::MAX as u64
             || self.qualified_runtimes.len() > 32
-            || self.projects.len() > 128
+            || self.projects.len() > aq_role_settings::MAX_PROFILED_PROJECTS as usize
         {
             return Err("profiled policy bounds".into());
         }
@@ -134,6 +162,7 @@ impl ProfiledConfig {
     /// Compact authority anchor. Private immutable Definition construction proves
     /// each reference digest equals its body, so request paths never rehash MiBs.
     /// Input/output serde still retains complete bodies for exact roundtrips.
+    /// Stored overrides use a project-local anchor and never enter this digest.
     pub fn configuration_digest(&self) -> Result<aq_admission::Digest, String> {
         #[derive(Serialize)]
         struct Anchor<'a> {
@@ -233,23 +262,10 @@ fn validate_material_delivery(item: &QualifiedRuntime) -> Result<(), String> {
 fn validate_projects(items: &[ProjectPolicy]) -> Result<(), String> {
     let mut projects = BTreeSet::new();
     for project in items {
-        if project.project_id.is_nil()
-            || !projects.insert(project.project_id)
-            || project.retention_handle.is_nil()
-            || !(-1_000_000..=1_000_000).contains(&project.priority)
-        {
+        if !projects.insert(project.project_id) {
             return Err("project source policy bounds".into());
         }
-        project
-            .source
-            .validate()
-            .map_err(|_| "explicit immutable object or safe source ref required")?;
-        if let Some(g) = &project.agent_grants {
-            g.validate().map_err(|e| e.to_string())?;
-        }
-        if let Some(placement) = &project.placement {
-            placement.validate()?;
-        }
+        project.validate()?;
     }
     Ok(())
 }

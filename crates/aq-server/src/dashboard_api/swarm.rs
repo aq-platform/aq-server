@@ -9,11 +9,6 @@ use crate::agent_access::human::{self as graph, ReadRuntime};
 use crate::{store::User, version_info};
 use aq_swarm::assemble::{MAX_CANDIDATES, NodeExtra, SwarmInput, assemble};
 
-fn projects_of(state: &AppState) -> Vec<Uuid> {
-    (state.config.profiled_execution.as_ref())
-        .map(|c| c.enabled_projects())
-        .unwrap_or_default()
-}
 pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<Envelope<Swarm>> {
     let (state, runtime, user) = request.parts();
     let a = auth(state, runtime, user).await?;
@@ -35,7 +30,8 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         .filter(|n| n.health == WorkerHealth::Online)
         .map(|n| n.node.id)
         .collect();
-    let projects = projects_of(state);
+    let projects =
+        crate::profiled_execution::config::effective::enabled_projects(state, &mut *tx).await?;
     let snapshot = history_snapshot(state, &mut tx, now).await?;
     let history = aq_history_caps::swarm_holds(&mut tx, &online, &projects, snapshot).await?;
     let admission_projects: Vec<_> = projects

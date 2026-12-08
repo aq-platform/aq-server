@@ -207,7 +207,8 @@ impl DeliveryPort for PgDelivery {
             aq_machine_control::platform_interruption_sql!("r.report_bytes"),
             " AND NOT EXISTS (SELECT 1 FROM reviewed_revision_deliveries d WHERE d.report_id=h.report_id) ",
             " AND NOT EXISTS (SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id ",
-            "AND s.disposition='rework_required' AND s.reason='branch_publication_rejected') FOR UPDATE OF h",
+            "AND s.disposition='rework_required' ",
+            "AND s.reason IN ('branch_publication_rejected','failed_checkpoint_retained')) FOR UPDATE OF h",
         ))
         .bind(event.attempt_id)
         .fetch_optional(db)
@@ -568,6 +569,12 @@ async fn recover_held_delivery(
     let row = sqlx::query(
         "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
+         EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+           AND m.command_name='pull_request.merge' AND m.status='not_mergeable'
+           AND m.request#>>'{result_ready,result_id}'=h.report_id::text
+           AND m.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+           AND m.request->>'expected_head_sha'=p.head
+           AND starts_with(m.request->>'answer_note','invalid_merge_commit_unrecovered: ')) AS queue_gate,
          COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
                   FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
@@ -683,8 +690,7 @@ async fn recover_held_delivery(
                 }
                 _ => {}
             }
-            // A new PR head alone cannot undo a deliberate queue removal.
-            if row.get::<bool, _>("manually_removed") {
+            if row.get::<bool, _>("queue_gate") || row.get::<bool, _>("manually_removed") {
                 return Ok(false);
             }
         }
@@ -899,6 +905,45 @@ fn publication_refusal_text(r: &Refusal<'_>) -> String {
     text
 }
 
+/// The evidence of a result held as `publication_refused` (task 5e6ef613): its
+/// publication refused before dispatch with one reason, repeatedly. Names the
+/// latest refused operation, the reason, the pull request and the lease it was
+/// frozen with, and how often and over what window, so that a supervisor can
+/// find the delivery operations of this one result.
+pub async fn preflight_refusal(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    let refusal = sqlx::query(
+        "SELECT o.operation_id,o.output->>'reason' AS reason,o.request->>'expected_old' AS lease,
+                o.request->>'pull_request' AS pull_request,o.request->>'result_head' AS head,
+                o.completed_at_ms,count(*) OVER() AS refused,min(o.completed_at_ms) OVER() AS first_ms
+         FROM playbook_host_operations o
+         WHERE o.command_name='branch.publish' AND o.status='refused'
+           AND o.request#>>'{result_ready,result_id}'=$1::text
+           AND o.request->>'answer_note'='publication_not_dispatched'
+         ORDER BY o.completed_at_ms DESC,o.operation_id LIMIT 1",
+    )
+    .bind(result)
+    .fetch_optional(db)
+    .await?;
+    Ok(refusal.map(|row| {
+        let id: Uuid = row.get("operation_id");
+        let text = |name: &str| row.get::<Option<String>, _>(name);
+        let (refused, first, last): (i64, Option<i64>, Option<i64>) = (
+            row.get("refused"),
+            row.get("first_ms"),
+            row.get("completed_at_ms"),
+        );
+        format!(
+            "Publication of commit {} was refused before dispatch ({}) {refused} times, first at {} ms, latest at {} ms; latest delivery operation {id}, frozen with pull request {} and lease {}. A pull request of an earlier result that is merged or closed is retired when the next publication is accepted. result.publication.show lists every publication operation of this result; result.publication.redispatch lifts this hold and queues the publication again.",
+            text("head").as_deref().unwrap_or("unknown"),
+            text("reason").as_deref().unwrap_or("unknown"),
+            first.map_or("unknown".into(), |ms| ms.to_string()),
+            last.map_or("unknown".into(), |ms| ms.to_string()),
+            text("pull_request").as_deref().unwrap_or("none"),
+            text("lease").as_deref().unwrap_or("none"),
+        )
+    }))
+}
+
 /// A check operation still running for this exact result, attempt and published head.
 pub async fn checking_pr(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
     let check: Option<(String, String)> = sqlx::query_as(
@@ -1052,7 +1097,7 @@ pub(crate) async fn failed_check(
              AND ((o.command_name='pull_request.await_checks' AND o.status='failed'
                    AND o.request->>'result_head'=p.head)
                OR (o.command_name='pull_request.merge' AND o.status='conflict'
-                   AND o.request->>'answer_note'='merge_group_failed'
+                   AND o.request->>'answer_note' IN ('merge_group_failed','head_checks_failed')
                    AND o.request->>'expected_head_sha'=p.head))
              AND o.request#>>'{result_ready,result_id}'=p.report_id::text
              AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text)",

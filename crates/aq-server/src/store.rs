@@ -497,6 +497,23 @@ impl Store {
         Self::from_pool(pool).await
     }
 
+    /// A Store for read-only operator checks run before a release
+    /// (`aq-server observation-preflight`): it never migrates, refuses a
+    /// database newer than this build, and every session it opens defaults
+    /// to read-only transactions, so the check cannot write a row.
+    pub async fn connect_read_only(options: PgConnectOptions) -> Result<Store> {
+        let options = options.options([("default_transaction_read_only", "on")]);
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await?;
+        let mut tx = pool.begin().await?;
+        refuse_newer_state(&mut tx, STATE_FORMAT_VERSION).await?;
+        tx.rollback().await?;
+        Self::initialize_pools(pool).await
+    }
+
     pub async fn from_pool(pool: PgPool) -> Result<Store> {
         migrate(&pool).await?;
         Self::initialize_pools(pool).await

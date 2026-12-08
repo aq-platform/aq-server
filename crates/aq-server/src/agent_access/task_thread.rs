@@ -41,7 +41,9 @@ pub(crate) async fn startup_input(
     let creator = creator.map(|v| grant_check::sealed(Some(v)).unwrap_or_default());
     let grants = aq_agent_grants::resolve::resolve_work(
         &[],
-        &grant_check::project_grants(state, project),
+        &grant_check::project_grants(state, pool, project)
+            .await
+            .ok()?,
         creator.as_ref(),
         kind,
     );

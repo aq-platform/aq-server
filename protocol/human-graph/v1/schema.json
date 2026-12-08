@@ -2355,8 +2355,8 @@
           "operation_id": { "type": "string", "format": "uuid" },
           "attempt_id": { "type": ["string", "null"], "format": "uuid" },
           "hold_reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 96 },
-          "blocker_owner": { "enum": ["aq_scheduler", "project_owner", "aq_worker", "aq_effects", "aq_operator"] },
-          "wake_condition": { "enum": ["scheduled_owner_retry_check", "original_retry_authority_restored", "prior_execution_verified", "original_effects_reconciled", "original_source_retained", "original_lineage_history_restored", "original_retry_evidence_reviewed"] },
+          "blocker_owner": { "enum": ["aq_scheduler", "project_owner", "aq_worker", "aq_effects", "aq_operator", "aq_git", "delivery_playbook"] },
+          "wake_condition": { "enum": ["scheduled_owner_retry_check", "original_retry_authority_restored", "prior_execution_verified", "original_effects_reconciled", "original_source_retained", "original_lineage_history_restored", "original_retry_evidence_reviewed", "failed_checkpoint_source_imported", "failed_checkpoint_head_reconciled", "current_result_reviewed", "delivery_decision_recorded"] },
           "next_check_at_ms": { "type": "integer", "minimum": 1 },
           "message": { "type": "string", "maxLength": 512 }
         },

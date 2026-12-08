@@ -40,7 +40,7 @@ use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
     BaseProtection, BranchDeletion, CheckProgress, Checks, GitHubRepository, MergeMethod,
     MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState,
-    QueueEntry, QueueWait, TaskPullRequest,
+    QueueAction, QueueEntry, QueueRemoval, QueueWait, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,
