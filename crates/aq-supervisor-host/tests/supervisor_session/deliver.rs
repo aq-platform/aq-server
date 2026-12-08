@@ -3,6 +3,10 @@ use super::*;
 
 impl Fixture {
     pub(super) async fn mail(&self, owner: bool) -> Uuid {
+        self.mail_with_body(owner, "fixture mail").await
+    }
+
+    async fn mail_with_body(&self, owner: bool, body: &str) -> Uuid {
         let conversation = self.config.conversation_id;
         let thread = if owner {
             conversation
@@ -44,9 +48,9 @@ impl Fixture {
         let cursor: i64 = sqlx::query_scalar("UPDATE mailbox_heads SET next_cursor=next_cursor+1 WHERE mailbox_key=$1 RETURNING next_cursor-1")
             .bind(&key).fetch_one(&mut *tx).await.unwrap();
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,'fixture mail',1000)")
+        sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,1000)")
             .bind(id).bind(key).bind(cursor).bind(thread).bind(sender).bind(recipient)
-            .bind(Digest::of(id.as_bytes()).as_str()).execute(&mut *tx).await.unwrap();
+            .bind(Digest::of(id.as_bytes()).as_str()).bind(body).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         id
     }
@@ -580,14 +584,8 @@ async fn oversized_owner_attachment_keeps_authenticated_continuations_across_res
     let mut c = f.controller();
     c.step(1000).await.unwrap();
     f.wait_idle().await;
-    let id = f.mail(true).await;
     let body = "🦀\n\u{1b}[201~".repeat(1000);
-    sqlx::query("UPDATE mailbox_messages SET body=$2 WHERE message_id=$1")
-        .bind(id)
-        .bind(&body)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    let id = f.mail_with_body(true, &body).await;
     let attachment = Uuid::new_v4();
     sqlx::query("INSERT INTO global_supervisor_attachments(attachment_id,conversation_id,uploader_id,name,media_type,size_bytes,digest,content,created_at_ms,message_id,ordinal) SELECT $1,conversation_id,approved_by,'fixture.txt','text/plain',1,$3,$4,1000,$5,0 FROM supervisor_controls WHERE conversation_id=$2")
         .bind(attachment).bind(f.config.conversation_id).bind(format!("sha256:{}", Digest::of(b"x").as_str()))
