@@ -477,9 +477,15 @@ async fn an_updated_branch_is_delivered_only_when_the_retained_change_survived()
         Verdict::Merged(m) => panic!("{m:?}"),
     }
     assert_eq!(c.evidence().await, 0, "a refusal records nothing");
-    // The surviving update records once like an exact merge.
+    // An owner update can conflict with publication's lease before merging.
+    // The verified merge still supplies delivery for ordinary settlement.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','publish_conflict',$3)")
+        .bind(c.id.report_id).bind(c.id.task_id).bind(NOW as i64)
+        .execute(&c.pool).await.unwrap();
     c.record(Uuid::new_v4(), &merged).await.unwrap();
     assert_eq!(c.evidence().await, 1);
+    assert_eq!(complete(&c.env).await, Settled::Completed);
+    assert!(!c.env.holds_task().await);
 }
 
 /// A delayed first publication must never start a push after the protected

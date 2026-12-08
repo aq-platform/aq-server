@@ -130,6 +130,15 @@ impl Composition<'_> {
         if let Some(reason) = refusal {
             return Err((CandidateState::PolicyDenied, reason));
         }
+        if harness.harness == "opencode"
+            && crate::harness_catalog::OpenCodeRoute::resolve(
+                candidate.provider,
+                crate::CredentialKind::ApiKey,
+            )
+            .is_err()
+        {
+            return Err((CandidateState::Unsupported, "opencode_route_unqualified"));
+        }
         self.validate_placement(context)?;
         let (credential, delivery) = self.delivery(input)?;
         let native_reasoning = self.reasoning(policy)?;

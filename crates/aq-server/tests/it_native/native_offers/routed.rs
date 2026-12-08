@@ -679,7 +679,7 @@ async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() 
 async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_routes() {
     for source in ["owner", "router"] {
         let c = two_provider_capacity_case().await;
-        let legacy = json!({"c":"standard-high","h":["opencode"],"p":["fixture-a"],"pf":[],
+        let legacy = json!({"c":"standard-high","h":[roles::HARNESS],"p":["fixture-a"],"pf":[],
             "l":null,"i":"pinned","d":null,"s":source,"n":1});
         *c.metadata.lock().unwrap() = json!({"aq:route": legacy});
         limits(&c, 0, 1).await;
