@@ -159,6 +159,7 @@ fn identity(task: u128, head: &str) -> Identity {
         report_id: Uuid::from_u128(task + 2),
         revision: "d".repeat(64),
         head: head.into(),
+        checkpoint: None,
     }
 }
 const ORIGINAL: u128 = 0xc7a1_e3f0;

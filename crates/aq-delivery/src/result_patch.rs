@@ -39,10 +39,12 @@ pub async fn retained_patch(
         recorded,
         work,
     } = provenance;
-    let Some(provenance) = work
-        .get("provenance")
-        .filter(|_| work["state"] == "pushed_ref")
-    else {
+    let Some(provenance) = work.get("provenance").filter(|_| {
+        matches!(
+            work["state"].as_str(),
+            Some("pushed_ref" | "retained_checkpoint")
+        )
+    }) else {
         return Ok(unserved("no_retained_work"));
     };
     let (Some(base), Some(head)) = (provenance["base"].as_str(), provenance["head"].as_str())
@@ -274,6 +276,7 @@ mod tests {
             repository_id: Some(REPOSITORY.parse().unwrap()),
             base: Some(BASE.into()),
             binding_generation: Some(3),
+            checkpoint: None,
         }
     }
     fn work(revision: &str, recorded: &Recorded) -> Value {

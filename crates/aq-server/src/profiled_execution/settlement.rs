@@ -29,6 +29,7 @@ pub(crate) use automatic::{
     settle_workspace_checkpoint_locked,
 };
 pub use facts::record_facts;
+pub(super) use facts::record_facts_locked;
 pub(crate) use reopen::recover_unretained_completion;
 
 /// The review requirement an offer must name for this validation policy body:

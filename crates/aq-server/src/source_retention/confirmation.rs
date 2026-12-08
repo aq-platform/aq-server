@@ -1,4 +1,5 @@
 use super::*;
+use aq_admission::{SourceAdmission, transport::ResultReport};
 
 /// Actual source-owner acknowledgement retained after the public Git import.
 /// This records historical retention, not current physical availability or B2
@@ -15,14 +16,23 @@ pub async fn load_confirmed_locked(
     operation: Uuid,
     recorded: &crate::profiled_execution::results::RecordedResult,
 ) -> Result<RecordedSourceConfirmation> {
-    if !recorded.report.source_receipt_ids.contains(&operation) {
+    load_for_report_locked(tx, operation, &recorded.report, &recorded.spec.source).await
+}
+
+async fn load_for_report_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    report: &ResultReport,
+    source: &SourceAdmission,
+) -> Result<RecordedSourceConfirmation> {
+    if !report.source_receipt_ids.contains(&operation) {
         return Err(conflict(
             "source receipt is not pinned by the recorded result",
         ));
     }
     let row = sqlx::query("SELECT transfer_id,node_id,attempt_id,repository_id,artifact_id,manifest,state,receipt,central_receipt
          FROM source_transfers WHERE import_operation_id=$1 AND attempt_id=$2 AND node_id=$3 FOR SHARE")
-        .bind(operation).bind(recorded.report.binding.attempt_id).bind(recorded.report.identity.node_id)
+        .bind(operation).bind(report.binding.attempt_id).bind(report.identity.node_id)
         .fetch_optional(&mut **tx).await.map_err(internal)?
         .ok_or_else(|| conflict("source owner acknowledgement is unavailable"))?;
     if row.get::<String, _>("state") != "retained" {
@@ -46,7 +56,7 @@ pub async fn load_confirmed_locked(
         receipt,
         acknowledgement,
     };
-    confirmation.validate(&row, operation, recorded)?;
+    confirmation.validate(&row, operation, &report.binding, source)?;
     Ok(confirmation)
 }
 
@@ -55,12 +65,11 @@ impl RecordedSourceConfirmation {
         &self,
         row: &sqlx::postgres::PgRow,
         operation: Uuid,
-        recorded: &crate::profiled_execution::results::RecordedResult,
+        binding: &aq_admission::LaunchBinding,
+        source: &SourceAdmission,
     ) -> Result<()> {
         // Check the owner row, public acknowledgement and recorded worker result together.
-        if !self.matches_assignment(row, &recorded.report.binding)
-            || !self.matches_source(&recorded.spec.source)
-        {
+        if !self.matches_assignment(row, binding) || !self.matches_source(source) {
             return Err(conflict(
                 "source receipt belongs to another assignment or source",
             ));
@@ -113,13 +122,9 @@ impl RecordedSourceConfirmation {
         checkpoint
             && repository
             && m.source.base.hex == source.resolved_object.hex
-            && matches!(
-                (&m.source.base.algorithm, &source.resolved_object.format),
-                (
-                    aq_worker_protocol::ObjectAlgorithm::Sha1,
-                    aq_admission::ObjectFormat::Sha1
-                )
-            )
+            && m.source.base.algorithm == aq_worker_protocol::ObjectAlgorithm::Sha1
+            && m.checkpoint.algorithm == aq_worker_protocol::ObjectAlgorithm::Sha1
+            && source.resolved_object.format == aq_admission::ObjectFormat::Sha1
     }
     fn matches_row(&self, row: &sqlx::postgres::PgRow) -> bool {
         let m = &self.manifest;
@@ -154,8 +159,16 @@ pub(crate) async fn first_confirmed_locked(
     tx: &mut Transaction<'_, Postgres>,
     recorded: &crate::profiled_execution::results::RecordedResult,
 ) -> Result<Option<(Uuid, RecordedSourceConfirmation)>> {
-    for &operation in &recorded.report.source_receipt_ids {
-        match load_confirmed_locked(tx, operation, recorded).await {
+    first_for_report_locked(tx, &recorded.report, &recorded.spec.source).await
+}
+
+pub(crate) async fn first_for_report_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    report: &ResultReport,
+    source: &SourceAdmission,
+) -> Result<Option<(Uuid, RecordedSourceConfirmation)>> {
+    for &operation in &report.source_receipt_ids {
+        match load_for_report_locked(tx, operation, report, source).await {
             Ok(source) => return Ok(Some((operation, source))),
             Err(AppError::Conflict(_)) => continue,
             Err(error) => return Err(error),
