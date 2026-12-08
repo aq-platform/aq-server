@@ -1,4 +1,5 @@
 //! Explicit retry over the B4 replacement owner.
+pub(crate) mod recovery_notice;
 use super::graph_actions::{Claim, OwnerRead, current};
 use super::*;
 use crate::dashboard_api::{

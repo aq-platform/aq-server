@@ -355,6 +355,18 @@ pub(crate) async fn system_message_in(
     body: &str,
     at_ms: u64,
 ) -> Result<Uuid> {
+    system_message_with_operation(tx, project, body, at_ms, Uuid::new_v4()).await
+}
+
+/// The caller serializes this operation with its durable source row. Its
+/// mailbox receipt and delivery commit together, including after restart.
+pub(crate) async fn system_message_with_operation(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Option<Uuid>,
+    body: &str,
+    at_ms: u64,
+    operation: Uuid,
+) -> Result<Uuid> {
     if body.trim().is_empty() || body.len() > 16384 || body.contains('\0') || at_ms == 0 {
         return Err(invalid());
     }
@@ -371,7 +383,7 @@ pub(crate) async fn system_message_in(
     let conversation = definition(tx, scoped, true).await?.id;
     let sender = json!({"kind":"system","component":"internal_work"});
     let sender_key = sender_key(&sender).map_err(|_| unavailable())?;
-    let (operation, message) = (Uuid::new_v4(), Uuid::new_v4());
+    let message = Uuid::new_v4();
     let payload = digest(&json!({"kind":"internal_work_supervisor_notice","conversation_id":conversation,"operation_id":operation,"body":body}))
         .map_err(|_| unavailable())?;
     // The notice goes to the supervisor's inbox, not the conversation the
@@ -413,7 +425,7 @@ pub async fn digest_in(
     }
     let sender = json!({"kind":"system","component":"digest"});
     let sender_key = sender_key(&sender).map_err(|_| unavailable())?;
-    let (operation, message) = (Uuid::new_v4(), Uuid::new_v4());
+    let message = Uuid::new_v4();
     let (thread, recipient, mailbox_key) = super::inbox_of(tx, conversation).await?;
     let payload = digest(&json!({"kind":"supervisor_digest","conversation_id":conversation,"operation_id":operation,"body":body}))
         .map_err(|_| unavailable())?;
