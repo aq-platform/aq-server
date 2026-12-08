@@ -131,6 +131,8 @@ impl CapabilitySnapshot {
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizedCredential {
+    #[serde(default, skip_serializing_if = "crate::CredentialKind::is_api_key")]
+    pub kind: crate::CredentialKind,
     /// Derived from the operator credential profile, independently of node bindings.
     #[serde(
         default = "crate::default_allowed_backends",

@@ -35,41 +35,41 @@ fn git(dir: &Path, args: &[&str]) -> std::result::Result<Vec<u8>, i32> {
         Err(out.status.code().unwrap_or(-1))
     }
 }
-fn run(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn run(dir: &Path, args: &[&str]) -> String {
     let out = git(dir, args).unwrap_or_else(|code| panic!("{args:?}: {code}"));
     String::from_utf8(out).unwrap().trim().into()
 }
 
 /// A scratch repository: `main` and the task branch `aq/<task>`.
-struct Repo(tempfile::TempDir);
+pub(crate) struct Repo(tempfile::TempDir);
 impl Repo {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q", "--initial-branch=main"]);
         Self(dir)
     }
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.0.path()
     }
-    fn on(&self, branch: &str) -> &Self {
+    pub(crate) fn on(&self, branch: &str) -> &Self {
         run(self.path(), &["checkout", "-q", "-B", branch]);
         self
     }
-    fn switch(&self, branch: &str) -> &Self {
+    pub(crate) fn switch(&self, branch: &str) -> &Self {
         run(self.path(), &["checkout", "-q", branch]);
         self
     }
-    fn write(&self, name: &str, content: &str) -> &Self {
+    pub(crate) fn write(&self, name: &str, content: &str) -> &Self {
         std::fs::write(self.path().join(name), content).unwrap();
         self
     }
-    fn commit(&self) -> String {
+    pub(crate) fn commit(&self) -> String {
         run(self.path(), &["add", "-A"]);
         run(self.path(), &["commit", "-q", "--allow-empty", "-m", "c"]);
         run(self.path(), &["rev-parse", "HEAD"])
     }
     /// A merge commit of `other` into the current branch.
-    fn merge(&self, other: &str) -> String {
+    pub(crate) fn merge(&self, other: &str) -> String {
         run(self.path(), &["merge", "-q", "--no-ff", "--no-edit", other]);
         run(self.path(), &["rev-parse", "HEAD"])
     }
@@ -109,7 +109,7 @@ impl Lineage for NoLineage {
 }
 
 /// aq-git: recovery never pushes, deletes or retains.
-struct NoGit;
+pub(crate) struct NoGit;
 #[async_trait::async_trait]
 impl GitPort for NoGit {
     async fn retain_ref(
@@ -237,6 +237,7 @@ fn identity(head: &str) -> Identity {
         report_id: Uuid::from_u128(5),
         revision: "d".repeat(64),
         head: head.into(),
+        checkpoint: None,
     }
 }
 fn target() -> DeliveryTarget {

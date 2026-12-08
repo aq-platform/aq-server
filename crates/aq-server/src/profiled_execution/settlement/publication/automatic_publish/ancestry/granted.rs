@@ -9,8 +9,9 @@
 //! the task and releases the claim on a validated Graph receipt, and the
 //! result's delivery decision becomes `completed`. Nothing is pushed or
 //! forced, and no human phase is approved. A publication operation still in
-//! flight (running, or a queued or authorized dispatch not yet sent) keeps the
-//! refusal: the playbook owns that result until its operation finishes.
+//! flight keeps the refusal. An unissued first retry can be superseded by the
+//! exact external merge under the publication lock. The ancestry receipt
+//! permanently links both records when the change and exact-head CI are verified.
 use super::*;
 use aq_delivery::external_merge::Exact;
 use aq_playbook_domain::delivery_decisions::{self as decisions, Decision, Settled};
@@ -313,7 +314,7 @@ async fn freeze_pending(
     let base = aq_machine_control::lineage_base(tx, task, &r.spec.source.resolved_object.hex)
         .await?
         .ok_or_else(|| refused("lineage history unknown"))?;
-    let exact_merge = squash::exact_merge(state, tx, &scope, r, s, head).await?;
+    let exact_merge = squash::exact_merge(state, tx, &scope, s).await?;
     Ok(Granted {
         exact_merge,
         task,
@@ -469,9 +470,7 @@ async fn record(
     }
     let superseded = fences(state, &f.sync.scope(), &mut tx, &r, s, &o.original_head).await?;
     let kind = if integration.is_some() {
-        if squash::exact_merge(state, &mut tx, &f.sync.scope(), &r, s, &o.original_head).await?
-            != f.exact_merge
-        {
+        if squash::exact_merge(state, &mut tx, &f.sync.scope(), s).await? != f.exact_merge {
             return Err(refused("the exact external merge changed"));
         }
         crate::profiled_execution::settlement::require_squash_eligible(&mut tx, &r).await?;

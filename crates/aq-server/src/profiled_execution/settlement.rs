@@ -23,9 +23,11 @@ pub use automatic::{
 };
 pub use automatic::{complete_by_playbook, recover_held_for_retry, return_by_playbook};
 pub(crate) use automatic::{
-    complete_reviewed_revision, reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
+    complete_reviewed_revision, observe_reviewed_overlap_task, reviewed_overlap_owner_gates,
+    reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
 };
 pub use facts::record_facts;
+pub(super) use facts::record_facts_locked;
 
 /// The review requirement an offer must name for this validation policy body:
 /// D3's default completion policy is settled by the policy actor, every other

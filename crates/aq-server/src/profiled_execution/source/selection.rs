@@ -41,11 +41,10 @@ impl Selected {
         &mut self,
         reader: Observer<'_>,
         enrolled: bool,
-        _offer: Option<&TaskContext>,
+        offer: Option<&TaskContext>,
     ) -> Result<ObjectId, AppError> {
-        if let Some(synced) = self.evidence.get("main_sync") {
-            let synced = serde_json::from_value(synced.clone()).map_err(|_| refused())?;
-            return self.apply_sync(reader, synced);
+        if let Some(synced) = self.synced()? {
+            return self.apply_sync(reader, &synced);
         }
         let reference = match &self.selection {
             SourceSelection::Immutable { object } => return Ok(object.clone()),
@@ -63,13 +62,14 @@ impl Selected {
                 p.mode == aq_delivery::PublicationMode::FastForward && p.target == reference
             });
         if enrolled || local {
-            let synced = sync_current(reader, &reference, _offer, local && !enrolled).await?;
-            return self.apply_sync(reader, synced);
+            let synced = sync_current(reader, &reference, offer, local && !enrolled).await?;
+            return self.apply_sync(reader, &synced);
         }
         // D1: use the published source head and candidate handle if AQ published
         // this named ref. Without one, obtain a fresh repository observation.
         if !enrolled {
             let repository = reader.repository();
+            reader.waiting_for("published source head");
             let head = crate::profiled_execution::settlement::publication::current_head(
                 &reader.state.store.pool,
                 reader.project.project.binding.project_id,
@@ -78,7 +78,10 @@ impl Selected {
                 &reference,
             )
             .await
-            .map_err(|_| refused())?;
+            .map_err(|error| match error {
+                AppError::Conflict(_) => Failure(SourceFailure::InvalidObservation),
+                other => other,
+            })?;
             if let Some(head) = head {
                 self.retention_handle = head.retention_handle;
                 self.evidence.insert(
@@ -96,6 +99,7 @@ impl Selected {
         reference: &str,
     ) -> Result<ObjectId, AppError> {
         let repository = reader.repository();
+        reader.waiting_for("repo.observation");
         let response = read(
             reader.state,
             repository,
@@ -105,12 +109,14 @@ impl Selected {
         .await?;
         let received = reader.now()?;
         if received < self.observed {
-            return Err(refused());
+            return Err(Failure(SourceFailure::ObservationExpired));
         }
         let object = resolve_ref(&response, reference, repository.generation, received)?;
-        self.observed = self
-            .observed
-            .min(response["started_at_ms"].as_u64().ok_or_else(refused)?);
+        self.observed = self.observed.min(
+            response["started_at_ms"]
+                .as_u64()
+                .ok_or(Failure(SourceFailure::InvalidObservation))?,
+        );
         self.evidence.insert("reference_observation", response);
         Ok(object)
     }
@@ -120,6 +126,7 @@ impl Selected {
         object: &ObjectId,
     ) -> Result<(), AppError> {
         let repository = reader.repository();
+        reader.waiting_for("inspect");
         let inspected = read(
             reader.state,
             repository,
@@ -128,9 +135,10 @@ impl Selected {
         )
         .await?;
         if !aq_delivery::source_checks::commit_matches(&inspected, &object.hex) {
-            return Err(refused());
+            return Err(Failure(SourceFailure::CommitMismatch));
         }
         self.evidence.insert("commit_inspection", inspected);
+        reader.waiting_for("retention.inspect");
         let retained = read(
             reader.state,
             repository,
@@ -144,11 +152,19 @@ impl Selected {
             repository,
             &object.hex,
         ) {
-            return Err(refused());
+            return Err(Failure(SourceFailure::RetainedObjectMismatch));
         }
         self.evidence.insert("retention_inspection", retained);
         Ok(())
     }
+    pub(super) fn synced(&self) -> Result<Option<MainSync>, AppError> {
+        self.evidence
+            .get("main_sync")
+            .map(|sync| serde_json::from_value(sync.clone()))
+            .transpose()
+            .map_err(|_| Failure(SourceFailure::InvalidObservation))
+    }
+
     pub(super) fn observation(
         self,
         reader: Observer<'_>,
@@ -164,11 +180,15 @@ impl Selected {
             state: _,
             project,
             policy,
+            ..
         } = reader;
         let binding = &project.project.binding;
         let now = reader.now()?;
-        if now < observed || now >= observed.checked_add(30000).ok_or_else(|| refused())? {
-            return Err(refused());
+        let expires = observed
+            .checked_add(30000)
+            .ok_or(Failure(SourceFailure::InvalidObservation))?;
+        if !(observed..expires).contains(&now) {
+            return Err(Failure(SourceFailure::ObservationExpired));
         }
         let admission = SourceAdmission {
             schema_version: 1,
@@ -176,18 +196,22 @@ impl Selected {
             project_revision: project.project.revision,
             repository_id: binding.repository_id,
             repository_binding_generation: binding.repository_binding_generation,
-            policy: policy.artifact().map_err(|_| refused())?,
+            policy: policy
+                .artifact()
+                .map_err(|_| Failure(SourceFailure::PolicyChanged))?,
             selection,
             resolved_object: object,
             observed_at_ms: observed,
-            expires_at_ms: observed + 30000,
+            expires_at_ms: expires,
         };
-        admission.validate().map_err(|_| refused())?;
+        admission
+            .validate()
+            .map_err(|_| Failure(SourceFailure::InvalidObservation))?;
         let mut body = json!({"schema_version":1,"admission":admission,"retention_handle":retention_handle,"evidence":evidence});
         body.sort_all_objects();
         let bytes = serde_json::to_vec(&body).map_err(|_| AppError::Internal)?;
         if bytes.len() > 1_048_576 {
-            return Err(refused());
+            return Err(Failure(SourceFailure::InvalidObservation));
         }
         let artifact =
             aq_delivery::source_checks::observation::artifact(&bytes).ok_or(AppError::Internal)?;
@@ -201,20 +225,25 @@ impl Selected {
     fn apply_sync(
         &mut self,
         reader: Observer<'_>,
-        synced: aq_delivery::main_sync::MainSync,
+        synced: &MainSync,
     ) -> Result<ObjectId, AppError> {
-        self.observed = u64::try_from((reader.state.clock)().timestamp_millis()).unwrap_or(0);
-        if self.observed >= reader.project.binding_observation.expires_at_ms {
-            return Err(refused());
+        self.observed = reader.now()?;
+        if synced.repository_id != reader.repository().id
+            || synced.binding_generation != reader.repository().generation
+            || synced.project_id != reader.project.project.binding.project_id
+            || !synced.validate()
+            || synced.synced_at_ms > self.observed
+        {
+            return Err(Failure(SourceFailure::InvalidObservation));
         }
         self.retention_handle = synced.retention_handle;
         self.evidence.remove("reference_observation");
         self.evidence.remove("publication_head");
         self.evidence.insert(
             "main_sync",
-            serde_json::to_value(&synced).map_err(|_| AppError::Internal)?,
+            serde_json::to_value(synced).map_err(|_| AppError::Internal)?,
         );
-        Ok(sha1(synced.head))
+        Ok(sha1(synced.head.clone()))
     }
     pub(super) async fn verify_ancestry(
         &mut self,
@@ -247,11 +276,8 @@ impl Selected {
             }
             _ => None,
         };
-        let pool = &state.store.pool;
-        let clock = || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
-        let runtime = state.source_retention.as_ref().ok_or_else(refused)?;
-        let follower =
-            aq_delivery::main_sync::MainFollower::new(pool, &runtime.config.git_socket, clock);
+        let follower = reader.follower()?;
+        reader.waiting_for("prerequisite ancestry");
         let verified = async {
             let check_landing =
                 !cfg!(feature = "research_loops") || !self.evidence.contains_key("research_base");
@@ -263,7 +289,7 @@ impl Selected {
         .await;
         match verified {
             Ok(None) => Ok(object),
-            Ok(Some(synced)) => self.apply_sync(reader, synced),
+            Ok(Some(synced)) => self.apply_sync(reader, &synced),
             Err(wait) => Err(ancestry_wait(state, project_id, task, wait).await),
         }
     }
@@ -357,32 +383,27 @@ async fn sync_current(
 ) -> Result<aq_delivery::main_sync::MainSync, AppError> {
     let state = reader.state;
     let binding = &reader.project.project.binding;
-    let runtime = state.source_retention.as_ref().ok_or_else(refused)?;
     let scope = aq_delivery::main_sync::Scope::new(
         binding.project_id,
         binding.repository_id,
         binding.repository_binding_generation,
         reference,
     );
-    let clock = || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
-    let (pool, socket) = (&state.store.pool, &runtime.config.git_socket);
-    let follower = aq_delivery::main_sync::MainFollower::new(pool, socket, clock);
+    let pool = &state.store.pool;
+    let follower = reader.follower()?;
     // A supervisor's repo.sync can advance central Git without changing the
     // follower's cache. Local worker admission must retain the remote now.
     let refreshed = if refresh {
+        reader.waiting_for("delivery limits");
         let limits = aq_delivery::main_sync::limits(pool)
             .await
-            .map_err(|_| refused())?;
-        Some(
-            follower
-                .refresh(&scope, &limits)
-                .await
-                .map_err(|_| refused())?,
-        )
+            .map_err(git_error)?;
+        Some(follower.refresh(&scope, &limits).await.map_err(git_error)?)
     } else {
         None
     };
     if let Some(offer) = offer {
+        reader.waiting_for("retained main and prerequisite ancestry");
         let task = offer.revision.task_id;
         let required = offer_ancestry(state, (&scope).into(), offer, true).await;
         let synced = match required {
@@ -396,7 +417,10 @@ async fn sync_current(
     } else {
         match refreshed {
             Some(synced) => Ok(synced),
-            None => follower.current(&scope).await.map_err(|_| refused()),
+            None => {
+                reader.waiting_for("retained main");
+                follower.current(&scope).await.map_err(git_error)
+            }
         }
     }
 }

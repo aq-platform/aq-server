@@ -334,8 +334,8 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
     };
     assert_eq!((merged.fit, merged.pull_request), (Fit::Exact, 32));
 
-    // A dependent's first offer waits: the completed prerequisite pushed a
-    // result that no recorded merge delivered.
+    // Without a receipt, the dependent must prove the pushed head's ancestry
+    // against its selected base before admission.
     let dependent = Uuid::new_v4();
     let offer = || {
         aq_delivery::main_sync::OfferAncestry::of_completed(
@@ -346,8 +346,8 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
         )
     };
     assert!(matches!(
-        offer().await,
-        Err(aq_role_settings::refusals::DeliveryAncestryWait::PrerequisiteNotDelivered {
+        offer().await.unwrap().pending_delivery(),
+        Some(aq_role_settings::refusals::DeliveryAncestryWait::PrerequisiteNotDelivered {
             prerequisite
         }) if prerequisite == c.id.task_id
     ));
@@ -356,7 +356,7 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
     let receipt = c.record(first, &merged).await.unwrap();
     // The recorded merge is the delivery the dependent waited for; its base
     // is then checked for the merge commit like any delivered prerequisite.
-    assert!(offer().await.is_ok());
+    assert!(offer().await.unwrap().pending_delivery().is_none());
     assert_eq!(receipt["operation_id"], json!(first));
     assert_eq!(receipt["identity"], json!(c.id));
     assert_eq!(receipt["merged"]["merge_sha"], json!("42c80caf".repeat(5)));
@@ -477,9 +477,15 @@ async fn an_updated_branch_is_delivered_only_when_the_retained_change_survived()
         Verdict::Merged(m) => panic!("{m:?}"),
     }
     assert_eq!(c.evidence().await, 0, "a refusal records nothing");
-    // The surviving update records once like an exact merge.
+    // An owner update can conflict with publication's lease before merging.
+    // The verified merge still supplies delivery for ordinary settlement.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','publish_conflict',$3)")
+        .bind(c.id.report_id).bind(c.id.task_id).bind(NOW as i64)
+        .execute(&c.pool).await.unwrap();
     c.record(Uuid::new_v4(), &merged).await.unwrap();
     assert_eq!(c.evidence().await, 1);
+    assert_eq!(complete(&c.env).await, Settled::Completed);
+    assert!(!c.env.holds_task().await);
 }
 
 /// A delayed first publication must never start a push after the protected
@@ -539,3 +545,6 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
     .unwrap();
     assert_eq!(count, 0);
 }
+
+#[path = "external_merge/renumbered.rs"]
+mod renumbered;

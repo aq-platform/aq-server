@@ -21,7 +21,9 @@ mod deliverable;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 mod reviewed_revision;
-pub(crate) use reviewed_revision::reviewed_revision_owner_gates;
+pub(crate) use reviewed_revision::{
+    observe_reviewed_overlap_task, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
+};
 
 const OWNER: &str = "aq.settlement-owner.auto.1";
 const ACTOR: &str = "aq.settlement.default-policy@1";
@@ -549,22 +551,32 @@ async fn retain_replacement_source_locked(
         hot.retention = Retention::Retained { receipt: reference };
         return Ok(true);
     }
-    if !enrolled {
-        for op in &r.report.source_receipt_ids {
-            match crate::source_retention::load_confirmed_locked(tx, *op, r).await {
-                Ok(confirmed) => {
-                    hot.retention = Retention::Retained {
-                        receipt: reference(
-                            format!("aq.git-import-receipt/{}", confirmed.receipt.receipt_id),
-                            &confirmed.acknowledgement,
-                        )?,
-                    };
-                    return Ok(true);
-                }
-                Err(crate::error::AppError::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
+    let confirmed = if enrolled {
+        let op = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT source_receipt_id FROM delivery_pushed_results WHERE report_id=$1",
+        )
+        .bind(report_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?
+        .flatten();
+        match op {
+            Some(op) => Some(crate::source_retention::load_confirmed_locked(tx, op, r).await?),
+            None => None,
         }
+    } else {
+        crate::source_retention::first_confirmed_locked(tx, r)
+            .await?
+            .map(|(_, source)| source)
+    };
+    if let Some(confirmed) = confirmed {
+        hot.retention = Retention::Retained {
+            receipt: reference(
+                format!("aq.git-import-receipt/{}", confirmed.receipt.receipt_id),
+                &confirmed.acknowledgement,
+            )?,
+        };
+        return Ok(true);
     }
     Ok(false)
 }
@@ -687,6 +699,10 @@ async fn prepare_locked(
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
     let reason = match evidence["reviewed_revision"].as_str() {
+        Some(review) if evidence["review_kind"] == "fast_forward_overlap" => format!(
+            "Reviewed fast-forward overlap {review} fulfills the task of result {}",
+            r.report.report_id
+        ),
         Some(review) => format!(
             "Reviewed correction {review} fulfills the task of result {}",
             r.report.report_id
@@ -988,6 +1004,11 @@ pub(super) async fn complete_at(
             if s.disposition == AutoDisposition::Possible
                 || (s.disposition == AutoDisposition::Prepared && fenced) =>
         {
+            if s.disposition == AutoDisposition::Prepared
+                && let Some(receipt) = &correction
+            {
+                reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
+            }
             return Ok(settled(
                 &dispatch(state, tx, existing.as_ref().ok_or_else(unavailable)?, &r).await?,
             ));
@@ -1011,6 +1032,14 @@ pub(super) async fn complete_at(
     if let Some(receipt) = &correction {
         reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
     }
+    let overlap = correction
+        .as_ref()
+        .filter(|r| r["basis"]["integration"]["kind"] == "fast_forward_overlap");
+    let observed = if let Some(receipt) = overlap {
+        Some(serde_json::from_value(receipt["basis"]["task"].clone()).map_err(|_| unavailable())?)
+    } else {
+        observed
+    };
     let Some(observed) = observed else {
         // Read Graph without the locks, then decide again under them.
         let original = rebase::retained_context(&mut tx, &r).await;
@@ -1033,6 +1062,9 @@ pub(super) async fn complete_at(
     }
     let acceptance = if let Some(operation) = review {
         evidence["reviewed_revision"] = json!(operation);
+        if overlap.is_some() {
+            evidence["review_kind"] = json!("fast_forward_overlap");
+        }
         "Reviewed correction"
     } else {
         "Playbook"
@@ -1083,6 +1115,18 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         return Ok(Settled::Stale);
     }
     if !reworked {
+        let head_held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM delivery_decisions
+             WHERE result_id=$1 AND decision='held' AND reason=$2)",
+        )
+        .bind(report_id)
+        .bind(aq_delivery::commands::PR_HEAD_HOLD)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if head_held {
+            return Ok(Settled::Stale);
+        }
         let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact});
         sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'rework_required',$4,$5,$6,$6) ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms")
             .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(reason).bind(evidence).bind(now(state)?)

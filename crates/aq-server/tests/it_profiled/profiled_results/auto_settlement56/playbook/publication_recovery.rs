@@ -10,6 +10,7 @@ use aq_delivery::{
     retained_publication as publication,
 };
 use publication::Identity;
+use std::collections::HashMap;
 
 /// One push: its operation, lease and exact source commit.
 type Push = (Uuid, Option<String>, Option<String>);
@@ -26,16 +27,73 @@ struct Journal {
     push_allowed: AtomicBool,
     /// Every push: its operation, lease and exact source commit.
     pushes: Mutex<Vec<Push>>,
+    /// aq-git's own journal of one operation: `intent` (pending, never
+    /// dispatched), `dispatched`, `applied` or `absent` (no journal).
+    journals: Mutex<HashMap<Uuid, &'static str>>,
+    /// An operation without an entry in `journals` has no aq-git journal.
+    absent_by_default: AtomicBool,
+    /// One field of an `intent` journal that names something else.
+    forged: Mutex<Option<(&'static str, Value)>>,
+}
+impl Journal {
+    fn set(&self, operation: Uuid, journal: &'static str) {
+        self.journals.lock().unwrap().insert(operation, journal);
+    }
+    /// The journal aq-git answers for `operation`, echoing the exact request it binds.
+    fn bound(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        (reference, old, source): (&str, Option<&str>, &str),
+    ) -> Option<std::result::Result<Value, GitFailure>> {
+        let state = self.journals.lock().unwrap().get(&operation).copied();
+        let state = match state {
+            Some(state) => state,
+            None if self.absent_by_default.load(Ordering::SeqCst) => "absent",
+            None => return None,
+        };
+        let mut journal = json!({"operation_id":operation,"repository_id":repo.repository_id,
+            "binding_generation":repo.binding_generation,"source_ref":reference,"target":reference,
+            "expected_source":source,"expected_old":old});
+        let fields = match state {
+            "absent" => {
+                return Some(Err(GitFailure {
+                    code: "operation_not_found".into(),
+                    message: "unknown operation".into(),
+                    transient: false,
+                    details: Value::Null,
+                }));
+            }
+            "intent" => {
+                json!({"generation":1,"status":"pending","phase":"intent","published":false})
+            }
+            "dispatched" => {
+                json!({"generation":7,"status":"pending","phase":"dispatched","published":false})
+            }
+            "applied" => json!({"generation":3,"status":"complete","phase":"complete",
+                "outcome":"applied","published":true,"receipt":{"outcome":"applied","target":reference}}),
+            other => panic!("unknown journal {other}"),
+        };
+        for (key, value) in fields.as_object().unwrap() {
+            journal[key] = value.clone();
+        }
+        if state == "intent"
+            && let Some((field, value)) = self.forged.lock().unwrap().clone()
+        {
+            journal[field] = value;
+        }
+        Some(Ok(journal))
+    }
 }
 #[async_trait::async_trait]
 impl GitPort for Journal {
     async fn inspect_publication(
         &self,
         original: Uuid,
-        _: &GitTarget,
-        _: &str,
-        _: Option<&str>,
-        _: &str,
+        repo: &GitTarget,
+        reference: &str,
+        old: Option<&str>,
+        source: &str,
     ) -> std::result::Result<Value, GitFailure> {
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(GitFailure {
@@ -44,6 +102,9 @@ impl GitPort for Journal {
                 transient: true,
                 details: Value::Null,
             });
+        }
+        if let Some(journal) = self.bound(original, repo, (reference, old, source)) {
+            return journal;
         }
         if self.refused.load(Ordering::SeqCst) {
             return Ok(
@@ -97,10 +158,22 @@ impl GitPort for Journal {
         expected_old: Option<&str>,
         expected_source: Option<&str>,
     ) -> std::result::Result<RefPublication, GitFailure> {
-        assert!(
-            self.push_allowed.load(Ordering::SeqCst),
-            "recovery must never publish or force"
+        let journal = self.journals.lock().unwrap().get(&operation).copied();
+        assert_ne!(
+            journal,
+            Some("dispatched"),
+            "a dispatched operation is never sent again"
         );
+        if journal == Some("intent") {
+            // aq-git goes on with the original request it journaled: the same
+            // operation UUID, source and lease, never forced.
+            self.set(operation, "applied");
+        } else {
+            assert!(
+                self.push_allowed.load(Ordering::SeqCst),
+                "recovery must never publish or force"
+            );
+        }
         self.pushes.lock().unwrap().push((
             operation,
             expected_old.map(str::to_owned),
@@ -134,24 +207,59 @@ impl GitPort for Journal {
 #[derive(Default)]
 struct Forge {
     branch: Mutex<Option<Option<String>>>,
+    /// The ancestor and descendant of a branch advanced outside publication.
+    ancestry: Mutex<Option<(String, String)>>,
+    /// The head branch of each pull request the forge created.
+    opened: Mutex<Vec<String>>,
+}
+impl Forge {
+    fn pull_request(number: u64, head: &str) -> PullRequest {
+        PullRequest {
+            number,
+            url: format!("https://example.invalid/pull/{number}"),
+            head_sha: head.into(),
+            base_branch: "main".into(),
+            base_sha: "c".repeat(40),
+            state: aq_delivery::PullRequestState::Open,
+            mergeability: aq_delivery::Mergeability::Unknown,
+        }
+    }
 }
 fn unread<T>() -> GitHubResult<T> {
     Err(GitHubApiError::Unconfigured)
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    /// Finds the open pull request of `head`, or creates it once the branch is published.
     async fn open_or_find(
         &self,
         _: &GitHubRepository,
-        _: &str,
+        head: &str,
         _: &str,
         _: &str,
         _: &str,
     ) -> GitHubResult<PullRequest> {
-        unread()
+        let Some(Some(sha)) = self.branch.lock().unwrap().clone() else {
+            return unread();
+        };
+        let mut opened = self.opened.lock().unwrap();
+        let number = match opened.iter().position(|branch| branch == head) {
+            Some(index) => index + 1,
+            None => {
+                opened.push(head.into());
+                opened.len()
+            }
+        };
+        Ok(Self::pull_request(number as u64, &sha))
     }
-    async fn pull_request(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
-        unread()
+    async fn pull_request(&self, _: &GitHubRepository, number: u64) -> GitHubResult<PullRequest> {
+        let Some(Some(sha)) = self.branch.lock().unwrap().clone() else {
+            return unread();
+        };
+        if number == 0 || number as usize > self.opened.lock().unwrap().len() {
+            return unread();
+        }
+        Ok(Self::pull_request(number, &sha))
     }
     async fn checks(
         &self,
@@ -177,6 +285,25 @@ impl GitHubAdapter for Forge {
     }
     async fn branch_head(&self, _: &GitHubRepository, _: &str) -> GitHubResult<Option<String>> {
         self.branch.lock().unwrap().clone().map_or_else(unread, Ok)
+    }
+    async fn compare_commits(
+        &self,
+        _: &GitHubRepository,
+        base: &str,
+        head: &str,
+        _: bool,
+    ) -> GitHubResult<aq_delivery::CommitComparison> {
+        match self.ancestry.lock().unwrap().as_ref() {
+            Some((ancestor, descendant)) if ancestor == base && descendant == head => {
+                Ok(aq_delivery::CommitComparison {
+                    ahead_by: 1,
+                    behind_by: 0,
+                    merge_base_commit: aq_delivery::CommitOid { sha: base.into() },
+                    commits: vec![],
+                })
+            }
+            _ => unread(),
+        }
     }
     async fn delete_branch(&self, _: &GitHubRepository, _: &str) -> GitHubResult<BranchDeletion> {
         unread()
@@ -247,6 +374,9 @@ impl Case {
             landed: AtomicBool::new(false),
             push_allowed: AtomicBool::new(false),
             pushes: Mutex::new(vec![]),
+            journals: Mutex::new(HashMap::new()),
+            absent_by_default: AtomicBool::new(false),
+            forged: Mutex::new(None),
         });
         let forge = Arc::new(Forge::default());
         let delivery = Delivery::new(journal.clone(), forge.clone());
@@ -1149,6 +1279,8 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
 #[cfg(feature = "supervisor_full_access")]
 #[path = "publication_recovery/followthrough.rs"]
 mod followthrough;
+#[path = "publication_recovery/intent.rs"]
+mod intent;
 
 #[tokio::test]
 async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {

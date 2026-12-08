@@ -15,7 +15,10 @@
 //! main, that the retained head is an ancestor of the merged head and that
 //! every change of the retained result survived the update
 //! ([`crate::delivered_ancestry`]): a revert, an ambiguous later edit of the
-//! same file or a head without the retained commit is refused.
+//! same file or a head without the retained commit is refused. A migration
+//! the retained result created that the update only renumbered (renamed to
+//! follow main's newest, its `state_format_version` stamp the only change) is
+//! a surviving change; the receipt names each such renumbering.
 //!
 //! [`record`] stores the merge once per result in `delivery_merge_evidence`,
 //! the same evidence the playbook's own merge records, with an immutable
@@ -25,7 +28,7 @@
 use crate::{
     DeliveryError, PullRequestState,
     commands::{Completion, Delivery, DeliveryTarget, GitTarget, object_id, task_branch},
-    delivered_ancestry::{Survival, survival},
+    delivered_ancestry::{Survival, survival_renumbered},
     diff_patch::{self, CommitRange, MAX_PATCH_BYTES, Patch, PatchError},
     retained_publication::Identity,
 };
@@ -77,6 +80,14 @@ pub struct Claim<'a> {
 pub trait Lineage: Send + Sync {
     /// Whether `ancestor` is `descendant` or one of its ancestors.
     async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool>;
+    /// Exact later patch restricted to all original paths, with the verified selection digest.
+    async fn original_paths_patch(
+        &self,
+        _original: &Patch,
+        _target: &str,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        Err(PatchError::Unsupported)
+    }
     /// The exact full-index patch from `base` to `target`.
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError>;
 }
@@ -90,6 +101,22 @@ pub struct CentralLineage<'a> {
 impl Lineage for CentralLineage<'_> {
     async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         crate::main_sync::commit_contains(self.socket, &self.git, ancestor, descendant).await
+    }
+    async fn original_paths_patch(
+        &self,
+        original: &Patch,
+        target: &str,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        diff_patch::selected_patch(
+            self.socket,
+            diff_patch::Repository {
+                repository_id: self.git.repository_id,
+                binding_generation: self.git.binding_generation,
+            },
+            original,
+            target,
+        )
+        .await
     }
     async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
         let repository = diff_patch::Repository {
@@ -270,9 +297,16 @@ async fn survived(
             return Ok(Err((UNVERIFIABLE, json!({"why":e.to_string()}))));
         }
     };
-    Ok(match survival(&original.bytes, &later.bytes) {
-        Survival::Intact => Ok(json!({"original_sha256":original.sha256,
-            "later_sha256":later.sha256,"source_base":base})),
+    let (survival, renumbered) = survival_renumbered(&original.bytes, &later.bytes);
+    Ok(match survival {
+        Survival::Intact => {
+            let mut patches = json!({"original_sha256":original.sha256,
+                "later_sha256":later.sha256,"source_base":base});
+            if !renumbered.is_empty() {
+                patches["renumbered_migrations"] = json!(renumbered);
+            }
+            Ok(patches)
+        }
         Survival::Reverted { path } => Err((REVERTED, json!({"path":path}))),
         Survival::Unverifiable { path, why } => Err((UNVERIFIABLE, json!({"path":path,"why":why}))),
     })
@@ -284,7 +318,7 @@ async fn survived(
 /// `pull_request.merge` is answered by the caller's merge readiness.
 pub fn replay_completion(command: &str, recorded: &Recorded) -> Option<Completion> {
     Some(match command {
-        "branch.publish" => Completion::new("published", json!({"head":recorded.result_head})),
+        "branch.publish" => recorded.publication_replay(),
         "pull_request.open" => Completion::new(
             "opened",
             json!({"number":recorded.pull_request,"url":recorded.url}),
@@ -295,5 +329,16 @@ pub fn replay_completion(command: &str, recorded: &Recorded) -> Option<Completio
     })
 }
 
+pub(crate) const PUBLICATION_REPLAY: &str = "publication_replayed_external_merge";
+
+impl Recorded {
+    pub(crate) fn publication_replay(&self) -> Completion {
+        Completion {
+            diagnostic: Some(PUBLICATION_REPLAY),
+            ..Completion::new("published", json!({"head":self.result_head}))
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
