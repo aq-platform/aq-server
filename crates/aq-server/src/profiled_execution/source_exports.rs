@@ -109,6 +109,7 @@ mod admission;
 mod observation;
 mod reservation;
 pub use reservation::reserve;
+pub(super) use reservation::reserve_with_observation;
 
 mod completion;
 pub use completion::{LinkedExport, finalize, load_linked_locked};
