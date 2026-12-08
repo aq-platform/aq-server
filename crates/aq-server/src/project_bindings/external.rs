@@ -1,18 +1,33 @@
 use super::{domain::*, *};
 use crate::agent_access::WorkspaceVerificationError;
+use aq_role_settings::refusals::SourceFailure;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 static READS: OnceLock<Semaphore> = OnceLock::new();
-pub(super) async fn observe(state: &AppState, binding: &ProjectBinding) -> BindingObservation {
-    observe_with_gate(
-        state,
-        binding,
-        READS.get_or_init(|| Semaphore::new(aq_machine_control::limits::current().source_reads)),
-    )
-    .await
+
+fn admission_reads() -> &'static Semaphore {
+    READS.get_or_init(|| Semaphore::new(aq_machine_control::limits::current().source_reads))
 }
+
+pub(super) async fn observe(state: &AppState, binding: &ProjectBinding) -> BindingObservation {
+    observe_with_gate(state, binding, admission_reads(), false)
+        .await
+        .0
+}
+
+pub(super) async fn observe_for_offer(
+    state: &AppState,
+    binding: &ProjectBinding,
+) -> Result<BindingObservation> {
+    let (observation, failure) = observe_with_gate(state, binding, admission_reads(), true).await;
+    match failure {
+        Some(reason) => Err(AppError::SourceObservation(reason)),
+        None => Ok(observation),
+    }
+}
+
 pub(super) async fn observe_execution(
     state: &AppState,
     binding: &ProjectBinding,
@@ -23,28 +38,41 @@ pub(super) async fn observe_execution(
         binding,
         EXECUTION_READS
             .get_or_init(|| Semaphore::new(aq_machine_control::limits::current().source_reads)),
+        false,
     )
     .await
+    .0
 }
 async fn observe_with_gate(
     state: &AppState,
     binding: &ProjectBinding,
     reads: &Semaphore,
-) -> BindingObservation {
-    let now = (state.clock)().timestamp_millis().max(1) as u64;
-    let unavailable = || BindingObservation {
-        repository_id: binding.repository_id,
-        graph_workspace_id: binding.graph_workspace_id,
-        repository_adapter_reference: binding.repository_adapter_reference.clone(),
-        graph_adapter_reference: binding.graph_adapter_reference.clone(),
-        repository: ExternalStatus::Unavailable,
-        graph: ExternalStatus::Unavailable,
-        repository_generation: None,
-        observed_at_ms: now,
-        expires_at_ms: now.saturating_add(30_000),
+    wait: bool,
+) -> (BindingObservation, Option<SourceFailure>) {
+    let permit = if wait {
+        tokio::time::timeout(Duration::from_millis(200), reads.acquire())
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+    } else {
+        reads.try_acquire().ok()
     };
-    let Ok(_permit) = reads.try_acquire() else {
-        return unavailable();
+    let now = (state.clock)().timestamp_millis().max(1) as u64;
+    let Some(_permit) = permit else {
+        return (
+            BindingObservation {
+                repository_id: binding.repository_id,
+                graph_workspace_id: binding.graph_workspace_id,
+                repository_adapter_reference: binding.repository_adapter_reference.clone(),
+                graph_adapter_reference: binding.graph_adapter_reference.clone(),
+                repository: ExternalStatus::Unavailable,
+                graph: ExternalStatus::Unavailable,
+                repository_generation: None,
+                observed_at_ms: now,
+                expires_at_ms: now.saturating_add(30_000),
+            },
+            Some(SourceFailure::ReadContention),
+        );
     };
     let git = async {
         match &state.source_retention {
@@ -56,7 +84,7 @@ async fn observe_with_gate(
                 )
                 .await
             }
-            None => RepositoryVerification::Unavailable,
+            None => RepositoryVerification::Unreachable,
         }
     };
     let graph = async {
@@ -66,13 +94,21 @@ async fn observe_with_gate(
         }
     };
     let (git, graph) = tokio::join!(git, graph);
+    let failure = match git {
+        RepositoryVerification::Unreachable => Some(SourceFailure::GitServiceUnavailable),
+        RepositoryVerification::Stale(_) => Some(SourceFailure::BindingChanged),
+        RepositoryVerification::Verified(_) => None,
+        _ => Some(SourceFailure::BindingUnverified),
+    };
     let (repository, generation) = match git {
         RepositoryVerification::Verified(g) => (ExternalStatus::Verified, Some(g)),
         RepositoryVerification::Absent => (ExternalStatus::Absent, None),
         RepositoryVerification::Stale(g) => (ExternalStatus::Stale, g),
         RepositoryVerification::Forbidden => (ExternalStatus::Forbidden, None),
         RepositoryVerification::Unsupported => (ExternalStatus::Unsupported, None),
-        RepositoryVerification::Unavailable => (ExternalStatus::Unavailable, None),
+        RepositoryVerification::Unavailable | RepositoryVerification::Unreachable => {
+            (ExternalStatus::Unavailable, None)
+        }
     };
     let graph = match graph {
         Ok(()) => ExternalStatus::Verified,
@@ -81,17 +117,20 @@ async fn observe_with_gate(
         Err(WorkspaceVerificationError::Unavailable) => ExternalStatus::Unavailable,
     };
     // The observation age starts before either request, never after slow I/O.
-    BindingObservation {
-        repository_id: binding.repository_id,
-        graph_workspace_id: binding.graph_workspace_id,
-        repository_adapter_reference: binding.repository_adapter_reference.clone(),
-        graph_adapter_reference: binding.graph_adapter_reference.clone(),
-        repository,
-        graph,
-        repository_generation: generation,
-        observed_at_ms: now,
-        expires_at_ms: now.saturating_add(30_000),
-    }
+    (
+        BindingObservation {
+            repository_id: binding.repository_id,
+            graph_workspace_id: binding.graph_workspace_id,
+            repository_adapter_reference: binding.repository_adapter_reference.clone(),
+            graph_adapter_reference: binding.graph_adapter_reference.clone(),
+            repository,
+            graph,
+            repository_generation: generation,
+            observed_at_ms: now,
+            expires_at_ms: now.saturating_add(30_000),
+        },
+        failure,
+    )
 }
 
 /// Narrow server-configured aq-git v1 read for project policy. No caller path,
@@ -103,6 +142,7 @@ pub(crate) enum RepositoryVerification {
     Stale(Option<u64>),
     Forbidden,
     Unavailable,
+    Unreachable,
     Unsupported,
 }
 #[derive(Deserialize)]
@@ -143,8 +183,20 @@ impl crate::source_retention::Runtime {
     ) -> RepositoryVerification {
         let request_id = format!("project-repo-{}", Uuid::new_v4());
         let request = json!({"protocol_version":1,"request_id":request_id,"operation":"repo.show","repository_id":id,"expected_binding_generation":generation,"params":{},"deadline_ms":5000});
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut socket = match tokio::time::timeout_at(
+            deadline,
+            tokio::net::UnixStream::connect(&self.config.git_socket),
+        )
+        .await
+        {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return RepositoryVerification::Forbidden;
+            }
+            _ => return RepositoryVerification::Unreachable,
+        };
         let exchange = async {
-            let mut socket = tokio::net::UnixStream::connect(&self.config.git_socket).await?;
             let mut bytes = serde_json::to_vec(&request)?;
             bytes.push(b'\n');
             socket.write_all(&bytes).await?;
@@ -162,7 +214,7 @@ impl crate::source_retention::Runtime {
             );
             Ok::<_, anyhow::Error>(value)
         };
-        let value = match tokio::time::timeout(Duration::from_secs(5), exchange).await {
+        let value = match tokio::time::timeout_at(deadline, exchange).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 return if e
