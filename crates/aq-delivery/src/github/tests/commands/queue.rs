@@ -335,11 +335,19 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
         merge(&refreshed, enqueue_action).await.unwrap(),
         MergeOutcome::EnqueueDeferred
     );
-    look(&refreshed, &[repeated.clone(), removed]);
-    assert!(matches!(
-        merge(&refreshed, enqueue_action).await.unwrap(),
-        MergeOutcome::QueueRemovedManually { actor: None }
-    ));
+    for login in [None, Some("maintainer")] {
+        let mut manual = removed.clone();
+        if let Some(login) = login {
+            manual["actor"] = json!({"login": login});
+        }
+        look(&refreshed, &[repeated.clone(), manual]);
+        assert_eq!(
+            merge(&refreshed, enqueue_action).await.unwrap(),
+            MergeOutcome::QueueRemovedManually {
+                actor: login.map(str::to_owned)
+            }
+        );
+    }
     look(&refreshed, std::slice::from_ref(&repeated));
     enqueue(&mock);
     assert_eq!(
