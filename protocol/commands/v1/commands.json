@@ -4852,6 +4852,13 @@
                 "items": {
                   "additionalProperties": false,
                   "properties": {
+                    "checkpoint_action": {
+                      "description": "Meaning of this choice for the bound checkpoint. Each action may appear once.",
+                      "enum": [
+                        "approve",
+                        "request_changes"
+                      ]
+                    },
                     "label": {
                       "description": "Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen",
                       "maxLength": 200,
