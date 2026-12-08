@@ -682,6 +682,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     *c.metadata.lock().unwrap() = json!({"aq:route": owner("claude")});
     limits(&c, 1, 1).await;
     provider_offer(&c, "anthropic", "model-b").await;
+    drop(c);
 
     let c = two_provider_capacity_case().await;
     *c.metadata.lock().unwrap() = json!({"aq:route": owner("opencode")});
