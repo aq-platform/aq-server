@@ -20,4 +20,5 @@ mod host_control;
 mod identity;
 mod manual_agents;
 mod readiness;
+mod settings_commands;
 mod updates;
