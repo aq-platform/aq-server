@@ -341,7 +341,7 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
         MergeOutcome::NotMergeable { .. }
     ));
     look(&refreshed, std::slice::from_ref(&repeated));
-    mutation(&mock, "enqueue");
+    enqueue(&mock);
     assert_eq!(
         merge(&refreshed, enqueue).await.unwrap(),
         MergeOutcome::Queued

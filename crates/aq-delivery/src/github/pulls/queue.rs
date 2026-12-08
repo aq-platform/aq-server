@@ -235,16 +235,6 @@ impl MergeTarget<'_> {
             Err(e) => Err(e),
         }
     }
-    async fn dequeue(&self, s: &Session<'_>, id: &str) -> GitHubResult<MergeOutcome> {
-        match s.graphql::<Value>(DEQUEUE, json!({"id": id})).await {
-            Ok(_) => Ok(MergeOutcome::NotMergeable {
-                message: "the merge queue did not merge it before the deadline".into(),
-            }),
-            // GitHub is merging it already: the next look sees the merge.
-            Err(GitHubApiError::Invalid { .. }) => Ok(MergeOutcome::Queued),
-            Err(e) => Err(e),
-        }
-    }
     async fn removed(&self, s: &Session<'_>, event: &QueueEvent) -> GitHubResult<MergeOutcome> {
         Ok(match event.reason.as_deref().unwrap_or("") {
             // The queue records the merge before the pull request reads merged.
