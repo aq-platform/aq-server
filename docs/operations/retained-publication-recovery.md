@@ -402,6 +402,32 @@ dependents. If no run picks the result up, re-send `aq.work.result_ready`
 with `playbook.event.retry`. A squash or rebase merge of an updated branch
 cannot be judged (`delivery_unverifiable`) and needs an owner decision.
 
+## Review overlapping edits on fast-forward main
+
+Use `result.delivery.overlap.show` for the exact report ID and revision of a
+stopped, successful Git-granted attempt, with its project and repository IDs.
+The project must fast-forward its onboarded default branch. AQ verifies
+that synced main descends from the original retained head and that the forge's
+required CI passed on that exact current commit. The response includes both
+full-index patches, their commit ranges and digests, the exact overlapping
+paths, the pinned acceptance criteria and a review digest.
+
+Review the original change and later edits together and test the behavior on
+the named main commit. Call `result.delivery.overlap.accept` with the same
+identity, a fresh `operation_id` and the returned `review_digest`. Supply
+`acceptance` keyed by criterion ID, `reviewed_paths` keyed by the exact paths
+in the response and `commands` with the behavior test commands and their exit
+codes. Record how each criterion is fulfilled and how the later edits preserve
+the behavior on each overlapping path. A publication in progress or a
+required owner checkpoint holds the result.
+
+Use `result.delivery.overlap.show` to inspect the immutable review and the
+settlement disposition. A confirmed disposition includes the Graph receipt
+for the original result's task. If Graph's answer is pending, the existing
+settlement owner checks the original request's receipt before any repeat.
+Repeating the same acceptance request preserves the review and Graph
+operation identity.
+
 ## Evidence and release prerequisites
 
 The source-only sandbox authenticated the exact result/retained commit above;

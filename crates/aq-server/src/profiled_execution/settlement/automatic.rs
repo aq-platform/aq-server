@@ -21,7 +21,9 @@ mod deliverable;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 mod reviewed_revision;
-pub(crate) use reviewed_revision::reviewed_revision_owner_gates;
+pub(crate) use reviewed_revision::{
+    observe_reviewed_overlap_task, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
+};
 
 const OWNER: &str = "aq.settlement-owner.auto.1";
 const ACTOR: &str = "aq.settlement.default-policy@1";
@@ -687,6 +689,10 @@ async fn prepare_locked(
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
     let reason = match evidence["reviewed_revision"].as_str() {
+        Some(review) if evidence["review_kind"] == "fast_forward_overlap" => format!(
+            "Reviewed fast-forward overlap {review} fulfills the task of result {}",
+            r.report.report_id
+        ),
         Some(review) => format!(
             "Reviewed correction {review} fulfills the task of result {}",
             r.report.report_id
@@ -988,6 +994,11 @@ pub(super) async fn complete_at(
             if s.disposition == AutoDisposition::Possible
                 || (s.disposition == AutoDisposition::Prepared && fenced) =>
         {
+            if s.disposition == AutoDisposition::Prepared
+                && let Some(receipt) = &correction
+            {
+                reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
+            }
             return Ok(settled(
                 &dispatch(state, tx, existing.as_ref().ok_or_else(unavailable)?, &r).await?,
             ));
@@ -1011,6 +1022,14 @@ pub(super) async fn complete_at(
     if let Some(receipt) = &correction {
         reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
     }
+    let overlap = correction
+        .as_ref()
+        .filter(|r| r["basis"]["integration"]["kind"] == "fast_forward_overlap");
+    let observed = if let Some(receipt) = overlap {
+        Some(serde_json::from_value(receipt["basis"]["task"].clone()).map_err(|_| unavailable())?)
+    } else {
+        observed
+    };
     let Some(observed) = observed else {
         // Read Graph without the locks, then decide again under them.
         let original = rebase::retained_context(&mut tx, &r).await;
@@ -1033,6 +1052,9 @@ pub(super) async fn complete_at(
     }
     let acceptance = if let Some(operation) = review {
         evidence["reviewed_revision"] = json!(operation);
+        if overlap.is_some() {
+            evidence["review_kind"] = json!("fast_forward_overlap");
+        }
         "Reviewed correction"
     } else {
         "Playbook"
