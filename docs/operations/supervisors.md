@@ -316,6 +316,14 @@ reported:
   changed binding, or Git cannot be reached.
 - `preserved_export_pending`: the replay did not finish.
 
+A task can report `source_observation` with reason `export_unavailable`
+before the project reaches a quota limit. Inspect the same project read in
+that case. If reconciliation times out or returns 503, re-read the operation
+before acting again. Central Git can finish the export after the HTTP request
+ends. Reuse the existing operation ID if its action is still `reconcile`.
+After verification, check the task's readiness and look for a worker start or
+another admission constraint.
+
 A Git journal that is missing is reported as `not_journaled`. That alone is
 never a reason to release the export. While a live owner exports a source, the
 Server does not reserve another export of the same project, repository,
