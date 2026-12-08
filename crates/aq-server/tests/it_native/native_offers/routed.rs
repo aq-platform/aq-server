@@ -282,6 +282,24 @@ async fn a_waiting_task_at_the_head_does_not_hide_the_ready_tasks_behind_it() {
     assert!(wanted.contains(&c.env.lineage.task_id) && wanted.contains(&c.second_task));
 }
 
+/// A released head task can be offered again immediately. The next poll
+/// still reaches the eligible task on page two before repeating the head.
+#[tokio::test]
+async fn successful_head_offer_yields_to_the_next_ready_page() {
+    let c = setup().await;
+    c.mode.store(11, Ordering::SeqCst);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    let first = page.offers.remove(0).offered.offer;
+    assert_eq!(first.manifest.bindings.task_id, c.env.lineage.task_id);
+    fail_and_release(&c, first.binding.attempt_id).await;
+    assert_eq!(offered_task(&c).await, c.second_task);
+}
+
 /// Tasks recorded as waiting for a route.
 async fn waiting(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM route_needed_emissions")
