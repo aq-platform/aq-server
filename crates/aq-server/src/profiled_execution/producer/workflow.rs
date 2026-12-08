@@ -412,11 +412,19 @@ impl<'a> PollDiagnostics<'a> {
             return;
         };
         for &task in skipped {
-            match reasons.get(&task).copied().unwrap_or("skipped_recently") {
-                // Refused handoffs must record each poll for the durable stuck-task threshold.
-                "task_assembly_contention" | "successor_selection_refused" => {}
-                reason => skip_memo::remember(node, task, reason, at),
+            if let Some(&reason) = reasons.get(&task)
+                && reason != "task_assembly_contention"
+            {
+                skip_memo::remember(node, task, reason, at);
             }
+        }
+    }
+
+    // The durable handoff counter needs a fresh observation on each poll.
+    // Its diagnostic has already been emitted to the scheduling log.
+    fn counted_handoff(&self, task: Uuid) {
+        if let Ok(mut reasons) = self.reasons.lock() {
+            reasons.remove(&task);
         }
     }
 
@@ -499,6 +507,7 @@ async fn refused_successor(
     diagnostics.record(Some(s.task), "successor_selection_refused");
     let (pool, reasons) = (&state.store.pool, &decision.outcome.reason_codes);
     holds::selection_refused(pool, s, reasons, (state.clock)()).await;
+    diagnostics.counted_handoff(s.task);
     skipped.insert(s.task)
 }
 /// The route reason selection refused a routed task for: no candidate can serve its route
@@ -1373,6 +1382,7 @@ async fn offers(
                         && let Some(s) = successor
                     {
                         holds::skipped(&state.store.pool, s, reason.code(), (state.clock)()).await;
+                        diagnostics.counted_handoff(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
@@ -1389,6 +1399,7 @@ async fn offers(
                     let why = format!("successor export refused: {error:?}");
                     if let Some(s) = successor {
                         holds::skipped(&state.store.pool, s, &why, (state.clock)()).await;
+                        diagnostics.counted_handoff(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
