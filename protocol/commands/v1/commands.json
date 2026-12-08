@@ -197,6 +197,96 @@
     {
       "cli": [
         "attempt",
+        "settle-external"
+      ],
+      "grant": "attempt.settle_external",
+      "kind": "mutation",
+      "name": "attempt.settle_external",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:113f779dbfd25a933b8e1a791abc97b333992c836a57c5601821baa636d84afb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "published_head",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/execution/attempts/{id}/external-settlement"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:113f779dbfd25a933b8e1a791abc97b333992c836a57c5601821baa636d84afb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "published_head",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/execution/attempts/{id}/external-settlement"
+          }
+        }
+      },
+      "summary": "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "attempt",
         "show"
       ],
       "grant": "dashboard.read",
@@ -4026,6 +4116,102 @@
     {
       "cli": [
         "project",
+        "delete"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.delete",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:1153148abe37533c82b2e27b0762fb8bf305ee39af430dc946fb12932bfd7990",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why the project is deleted; recorded with who deleted it and when",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/delete"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:1153148abe37533c82b2e27b0762fb8bf305ee39af430dc946fb12932bfd7990",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why the project is deleted; recorded with who deleted it and when",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/delete"
+          }
+        }
+      },
+      "summary": "Delete a disabled project (owner or global supervisor): it leaves project.list, task.overview and the dashboard, and its project supervisor stops. Refused with typed blockers (project_enabled, live_attempts, held_attempts, pending_deliveries, open_operations) until none is left. Its task, result and audit history and its revisions stay readable by ID; the GitHub repository is never deleted. Retry with the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "disable"
       ],
       "grant": "project.admin",
@@ -7283,6 +7469,76 @@
     {
       "cli": [
         "settings",
+        "get"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.get",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:a785ef1ee17e1b62c6cf9287b635772dfd1ea8d85b448995561f25e5ff85194b",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Journal page cursor from the previous settings.get",
+                "pattern": "^[1-9][0-9]*$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/v1/settings/value"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:a785ef1ee17e1b62c6cf9287b635772dfd1ea8d85b448995561f25e5ff85194b",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Journal page cursor from the previous settings.get",
+                "pattern": "^[1-9][0-9]*$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/settings/value"
+          }
+        }
+      },
+      "summary": "Read the value and revision of one settings key",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
         "global-supervisor-document",
         "set"
       ],
@@ -7402,6 +7658,106 @@
         }
       },
       "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "list"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.list",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:dfa2b69ccf6cdc7dbe222c843864815705a036c1fbb15f702c692c3dfd437380",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "depth": {
+                "default": "units",
+                "enum": [
+                  "units",
+                  "fields"
+                ]
+              },
+              "limit": {
+                "default": 100,
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "prefix": {
+                "default": "",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/v1/settings/list"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:dfa2b69ccf6cdc7dbe222c843864815705a036c1fbb15f702c692c3dfd437380",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "depth": {
+                "default": "units",
+                "enum": [
+                  "units",
+                  "fields"
+                ]
+              },
+              "limit": {
+                "default": 100,
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "prefix": {
+                "default": "",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/settings/list"
+          }
+        }
+      },
+      "summary": "List readable settings keys and their revisions",
       "target": {
         "rule": "own"
       }
@@ -8041,6 +8397,100 @@
     {
       "cli": [
         "settings",
+        "set"
+      ],
+      "grant": "settings.admin",
+      "kind": "mutation",
+      "name": "settings.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:6b3f2ffa73558db4bac56d0b7005f1368b77ec68b30a460fbf5ce8a9ef0e39fb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by settings.get, or 0 to create a collection member",
+                "pattern": "^(0|[1-9][0-9]{0,18})$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "key",
+              "value",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/v1/settings/value"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:6b3f2ffa73558db4bac56d0b7005f1368b77ec68b30a460fbf5ce8a9ef0e39fb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by settings.get, or 0 to create a collection member",
+                "pattern": "^(0|[1-9][0-9]{0,18})$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "key",
+              "value",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/settings/value"
+          }
+        }
+      },
+      "summary": "Set a key at its expected revision and retain an idempotent receipt",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
         "source-retention-limits",
         "set"
       ],
@@ -8504,6 +8954,68 @@
         }
       },
       "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "activity"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "supervisor.activity",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/activity"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/activity"
+          }
+        }
+      },
+      "summary": "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
       "target": {
         "rule": "own"
       }

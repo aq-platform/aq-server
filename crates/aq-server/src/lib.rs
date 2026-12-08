@@ -49,6 +49,7 @@ pub mod routing;
 pub mod row_retention;
 pub mod server_control;
 pub mod session_access;
+mod settings_commands;
 pub mod source_retention;
 pub mod stall;
 pub mod store;
@@ -320,6 +321,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(dashboard_api::performance::settings_routes())
         .merge(swarm_settings::routes())
         .merge(role_settings::admin_routes())
+        .merge(settings_commands::admin_routes())
         .merge(project_bindings::admin_routes())
         .merge(task_workspace_delivery_admin_routes())
         .merge(repository_onboarding::admin_routes())
@@ -473,6 +475,7 @@ fn build_worker_router_inner(
             &state,
         ))
         .merge(agent_access::human::enqueue::supervisor::routes())
+        .merge(settings_commands::machine_routes())
         .merge(manual_agents::supervisor_nests(&state, owner_app))
         .merge(source_retention::machine_routes(state.clone()))
         .merge(lifecycle_artifacts::routes(state.clone()))

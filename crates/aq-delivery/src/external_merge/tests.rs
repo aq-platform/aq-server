@@ -191,7 +191,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         write()
     }
@@ -237,6 +237,7 @@ fn identity(head: &str) -> Identity {
         report_id: Uuid::from_u128(5),
         revision: "d".repeat(64),
         head: head.into(),
+        checkpoint: None,
     }
 }
 fn target() -> DeliveryTarget {

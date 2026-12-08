@@ -1,6 +1,6 @@
 //! `pull_request.merge` into a base branch that requires a merge queue.
 use super::*;
-use crate::policy::QueueWait;
+use crate::policy::{GitHubAdapter, QueueWait};
 
 /// 2026-11-26T00:00:00Z: the merge began here.
 const SINCE_MS: i64 = 1_795_651_200_000;
@@ -19,6 +19,7 @@ async fn merge(delivery: &Delivery, give_up: bool, check_log_bytes: u64) -> Step
                 queue: QueueWait {
                     since_ms: SINCE_MS,
                     give_up,
+                    ..QueueWait::default()
                 },
                 check_log_bytes,
             },
@@ -242,4 +243,215 @@ async fn a_merge_past_its_deadline_observes_existing_entries_without_mutating_th
             .all(|body| body["query"].as_str().unwrap().starts_with("query"))
     );
     assert!(git.operations().is_empty());
+}
+
+fn event(id: &str, at: &str, reason: Option<&str>) -> Value {
+    match reason {
+        Some(reason) => json!({
+            "__typename": "RemovedFromMergeQueueEvent", "id": id, "createdAt": at, "reason": reason
+        }),
+        None => json!({"__typename": "AddedToMergeQueueEvent", "id": id, "createdAt": at}),
+    }
+}
+
+fn recovery_look(head: &str, events: &[Value]) -> Value {
+    json!({"data": {"repository": {"pullRequest": {
+        "id": "PR_7", "isMergeQueueEnabled": true, "state": "OPEN",
+        "headRefOid": head, "baseRefName": "main", "baseRefOid": sha('c'),
+        "mergeQueueEntry": null, "timelineItems": {"nodes": events}
+    }}}})
+}
+
+#[tokio::test]
+async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact_head() {
+    use crate::policy::{MergeOutcome, QueueAction, QueueRemoval};
+
+    let (app, mock) = app().await;
+    mock.token("fixture", Utc::now() + Span::hours(1));
+    let repo = target().github;
+    let old = event("old", BEFORE, Some("invalid_merge_commit"));
+    let first = event("first", AFTER, Some("invalid_merge_commit"));
+    let added = event("retried", AFTER, None);
+    let repeated = event("repeated", AFTER, Some("invalid_merge_commit"));
+    let removed = event("manual", AFTER, Some("manual"));
+    let anchor = |id: &str| QueueRemoval {
+        id: id.into(),
+        created_at_ms: chrono::DateTime::parse_from_rfc3339(AFTER)
+            .unwrap()
+            .timestamp_millis(),
+    };
+    let first_removal = anchor("first");
+    let observe = QueueAction::Observe(&first_removal);
+    let look = |head: &str, timeline: &[Value]| {
+        mock.reply(
+            200,
+            vec![],
+            pull(7, json!({"head":{"ref":"aq/task","sha":head}})),
+        );
+        mock.reply(200, vec![], recovery_look(head, timeline));
+    };
+    let merge = |head, action| {
+        app.merge(
+            &repo,
+            7,
+            MergeMethod::Merge,
+            head,
+            "main",
+            QueueWait {
+                since_ms: SINCE_MS,
+                action,
+                ..QueueWait::default()
+            },
+        )
+    };
+
+    let original = sha('a');
+    look(&original, std::slice::from_ref(&first));
+    assert_eq!(
+        merge(&original, QueueAction::Normal).await.unwrap(),
+        MergeOutcome::InvalidMergeCommit(first_removal.clone())
+    );
+    look(&original, &[first.clone(), repeated.clone()]);
+    assert_eq!(
+        merge(&original, observe).await.unwrap(),
+        MergeOutcome::Queued
+    );
+    look(&original, std::slice::from_ref(&first));
+    assert_eq!(
+        merge(&original, observe).await.unwrap(),
+        MergeOutcome::QueueReady
+    );
+    look(&original, &[first.clone(), added.clone(), repeated.clone()]);
+    let second_removal = anchor("repeated");
+    assert_eq!(
+        merge(&original, observe).await.unwrap(),
+        MergeOutcome::InvalidMergeCommit(second_removal.clone())
+    );
+
+    let refreshed = sha('e');
+    let enqueue_action = QueueAction::Enqueue(&second_removal);
+    look(&refreshed, std::slice::from_ref(&old));
+    assert_eq!(
+        merge(&refreshed, enqueue_action).await.unwrap(),
+        MergeOutcome::EnqueueDeferred
+    );
+    for login in [None, Some("maintainer")] {
+        let mut manual = removed.clone();
+        if let Some(login) = login {
+            manual["actor"] = json!({"login": login});
+        }
+        look(&refreshed, &[repeated.clone(), manual]);
+        assert_eq!(
+            merge(&refreshed, enqueue_action).await.unwrap(),
+            MergeOutcome::QueueRemovedManually {
+                actor: login.map(str::to_owned)
+            }
+        );
+    }
+    look(&refreshed, std::slice::from_ref(&repeated));
+    enqueue(&mock);
+    assert_eq!(
+        merge(&refreshed, enqueue_action).await.unwrap(),
+        MergeOutcome::Queued
+    );
+    let enqueues: Vec<_> = graphql_bodies(&mock)
+        .into_iter()
+        .filter(|body| {
+            body["query"]
+                .as_str()
+                .unwrap()
+                .contains("enqueuePullRequest")
+        })
+        .collect();
+    assert_eq!(enqueues.len(), 1);
+    assert_eq!(
+        enqueues[0]["variables"],
+        json!({"id":"PR_7","head":refreshed})
+    );
+
+    // Loss of the queue rule is a gate for recovery, even on a mergeable PR.
+    mock.reply(200, vec![], pull(7, json!({})));
+    no_queue(&mock);
+    assert!(matches!(
+        merge(&original, observe).await.unwrap(),
+        MergeOutcome::NotMergeable { .. }
+    ));
+    mock.reply(200, vec![], pull(7, json!({"state": "closed"})));
+    assert!(matches!(
+        merge(&original, observe).await.unwrap(),
+        MergeOutcome::Refused {
+            reason: crate::policy::MergeRefusal::Closed,
+            ..
+        }
+    ));
+    mock.reply(200, vec![], pull(7, json!({"mergeable": false})));
+    assert_eq!(
+        merge(&original, observe).await.unwrap(),
+        MergeOutcome::Conflict
+    );
+    assert!(!paths(&mock).iter().any(|(method, _)| method == "PUT"));
+}
+
+#[tokio::test]
+async fn invalid_queue_refresh_is_fenced_to_the_same_repository_branch_and_removal() {
+    use crate::policy::QueueRemoval;
+    let (app, mock) = app().await;
+    mock.token("fixture", Utc::now() + Span::hours(1));
+    let repo = target().github;
+    let head = sha('a');
+    let pull_at = |repo: &str| {
+        pull(
+            7,
+            json!({
+                "head": {"ref": format!("aq/{TASK}"), "sha": head, "repo": {"full_name": repo}}
+            }),
+        )
+    };
+    mock.reply(200, vec![], pull_at("Acme/widgets"));
+    let pr = app.pull_request(&repo, 7).await.unwrap();
+    let removal = QueueRemoval {
+        id: "repeated".into(),
+        created_at_ms: SINCE_MS,
+    };
+    let branch = crate::commands::task_branch(TASK);
+
+    mock.reply(200, vec![], pull_at("Someone/widgets"));
+    assert!(
+        app.refresh_queue_branch(&repo, &pr, &branch, &removal)
+            .await
+            .is_err()
+    );
+    mock.reply(200, vec![], pull_at("Acme/widgets"));
+    mock.reply(
+        200,
+        vec![],
+        recovery_look(&head, &[event("manual", AFTER, Some("manual"))]),
+    );
+    assert!(
+        app.refresh_queue_branch(&repo, &pr, &branch, &removal)
+            .await
+            .is_err()
+    );
+    mock.reply(200, vec![], pull_at("Acme/widgets"));
+    mock.reply(
+        200,
+        vec![],
+        recovery_look(
+            &head,
+            &[event("repeated", AFTER, Some("invalid_merge_commit"))],
+        ),
+    );
+    mock.reply(202, vec![], json!({}));
+    app.refresh_queue_branch(&repo, &pr, &branch, &removal)
+        .await
+        .unwrap();
+
+    let seen = mock.seen();
+    let writes: Vec<_> = seen.iter().filter(|r| r.method == "PUT").collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].path,
+        "/api/v3/repos/Acme/widgets/pulls/7/update-branch"
+    );
+    assert_eq!(writes[0].body, json!({"expected_head_sha": head}));
 }

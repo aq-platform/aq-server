@@ -992,3 +992,102 @@ pub async fn operation(ctx: &Ctx, c: &Operation) -> Result<Value> {
         Operation::Other(rest) => other(ctx, "operation", rest).await,
     }
 }
+
+#[derive(Subcommand)]
+pub enum Settings {
+    /// List settings keys and revisions.
+    List {
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        project_id: Option<Uuid>,
+        #[arg(long, value_parser = ["units", "fields"])]
+        depth: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=200))]
+        limit: Option<u16>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Read a setting and its revision.
+    Get {
+        key: String,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Set a setting using the revision returned by get.
+    Set {
+        key: String,
+        #[arg(long)]
+        expected_revision: String,
+        /// Read Markdown from a file or stdin (-).
+        #[arg(long, required_unless_present = "value", conflicts_with = "value")]
+        value_file: Option<String>,
+        /// Pass a JSON value, for example null to delete a document.
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        operation_id: Option<Uuid>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    #[command(external_subcommand)]
+    Other(Vec<String>),
+}
+
+pub async fn settings(ctx: &Ctx, command: &Settings) -> Result<Value> {
+    let invocation = match command {
+        Settings::List {
+            prefix,
+            project_id,
+            depth,
+            limit,
+            after,
+        } => {
+            let mut params = Map::new();
+            put(&mut params, "prefix", prefix.as_ref());
+            put(&mut params, "project_id", *project_id);
+            put(&mut params, "depth", depth.as_ref());
+            put(&mut params, "limit", *limit);
+            put(&mut params, "after", after.as_ref());
+            Invocation::read("settings.list", params)
+        }
+        Settings::Get { key, after } => {
+            let mut params = obj(json!({"key": key}));
+            put(&mut params, "after", after.as_ref());
+            Invocation::read("settings.get", params)
+        }
+        Settings::Set {
+            key,
+            expected_revision,
+            value_file,
+            value,
+            operation_id,
+            reason,
+        } => {
+            let value = match (value_file, value) {
+                (Some(path), None) => json!(input::markdown_source(path)?),
+                (None, Some(value)) => {
+                    serde_json::from_str::<crate::json::UniqueJson>(value)
+                        .map_err(|_| invalid("--value requires a JSON value"))?
+                        .0
+                }
+                _ => return Err(invalid("Supply either --value or --value-file")),
+            };
+            let mut request = Invocation::mutation(
+                "settings.set",
+                obj(json!({"key": key, "expected_revision": expected_revision, "value": value})),
+                false,
+            );
+            if let Some(id) = operation_id {
+                request.operation_id = Some(*id);
+                request.request.insert("operation_id".into(), json!(id));
+            }
+            if let Some(reason) = reason {
+                request = request.reason(reason);
+            }
+            request
+        }
+        Settings::Other(rest) => return other(ctx, "settings", rest).await,
+    };
+    invoke(ctx, &invocation).await
+}

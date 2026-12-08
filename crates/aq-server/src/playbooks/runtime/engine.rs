@@ -42,6 +42,7 @@ pub(super) async fn bootstrap(
     service: &Service,
     config: &Loaded,
 ) -> anyhow::Result<()> {
+    keep_rollback_targets(driver, service).await;
     for deployment in &config.deployments {
         if !aq_playbook_host::plugins_match(
             service.registry(),
@@ -90,4 +91,24 @@ pub(super) async fn bootstrap(
     }
     driver.recover().await.step("recovering the engine")?;
     Ok(())
+}
+
+/// Before this start's installs and activations can move them out of the
+/// engine's rollback window, keep the bytes of what recorded binding stacks
+/// can roll back to. A failure only logs: a rollback it leaves uncovered is
+/// refused with nothing changed.
+async fn keep_rollback_targets(driver: &Driver, service: &Service) {
+    use crate::playbooks::artifacts::{self, DriverCatalog, PgLedger};
+    let catalog = DriverCatalog {
+        driver,
+        grant: uuid::Uuid::nil(),
+        revision: 0,
+    };
+    let ledger = PgLedger {
+        pool: service.pool.clone(),
+        namespace_id: service.namespace.namespace_id,
+    };
+    if let Err(error) = artifacts::keep_recorded(&catalog, &ledger).await {
+        tracing::warn!(%error, "keeping recorded playbook rollback targets failed");
+    }
 }

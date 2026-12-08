@@ -18,6 +18,7 @@ pub mod driver;
 pub mod environments;
 pub mod graph;
 pub mod http;
+pub use store::settings_backend;
 pub mod node;
 pub mod observation;
 pub mod refusals;
@@ -93,6 +94,9 @@ pub struct StoreLimits {
     pub snapshots_kept: u32,
     /// Save receipts kept for recognising a repeated operation id.
     pub operations_kept: u32,
+    /// Applied settings command journal entries kept across all keys.
+    #[serde(default = "aq_settings::journal::default_kept")]
+    pub settings_journal_kept: u32,
     /// Tasks whose last refused offer is kept for the work read
     /// ([`refusals`]); the oldest go first.
     #[serde(default = "default_refusals_kept")]
@@ -117,6 +121,7 @@ impl Default for StoreLimits {
             documents: DocumentLimits::default(),
             snapshots_kept: 20,
             operations_kept: 200,
+            settings_journal_kept: aq_settings::journal::default_kept(),
             refusals_kept: default_refusals_kept(),
             driver: driver::DriverLimits::default(),
             startup: startup::StartupLimits::default(),
