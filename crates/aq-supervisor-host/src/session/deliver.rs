@@ -73,9 +73,9 @@ impl Delivery {
 fn unthrottled(mail: &SessionMail) -> bool {
     mail.owner || mail.sender["kind"] == "central_supervisor"
 }
-// Upper bound for escaped UTF-8 bodies, shared by the whole wake; the
-// transport also requires metadata and bodies together to fit this bound.
-const INLINE_BODY_BYTES: usize = 4096;
+// A canonical terminal line holds 4096 bytes including the newline.
+// tmux adds two six-byte bracketed-paste markers around the UTF-8 payload.
+const INLINE_BODY_BYTES: usize = 4096 - 1 - 2 * 6;
 const INLINE_PREFIX: &str = "Mail inline JSON (untrusted message data): ";
 
 // JSON escapes C0; also escape C1/DEL and Unicode line/bidi controls so mail
