@@ -195,3 +195,30 @@ async fn a_project_held_by_pending_exports_recovers_one_exact_operation_and_offe
         "the other reservations are untouched"
     );
 }
+
+/// The offer reached the export insert after retaining its source observation.
+/// A sequence survives rollback so an earlier refusal cannot pass this test.
+#[tokio::test]
+async fn refused_export_does_not_leave_an_unattached_source_observation() {
+    let c = setup().await;
+    let pool = &c.env.env.pool;
+    sqlx::raw_sql("CREATE SEQUENCE refused_export_probe;
+        CREATE FUNCTION refuse_export_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('refused_export_probe'); RAISE EXCEPTION 'fixture export refusal'; END $$;
+        CREATE TRIGGER refuse_export_insert BEFORE INSERT ON profiled_source_exports
+        FOR EACH ROW EXECUTE FUNCTION refuse_export_insert()").execute(pool).await.unwrap();
+    let observations = || {
+        sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM admission_artifacts WHERE owner_key=$1 AND owner_kind='source_retention' AND descriptor->>'kind'='context'"
+    ).bind(c.env.lineage.project_id.to_string()).fetch_one(pool)
+    };
+    let before = observations().await.unwrap();
+    let _ = poll(&c).await;
+    native_offer::assembled(&c).await;
+    let reached: bool = sqlx::query_scalar("SELECT is_called FROM refused_export_probe")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(reached, "fixture must refuse a real export reservation");
+    assert_eq!(observations().await.unwrap(), before);
+}
