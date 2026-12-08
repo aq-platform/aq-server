@@ -6,4 +6,4 @@ ALTER TABLE held_slot_diagnostics DROP CONSTRAINT held_slot_diagnostics_check,
         unavailable_reason IS NOT NULL OR (receiver_boot_id IS NOT NULL AND project_id IS NOT NULL)
     );
 RESET lock_timeout;
-UPDATE meta SET value='243' WHERE key='state_format_version';
+UPDATE meta SET value='252' WHERE key='state_format_version';
