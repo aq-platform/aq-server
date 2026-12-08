@@ -1,4 +1,5 @@
-//! Explicit review and settlement of integrated delivery on protected main.
+//! Review delivery on protected main after a corrected revision, alternate-branch integration,
+//! or a fast-forward with overlapping edits.
 use super::*;
 use crate::{
     playbooks::host_adapters::{DeliveryOps, ServerDelivery},
@@ -44,6 +45,10 @@ struct Review {
     commands: Vec<CiCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reviewed_paths: Option<BTreeMap<String, String>>,
+    /// Evidence, per path the basis lists under `later_edits`, that its later
+    /// edit keeps every pinned criterion. Absent when none is listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    later_edits: BTreeMap<String, String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -241,6 +246,7 @@ async fn retain(
     if let Some(paths) = &q.reviewed_paths {
         validate_paths(paths, &basis)?;
     }
+    validate_later_edits(&basis, q)?;
 
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     super::super::results::load_locked(state, &mut tx, id.report_id).await?;
@@ -326,6 +332,9 @@ async fn retain(
     if let Some(paths) = &q.reviewed_paths {
         receipt["reviewed_paths"] = json!(paths);
     }
+    if !q.later_edits.is_empty() {
+        receipt["later_edits"] = json!(q.later_edits);
+    }
     let inserted = sqlx::query(
         "INSERT INTO reviewed_revision_deliveries
             (report_id,operation_id,task_id,repository_id,binding_generation,merge_sha,receipt)
@@ -396,6 +405,30 @@ fn validate_paths(evidence: &BTreeMap<String, String>, basis: &Value) -> Result<
     {
         return Err(refused(
             "evidence is required for every exact overlapping path",
+        ));
+    }
+    Ok(())
+}
+
+/// An integration through another branch lists each later edit of a changed
+/// file that the patches cannot prove harmless. The review must give evidence
+/// for exactly those paths; any other review names none.
+fn validate_later_edits(basis: &Value, q: &Review) -> Result<()> {
+    let listed: std::collections::BTreeSet<&str> = basis["integration"]["later_edits"]["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["path"].as_str())
+        .collect();
+    let given: std::collections::BTreeSet<&str> =
+        q.later_edits.keys().map(String::as_str).collect();
+    if listed != given
+        || q.later_edits
+            .values()
+            .any(|e| e.trim().is_empty() || e.len() > 2048)
+    {
+        return Err(refused(
+            "evidence is required for exactly each later edit listed for review",
         ));
     }
     Ok(())
@@ -561,6 +594,72 @@ async fn observe(
     .map_err(delivery_error)?;
     basis["integration"] = candidate.evidence.clone();
     Ok((candidate, basis))
+}
+
+/// Supervisor follow-through (task 27bbf312): the review that a retained
+/// result integrated through another pull request's branch needs, without
+/// its patches, under the same eligibility, freeze and forge and Git reads as
+/// `result.delivery.correction.show`. `Ok(Err(reason))`: no such integration
+/// verifies now (or its review is already recorded).
+pub(crate) async fn alternate_review(
+    state: &AppState,
+    (project, report, revision, repository): (Uuid, Uuid, &str, Uuid),
+) -> Result<std::result::Result<Value, String>> {
+    let declined = |error: AppError| match error {
+        AppError::Conflict(_) | AppError::BadRequest(_) | AppError::NotFound(_) => {
+            Ok(Err(error.to_api_error().message))
+        }
+        error => Err(error),
+    };
+    let id = match publication::identity(&state.store.pool, project, report, revision, repository)
+        .await
+    {
+        Ok(id) => id,
+        Err(error) => return declined(super::publication::error(error)),
+    };
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    if reviewed_revision::receipt(&mut tx, report)
+        .await
+        .map_err(delivery_error)?
+        .is_some()
+    {
+        return Ok(Err("a reviewed correction is already recorded".into()));
+    }
+    let eligible = super::merged::eligible(state, &mut tx, &id).await;
+    let (_, r) = match eligible {
+        Ok(found) => found,
+        Err(error) => return declined(error),
+    };
+    // Acceptance would refuse these: the review waits for them.
+    if let Err(error) = super::super::settlement::reviewed_revision_owner_gates(&mut tx, &r).await {
+        return declined(error);
+    }
+    let superseded = safe_first_publication(&mut tx, &id).await?;
+    if publication::in_flight(&mut tx, id.report_id, superseded)
+        .await
+        .map_err(db)?
+    {
+        return Ok(Err("publication_in_flight".into()));
+    }
+    let frozen = match freeze(state, &mut tx, &id, &r).await {
+        Ok(frozen) => frozen,
+        Err(error) => return declined(error),
+    };
+    tx.rollback().await.map_err(db)?;
+    let basis = match observe(state, &id, &frozen).await {
+        Ok((_, basis)) => basis,
+        Err(error) => return declined(error),
+    };
+    if basis["integration"]["route"] != aq_delivery::alternate_integration::ROUTE {
+        return Ok(Err(
+            "protected main carries an amended task branch, not another branch".into(),
+        ));
+    }
+    Ok(Ok(json!({
+        "project_id":project,"report_id":report,"revision":revision,"repository_id":repository,
+        "review_digest":digest(&basis)?,"integration":basis["integration"],
+        "acceptance_criteria":r.outcome.acceptance_criteria,
+    })))
 }
 
 fn digest(value: &Value) -> Result<String> {

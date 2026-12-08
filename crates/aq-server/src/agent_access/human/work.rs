@@ -119,9 +119,14 @@ impl TaskWork<'_> {
             }
         }
     }
-    async fn offer_hold(&self, open: bool, execution: &Value) -> Option<Value> {
+    async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
         if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
             return None;
+        }
+        if let Err(error) =
+            super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await
+        {
+            tracing::debug!(task = %self.id, ?error, "offer prerequisite wait refresh deferred");
         }
         let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
         #[cfg(feature = "project_environments")]
@@ -249,7 +254,7 @@ pub(super) async fn work(
     let open = root["task_state"] == "active" && root["retired"] != true;
     let held = task.recorded_hold(open).await?;
     let role_hold = task.role_hold(&raw["node"]).await?;
-    let offer_hold = task.offer_hold(open, &execution).await;
+    let offer_hold = task.offer_hold(open, &execution, &raw).await;
     let graph_wait = match (&hold, open) {
         (Some(h), true) if h.stopped => aq_human_work::graph_completion_wait(&r.pool, h).await,
         _ => None,

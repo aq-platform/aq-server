@@ -8,9 +8,9 @@ use super::{
 };
 use super::{log_excerpt, log_tail};
 use crate::policy::{
-    BaseProtection, BranchDeletion, Checks, ChecksState, GitHubAdapter, GitHubRepository,
-    MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState,
-    QueueWait, TaskPullRequest,
+    BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, CommitPullRequest,
+    GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal, Mergeability,
+    PullRequest, PullRequestState, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -362,6 +362,64 @@ impl GitHubAdapter for GitHubApp {
         Ok(merged)
     }
 
+    async fn commit_pull_requests(
+        &self,
+        repo: &GitHubRepository,
+        sha: &str,
+        base_branch: &str,
+    ) -> GitHubResult<Vec<CommitPullRequest>> {
+        /// More pull requests than this for one commit are no integration.
+        const MOST: usize = 10;
+        let sha = commit_sha(sha)?;
+        let base = short_branch(base_branch)?;
+        let s = Session::new(self, repo).await?;
+        let listed: Vec<WirePull> = match s
+            .call(ApiRequest::new(
+                Method::GET,
+                &format!("/commits/{sha}/pulls"),
+            ))
+            .await
+        {
+            Ok(listed) => listed,
+            // GitHub does not know the commit: no pull request contains it.
+            Err(GitHubApiError::NotFound | GitHubApiError::Invalid { .. }) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if listed.len() > MOST {
+            return Err(GitHubApiError::Protocol(
+                "too many pull requests contain the commit".into(),
+            ));
+        }
+        let full_name = format!("{}/{}", repo.owner, repo.name);
+        let mut merged = Vec::new();
+        for listed in listed.iter().filter(|p| p.base.name == base) {
+            // The detail endpoint distinguishes closed from merged.
+            let detail = s.pull(listed.number).await?;
+            let base_repository = detail.base.repo.as_ref().map(|r| r.full_name.as_str());
+            if detail.base.name != base
+                || base_repository.is_some_and(|name| !name.eq_ignore_ascii_case(&full_name))
+            {
+                continue;
+            }
+            let pull_request = detail.pull()?;
+            if pull_request.state != PullRequestState::Merged {
+                continue;
+            }
+            let merge_sha = detail
+                .merge_commit_sha
+                .as_deref()
+                .and_then(|sha| commit_sha(sha).ok())
+                .map(str::to_owned);
+            merged.push(CommitPullRequest {
+                pull_request,
+                head_branch: detail.head.name.clone(),
+                head_repository: detail.head.repo.as_ref().map(|r| r.full_name.clone()),
+                merge_sha,
+            });
+        }
+        Ok(merged)
+    }
+
     async fn base_protection(
         &self,
         repo: &GitHubRepository,
@@ -578,6 +636,65 @@ impl GitHubAdapter for GitHubApp {
             ));
         }
         Ok(commit.parents.into_iter().map(|p| p.sha).collect())
+    }
+
+    async fn compare_commits(
+        &self,
+        repo: &GitHubRepository,
+        base: &str,
+        head: &str,
+        include_commits: bool,
+    ) -> GitHubResult<CommitComparison> {
+        let path = format!("/compare/{}...{}", commit_sha(base)?, commit_sha(head)?);
+        let session = Session::new(self, repo).await?;
+        let read = |page: usize| {
+            let session = &session;
+            let path = &path;
+            async move {
+                let size = if include_commits { "100" } else { "1" };
+                session
+                    .call::<CommitComparison>(
+                        ApiRequest::new(Method::GET, path)
+                            .query(&[("per_page", size), ("page", &page.to_string())]),
+                    )
+                    .await
+            }
+        };
+        let mut comparison = read(1).await?;
+        commit_sha(&comparison.merge_base_commit.sha)?;
+        if !include_commits {
+            return Ok(comparison);
+        }
+        let invalid = || GitHubApiError::Protocol("incomplete commit comparison".into());
+        let mut page = 1;
+        while comparison.commits.len() < comparison.ahead_by {
+            if comparison.commits.len() != page * GITHUB_MAX_PER_PAGE {
+                return Err(invalid());
+            }
+            page += 1;
+            let next = read(page).await?;
+            if next.ahead_by != comparison.ahead_by
+                || next.behind_by != comparison.behind_by
+                || next.merge_base_commit.sha != comparison.merge_base_commit.sha
+                || next.commits.is_empty()
+            {
+                return Err(invalid());
+            }
+            comparison.commits.extend(next.commits);
+        }
+        let mut unique = BTreeSet::new();
+        for commit in &comparison.commits {
+            if !unique.insert(commit_sha(&commit.sha)?) {
+                return Err(invalid());
+            }
+            for parent in &commit.parents {
+                commit_sha(&parent.sha)?;
+            }
+        }
+        if unique.len() != comparison.ahead_by {
+            return Err(invalid());
+        }
+        Ok(comparison)
     }
     /// The repository over git's smart HTTP on the forge's web host, with the
     /// installation token as git's HTTPS credential (`x-access-token`).

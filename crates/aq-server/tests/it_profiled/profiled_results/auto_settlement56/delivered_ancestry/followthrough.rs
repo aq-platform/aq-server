@@ -19,14 +19,14 @@ async fn authorize(held: &Held) -> sqlx::PgPool {
     pool
 }
 
-async fn sweep(held: &Held) {
+pub(super) async fn sweep(held: &Held) {
     let state = &held.env.f.state;
     followthrough::sweep(state, &build_admin_router(state.clone()))
         .await
         .unwrap();
 }
 
-async fn ledger(pool: &sqlx::PgPool) -> Ledger {
+pub(super) async fn ledger(pool: &sqlx::PgPool) -> Ledger {
     let sqlx::types::Json(ledger) =
         sqlx::query_scalar("SELECT ledger FROM supervisor_followthrough WHERE singleton")
             .fetch_one(pool)
@@ -69,6 +69,55 @@ async fn attest(held: &Held, pool: &sqlx::PgPool, head: &str, exit: i32) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_refreshes_no_grant_main_and_recovers_with_exact_ci() {
+    let case = Box::pin(retained::NamedMain::new()).await;
+    let held = &case.held;
+    let env = &held.env;
+    let pool = authorize(held).await;
+    env.assert_not_completed(
+        &env.settle().await,
+        AutoDisposition::Held,
+        "required_check_evidence_missing",
+    )
+    .await;
+    let old = case.latest().await;
+    attest(held, &pool, &old.head, 0).await;
+    let head = case.remote.write("unrelated", "second main\n").commit();
+
+    case.available(false);
+    held_for(held, &pool, "cannot refresh published main").await;
+    assert_eq!(case.latest().await, old);
+    case.available(true);
+    held_for(
+        held,
+        &pool,
+        "no onboarded protected default branch for synced main",
+    )
+    .await;
+    assert_eq!(case.latest().await.head, head);
+    assert!(retained::landings(held).await.is_empty());
+
+    attest(held, &pool, &head, 1).await;
+    held_for(held, &pool, &format!("{} at {head}", observed::CI_FAILED)).await;
+    env.f.time.fetch_add(1, Ordering::SeqCst);
+    attest(held, &pool, &head, 0).await;
+    sweep(held).await;
+
+    let landings = retained::landings(held).await;
+    assert_eq!(landings.len(), 1);
+    assert_eq!(landings[0]["main_sync"]["head"], head);
+    assert_eq!(landings[0]["published_head"], head);
+    assert_eq!(landings[0]["commands"][0]["exit_code"], 0);
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "confirmed"
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+    assert!(evidence_rows(env).await.is_empty());
 }
 
 #[tokio::test]
@@ -281,7 +330,7 @@ fn supervisor_collects_ci_and_completes_without_an_owner_command() {
     common::on_large_stack(replay_supervisor_recovery);
 }
 
-async fn setup_supervisor_worker() -> (common::native_offer::Case, Held) {
+pub(super) async fn setup_supervisor_worker() -> (common::native_offer::Case, Held) {
     let mut worker = Box::pin(common::native_offer::setup()).await;
     let next = worker.env.lineage.clone();
     let parent = aq_selection::TaskLineage {
@@ -550,18 +599,7 @@ async fn admission_relief() {
     let now = (worker.env.env.state.clock)()
         .timestamp_millis()
         .max(NOW as i64);
-    let base = common::sealed::usage(&pool, "admission_artifacts", Some(project), now, None)
-        .await
-        .0;
-    let mut tx = common::sealed::replica(&pool).await;
-    sqlx::query("WITH owners AS MATERIALIZED (
-                     SELECT gen_random_uuid()::text AS owner FROM generate_series(1,10)
-                 )
-                 INSERT INTO admission_artifacts(artifact_id,descriptor,content_digest,byte_length,owner_kind,owner_key,body,created_at_ms,retain_until_ms)
-                 SELECT id,'{}',encode(sha256(uuid_send(id)),'hex'),1,'graph_snapshot',owner,decode('78','hex'),$1,$1+86400000
-                 FROM (SELECT gen_random_uuid() AS id, owner FROM owners CROSS JOIN generate_series(1,410) LIMIT $2) fresh")
-        .bind(now).bind(4043 - base).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
+    fill_admission_capacity(&pool, project, now, 4043).await;
 
     let (status, reply) = common::native_offer::poll(&worker).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
@@ -688,7 +726,27 @@ async fn admission_relief() {
     );
 }
 
-async fn start_new_offer(
+pub(super) async fn fill_admission_capacity(
+    pool: &sqlx::PgPool,
+    project: Uuid,
+    now: i64,
+    charged_rows: i64,
+) {
+    let base = common::sealed::usage(pool, "admission_artifacts", Some(project), now, None)
+        .await
+        .0;
+    let mut tx = common::sealed::replica(pool).await;
+    sqlx::query("WITH owners AS MATERIALIZED (
+                     SELECT gen_random_uuid()::text AS owner FROM generate_series(1,10)
+                 )
+                 INSERT INTO admission_artifacts(artifact_id,descriptor,content_digest,byte_length,owner_kind,owner_key,body,created_at_ms,retain_until_ms)
+                 SELECT id,'{}',encode(sha256(uuid_send(id)),'hex'),1,'graph_snapshot',owner,decode('78','hex'),$1,$1+86400000
+                 FROM (SELECT gen_random_uuid() AS id, owner FROM owners CROSS JOIN generate_series(1,410) LIMIT $2) fresh")
+        .bind(now).bind(charged_rows - base).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+pub(super) async fn start_new_offer(
     worker: &mut common::native_offer::Case,
     offer: &aq_admission::startup::NativeOffer,
 ) -> Uuid {

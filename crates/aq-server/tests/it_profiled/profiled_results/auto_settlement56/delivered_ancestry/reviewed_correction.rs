@@ -623,7 +623,7 @@ async fn corrected_467_settles_once_without_changing_the_failed_result() {
             vec![c.id.task_id],
         )
     };
-    assert!(prerequisite().await.is_err());
+    assert!(prerequisite().await.unwrap().pending_delivery().is_some());
     let shown = c.inspect().await;
     assert_eq!(shown["basis"]["integration"]["amended_head"], AMENDED);
     assert_eq!(shown["basis"]["integration"]["merge_sha"], MAIN);

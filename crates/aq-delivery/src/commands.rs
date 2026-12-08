@@ -11,11 +11,13 @@
 //! it again with the same operation id, which aq-git and GitHub both treat as
 //! the same operation. Time is a parameter (`now_ms`), never read here.
 mod checks;
+mod head_ancestry;
 
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
 pub use checks::{CheckRequest, Refreshed};
+pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
 mod host;
@@ -122,6 +124,8 @@ pub struct Completion {
     /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
     /// Only on completions whose diagnostic no query matches exactly.
     pub detail: Option<String>,
+    /// Ancestry of the pull request head whose required checks passed.
+    pub head_evidence: Option<Box<HeadEvidence>>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -131,6 +135,7 @@ impl Completion {
             pull_request: None,
             diagnostic: None,
             detail: None,
+            head_evidence: None,
         }
     }
     fn behind_base() -> Self {
@@ -246,6 +251,8 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
 
 impl Delivery {
     /// Exact original aq-git journal, bounded to structured diagnostics. Never resends publish.
+    /// aq-git's own `operation_not_found` answer is `absent`: it holds no journal of that
+    /// operation. Any other failed read stays `unavailable`.
     pub async fn inspect_publication(
         &self,
         target: &DeliveryTarget,
@@ -254,8 +261,20 @@ impl Delivery {
         old: Option<&str>,
         source: &str,
     ) -> Value {
-        self.git.inspect_publication(operation,&target.git,&task_branch(task),old,source).await
-            .unwrap_or_else(|e| json!({"state":"unavailable","failure":failure_diagnostic(&e),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+        match self
+            .git
+            .inspect_publication(operation, &target.git, &task_branch(task), old, source)
+            .await
+        {
+            Ok(journal) => journal,
+            Err(failure) if failure.code == "operation_not_found" => {
+                json!({"state":"absent","operation_id":operation,
+                "required_action":"aq-git holds no journal of this operation. It does not prove any other operation of the result never pushed."})
+            }
+            Err(failure) => {
+                json!({"state":"unavailable","failure":failure_diagnostic(&failure),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
+            }
+        }
     }
     /// Reconcile only pending dispatched/indeterminate records of the bound original journal.
     pub async fn reconcile_publication(
@@ -395,13 +414,9 @@ impl Delivery {
         // push may have landed before its answer was lost or its lease moved. Observe the
         // forge and recover that receipt instead of refusing, and never push again.
         if let Some(source) = expected_source
-            && let Ok(Some(observed)) = self
-                .github
-                .branch_head(&target.github, &task_branch(task))
-                .await
-            && observed == source
+            && let Some(receipt) = self.observe_publication(target, task, source).await
         {
-            return Step::Done(Completion::new("published", json!({"head": observed})));
+            return Step::Done(Self::observed_publication_completion(source, &receipt));
         }
         Step::Done(step)
     }
@@ -558,6 +573,11 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::QueueRemovedManually { actor }) => done(Completion {
+                diagnostic: Some("merge_queue_manual_removal"),
+                detail: actor,
+                ..Completion::new("not_mergeable", json!({}))
+            }),
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }

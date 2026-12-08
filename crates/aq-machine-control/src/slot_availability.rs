@@ -1,8 +1,7 @@
 //! Read only this node's journal report, fenced by its current execution boot.
 use crate::Error;
-use aq_dashboard_contract::{
-    SlotAvailabilityObservation, SlotAvailabilityReport, SlotAvailabilityState,
-};
+pub use aq_dashboard_contract::SlotAvailabilityState;
+use aq_dashboard_contract::{SlotAvailabilityObservation, SlotAvailabilityReport};
 use sqlx::PgConnection;
 use uuid::Uuid;
 

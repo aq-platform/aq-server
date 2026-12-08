@@ -1,6 +1,7 @@
-//! Read and verify the basis of an explicit review on integrated main.
+//! Review delivery on protected main after a corrected revision, alternate-branch integration,
+//! or a fast-forward with overlapping edits.
 use crate::{
-    ChecksState, DeliveryError, PullRequestState, Result,
+    ChecksState, DeliveryError, PullRequestState, Result, alternate_integration,
     commands::{Delivery, DeliveryTarget},
     delivered_ancestry::{self, Survival},
     diff_patch::{Patch, PatchError},
@@ -77,6 +78,10 @@ pub async fn observe_overlap(
 
 /// Verify protection, distinct commits from the task base, survival on the
 /// protected branch, and forge CI on both the amended PR and integrated main.
+/// Without a merged pull request of the task branch, verify an integration
+/// of the exact retained commit through another branch instead: its
+/// `reviewed` patch is then the original change and its `correction` patch
+/// every later edit on synced main.
 pub async fn observe(
     delivery: &Delivery,
     target: &DeliveryTarget,
@@ -85,11 +90,26 @@ pub async fn observe(
     main: &str,
     lineage: &dyn Lineage,
 ) -> Result<Candidate> {
-    let Verdict::Merged(merged) = external_merge::find(delivery, target, identity, None).await?
-    else {
-        return Err(invalid(
-            "no scoped pull request merged into the protected branch",
-        ));
+    let merged = match external_merge::find(delivery, target, identity, None).await? {
+        Verdict::Merged(merged) => merged,
+        Verdict::Refused {
+            reason: external_merge::NO_MERGED_PULL_REQUEST,
+            ..
+        } => {
+            let found =
+                alternate_integration::observe(delivery, target, identity, base, main, lineage)
+                    .await?;
+            return Ok(Candidate {
+                change: found.original,
+                correction: found.later,
+                evidence: found.evidence,
+            });
+        }
+        Verdict::Refused { .. } => {
+            return Err(invalid(
+                "no scoped pull request merged into the protected branch",
+            ));
+        }
     };
     let head = merged.pull_request_head.as_str();
     if head == identity.head || !lineage.contains(base, head).await? {

@@ -457,11 +457,17 @@ enum Choice {
 
 fn choose(f: &Finding, t: &Transition, grants: &[Grant]) -> Choice {
     let mut missing = None;
-    let admission = t.facts.contains(catalog::ADMISSION_CAPACITY);
-    let preferred = (admission || t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN))
+    let reviewed = t.facts.contains(catalog::INTEGRATED_ELSEWHERE);
+    let admission = !reviewed && t.facts.contains(catalog::ADMISSION_CAPACITY);
+    let preferred = (!reviewed && (admission || t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN)))
         .then_some(&catalog::ANCESTRY);
-    for path in preferred.into_iter().chain(
+    let paths = if reviewed {
+        std::slice::from_ref(&catalog::REVIEWED_INTEGRATION)
+    } else {
         catalog::paths(t.stage)
+    };
+    for path in preferred.into_iter().chain(
+        paths
             .iter()
             .filter(|path| !admission && preferred != Some(*path)),
     ) {
@@ -616,7 +622,17 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
         if roots.contains(id) {
             continue;
         }
+        let holder = holding(f, obs).map(finding_id);
         match (&f.status, present.get(id)) {
+            // The same result still blocks under another stage: the cause
+            // has not cleared, it follows that transition's finding.
+            (Status::Recovering | Status::Escalated | Status::Grouped { .. }, None)
+                if holder.is_some() =>
+            {
+                let into = holder.expect("checked above");
+                f.status = Status::Grouped { into };
+                f.next_action = format!("follow finding {into}");
+            }
             (Status::Recovering | Status::Escalated, None) => {
                 f.status = Status::Verifying { cleared_at_ms: now };
                 f.next_check_ms = now.saturating_add(policy.pickup_ms);
@@ -806,8 +822,31 @@ fn action_text(action: &ActionRecord, path: &catalog::Path) -> String {
     }
 }
 
+/// A transition showing the finding's result still blocks its task: the
+/// same task and result in any stage. The result stops blocking only when it
+/// is delivered or settled, or its attempt is released.
+fn holding<'a>(f: &Finding, obs: &'a Observation) -> Option<&'a Transition> {
+    obs.transitions
+        .iter()
+        .filter(|t| t.task == f.cause.task && t.subject == f.cause.subject)
+        .min_by_key(|t| (t.expected_by_ms, finding_id(t)))
+}
+
 fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Effect>) {
     let now = obs.now_ms;
+    // Pickup alone never resolves a finding whose result still blocks; an
+    // empty waiter list is not evidence that anything was delivered.
+    if holding(f, obs).is_some() {
+        let next = format!(
+            "wait until result {} of task {} is delivered, settled or released",
+            f.cause.subject, f.cause.task
+        );
+        if f.next_action != next || now >= f.next_check_ms {
+            f.next_action = next;
+            f.next_check_ms = now.saturating_add(policy.pickup_ms);
+        }
+        return;
+    }
     if f.affected.values().all(Affected::picked_up) {
         f.status = Status::Resolved { at_ms: now };
         f.next_action = "none: the waiting tasks were picked up".into();
