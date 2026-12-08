@@ -317,6 +317,30 @@ async fn an_earlier_merged_task_pr_does_not_hide_the_retained_integration() {
     assert_eq!(candidate.evidence["retained_head"], c.retained);
 }
 
+#[tokio::test]
+async fn a_task_pr_from_before_the_attempt_base_cannot_hide_a_recovery_pr() {
+    let repo = Repo::new();
+    repo.write("file.rs", FILE).commit();
+    let earlier = repo
+        .on("original-task")
+        .write("earlier.rs", "earlier\n")
+        .commit();
+    let base = repo.switch("main").write("base.rs", "base\n").commit();
+    let retained = repo.on("recover").write("file.rs", CHANGED).commit();
+    repo.switch("main");
+    repo.merge("original-task");
+    let main = repo.merge("recover");
+    let mut forge = Forge::new(vec![pull(564, "recover", &retained, &main)], &main);
+    forge.prior_task_head = Some(earlier);
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let id = identity(ORIGINAL, &retained);
+    let candidate = reviewed_revision::observe(&delivery, &target(), &id, &base, &main, &repo)
+        .await
+        .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 564);
+    assert_eq!(candidate.evidence["retained_head"], retained);
+}
+
 /// The production refusal: a later edit of a file the result changed. It is
 /// named for a specific review, with the evidence, instead of being refused.
 #[tokio::test]

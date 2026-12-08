@@ -78,7 +78,7 @@ pub async fn observe_overlap(
 
 /// Verify protection, distinct commits from the task base, survival on the
 /// protected branch, and forge CI on both the amended PR and integrated main.
-/// When the task PR is absent or predates the retained commit, verify an integration
+/// When the task PR is absent or cannot amend the retained attempt, verify an integration
 /// of the exact retained commit through another branch instead: its
 /// `reviewed` patch is then the original change and its `correction` patch
 /// every later edit on synced main.
@@ -93,7 +93,12 @@ pub async fn observe(
     let merged = match external_merge::find(delivery, target, identity, None).await? {
         Verdict::Merged(merged) => {
             let head = &merged.pull_request_head;
-            if head != &identity.head && lineage.contains(head, &identity.head).await? {
+            if head == &identity.head {
+                return Err(invalid("expected an amended head of the retained task"));
+            }
+            if !lineage.contains(base, head).await?
+                || lineage.contains(head, &identity.head).await?
+            {
                 None
             } else {
                 Some(merged)
@@ -119,9 +124,6 @@ pub async fn observe(
         });
     };
     let head = merged.pull_request_head.as_str();
-    if head == identity.head || !lineage.contains(base, head).await? {
-        return Err(invalid("expected an amended head of the retained task"));
-    }
     if !lineage.contains(&merged.merge_sha, main).await? {
         return Err(invalid("the protected merge is absent from synced main"));
     }
