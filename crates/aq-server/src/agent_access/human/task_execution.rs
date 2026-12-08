@@ -545,6 +545,8 @@ async fn execute(
             replacement::assess_task_for_revision(state, task, now, revision).await?;
         let held = assessment.blocked();
         let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        // The exact proof a failed checkpoint's recovery still misses, if that is the case.
+        let mut missing = None;
         if !fresh
             && matches!(
                 assessment,
@@ -553,7 +555,7 @@ async fn execute(
                 )
             )
         {
-            Box::pin(
+            missing = Box::pin(
                 crate::profiled_execution::settlement::recover_held_for_retry_exact(
                     state,
                     task,
@@ -606,6 +608,12 @@ async fn execute(
         let r = match &assessment {
             replacement::Assessment::Replace(r) => r,
             replacement::Assessment::Blocked(code) => {
+                let code = match *code {
+                    "replacement_effects_unreconciled" | "replacement_source_retention_unknown" => {
+                        missing.unwrap_or(*code)
+                    }
+                    code => code,
+                };
                 return Ok(
                     if owner_retry::wait_on(&state.store.pool, owner_operation, code)
                         .await

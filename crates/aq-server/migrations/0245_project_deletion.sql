@@ -7,4 +7,4 @@
 ALTER TABLE project_execution_bindings ADD COLUMN deleted JSONB
  CHECK (deleted IS NULL OR (jsonb_typeof(deleted)='object' AND octet_length(deleted::text)<=8192));
 
-UPDATE meta SET value='241' WHERE key='state_format_version';
+UPDATE meta SET value='245' WHERE key='state_format_version';

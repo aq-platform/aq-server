@@ -358,10 +358,15 @@ Rules, first match wins:
 2. Phase `starting` or `restarting`: `working` (heartbeat).
 3. The newest observation after the last idle heartbeat and within
    `heartbeat_stale_ms`: a native event (`thinking`, `running_tool`, `idle`,
-   else `working`), or a recorded command. `message.inbox` or `message.body`
-   within 15 s is `reading` (observed input consumption); `supervisor.post` is
-   `idle` until the next heartbeat; an unfinished `gh` call is `running_tool`;
-   any other command is `working`.
+   else `working`), a committed input read/post, or a recorded command.
+   A successful nonempty `message.inbox`, `message.body`, or explicit `read`
+   acknowledgement within 15 s is `reading`; a committed supervisor post is
+   `idle` until the next heartbeat. An unfinished `gh` call is `running_tool`;
+   any other command is `working`. Input observations and posts must be from the
+   current session. Admission audit records alone never imply consumption or
+   a successful post. Empty/failed reads and delivery-only acknowledgements
+   do not refresh the consumption observation. Migration 0238 adds one nullable
+   timestamp on the session row, written in the same transaction as input reads.
 4. Otherwise the heartbeat: `idle` when the controller observed the CLI idle
    (`observed_at_ms` is when it went idle), else `working`.
 
