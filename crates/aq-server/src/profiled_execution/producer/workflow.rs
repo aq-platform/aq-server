@@ -423,18 +423,31 @@ impl<'a> PollDiagnostics<'a> {
 
     /// Remembers the tasks this poll skipped after choosing them, each for this node and with
     /// its reason, so the node's next polls pass over them and reach the ready tasks behind.
-    /// A sibling's assembly of the task says nothing about this node: not remembered.
-    fn remember_skips(&self, node: Uuid, skipped: &std::collections::BTreeSet<Uuid>, at: u64) {
+    /// Only a scan that exhausted its skip budget needs this across polls.
+    /// A sibling assembling a task or exporting its source may finish at any time.
+    fn reached_skip_limit(
+        &self,
+        node: Uuid,
+        skipped: &std::collections::BTreeSet<Uuid>,
+        at: u64,
+    ) -> bool {
+        if !skips_spent(skipped) {
+            return false;
+        }
         let Ok(reasons) = self.reasons.lock() else {
-            return;
+            return true;
         };
         for &task in skipped {
             if let Some(&reason) = reasons.get(&task)
-                && reason != "task_assembly_contention"
+                && !matches!(
+                    reason,
+                    "task_assembly_contention" | "source_export_in_flight"
+                )
             {
                 skip_memo::remember(node, task, reason, at);
             }
         }
+        true
     }
 
     // The durable handoff counter needs a fresh observation on each poll.
@@ -477,6 +490,9 @@ fn export_error(error: AppError) -> AppError {
         AppError::UpdatesUnavailable(_) => {
             AppError::SourceObservation(SourceFailure::ExportUnavailable)
         }
+        // A sibling reserving this source is a scheduling wait. Preserve it
+        // for the poll loop before classifying verification conflicts.
+        AppError::Conflict(ref reason) if reason.starts_with(source_exports::IN_FLIGHT) => error,
         AppError::Conflict(_) => AppError::SourceObservation(SourceFailure::ExportMismatch),
         other => other,
     }
@@ -870,8 +886,7 @@ async fn offers(
     let mut skipped = std::collections::BTreeSet::new();
     let mut retry_pages = std::collections::BTreeMap::new();
     loop {
-        diagnostics.remember_skips(auth.id(), &skipped, now(state)?);
-        if skips_spent(&skipped) {
+        if diagnostics.reached_skip_limit(auth.id(), &skipped, polled_at) {
             diagnostics.record(None, "poll_skip_limit");
             return Ok(page);
         }
@@ -1958,6 +1973,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_concurrent_source_export_survives_reservation_error_classification() {
+        let pending = format!("{}{}", source_exports::IN_FLIGHT, Uuid::new_v4());
+        assert!(matches!(
+            export_error(AppError::Conflict(pending.clone())),
+            AppError::Conflict(reason) if reason == pending
+        ));
+        assert!(matches!(
+            export_error(AppError::Conflict("different reservation".into())),
+            AppError::SourceObservation(SourceFailure::ExportMismatch)
+        ));
+    }
+
     /// rm CP5/G3 (2026-12-07): a poll spent its skips on the head page's tasks, which only
     /// failed after they were chosen, and ended; the next poll chose the same tasks again, so a
     /// ready task on a further page was never assessed while the node had an idle slot.
@@ -1997,7 +2025,7 @@ mod tests {
             first.record(Some(task.task_id), "route_unserved");
             skipped.insert(task.task_id);
         }
-        first.remember_skips(laptop, &skipped, 1_000);
+        assert!(first.reached_skip_limit(laptop, &skipped, 1_000));
         // The laptop's next poll passes over the head page and offers the task behind it.
         let next = diagnostics(Uuid::new_v4());
         let (empty, none) = (Default::default(), Some(&next));
@@ -2029,9 +2057,15 @@ mod tests {
         );
         // A sibling's assembly says nothing about this node, and an offer ends every skip.
         let contended = Uuid::new_v4();
-        first.record(Some(contended), "task_assembly_contention");
-        first.remember_skips(laptop, &[contended].into(), 1_000);
+        first.record(Some(contended), "context_truncated");
+        assert!(!first.reached_skip_limit(laptop, &[contended].into(), 1_000));
         assert_eq!(skip_memo::recall(laptop, contended, 2_000), None);
+        skipped.insert(contended);
+        for reason in ["task_assembly_contention", "source_export_in_flight"] {
+            first.record(Some(contended), reason);
+            assert!(first.reached_skip_limit(laptop, &skipped, 1_000));
+            assert_eq!(skip_memo::recall(laptop, contended, 2_000), None);
+        }
         for task in &head.items {
             skip_memo::forget(task.revision.task_id);
             assert_eq!(

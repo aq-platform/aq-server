@@ -7,7 +7,7 @@
 //! pages, and a task behind those skipped ones was never assessed on that node: it stayed
 //! `ready` with no reason while the node had an idle slot (rm CP5/G3, 2026-12-07).
 //!
-//! A skip is therefore remembered for its node for [`REMEMBER_MS`]. Until then the node's polls
+//! When a poll exhausts its skip budget, persistent refusals are remembered for its node for [`REMEMBER_MS`]. Until then the node's polls
 //! pass over that task as blocked for the reason it was skipped, without spending a skip, so the
 //! scan reaches the tasks behind it. The memory is per node: a task one node cannot run is still
 //! offered to the next node that polls.
