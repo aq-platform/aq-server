@@ -20,11 +20,14 @@ impl Receiver {
             let advertised = header("x-aq-receiver-features").unwrap_or_default();
             for kind in [
                 held_slot::KIND,
+                recovery::KIND,
                 "sandbox_startup_v1",
                 "receiver_update_v1",
                 "service_restart_v1",
             ] {
-                if (id == "hosted" || (id != "unknown" && kind == held_slot::KIND))
+                if (id == "hosted"
+                    || (id != "unknown" && kind == held_slot::KIND)
+                    || (id == "local_diagnosis" && kind == recovery::KIND))
                     && advertised.split(',').any(|item| item.trim() == kind)
                 {
                     features.push(kind);

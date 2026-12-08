@@ -4,6 +4,8 @@ use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+mod recovery;
+
 const REQUEST: &str = "worker.hold_diagnosis.request";
 const SHOW: &str = "worker.hold_diagnosis.show";
 const POLL: &str = "/v1/worker/diagnostics";
@@ -239,6 +241,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let verified = read(&supervisor, show.clone()).await;
     assert_eq!(verified.0, StatusCode::OK, "{}", verified.1);
     assert_eq!(verified.1["status"], "completed");
+    recovery::exercise(&worker, &f.credential, &supervisor, &outside, &target).await;
     assert_eq!(verified.1["result"]["diagnosis"], diagnosis);
     assert_eq!(receipt(ack.clone()).await.0, StatusCode::OK);
     assert_eq!(read(&global, show.clone()).await, verified);
