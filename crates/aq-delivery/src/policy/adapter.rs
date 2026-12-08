@@ -52,6 +52,50 @@ pub struct BaseProtection {
     pub required_checks: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ComparedCommit {
+    pub sha: String,
+    pub parents: Vec<CommitOid>,
+    pub author: Option<CommitAuthor>,
+    pub committer: Option<CommitAuthor>,
+    pub commit: ComparedCommitMetadata,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitOid {
+    pub sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitAuthor {
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ComparedCommitMetadata {
+    pub verification: Option<CommitVerification>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitVerification {
+    pub verified: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitComparison {
+    pub ahead_by: usize,
+    pub behind_by: usize,
+    pub merge_base_commit: CommitOid,
+    pub commits: Vec<ComparedCommit>,
+}
+
+impl CommitComparison {
+    pub fn descends_from(&self, head: &str) -> bool {
+        self.ahead_by > 0 && self.behind_by == 0 && self.merge_base_commit.sha == head
+    }
+}
+
 /// Check results for a PR's current head.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Checks {
@@ -129,6 +173,10 @@ pub enum MergeOutcome {
     NotMergeable {
         message: String,
     },
+    /// GitHub recorded an explicit removal from the merge queue.
+    QueueRemovedManually {
+        actor: Option<String>,
+    },
     /// In the base branch's merge queue: enqueued now or earlier. Look again.
     Queued,
     /// GitHub refused the merge (or the enqueue) while the checks the base
@@ -151,7 +199,7 @@ pub enum MergeOutcome {
 
 /// What a merge into a branch that requires a merge queue needs besides the
 /// head: when the operation began, so that only a removal from the queue
-/// after it counts, and whether its wait is over (take it out, enqueue none).
+/// after it counts, and whether the deadline for a new enqueue has passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QueueWait {
     pub since_ms: i64,
@@ -181,6 +229,20 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// [`Self::open_or_find`], skipping the pull requests `retired` names:
+    /// finished pull requests of earlier results of the same task branch
+    /// (task 5e6ef613). A new result of the branch gets a new pull request.
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        let _ = retired;
+        self.open_or_find(repo, head_branch, base_branch, title, body)
+            .await
+    }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// The one merged pull request from `head_branch` into `base_branch`,
@@ -282,6 +344,16 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _sha: &str,
     ) -> GitHubResult<Vec<String>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Compare immutable commits. When requested, include the complete ahead set.
+    async fn compare_commits(
+        &self,
+        _repo: &GitHubRepository,
+        _base: &str,
+        _head: &str,
+        _include_commits: bool,
+    ) -> GitHubResult<CommitComparison> {
         Err(GitHubApiError::Unconfigured)
     }
     /// Where git fetches and pushes the repository, with the HTTP header that

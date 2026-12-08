@@ -1157,6 +1157,8 @@ dependencies = [
 name = "aq-supervisor-control"
 version = "0.1.0"
 dependencies = [
+ "aq-command-registry",
+ "aq-dashboard-contract",
  "aq-delivery",
  "aq-manual-sessions",
  "aq-role-settings",

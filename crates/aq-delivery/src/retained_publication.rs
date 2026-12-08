@@ -1,8 +1,9 @@
 //! Inspection and recovery of an exact retained result's publication. Observation
-//! recovers a receipt without pushing. The same exact commit is sent again, under
-//! the same lease, only when its dispatch is proven not to have landed or an
-//! operator authorized it (`result.publication.redispatch`). Never releases source, accepts
-//! a result or changes a review gate.
+//! recovers a receipt without a new push; it may resume the current dispatch's own
+//! pre-dispatch aq-git intent under its original operation ID ([`resume`]). The same
+//! exact commit is sent again, under the same lease, only when its dispatch is proven
+//! not to have landed or an operator authorized it (`result.publication.redispatch`).
+//! Never releases source, accepts a result or changes a review gate.
 use crate::{
     DeliveryError,
     commands::{
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
+pub(crate) mod resume;
 type Result<T> = std::result::Result<T, DeliveryError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +56,23 @@ pub async fn identity(
     revision: &str,
     repository: Uuid,
 ) -> Result<Identity> {
+    identity_on(
+        &mut *pool.acquire().await?,
+        project,
+        report,
+        revision,
+        repository,
+    )
+    .await
+}
+
+async fn identity_on(
+    db: &mut PgConnection,
+    project: Uuid,
+    report: Uuid,
+    revision: &str,
+    repository: Uuid,
+) -> Result<Identity> {
     let row = sqlx::query(
         "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,
          (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
@@ -70,7 +89,7 @@ pub async fn identity(
     .bind(revision)
     .bind(repository)
     .bind(project)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?
     .ok_or(DeliveryError::InvalidInput(
         "exact retained result not found",
@@ -271,9 +290,21 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             row
         })
         .collect();
+    // The result's delivery hold, if any, so that a supervisor finds the
+    // decision that stopped its delivery events next to its operations.
+    let hold: Option<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT decision,reason,decided_at_ms FROM delivery_decisions WHERE result_id=$1 AND task_id=$2",
+    )
+    .bind(identity.report_id)
+    .bind(identity.task_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let decision = hold.map(
+        |(decision, reason, at)| json!({"decision":decision,"reason":reason,"decided_at_ms":at}),
+    );
     Ok(
-        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation; it never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
+        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -369,18 +400,42 @@ pub async fn reconcile(
     original: Uuid,
     actor: Uuid,
 ) -> Result<Value> {
-    let mut tx = pool.begin().await?;
-    let evidence = observe(
-        pool, &mut tx, delivery, target, identity, operation, original, actor,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(evidence)
+    loop {
+        let mut tx = pool.begin().await?;
+        let observation = observe(
+            RequestWriter::Current,
+            &mut tx,
+            delivery,
+            target,
+            identity,
+            operation,
+            original,
+            actor,
+        )
+        .await?;
+        tx.commit().await?;
+        if let Observation::Finished(evidence) = observation {
+            return Ok(evidence);
+        }
+        // The request is now durable. Reacquire and recheck eligibility before resuming it.
+    }
 }
+
+enum Observation {
+    RequestPrepared,
+    Finished(Value),
+}
+
+enum RequestWriter<'a> {
+    Current,
+    // Playbook steps own their outer transaction and require an independent durable write.
+    Independent(&'a PgPool),
+}
+
 /// `reconcile` in the caller's transaction `db`, which may already hold the attempt lock.
 #[allow(clippy::too_many_arguments)]
 async fn observe(
-    pool: &PgPool,
+    writer: RequestWriter<'_>,
     db: &mut PgConnection,
     delivery: &Delivery,
     target: &DeliveryTarget,
@@ -388,9 +443,9 @@ async fn observe(
     operation: Uuid,
     original: Uuid,
     actor: Uuid,
-) -> Result<Value> {
-    let recorded = self::identity(
-        pool,
+) -> Result<Observation> {
+    let recorded = identity_on(
+        db,
         identity.project_id,
         identity.report_id,
         &identity.revision,
@@ -420,7 +475,7 @@ async fn observe(
         if row.get::<Value, _>("request") != request {
             return Err(DeliveryError::IdempotencyConflict);
         }
-        return Ok(row.get("evidence"));
+        return Ok(Observation::Finished(row.get("evidence")));
     }
     let eligible: Option<bool> = sqlx::query_scalar(
         "SELECT a.holds_task AND h.report_id=$2
@@ -457,27 +512,64 @@ async fn observe(
         row.get("publisher")
     } else {
         let journal = delivery.inspect_publication(target,original,identity.task_id,frozen["expected_old"].as_str(),&identity.head).await;
-        sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
-            .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
+        let insert = sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
+            .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal);
+        match writer {
+            RequestWriter::Current => {
+                insert.execute(&mut *db).await?;
+                return Ok(Observation::RequestPrepared);
+            }
+            RequestWriter::Independent(pool) => {
+                insert.execute(pool).await?;
+            }
+        }
         journal
     };
-    let observation = delivery
-        .reconcile_publication(target, operation, original, &identity.head, &journal)
-        .await;
+    // A selected journal that proves nothing defers to the current dispatch:
+    // its applied receipt, or that receipt after resuming its exact pre-dispatch intent.
+    let dispatch =
+        resume::bound_dispatch(db, delivery, target, identity, (original, &journal)).await?;
+    let observation = match &dispatch {
+        Some(bound) => {
+            let fence = bound["operation_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or(DeliveryError::Protocol)?;
+            delivery
+                .reconcile_publication(target, operation, fence, &identity.head, &bound["journal"])
+                .await
+        }
+        None => {
+            delivery
+                .reconcile_publication(target, operation, original, &identity.head, &journal)
+                .await
+        }
+    };
     let observation = settle(db, delivery, target, identity, observation).await?;
+    // A proven publication of the exact commit lets ordinary delivery go on.
+    let hold_cleared = observation["state"] == "published"
+        && observation["head"] == json!(identity.head)
+        && clear_publication_hold(db, identity).await?;
     let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "identity":identity,"target_ref":task_branch(identity.task_id),
-        "publisher":journal,
+        "publisher":journal,"dispatch":dispatch,"hold_cleared":hold_cleared,
         "observation":observation});
     sqlx::query("INSERT INTO retained_publication_recoveries(operation_id,publication_operation_id,report_id,request,evidence) VALUES($1,$2,$3,$4,$5)")
         .bind(operation).bind(original).bind(identity.report_id).bind(request).bind(&evidence).execute(&mut *db).await?;
-    // The publication is proven: its stuck hold ends, as a redispatch or a recorded merge ends it.
-    if evidence["observation"]["state"] == "published" {
-        sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3")
-            .bind(identity.report_id).bind(identity.task_id).bind(PUBLICATION_HOLD)
-            .execute(&mut *db).await?;
-    }
-    Ok(evidence)
+    Ok(Observation::Finished(evidence))
+}
+/// Lift the `publication_stuck` hold of the exact result, if it has one.
+async fn clear_publication_hold(db: &mut PgConnection, identity: &Identity) -> Result<bool> {
+    Ok(sqlx::query(
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3",
+    )
+    .bind(identity.report_id)
+    .bind(identity.task_id)
+    .bind(PUBLICATION_HOLD)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
 }
 /// An observation the publisher journal could not prove (unavailable, refused, held)
 /// still settles as published when the exact result commit is already proven: by a
@@ -494,21 +586,31 @@ async fn settle(
     if observation["state"] == "published" {
         return Ok(observation);
     }
-    let receipt = if exact_published(&mut *db, identity.report_id, &identity.head).await? {
-        "aq_receipt"
-    } else if delivery
-        .observe_task_branch(target, identity.task_id)
-        .await
-        .is_ok_and(|head| head.as_deref() == Some(identity.head.as_str()))
-    {
-        "forge_branch"
-    } else {
+    let Some(mut proof) = publication_proof(db, delivery, target, identity).await? else {
         return Ok(observation);
     };
-    Ok(
-        json!({"state":"published","head":identity.head,"caused_by_this_operation":false,
-        "receipt":receipt,"journal_observation":observation}),
-    )
+    proof["journal_observation"] = observation;
+    Ok(proof)
+}
+async fn publication_proof(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    identity: &Identity,
+) -> Result<Option<Value>> {
+    if exact_published(db, identity.report_id, &identity.head).await? {
+        return Ok(Some(json!({"state":"published","head":identity.head,
+            "caused_by_this_operation":false,"receipt":"aq_receipt"})));
+    }
+    let mut proof = delivery
+        .observe_publication(target, identity.task_id, &identity.head)
+        .await;
+    if let Some(value) = &mut proof
+        && value["observed_head"] == identity.head
+    {
+        value["receipt"] = json!("forge_branch");
+    }
+    Ok(proof)
 }
 /// Whether AQ already holds proof that the exact result commit is published: a
 /// recovered receipt, a recorded outside merge or the host's own completed publication.
@@ -592,6 +694,15 @@ pub async fn recover_step(
         evidence,
     }) = observe_dispatch(pool, db, delivery, target, frozen).await?
     else {
+        let id = validate_target(pool, frozen, target).await?;
+        if let Some(receipt) = delivery
+            .observe_publication(target, id.task_id, &id.head)
+            .await
+        {
+            return Ok(Delivery::observed_publication_completion(
+                &id.head, &receipt,
+            ));
+        }
         return Ok(reconciliation_required());
     };
     if proves(&evidence, request) {
@@ -863,6 +974,11 @@ async fn hold_when_bounded(db: &mut PgConnection, current: Current<'_>, now_ms: 
 /// The delivery hold reason of a publication refused the Settings-bounded number of times.
 pub const PUBLICATION_HOLD: &str = "publication_stuck";
 
+/// The delivery hold reason of a result whose publication was refused before
+/// dispatch, with the same reason, the Settings-bounded number of times
+/// (`crate::commands::retired`).
+pub const REFUSAL_HOLD: &str = "publication_refused";
+
 /// The host's own observation of the current dispatch, recorded like an owner's
 /// (actor nil). `None` when no dispatch is recorded or a check refuses it.
 async fn observe_dispatch(
@@ -887,7 +1003,7 @@ async fn observe_dispatch(
     let operation =
         uuid::Builder::from_custom_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid();
     match observe(
-        pool,
+        RequestWriter::Independent(pool),
         db,
         delivery,
         target,
@@ -898,7 +1014,8 @@ async fn observe_dispatch(
     )
     .await
     {
-        Ok(evidence) => Ok(Some(Observed {
+        Ok(Observation::RequestPrepared) => unreachable!("independent request write committed"),
+        Ok(Observation::Finished(evidence)) => Ok(Some(Observed {
             identity,
             dispatch,
             evidence,
@@ -1003,12 +1120,14 @@ pub async fn authorize_redispatch_for(
             "the exact result is already published",
         ));
     }
+    // Either publication hold: refusals after dispatch or before it.
     let cleared = sqlx::query(
-        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3",
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason IN ($3,$4)",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
     .bind(PUBLICATION_HOLD)
+    .bind(REFUSAL_HOLD)
     .execute(&mut *tx)
     .await?
     .rows_affected()

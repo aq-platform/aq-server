@@ -25,6 +25,7 @@ fn invalid() -> Error {
 pub(crate) fn routes() -> Router<Service> {
     Router::new()
         .route("/api/supervisors/{id}/inspect", get(inspect))
+        .route("/api/supervisors/{id}/activity", get(crate::activity::read))
         .route(
             "/api/supervisors/{id}/nudge",
             // The mailbox body can occupy 16 KiB before JSON escaping and
@@ -57,8 +58,8 @@ async fn inspect(
         .bind(id).fetch_optional(&mut *tx).await?.ok_or_else(missing)?;
     let (count, oldest): (i64, Option<i64>) = sqlx::query_as("SELECT count(*),min(m.created_at_ms) FROM supervisor_conversation_ids i JOIN mailbox_messages m ON m.thread_id=i.inbox_id LEFT JOIN supervisor_inbox_receipts r USING(message_id) WHERE i.conversation_id=$1 AND r.disposition IS DISTINCT FROM 'read'")
         .bind(id).fetch_one(&mut *tx).await?;
-    let actions: Vec<Value> = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE conversation_id=$1 ORDER BY recorded_at_ms DESC,audit_id DESC LIMIT $2")
-        .bind(id).bind(limits.inspect_actions as i64).fetch_all(&mut *tx).await?;
+    let actions =
+        crate::activity::recent_actions(&mut tx, id, limits.inspect_actions as i64).await?;
     let last: Option<i64> = sqlx::query_scalar(
         "SELECT max(recorded_at_ms) FROM supervisor_actions WHERE conversation_id=$1",
     )

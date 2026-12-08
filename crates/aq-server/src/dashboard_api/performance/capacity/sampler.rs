@@ -442,6 +442,7 @@ mod tests {
         machine.record(
             "online",
             slots::SlotView {
+                allocation: None,
                 availability: None,
                 total: 2,
                 occupied: 3,
