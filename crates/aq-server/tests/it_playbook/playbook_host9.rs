@@ -3608,7 +3608,7 @@ mod delivery {
             assert_eq!(h.asked().await, 0, "a divergent forge branch remains held");
             let first_probe = forge.log.lock().unwrap().clone();
             let observation = format!("observe {branch}");
-            assert_eq!(first_probe, [observation.clone()]);
+            assert_eq!(first_probe.as_slice(), std::slice::from_ref(&observation));
             *forge.branch_head.lock().unwrap() = oid('e');
             assert_eq!(
                 h.asked().await,
