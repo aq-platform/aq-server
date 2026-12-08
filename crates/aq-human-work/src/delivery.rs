@@ -62,6 +62,8 @@ pub async fn waiting(
     if let Some(reason) = hold {
         let evidence = if reason == "publication_stuck" {
             store::publication_refusal(&mut db, result).await
+        } else if reason == "publication_refused" {
+            store::preflight_refusal(&mut db, result).await
         } else {
             store::held_pr_evidence(&mut db, result).await
         }

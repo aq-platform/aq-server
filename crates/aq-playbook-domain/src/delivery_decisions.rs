@@ -66,6 +66,9 @@ pub struct Recovery(Mutex<RecoveryCursor>);
 struct RecoveryCursor {
     ledger: String,
     engine: Option<String>,
+    /// Where the engine's recovery queue continues (its dispatched and
+    /// unknown operations, task 5d1e2f30).
+    queue: Option<String>,
 }
 
 impl Recovery {
@@ -85,13 +88,19 @@ impl Recovery {
                 aq_playbook_host::Request::ReconcileDelivery {
                     intents,
                     scan_after: cursor.engine,
+                    queue_after: cursor.queue,
                     now_ms,
                 },
                 deadline,
             )
             .await?;
         let engine = serde_json::from_value(page["next_after"].clone())?;
-        *self.0.lock().map_err(|_| Error::Unknown)? = RecoveryCursor { ledger, engine };
+        let queue = serde_json::from_value(page["queue_next"].clone())?;
+        *self.0.lock().map_err(|_| Error::Unknown)? = RecoveryCursor {
+            ledger,
+            engine,
+            queue,
+        };
         // A routing run retired for a command that was never started leaves
         // its task unrouted: ask about the task again (bounded per version).
         let retired: Vec<Uuid> = (page["retired_tasks"].as_array().into_iter().flatten())

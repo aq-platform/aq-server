@@ -127,3 +127,54 @@ mod flags;
 mod reads;
 #[path = "cli/receipts.rs"]
 mod receipts;
+
+#[tokio::test]
+async fn settings_cli_passes_markdown_revision_and_reason_and_keeps_refusal_details() {
+    let key = "global.intelligence.profiles.standard-high";
+    let markdown = "---\nid: standard-high\n---\n";
+    let mut srv = server(vec![
+        (StatusCode::OK, json!({"value":markdown,"revision":"7"})),
+        (StatusCode::CONFLICT, json!({
+            "code":"stale_revision","command":"settings.set","message":"Read the current revision",
+            "effect":"not_applied","key":key,"unit":key,"current_revision":"8",
+        })),
+    ]).await;
+    let read = aqv2::execute(srv.client.clone(), &["settings", "get", key])
+        .await
+        .unwrap();
+    assert_eq!(read["revision"], "7");
+    let seen = srv.next().await;
+    assert_eq!(seen.path, "/api/v1/commands/settings.get");
+    assert_eq!(seen.body, json!({"params":{"key":key}}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("level.md");
+    std::fs::write(&file, markdown).unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let args = [
+        "settings",
+        "set",
+        key,
+        "--expected-revision",
+        "7",
+        "--value-file",
+        file.to_str().unwrap(),
+        "--operation-id",
+        &operation,
+        "--reason",
+        "New model",
+    ];
+    let refused = aqv2::execute(srv.client.clone(), &args).await.unwrap_err();
+    assert_eq!(aqv2::exit_code(&refused), 11);
+    assert_eq!(refused["current_revision"], "8");
+    assert_eq!(refused["operation_id"], operation);
+    let seen = srv.next().await;
+    assert_eq!(seen.path, "/api/v1/commands/settings.set");
+    assert_eq!(
+        seen.body,
+        json!({
+            "operation_id":operation,"reason":"New model",
+            "params":{"key":key,"value":markdown,"expected_revision":"7"}
+        })
+    );
+}

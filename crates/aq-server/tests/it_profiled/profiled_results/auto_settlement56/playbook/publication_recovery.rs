@@ -207,6 +207,8 @@ impl GitPort for Journal {
 #[derive(Default)]
 struct Forge {
     branch: Mutex<Option<Option<String>>>,
+    /// The ancestor and descendant of a branch advanced outside publication.
+    ancestry: Mutex<Option<(String, String)>>,
     /// The head branch of each pull request the forge created.
     opened: Mutex<Vec<String>>,
 }
@@ -283,6 +285,25 @@ impl GitHubAdapter for Forge {
     }
     async fn branch_head(&self, _: &GitHubRepository, _: &str) -> GitHubResult<Option<String>> {
         self.branch.lock().unwrap().clone().map_or_else(unread, Ok)
+    }
+    async fn compare_commits(
+        &self,
+        _: &GitHubRepository,
+        base: &str,
+        head: &str,
+        _: bool,
+    ) -> GitHubResult<aq_delivery::CommitComparison> {
+        match self.ancestry.lock().unwrap().as_ref() {
+            Some((ancestor, descendant)) if ancestor == base && descendant == head => {
+                Ok(aq_delivery::CommitComparison {
+                    ahead_by: 1,
+                    behind_by: 0,
+                    merge_base_commit: aq_delivery::CommitOid { sha: base.into() },
+                    commits: vec![],
+                })
+            }
+            _ => unread(),
+        }
     }
     async fn delete_branch(&self, _: &GitHubRepository, _: &str) -> GitHubResult<BranchDeletion> {
         unread()

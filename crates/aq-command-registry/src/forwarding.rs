@@ -17,6 +17,21 @@ impl CommandSpec {
         agent: Option<AgentRequest<'_>>,
     ) -> Result<Forward, BuildError> {
         let mut params = request.params.clone();
+        if self.name == "settings.set" {
+            for (field, top_level) in [
+                ("operation_id", request.operation_id.map(|id| json!(id))),
+                (
+                    "reason",
+                    request.reason.as_ref().map(|reason| json!(reason)),
+                ),
+            ] {
+                if let (Some(param), Some(top_level)) = (params.get(field), top_level)
+                    && *param != top_level
+                {
+                    return Err(BuildError("settings.set envelope and params disagree"));
+                }
+            }
+        }
         // Spec 0017: only the node names a try's commit, on the agent route it
         // rewrites after pushing the workspace; a command request never does.
         #[cfg(feature = "project_environments")]

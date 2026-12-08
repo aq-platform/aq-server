@@ -20,6 +20,9 @@ mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
 mod reviewed_correction;
 
+#[path = "delivered_ancestry/alternate_integration.rs"]
+mod alternate_integration;
+
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
 type History = (Vec<u8>, Vec<u8>);

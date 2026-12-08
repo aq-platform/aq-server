@@ -255,34 +255,32 @@ pub fn remember(task: Uuid, title: Option<String>) {
     titles.insert(task, (title, Instant::now()));
 }
 
-impl Held {
-    /// Gives each row its task's title. `read(project, task)` is called once
-    /// for each task not in the cache; `None` from it stops further reads for
-    /// this page (the rows left keep the task id as their title).
-    pub async fn titles<F, Fut>(&mut self, mut read: F)
-    where
-        F: FnMut(Uuid, Uuid) -> Fut,
-        Fut: Future<Output = Option<Option<String>>>,
-    {
-        let mut reading = true;
-        for (_, agent) in &mut self.agents {
-            let project = agent.project.id;
-            let Some(task) = agent.task.as_mut() else {
-                continue;
-            };
-            let mut known = title(task.id);
-            if known.is_none() && reading {
-                match read(project, task.id).await {
-                    Some(found) => {
-                        remember(task.id, found);
-                        known = title(task.id);
-                    }
-                    None => reading = false,
+/// Gives each row its task's title. `read(project, task)` is called once
+/// for each task not in the cache; `None` from it stops further reads for
+/// this page (the rows left keep the task id as their title).
+pub async fn titles<F, Fut>(agents: Vec<&mut SwarmAgent>, mut read: F)
+where
+    F: FnMut(Uuid, Uuid) -> Fut,
+    Fut: Future<Output = Option<Option<String>>>,
+{
+    let mut reading = true;
+    for agent in agents {
+        let project = agent.project.id;
+        let Some(task) = agent.task.as_mut() else {
+            continue;
+        };
+        let mut known = title(task.id);
+        if known.is_none() && reading {
+            match read(project, task.id).await {
+                Some(found) => {
+                    remember(task.id, found);
+                    known = title(task.id);
                 }
+                None => reading = false,
             }
-            if let Some(Some(found)) = known {
-                task.title = found;
-            }
+        }
+        if let Some(Some(found)) = known {
+            task.title = found;
         }
     }
 }
