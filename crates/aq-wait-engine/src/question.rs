@@ -78,6 +78,18 @@ pub const MAX_LABEL_BYTES: usize = 200;
 pub struct ChoiceOption {
     pub option_id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_action: Option<CheckpointAction>,
+}
+
+/// A creator's declaration of what choosing a checkpoint button means.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointAction {
+    Approve,
+    RequestChanges,
 }
 /// `^[a-z0-9][a-z0-9_-]{0,63}$`
 pub fn valid_option_id(id: &str) -> bool {
@@ -94,12 +106,15 @@ pub fn valid_option_id(id: &str) -> bool {
 pub fn valid_options(options: &[ChoiceOption]) -> bool {
     let mut ids = std::collections::BTreeSet::new();
     let mut labels = std::collections::BTreeSet::new();
+    let mut actions = std::collections::BTreeSet::new();
     (MIN_OPTIONS..=MAX_OPTIONS).contains(&options.len())
         && options.iter().all(|o| {
             let label = o.label.trim();
             valid_option_id(&o.option_id)
                 && !label.is_empty()
                 && o.label.len() <= MAX_LABEL_BYTES
+                && o.checkpoint_action
+                    .is_none_or(|action| actions.insert(action))
                 && ids.insert(o.option_id.as_str())
                 && labels.insert(label.to_lowercase())
         })
@@ -134,6 +149,16 @@ impl QuestionShape {
     pub fn valid(&self) -> bool {
         self.options.as_deref().is_none_or(valid_options)
             && self.result.as_ref().is_none_or(ResultLink::valid)
+    }
+
+    pub fn valid_for(&self, checkpoint: Option<&Checkpoint>) -> bool {
+        self.valid()
+            && (checkpoint.is_some()
+                || self
+                    .options
+                    .iter()
+                    .flatten()
+                    .all(|o| o.checkpoint_action.is_none()))
     }
 }
 /// The owner's reply: free text for a legacy question, or one option ID.
@@ -318,8 +343,40 @@ mod tests {
             .map(|(id, label)| ChoiceOption {
                 option_id: (*id).into(),
                 label: (*label).into(),
+                checkpoint_action: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn checkpoint_actions_are_optional_unique_and_scoped_to_a_checkpoint() {
+        let mut choices = options(&[
+            ("accept", "Accept this revision"),
+            ("revise", "Revise this draft"),
+        ]);
+        assert!(
+            serde_json::to_value(&choices[0])
+                .unwrap()
+                .get("checkpoint_action")
+                .is_none()
+        );
+        choices[0].checkpoint_action = Some(CheckpointAction::Approve);
+        choices[1].checkpoint_action = Some(CheckpointAction::Approve);
+        assert!(!valid_options(&choices));
+        choices[1].checkpoint_action = Some(CheckpointAction::RequestChanges);
+        let encoded = serde_json::to_value(&choices).unwrap();
+        assert_eq!(encoded[1]["checkpoint_action"], "request_changes");
+        let shape = QuestionShape {
+            options: Some(serde_json::from_value(encoded).unwrap()),
+            result: None,
+        };
+        let checkpoint = Checkpoint {
+            result_id: Uuid::from_u128(9),
+            revision: "ab".repeat(32),
+            signoff: Signoff::Explicit,
+        };
+        assert!(!shape.valid_for(None));
+        assert!(shape.valid_for(Some(&checkpoint)));
     }
 
     #[test]
@@ -401,7 +458,7 @@ mod tests {
         else {
             panic!("choice ask")
         };
-        assert!(shape.valid());
+        assert!(shape.valid_for(None));
         assert_eq!(shape.options.as_ref().unwrap()[1].label, "B");
         assert_eq!(shape.result.as_ref().unwrap().revision, revision);
         for bad in [
