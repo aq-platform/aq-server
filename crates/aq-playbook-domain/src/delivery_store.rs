@@ -680,11 +680,12 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
-                    if row.get::<bool, _>("manually_removed") {
-                        return Ok(false);
-                    }
                 }
                 _ => {}
+            }
+            // A new PR head alone cannot undo a deliberate queue removal.
+            if row.get::<bool, _>("manually_removed") {
+                return Ok(false);
             }
         }
         // Clean and green again: a transient refusal is retried by the playbook's merge.
