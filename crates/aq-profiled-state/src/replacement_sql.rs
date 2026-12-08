@@ -268,7 +268,8 @@ pub async fn inspect(
     let prior = prior.into_iter().find(|p| p.attempt_id == attempt);
     let evaluations: Vec<String> = sqlx::query_scalar("SELECT disposition FROM profiled_settlement_evaluations WHERE attempt_id=$1 ORDER BY operation_id")
         .bind(attempt).fetch_all(&mut *conn).await?;
-    let settlements: Vec<serde_json::Value> = if format(conn).await? >= AUTO_SETTLEMENT_FORMAT {
+    let state_format = format(conn).await?;
+    let settlements: Vec<serde_json::Value> = if state_format >= AUTO_SETTLEMENT_FORMAT {
         sqlx::query_scalar("SELECT jsonb_build_object('report_id',report_id,'disposition',disposition,'reason',reason,'decided_by',evidence->>'decided_by') FROM profiled_auto_settlements WHERE attempt_id=$1 ORDER BY created_at_ms,report_id")
             .bind(attempt).fetch_all(&mut *conn).await?
     } else {
@@ -281,14 +282,26 @@ pub async fn inspect(
             "proven_nonstart": p.proven_nonstart(),
             "blockers": crate::replacement::blockers(p, now)})
     });
-    Ok(Some(serde_json::json!({
+    let mut view = serde_json::json!({
         "kind": "profiled_v1", "attempt_id": attempt, "task_id": task,
         "holds_task": row.get::<bool, _>("holds_task"), "status": hot["status"],
         "assignment_generation": row.get::<Option<i64>, _>("assignment_generation"),
         "execution_deadline_ms": hot["execution_deadline_ms"], "stop": hot["stop"],
         "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,
-    })))
+    });
+    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 238;
+    if state_format >= PHASE_PREPARE_FAILURE_FORMAT
+        && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT failure FROM profiled_phase_prepare_failures WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_optional(conn)
+        .await?
+    {
+        view["last_phase_prepare_failure"] = failure;
+    }
+    Ok(Some(view))
 }
 
 /// Binding fields that only decide where a task may run, not the source, repository, policy,

@@ -863,6 +863,78 @@ fn owner_commands_follow_the_supervisor_route_policy() {
 }
 
 #[test]
+fn publication_inspection_forwards_repository_and_optional_filters_for_owner_and_supervisor() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("result.publication.show").unwrap();
+    let project = Uuid::from_u128(1);
+    let report = Uuid::from_u128(2);
+    let repository = Uuid::from_u128(3);
+    let after = Uuid::from_u128(4);
+    let original = Uuid::from_u128(5);
+    let revision = "a".repeat(64);
+    let base = format!("/api/projects/{project}/results/{report}/revisions/{revision}/publication");
+    assert_eq!(command.kind, Kind::Read);
+    assert!(command.agent.is_none());
+    for route in [command.owner, command.supervisor].into_iter().flatten() {
+        let schema = params_schema(&route, &BTreeMap::new(), command.name);
+        assert_eq!(schema["properties"]["repository_id"]["format"], "uuid");
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("repository_id"))
+        );
+        for key in ["after", "publication_operation_id"] {
+            assert_eq!(schema["properties"][key]["format"], "uuid");
+            assert!(!schema["required"].as_array().unwrap().contains(&json!(key)));
+        }
+        let prefix = if route == command.owner.unwrap() {
+            ""
+        } else {
+            OWNER_PREFIX
+        };
+        for filters in [false, true] {
+            let mut q = request(json!({"project_id":project,"report_id":report,
+                "revision":revision,"repository_id":repository}));
+            let query = if filters {
+                q.params.insert("after".into(), json!(after));
+                q.params
+                    .insert("publication_operation_id".into(), json!(original));
+                format!(
+                    "after={after}&publication_operation_id={original}&repository_id={repository}"
+                )
+            } else {
+                format!("repository_id={repository}")
+            };
+            let forwarded = command.forward(&route, &q, None).unwrap();
+            assert_eq!(forwarded.method, "GET");
+            assert_eq!(forwarded.uri, format!("{prefix}{base}?{query}"));
+            assert!(forwarded.body.is_none());
+            q.params.insert("force".into(), json!(true));
+            assert!(command.forward(&route, &q, None).is_err());
+        }
+    }
+    #[cfg(feature = "supervisor_full_access")]
+    assert!(
+        command.supervisor.is_some(),
+        "preserve the scoped owner bridge"
+    );
+
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = published["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == command.name)
+        .unwrap();
+    assert_eq!(
+        entry["principals"]["owner"]["params_schema"],
+        params_schema(&command.owner.unwrap(), &BTreeMap::new(), command.name)
+    );
+}
+
+#[test]
 fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_identity() {
     let r = Registry::new(&actions()).unwrap();
     for name in [

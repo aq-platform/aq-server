@@ -8,22 +8,23 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::sync::{Arc, atomic::Ordering};
 use tower::ServiceExt;
 use uuid::Uuid;
 const PATH: &str = "/v1/worker/profiled-v2/prepare";
 fn request(f: &terminal::Prepared, nonce: Uuid) -> Request<Body> {
+    prepare_request(&f.c.env.env.credential, &f.prepared, nonce)
+}
+fn prepare_request(credential: &str, q: &wire::PrepareRequest, nonce: Uuid) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri(PATH)
-        .header(
-            "authorization",
-            format!("Bearer {}", f.c.env.env.credential),
-        )
+        .header("authorization", format!("Bearer {credential}"))
         .header("content-type", "application/json")
         .header("aq-delivery-nonce", nonce.to_string())
         .body(Body::from(
-            serde_json::to_vec(&Document::Prepare(Box::new(f.prepared.clone()))).unwrap(),
+            serde_json::to_vec(&Document::Prepare(Box::new(q.clone()))).unwrap(),
         ))
         .unwrap()
 }
@@ -41,6 +42,277 @@ async fn call(app: &Router, q: Request<Body>) -> (StatusCode, Vec<u8>) {
 async fn unissued(f: &terminal::Prepared) {
     let (grants,installs):(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM profiled_phase_execution_grants),(SELECT count(*) FROM admission_material_receipts)").fetch_one(&f.c.env.env.pool).await.unwrap();
     assert_eq!((grants, installs), (0, 0));
+}
+
+#[tokio::test]
+async fn phase_prepare_uses_scoped_inspection_while_bulk_source_capacity_is_occupied() {
+    let f = Box::pin(terminal::prepared_terminal_over_http()).await;
+    let state = &f.c.env.env.state;
+    let app = aq_server::build_worker_router(state.clone());
+    let _bulk = aq_server::test_support::hold_source_bulk(state);
+    unissued(&f).await;
+
+    let nonces = [Uuid::new_v4(), Uuid::new_v4()];
+    let replies = [
+        call(&app, request(&f, nonces[0])).await,
+        call(&app, request(&f, nonces[1])).await,
+    ];
+    let statuses = [replies[0].0, replies[1].0];
+    if statuses == [StatusCode::SERVICE_UNAVAILABLE; 2] {
+        unissued(&f).await;
+    }
+    assert_eq!(statuses, [StatusCode::OK; 2]);
+    for ((_, body), nonce) in replies.into_iter().zip(nonces) {
+        let Document::ExecutionDelivery(delivery) = wire::decode(&body).unwrap() else {
+            panic!("expected a grant for the original preparation");
+        };
+        delivery
+            .validate_for(&f.prepared, &f.a, &f.q, &f.p, nonce)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn phase_prepare_reports_source_failure_and_recovers_the_exact_operation() {
+    let f = Box::pin(terminal::prepared_terminal_over_http()).await;
+    let state = &f.c.env.env.state;
+    let app = aq_server::build_worker_router(state.clone());
+    let attempt = f.prepared.original.binding.attempt_id;
+    let project = f.c.env.lineage.project_id;
+    let args = json!({"attempt_id":attempt});
+    let pool = &f.c.env.env.pool;
+    let supervisor = crate::common::supervisor::supervisor_token(state, pool, Some(project)).await;
+    #[cfg(feature = "supervisor_full_access")]
+    let machine = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state.clone()),
+    );
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = app.clone();
+
+    f.c.mode.store(17, Ordering::SeqCst);
+    for _ in 0..2 {
+        let (status, body) = call(&app, request(&f, Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!String::from_utf8_lossy(&body).contains("private peer reply detail"));
+    }
+    unissued(&f).await;
+    let (status, view) =
+        crate::common::supervisor::supervised(&machine, &supervisor, "attempt.show", args.clone())
+            .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["status"], "preparing");
+    assert_eq!(
+        view["last_phase_prepare_failure"]["stage"],
+        "source_retention"
+    );
+    assert_eq!(
+        view["last_phase_prepare_failure"]["cause"],
+        "inspection_unavailable"
+    );
+    assert!(!view.to_string().contains("private peer reply detail"));
+
+    // A new temporary failure on the first read needs no external reset. The
+    // same HTTP operation retries the scoped read and brings back the grant.
+    f.c.mode.store(18, Ordering::SeqCst);
+    let nonces = [Uuid::new_v4(), Uuid::new_v4()];
+    let (first, concurrent) = tokio::join!(
+        call(&app, request(&f, nonces[0])),
+        call(&app, request(&f, nonces[1])),
+    );
+    let mut issued = None;
+    for ((status, body), nonce) in [first, concurrent].into_iter().zip(nonces) {
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let Document::ExecutionDelivery(reply) = wire::decode(&body).unwrap() else {
+            panic!("expected an execution delivery");
+        };
+        reply
+            .validate_for(&f.prepared, &f.a, &f.q, &f.p, nonce)
+            .unwrap();
+        let digest = reply.receipt.digest().unwrap();
+        assert_eq!(issued.get_or_insert(digest.clone()), &digest);
+    }
+    let nonce = Uuid::new_v4();
+    let (status, body) = call(&app, request(&f, nonce)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let Document::ExecutionDelivery(reply) = wire::decode(&body).unwrap() else {
+        panic!("expected replay of the recovered execution delivery");
+    };
+    reply
+        .validate_for(&f.prepared, &f.a, &f.q, &f.p, nonce)
+        .unwrap();
+    assert_eq!(Some(reply.receipt.digest().unwrap()), issued);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_phase_execution_grants")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let (status, recovered) =
+        crate::common::supervisor::supervised(&machine, &supervisor, "attempt.show", args).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["status"], "granted");
+    assert_eq!(
+        recovered["last_phase_prepare_failure"],
+        view["last_phase_prepare_failure"]
+    );
+}
+
+#[tokio::test]
+async fn phase_prepare_cannot_recover_revoked_authority_and_keeps_the_old_acceptance() {
+    let f = Box::pin(terminal::prepared_terminal_over_http()).await;
+    let state = &f.c.env.env.state;
+    let app = aq_server::build_worker_router(state.clone());
+    let attempt = f.prepared.original.binding.attempt_id;
+    let snapshot = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(v) FROM profiled_v2_accepts v WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&f.c.env.env.pool)
+        .await
+        .unwrap()
+    };
+    let before = snapshot().await;
+    f.c.mode.store(17, Ordering::SeqCst);
+    assert_eq!(
+        call(&app, request(&f, Uuid::new_v4())).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (status, receipt) = crate::common::native_cancellation::cancel(
+        state,
+        attempt,
+        Uuid::new_v4(),
+        "cancel the accepted attempt",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["disposition"], "never_granted");
+    f.c.mode.store(0, Ordering::SeqCst);
+    assert!(
+        call(&app, request(&f, Uuid::new_v4()))
+            .await
+            .0
+            .is_client_error()
+    );
+    unissued(&f).await;
+    assert_eq!(snapshot().await, before);
+
+    let (status, body) = crate::common::native_offer::poll_offered(&f.c).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut page = decode_poll(&body);
+    assert_eq!(page.len(), 1);
+    let successor = page.remove(0);
+    assert_eq!(
+        successor.offered.lifecycle_binding.task_id,
+        f.c.env.lineage.task_id
+    );
+    assert!(
+        successor.offered.offer.binding.assignment_generation
+            > f.prepared.original.binding.assignment_generation
+    );
+    let q = Box::pin(terminal::prepare_offer_over_http(&f.c, &successor)).await;
+    let (status, body) = call(
+        &app,
+        prepare_request(&f.c.env.env.credential, &q, Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(snapshot().await, before);
+}
+
+fn decode_poll(body: &Value) -> Vec<aq_admission::startup::NativeOffer> {
+    use aq_admission::control::{ControlReply, decode_reply};
+    let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(body).unwrap()).unwrap() else {
+        panic!("expected a native poll reply");
+    };
+    page.offers
+}
+
+#[tokio::test]
+async fn phase_prepare_failure_keeps_a_sibling_task_eligible_for_execution() {
+    let f = Box::pin(terminal::prepared_terminal_over_http()).await;
+    let state = &f.c.env.env.state;
+    let pool = &f.c.env.env.pool;
+    let node = f.c.env.env.node;
+    let app = aq_server::build_worker_router(state.clone());
+    f.c.mode.store(17, Ordering::SeqCst);
+    assert_eq!(
+        call(&app, request(&f, Uuid::new_v4())).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    f.c.mode.store(7, Ordering::SeqCst);
+
+    sqlx::query("UPDATE worker_settings SET max_agents=2 WHERE kind='node' AND id=$1")
+        .bind(node.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    let registered: Value = sqlx::query_scalar(
+        "SELECT state#>'{native,request}' FROM execution_nodes WHERE node_id=$1",
+    )
+    .bind(node)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut registration: aq_admission::transport::Register =
+        serde_json::from_value(registered).unwrap();
+    registration.operation_id = Uuid::new_v4();
+    aq_server::profiled_execution::registration::register_slots(
+        state,
+        &terminal::auth(&f).await,
+        &registration,
+        Some(2),
+    )
+    .await
+    .unwrap();
+
+    let poll = || async {
+        let mut poll = f.c.request.clone();
+        poll.operation_id = Uuid::new_v4();
+        let request = Request::post("/v1/worker/profiled/poll")
+            .header(
+                "authorization",
+                format!("Bearer {}", f.c.env.env.credential),
+            )
+            .header("content-type", "application/json")
+            .header(aq_admission::node_slots::SLOT_HEADER, "2")
+            .body(Body::from(serde_json::to_vec(&poll).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
+        decode_poll(&serde_json::from_slice(&bytes).unwrap())
+    };
+    let sibling = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(offer) = poll().await.into_iter().next() {
+                return offer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("slot 2 received no offer");
+    assert_eq!(sibling.offered.lifecycle_binding.task_id, f.c.second_task);
+    let q = Box::pin(terminal::prepare_offer_over_http(&f.c, &sibling)).await;
+    let (status, body) = call(
+        &app,
+        prepare_request(&f.c.env.env.credential, &q, Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let grants: Vec<Uuid> =
+        sqlx::query_scalar("SELECT attempt_id FROM profiled_phase_execution_grants")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, [q.original.binding.attempt_id]);
+    let first: (bool, String) = sqlx::query_as("SELECT a.holds_task,h.state->>'status' FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1")
+        .bind(f.prepared.original.binding.attempt_id).fetch_one(pool).await.unwrap();
+    assert_eq!(first, (true, "preparing".into()));
 }
 #[tokio::test]
 async fn actual_production_prepare_issues_once_and_replay_keeps_independent_execution_deadline() {
