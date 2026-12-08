@@ -395,6 +395,15 @@ impl<'a> PollDiagnostics<'a> {
     }
 
     fn record(&self, task: Option<Uuid>, reason: &'static str) {
+        self.record_with_assembly(task, reason, None);
+    }
+
+    fn record_with_assembly(
+        &self,
+        task: Option<Uuid>,
+        reason: &'static str,
+        assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
+    ) {
         if let (Some(task), Ok(mut reasons)) = (task, self.reasons.lock()) {
             reasons.insert(task, reason);
         }
@@ -410,6 +419,7 @@ impl<'a> PollDiagnostics<'a> {
                 task,
                 reason,
                 (self.clock)().timestamp_millis(),
+                assembly,
             );
         }
     }
@@ -468,16 +478,24 @@ impl<'a> PollDiagnostics<'a> {
 async fn record_source_failure(
     state: &AppState,
     diagnostics: &PollDiagnostics<'_>,
-    task: Uuid,
-    project: Uuid,
+    refused: RefusedTask,
+    claim: &aq_machine_control::offer_assembly::TaskClaim,
     reason: SourceFailure,
 ) {
-    diagnostics.record(Some(task), reason.code());
-    tracing::warn!(task_id = %task, %project, reason = reason.code(), "offer source observation refused");
+    let assembly = claim.observation();
+    tracing::warn!(
+        task_id = %refused.task, project = %refused.project, claim_id = %assembly.claim_id,
+        poll_operation = %assembly.poll_operation_id, owner_node = %assembly.owner_node,
+        owner_slot = assembly.owner_slot, stage = assembly.stage, stage_ms = assembly.stage_ms,
+        git_operation = ?assembly.git_operation_id, waiting_for = assembly.waiting_for,
+        wait_ms = assembly.wait_ms,
+        reason = reason.code(), "offer source observation refused"
+    );
+    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
     if crate::role_settings::tables(state) {
         aq_role_settings::refusals::record(
             &state.store.pool,
-            RefusedTask { task, project },
+            refused,
             &OfferRefusal::SourceObservation { reason },
             (state.clock)().timestamp_millis(),
         )
@@ -1112,22 +1130,42 @@ async fn offers(
             return Ok(page);
         };
         // A sibling slot is assembling this task: this slot takes the next one.
-        let claim =
-            match aq_machine_control::offer_assembly::claim_task(task.task_id, auth.id(), slot) {
-                Ok(claim) => claim,
-                Err(owner) => {
-                    if owner.start.elapsed().as_secs() >= 15 {
-                        tracing::info!(task_id = %task.task_id, owner_node = %owner.node,
-                        owner_slot = owner.slot, stage = owner.stage,
-                        stage_age_ms = owner.stage_start.elapsed().as_millis() as u64,
-                        claim_age_ms = owner.start.elapsed().as_millis() as u64,
-                        "sibling poll observed a slow task offer assembly");
+        let refused_task = RefusedTask {
+            task: task.task_id,
+            project: policy.project_id,
+        };
+        let claim = match aq_machine_control::offer_assembly::claim_task(
+            policy.project_id,
+            task.task_id,
+            auth.id(),
+            slot,
+            request.operation_id,
+        ) {
+            Ok(claim) => claim,
+            Err(contention) => {
+                if let Some(assembly) = contention.observation {
+                    if assembly.claim_ms >= 15_000 {
+                        tracing::info!(
+                            task_id = %task.task_id, claim_id = %assembly.claim_id,
+                            owner_node = %assembly.owner_node, owner_slot = assembly.owner_slot,
+                            stage = assembly.stage, stage_age_ms = assembly.stage_ms,
+                            claim_age_ms = assembly.claim_ms, waiting_for = assembly.waiting_for,
+                            git_operation = ?assembly.git_operation_id, wait_ms = assembly.wait_ms,
+                            "sibling poll observed a slow task offer assembly"
+                        );
                     }
-                    diagnostics.record(Some(task.task_id), "task_assembly_contention");
-                    skipped.insert(task.task_id);
-                    continue;
+                    diagnostics.record_with_assembly(
+                        Some(task.task_id),
+                        "task_assembly_contention",
+                        Some(assembly),
+                    );
+                } else {
+                    diagnostics.unchanged(task.task_id);
                 }
-            };
+                skipped.insert(task.task_id);
+                continue;
+            }
+        };
         let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
         let route = route.as_ref();
         let replacement = assessment.replacement().cloned();
@@ -1209,8 +1247,7 @@ async fn offers(
         };
         let compiled = match on_heap(compile).await {
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
                     return Ok(page);
                 }
@@ -1319,7 +1356,7 @@ async fn offers(
             let fresh = async {
                 let predecessor = replacement.as_ref().map(|r| r.predecessor);
                 let frozen = &compiled.frozen;
-                claim.stage("source observation");
+                claim.stage("initial source read");
                 let observed = match (&handoff, &repin) {
                     (Some(base), _) => {
                         on_heap(|| source::observe_handoff(state, frozen, &policy_record, base))
@@ -1332,7 +1369,7 @@ async fn offers(
                     (None, None) => {
                         let observed = on_heap(|| {
                             source::Observer::new(state, frozen, &policy_record)
-                                .for_offer(&context, enrolled, None)
+                                .for_offer(&context, enrolled, None, &claim)
                         })
                         .await?;
                         recovered_main = observed.recovered_main;
@@ -1402,14 +1439,7 @@ async fn offers(
                     continue;
                 }
                 Err(AppError::SourceObservation(reason)) => {
-                    record_source_failure(
-                        state,
-                        &diagnostics,
-                        task.task_id,
-                        policy.project_id,
-                        reason,
-                    )
-                    .await;
+                    record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                     if reason.node_wide() {
                         return Ok(page);
                     }
@@ -1520,8 +1550,7 @@ async fn offers(
         };
         let mut compiled = match on_heap(compile).await {
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
                     return Ok(page);
                 }
@@ -1554,7 +1583,7 @@ async fn offers(
                     let observed =
                         on_heap(|| {
                             source::Observer::new(state, &compiled.frozen, &policy_record)
-                                .for_offer(&context, enrolled, recovered_main.as_ref())
+                                .for_offer(&context, enrolled, recovered_main.as_ref(), &claim)
                         })
                         .await?;
                     (observed.source, observed.renewed_binding)
@@ -1565,8 +1594,7 @@ async fn offers(
         .await;
         let (source, renewed) = match observed {
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
                     return Ok(page);
                 }
@@ -1666,8 +1694,7 @@ async fn offers(
         // reconsider this task with fresh capacity on a later poll.
         let offer = match offer {
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 skipped.insert(task.task_id);
                 continue;
             }
