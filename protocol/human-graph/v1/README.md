@@ -89,3 +89,38 @@ These additions serve the dashboard Work view. Counts are decimal strings.
 - `next_cursor` is the same encrypted, bound cursor as lists (actor, project, project revision, workspace, task and limit). Because comment pages are keyset positions, a comment cursor expires after 10 minutes instead of 30 seconds; it still becomes invalid after a server restart or project binding change (409: restart from the first page).
 - The read does not consult Graph: an unknown task returns an empty thread.
 - Writes are `dashboard-actions-1` kinds `task.comment.add`, `task.comment.edit` and `task.comment.delete` (see that contract). Agents add and read their own task's thread through `protocol/agent-comments/v1`.
+
+## Work hold observation
+
+The owner Work response can include `data.hold_observation`, an optional
+`HumanHoldObservation` in `HumanWork`. Treat absence as unavailable and
+continue to use the existing readiness state, reasons and blockers. The
+observation describes the action currently gating progress. A confirmed
+missing branch supersedes prior check or queue evidence, and an outstanding
+owner decision supersedes automatic work waiting for that decision.
+
+Delivery evidence is scoped to the current result and holding attempt, the
+project and repository binding, and the tracked PR and head. The delivery
+driver records checks and queue entries on its existing polling path. A branch
+loss requires a successful forge ref read confirming absence. The Work
+endpoint reads the retained evidence locally in one read-only query, with a
+500 ms budget for the optional projection. Live forge observations expire
+after one minute or at the command deadline if it comes sooner. A failed
+revalidation marks retained facts stale and keeps their original event
+timestamp and deadline. Merge queue check counts are the last counts observed
+on the same PR head. Queue position is optional.
+
+A started replacement uses its recorded start time and the earlier of its
+grant and execution deadlines. Launch backoff supplies a retry time only
+while that time is in the future. An owner retry reconciliation can supply a
+check time while result capture is pending. Stalled recovery confirms that a
+retry is unscheduled and supplies `"next_retry_at_ms": null`. A missing
+schedule key means AQ has no schedule evidence to show. Result capture and
+delivery use the recorded stop and result event times. The envelope timestamp
+dates the response. AQ uses the read time for a dependency derived from that
+read's Graph context.
+
+The [pinned Work examples](examples/work-hold-observations.json) cover the
+delivery, decision, capture and recovery transitions, including expired
+evidence and a response with no observation. They use the
+[`human-graph-1` schema](schema.json).

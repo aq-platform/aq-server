@@ -428,7 +428,14 @@ pub(crate) async fn recovery_candidate(
     observation.published_head.clone_from(&frozen.sync.head);
     // The same ancestry and patch checks that the route runs before recording.
     // Here they determine whether it is worth collecting CI for this result.
-    let verdict = verify_change(state, &frozen.base, &frozen.git, &observation).await?;
+    let verdict = verify_history(
+        state,
+        &frozen.base,
+        &frozen.git,
+        &observation.original_head,
+        &observation.published_head,
+    )
+    .await?;
     match squash::when_needed(state, &frozen, &observation, verdict)
         .await?
         .0

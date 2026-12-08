@@ -33,6 +33,9 @@ mod launches;
 mod lost;
 #[path = "native_offers/placement.rs"]
 mod placement;
+#[cfg(feature = "research_loops")]
+#[path = "native_offers/project_execution.rs"]
+mod project_execution;
 #[path = "native_offers/routed.rs"]
 mod routed;
 #[path = "native_offers/truncated_context.rs"]

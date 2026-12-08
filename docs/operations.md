@@ -14,6 +14,10 @@ To give a reviewer an exact retained patch when result reads are not
 routable for them, see
 [Recover an exact retained patch for review](operations/retained-result-recovery.md).
 
+To preview, apply and reconcile observation records whose source has no
+enrollment or whose final drain is over, see
+[Observation quarantine and recovery](operations/observation-quarantine.md).
+
 Before deploying a worker release or changing the accounting catalog, check
 that the catalog authorizes the worker's observation parsers; see
 [Worker parser drift and refused observations](operations/observation-parser-drift.md).

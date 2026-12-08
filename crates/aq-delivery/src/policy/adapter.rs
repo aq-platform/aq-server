@@ -128,6 +128,27 @@ pub struct Checks {
     /// The base branch's rules require a merge queue: a head behind its base
     /// needs no refresh, the queue merges it onto the base it builds.
     pub merge_queue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_progress: Option<CheckProgress>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckProgress {
+    pub passed: usize,
+    pub total: usize,
+    /// At least one required check actually reported a pending state.
+    pub running: bool,
+}
+
+#[derive(Default)]
+pub struct MergeObservation {
+    pub pull: Option<PullRequest>,
+    pub queue_entry: Option<QueueEntry>,
+    pub required_progress: Option<CheckProgress>,
+}
+
+pub struct QueueEntry {
+    pub position: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -206,19 +227,45 @@ pub enum MergeOutcome {
         names: Vec<String>,
         merge_group: Option<String>,
     },
+    /// The merge queue took it out with `invalid_merge_commit`: GitHub could
+    /// not make a valid merge group commit for the open pull request at the
+    /// expected head, which does not conflict (incident 2026-12-07, #463).
+    /// Not a judgement of the pull request: the delivery commands refresh it
+    /// onto its current base once an unchanged retry also failed.
+    InvalidMergeCommit(QueueRemoval),
+    /// The queue is empty and the last event is the invalid commit removal
+    /// that this recovery is acting on.
+    QueueReady,
+    /// A newer or incomplete queue snapshot prevented sending the enqueue.
+    EnqueueDeferred,
     Refused {
         reason: MergeRefusal,
         message: String,
     },
 }
 
-/// What a merge into a branch that requires a merge queue needs besides the
-/// head: when the operation began, so that only a removal from the queue
-/// after it counts, and whether the deadline for a new enqueue has passed.
+/// The GitHub timeline event that anchors an invalid merge-commit recovery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueRemoval {
+    pub id: String,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QueueWait {
+pub enum QueueAction<'a> {
+    #[default]
+    Normal,
+    Observe(&'a QueueRemoval),
+    Enqueue(&'a QueueRemoval),
+}
+
+/// The start and deadline of a merge wait, plus any recovery action anchored
+/// to a known removal. Recovery observes ambiguous writes without resending.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueWait<'a> {
     pub since_ms: i64,
     pub give_up: bool,
+    pub action: QueueAction<'a>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,8 +386,22 @@ pub trait GitHubAdapter: Send + Sync {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome>;
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_observed(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        method: MergeMethod,
+        expected_head_sha: &str,
+        expected_base: &str,
+        queue: QueueWait<'_>,
+        _observation: &mut MergeObservation,
+    ) -> GitHubResult<MergeOutcome> {
+        self.merge(repo, pr, method, expected_head_sha, expected_base, queue)
+            .await
+    }
     async fn close(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     async fn branch_head(
         &self,
@@ -361,6 +422,17 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _pr: u64,
         _expected_head_sha: &str,
+    ) -> GitHubResult<()> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Refresh an approved task branch after an invalid queue commit. The
+    /// adapter rechecks the source branch, base and removal before dispatch.
+    async fn refresh_queue_branch(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: &PullRequest,
+        _branch: &str,
+        _removal: &QueueRemoval,
     ) -> GitHubResult<()> {
         Err(GitHubApiError::Unconfigured)
     }
@@ -423,7 +495,7 @@ impl GitHubAdapter for UnconfiguredGitHub {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         Err(GitHubApiError::Unconfigured)
     }

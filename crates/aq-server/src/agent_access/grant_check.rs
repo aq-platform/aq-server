@@ -122,7 +122,7 @@ pub(super) async fn work_policy(
     p: &Principal,
 ) -> Result<Option<aq_agent_grants::resolve::WorkKindGrants>> {
     let ids = ids(p)?;
-    let policy = project_grants(state, ids.project_id);
+    let policy = project_grants(state, &state.store.pool, ids.project_id).await?;
     if policy.by_work_kind.is_empty() {
         return Ok(None);
     }
@@ -136,28 +136,29 @@ pub(super) async fn work_policy(
     Ok(policy.work_kind(work.as_ref().and_then(|work| work.kind.as_deref())))
 }
 /// The project's agent-grant policy (`ProjectPolicy.agent_grants`).
-pub(crate) fn project_grants(
+pub(crate) async fn project_grants<'e>(
     state: &AppState,
+    db: impl sqlx::PgExecutor<'e>,
     project: Uuid,
-) -> aq_agent_grants::resolve::ProjectGrants {
-    let projects = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .map(|c| c.projects.as_slice());
-    let policy = projects
-        .unwrap_or_default()
-        .iter()
-        .find(|p| p.project_id == project);
-    policy
-        .and_then(|p| p.agent_grants.clone())
-        .unwrap_or_default()
+) -> sqlx::Result<aq_agent_grants::resolve::ProjectGrants> {
+    Ok(
+        crate::profiled_execution::config::effective::project(state, db, project)
+            .await?
+            .and_then(|p| p.agent_grants)
+            .unwrap_or_default(),
+    )
 }
 /// Live narrowing (§6.3): a lowered project ceiling applies at the next call.
-pub(super) fn narrow(state: &AppState, project: Uuid, sealed: GrantSet) -> GrantSet {
-    project_grants(state, project)
+pub(super) async fn narrow(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    project: Uuid,
+    sealed: GrantSet,
+) -> sqlx::Result<GrantSet> {
+    Ok(project_grants(state, conn, project)
+        .await?
         .ceiling()
-        .map_or(sealed.clone(), |c| sealed.intersect(&c))
+        .map_or(sealed.clone(), |c| sealed.intersect(&c)))
 }
 /// False only for a historical test store older than migration 0098 (no grant tables).
 #[allow(clippy::needless_return)]
@@ -193,7 +194,7 @@ pub(crate) async fn resolve_native(
     let creator = creator.map(|v| sealed(Some(v)).unwrap_or_default());
     Ok(resolve_work(
         &from_permissions(&perms, project),
-        &project_grants(state, project),
+        &project_grants(state, &mut **tx, project).await?,
         creator.as_ref(),
         kind,
     ))

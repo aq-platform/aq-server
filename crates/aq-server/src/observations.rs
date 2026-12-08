@@ -23,6 +23,7 @@ pub mod api;
 pub mod budget;
 pub mod catalog;
 pub mod inspection;
+pub mod quarantine;
 pub mod transport;
 pub mod vm_time;
 
@@ -311,11 +312,15 @@ pub async fn ingest_authenticated(
 ) -> Result<BatchReply> {
     ingest_subject(state, NodeSubject::Authenticated(context), packet).await
 }
+/// The batch's attempts whose sources are refused: retired by retention, or
+/// whose binding the attempt's authority does not confirm. `rows` locks the
+/// attempts (ingest) or reads a snapshot (the read-only preflight).
 async fn unbound_attempts(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     batch: &ObservationBatch,
     retention_enabled: bool,
+    rows: authority::Rows,
 ) -> Result<BTreeSet<Uuid>> {
     // Stable ordering across all attempts, calls and aggregate rows in a batch.
     let sessions: BTreeMap<_, _> = batch
@@ -333,7 +338,7 @@ async fn unbound_attempts(
             .fetch_one(&mut **tx)
             .await?;
         let policy = AuthorityPolicy::TerminalHistorical;
-        let view = match authority::load_locked(state, tx, &binding.session, policy).await {
+        let view = match authority::load(state, tx, &binding.session, policy, rows).await {
             Err(authority::AuthorityError::Database(error)) => return Err(error.into()),
             view => view.ok(),
         };
@@ -345,14 +350,18 @@ async fn unbound_attempts(
     Ok(unbound)
 }
 
+/// The batch's enrolled sources, its refusals, and the sources whose records
+/// are kept in quarantine: refused as unknown because the node has no
+/// enrollment for them or their final drain is over.
 async fn batch_sources(
     tx: &mut Transaction<'_, Postgres>,
     batch: &ObservationBatch,
     unbound: &BTreeSet<Uuid>,
     recorded_at: i64,
-) -> Result<(BatchSources, Refusals)> {
+) -> Result<(BatchSources, Refusals, quarantine::Held)> {
     let mut sources = BTreeMap::new();
     let mut refused = Refusals::default();
+    let mut held = quarantine::Held::new();
     for event in &batch.events {
         let p = &event.body.provenance;
         let source_key = (p.source_id, p.source_generation);
@@ -372,11 +381,26 @@ async fn batch_sources(
                 recorded_at,
             )
             .await?;
+            // An expired final drain is refused as unknown, as before; a
+            // standing refusal is not quarantined.
+            let expired = source_row.as_ref().map(|r| r.get::<bool, _>("expired"));
             let stands = source_row.as_ref().map(|r| r.get::<bool, _>("refused"));
-            let Some(source_row) = source_row.filter(|_| stands == Some(false)) else {
-                let reason =
-                    stands.map_or(RefusalReason::UnknownSource, |_| RefusalReason::Refused);
+            let class = match (expired, stands) {
+                (None, _) => Some(quarantine::Class::MissingEnrollment),
+                (Some(true), Some(false)) => Some(quarantine::Class::ExpiredDrain),
+                _ => None,
+            };
+            let Some(source_row) =
+                source_row.filter(|_| expired == Some(false) && stands == Some(false))
+            else {
+                let reason = match (expired, stands) {
+                    (Some(false), Some(true)) => RefusalReason::Refused,
+                    _ => RefusalReason::UnknownSource,
+                };
                 refused.refuse(event, reason, false);
+                if let Some(class) = class {
+                    held.insert(source_key, class);
+                }
                 continue;
             };
             let source: OwnerSource = parse(source_row.get("authority"))?;
@@ -398,7 +422,7 @@ async fn batch_sources(
             }),
         );
     }
-    Ok((sources, refused))
+    Ok((sources, refused, held))
 }
 
 async fn recorded_receipt(
@@ -454,7 +478,8 @@ async fn ingest_subject(
             true
         }
     };
-    let unbound = unbound_attempts(state, &mut tx, batch, retention_enabled).await?;
+    let rows = authority::Rows::Lock;
+    let unbound = unbound_attempts(state, &mut tx, batch, retention_enabled, rows).await?;
     let row=sqlx::query("SELECT through_sequence,retained_bytes,event_count FROM observation_nodes WHERE node_id=$1 FOR UPDATE").bind(authenticated_node).fetch_optional(&mut *tx).await?.ok_or(Error::Refused)?;
     transport::require_active_locked(&mut tx, authenticated_node, None).await?;
     if let Some((receipt, refused)) = recorded_receipt(&mut tx, authenticated_node, packet).await? {
@@ -474,7 +499,7 @@ async fn ingest_subject(
     if recorded_at <= 0 {
         return Err(Error::Invalid);
     }
-    let (sources, refused) = batch_sources(&mut tx, batch, &unbound, recorded_at).await?;
+    let (sources, refused, held) = batch_sources(&mut tx, batch, &unbound, recorded_at).await?;
     let events = refused.admitted(batch);
     let input = BatchInput {
         sources,
@@ -488,6 +513,7 @@ async fn ingest_subject(
         batch,
         events: &events,
         refused,
+        held,
         projections,
         recorded_at,
         retained,
@@ -503,6 +529,7 @@ struct BatchCommit<'a> {
     batch: &'a ObservationBatch,
     events: &'a [&'a ObservationRecord],
     refused: Refusals,
+    held: quarantine::Held,
     projections: BatchProjections,
     recorded_at: i64,
     retained: i64,
@@ -520,6 +547,7 @@ impl BatchCommit<'_> {
             batch,
             events,
             refused,
+            held,
             projections,
             recorded_at,
             mut retained,
@@ -543,6 +571,16 @@ impl BatchCommit<'_> {
         for (source_id, generation, reason, sequence) in refused.recorded(batch) {
             sqlx::query("INSERT INTO observation_source_refusals(node_id,source_id,generation,reason,message_id,sequence,refused_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(authenticated_node).bind(source_id).bind(integer(generation)?).bind(reason).bind(packet.body.message_id).bind(integer(sequence)?).bind(recorded_at).execute(&mut **tx).await?;
         }
+        // Before the receipt acknowledges them: the quarantined records,
+        // charged to the node like admitted ones.
+        let kept = quarantine::Kept {
+            node: authenticated_node,
+            message: packet.body.message_id,
+            at_ms: recorded_at,
+        };
+        retained = retained
+            .checked_add(kept.insert(tx, batch, &held).await?)
+            .ok_or(Error::Capacity)?;
         retained = retained
             .checked_add(
                 refused_value

@@ -160,6 +160,22 @@ impl Service {
         }
         Ok(value)
     }
+    /// Work can name a review to its requester or to an eligible owner.
+    pub(crate) fn work_decision_visible(
+        &self,
+        row: &sqlx::postgres::PgRow,
+        decision: Uuid,
+        requester: Uuid,
+        actor: Uuid,
+    ) -> bool {
+        self.decode::<DecisionRequest>("request", &decision.to_string(), row)
+            .is_ok_and(|request| {
+                request.decision_id == decision
+                    && request.validate().is_ok()
+                    && (requester == actor || request.eligible_owners.contains(&actor))
+            })
+    }
+
     async fn project(
         &self,
         tx: &mut Transaction<'_, Postgres>,

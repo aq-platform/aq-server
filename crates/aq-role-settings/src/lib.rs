@@ -29,6 +29,8 @@ pub mod suggestions;
 
 pub mod supervisor;
 pub mod tasks;
+#[cfg(feature = "research_loops")]
+pub use store::profiled_project_limit;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
     delete, document_of, driver_limits, get, graph_limits, install_defaults, list, node_limits,
@@ -111,6 +113,22 @@ pub struct StoreLimits {
     /// Graph Context relationship bounds, read at each request.
     #[serde(default)]
     pub graph: graph::GraphLimits,
+    /// Maximum number of vault and stored profiled execution entries, counting
+    /// an override and its vault entry once.
+    #[serde(default = "default_profiled_projects")]
+    #[cfg_attr(
+        not(feature = "research_loops"),
+        serde(skip_serializing_if = "is_default_profiled_projects")
+    )]
+    pub profiled_projects: u32,
+}
+pub const MAX_PROFILED_PROJECTS: u32 = 128;
+fn default_profiled_projects() -> u32 {
+    MAX_PROFILED_PROJECTS
+}
+#[cfg(not(feature = "research_loops"))]
+fn is_default_profiled_projects(limit: &u32) -> bool {
+    *limit == default_profiled_projects()
 }
 fn default_refusals_kept() -> u32 {
     1000
@@ -126,6 +144,7 @@ impl Default for StoreLimits {
             driver: driver::DriverLimits::default(),
             startup: startup::StartupLimits::default(),
             graph: graph::GraphLimits::default(),
+            profiled_projects: default_profiled_projects(),
         }
     }
 }

@@ -125,7 +125,8 @@ pub(super) async fn publish(
             other => other,
         })?;
     source::fence_policy(
-        &mut *tx,
+        state,
+        &mut tx,
         built.source.admission.project_id,
         &built.source.admission.policy,
     )
@@ -258,7 +259,18 @@ pub(super) async fn publish(
         record.await.map_err(|_| refused("Git grant recording"))?;
     }
     let observation_id = Uuid::new_v5(&binding.attempt_id, b"native-source-admission-v1");
-    sqlx::query("INSERT INTO admission_source_observations(observation_id,project_id,source_policy_revision,observation,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6)").bind(observation_id).bind(built.source.admission.project_id).bind(state.config.profiled_execution.as_ref().ok_or_else(|| refused("profiled configuration missing"))?.revision as i64).bind(serde_json::to_value(&built.source.admission).map_err(|_|AppError::Internal)?).bind(built.source.admission.observed_at_ms as i64).bind(built.source.admission.expires_at_ms as i64).execute(&mut *tx).await.map_err(db)?;
+    let source = &built.source.admission;
+    let policy_revision: i64 = source
+        .policy
+        .version
+        .as_str()
+        .parse()
+        .map_err(|_| refused("source policy revision"))?;
+    sqlx::query("INSERT INTO admission_source_observations(observation_id,project_id,source_policy_revision,observation,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(observation_id).bind(source.project_id).bind(policy_revision)
+        .bind(serde_json::to_value(source).map_err(|_|AppError::Internal)?)
+        .bind(source.observed_at_ms as i64).bind(source.expires_at_ms as i64)
+        .execute(&mut *tx).await.map_err(db)?;
     sqlx::query("INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(binding.attempt_id).bind(built.decision.decision_id).bind(observation_id).bind(serde_json::to_value(binding).map_err(|_|AppError::Internal)?).bind(serde_json::to_value(&built.state.offer.manifest).map_err(|_|AppError::Internal)?).bind(binding.launch_manifest_digest.as_str()).bind(serde_json::to_value(&built.spec).map_err(|_|AppError::Internal)?).bind(binding.execution_spec_digest.as_str()).bind(original).bind(serde_json::to_value(&built.state.source).map_err(|_|AppError::Internal)?).bind(built.deadline as i64).execute(&mut *tx).await.map_err(db)?;
     let selection = built
         .decision

@@ -298,6 +298,12 @@ impl Candidate {
     }
     fn snapshot(&mut self, change: &Change) -> Result<Option<Snapshot>> {
         if let Change::Limits(limits) = change {
+            if !(1..=crate::MAX_PROFILED_PROJECTS).contains(&limits.profiled_projects) {
+                return Err(invalid(&format!(
+                    "profiled_projects must be between 1 and {}",
+                    crate::MAX_PROFILED_PROJECTS
+                )));
+            }
             limits
                 .graph
                 .validate()

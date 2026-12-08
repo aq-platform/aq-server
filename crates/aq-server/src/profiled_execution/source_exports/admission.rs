@@ -1,6 +1,7 @@
 use super::observation::{is_handoff, retained_observation, validate_observation};
 use super::{Request, canonical, database, refused, unavailable};
 use crate::{
+    AppState,
     error::AppError,
     profiled_execution::{
         artifacts,
@@ -20,23 +21,14 @@ pub(super) struct Admission {
 impl Admission {
     pub(super) async fn load(
         tx: &mut Tx<'_>,
+        state: &AppState,
         config: &ProfiledConfig,
         request: &Request,
     ) -> Result<Self, AppError> {
         fence_project(tx, config, request).await?;
-        let configured = config
-            .project_policy_record(request.project_id)
-            .map_err(|_| unavailable())?;
-        let installed: serde_json::Value = sqlx::query_scalar(
-            "SELECT policy FROM admission_source_policies WHERE project_id=$1 FOR SHARE",
-        )
-        .bind(request.project_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(database)?
-        .ok_or_else(unavailable)?;
+        let configured = installed_policy(tx, state, config, request.project_id).await?;
         let policy_handle = allows_handle(tx, &configured, request).await?;
-        if !configured.enabled || canonical(&configured)? != canonical(&installed)? {
+        if !configured.enabled {
             return Err(refused("source_export_policy_not_installed"));
         }
         let retained = retained_observation(tx, request).await?;
@@ -65,6 +57,35 @@ impl Admission {
         }
         Ok(())
     }
+}
+async fn installed_policy(
+    tx: &mut Tx<'_>,
+    _state: &AppState,
+    config: &ProfiledConfig,
+    project: uuid::Uuid,
+) -> Result<ProjectPolicyRecord, AppError> {
+    #[cfg(feature = "research_loops")]
+    if let Some(stored) =
+        crate::profiled_execution::config::effective::stored_record_locked(_state, tx, project)
+            .await?
+    {
+        return Ok(stored);
+    }
+    let configured = config
+        .project_policy_record(project)
+        .map_err(|_| unavailable())?;
+    let installed: Value = sqlx::query_scalar(
+        "SELECT policy FROM admission_source_policies WHERE project_id=$1 FOR SHARE",
+    )
+    .bind(project)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(database)?
+    .ok_or_else(unavailable)?;
+    if canonical(&configured)? != canonical(&installed)? {
+        return Err(refused("source_export_policy_not_installed"));
+    }
+    Ok(configured)
 }
 
 #[cfg(feature = "research_loops")]

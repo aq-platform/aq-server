@@ -394,13 +394,9 @@ pub async fn fresh_base(
     };
     let request: aq_profiled_state::source_export::Request =
         serde_json::from_slice(&request).map_err(internal)?;
-    let projects = state.config.profiled_execution.as_deref();
-    let moving = projects
-        .and_then(|c| {
-            c.projects
-                .iter()
-                .find(|p| p.project_id == request.project_id)
-        })
+    let moving = super::config::effective::project(state, pool, request.project_id)
+        .await
+        .map_err(internal)?
         .is_some_and(|p| matches!(p.source, aq_admission::SourceSelection::NamedRef { .. }));
     if !moving || returned_or_unchanged {
         return Ok(moving);

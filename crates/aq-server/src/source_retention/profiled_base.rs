@@ -342,6 +342,32 @@ pub(crate) async fn inspect_retained_for_execution(
     .await
     .map_err(|_| pending())?
 }
+
+/// The phase issuer already holds its own bounded request permit. Confirm the
+/// linked export through a metadata read even when bulk export/download is full.
+pub(crate) async fn inspect_retained_for_prepare(
+    state: &AppState,
+    token: &ReservedExport,
+    fact: &VerifiedExport,
+) -> Result<RetentionObservation> {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        inspect_retained_inner(state, token, fact),
+    )
+    .await
+    .map_err(|_| AppError::PhasePrepareUnavailable {
+        stage: "source_retention",
+        cause: "inspection_deadline",
+    })?
+    .map_err(|error| match error {
+        AppError::UpdatesUnavailable(_) => AppError::PhasePrepareUnavailable {
+            stage: "source_retention",
+            cause: "inspection_unavailable",
+        },
+        error => error,
+    })
+}
+
 async fn inspect_retained_inner(
     state: &AppState,
     token: &ReservedExport,
