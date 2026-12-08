@@ -510,7 +510,20 @@ async fn setup_with(
         let inspection_entered = inspection_entered.clone();
         let inspection_resume = inspection_resume.clone();
         tokio::spawn(async move{
-        let mut reader=BufReader::new(stream);let mut line=vec![];reader.read_until(b'\n',&mut line).await.unwrap();let r:Value=serde_json::from_slice(&line).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        reader.read_until(b'\n',&mut line).await.unwrap();
+        // A sibling owner can refuse after this connection opens, before a
+        // complete observation request is sent.
+        if line.last() != Some(&b'\n') {
+            return;
+        }
+        let r: Value = serde_json::from_slice(&line).unwrap();
+        // Fail every linked-export inspection in mode 17, or just the first in mode 18.
+        let fail_inspection = r["operation"] == "retention.inspect"
+            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
+            && (export_mode.load(Ordering::SeqCst) == 17
+                || export_mode.compare_exchange(18, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         // The first observation verifies the export; the second fences the
         // assembled offer after its final selection and before publication.
         if export_mode.load(Ordering::SeqCst) == 13
@@ -527,6 +540,7 @@ async fn setup_with(
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
             "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
             "inspect"=>{let hex=if r["params"]["oid"]["hex"]==HANDOFF_CANDIDATE{HANDOFF_CANDIDATE.to_owned()}else{"a".repeat(40)};json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})},
+            "retention.inspect" if fail_inspection => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
             "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if id==handle.to_string(){json!({"version":1,"id":handle,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":"a".repeat(40)}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);std::fs::create_dir_all(&dir).unwrap();let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});std::fs::write(dir.join("objects.bundle"),bundle).unwrap();std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
             // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.

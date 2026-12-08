@@ -1,0 +1,396 @@
+//! Explicit claim release on verified external delivery. Git observation is
+//! outside the transaction. The attempt, report, publication and main pins
+//! are checked again before recording the receipt and releasing the claim.
+use super::*;
+use crate::{admin_api::ApiJson, authz::RequireOwner};
+use aq_admission::outcome::ReviewRequirement;
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use sqlx::{PgConnection, Row};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    operation_id: Uuid,
+    published_head: String,
+    reason: String,
+}
+
+#[derive(PartialEq)]
+struct Frozen {
+    report: Uuid,
+    revision: String,
+    task: Uuid,
+    stop_digest: String,
+    original_head: String,
+    base: String,
+    git: GitTarget,
+    sync: MainSync,
+    publication: Publication,
+}
+
+#[derive(PartialEq)]
+enum Publication {
+    Profiled {
+        operation: Uuid,
+        state: String,
+        evidence: Value,
+    },
+    Granted(&'static str),
+}
+
+enum Admission {
+    Replay(Value),
+    Observe(Box<Frozen>),
+}
+
+fn refused(code: &'static str) -> AppError {
+    AppError::ExternalSettlementRefused(code, code.replace('_', " "))
+}
+
+pub(crate) async fn settle_external(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Path(attempt): Path<Uuid>,
+    ApiJson(q): ApiJson<Request>,
+) -> Result<Json<Value>> {
+    if attempt.is_nil()
+        || q.operation_id.is_nil()
+        || !hex40(&q.published_head)
+        || q.reason.trim().is_empty()
+        || q.reason.len() > 4096
+    {
+        return Err(AppError::BadRequest(
+            "An attempt ID, operation ID, full published head SHA and reason are required".into(),
+        ));
+    }
+
+    let actor = ActorPin::observe(&state, &user).await?;
+    let supervisor = aq_supervisor_control::read::acting_supervisor();
+    let actor_id = supervisor.map_or(actor.id(), |s| s.actor_id);
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let admission = admit(&state, &mut tx, attempt, &q, actor_id, &actor).await?;
+    tx.rollback().await.map_err(db)?;
+    let frozen = match admission {
+        Admission::Replay(receipt) => return Ok(Json(receipt)),
+        Admission::Observe(frozen) => frozen,
+    };
+    // Shares the D1 publication and ancestry exclusion, including while
+    // checking the patches. Git-granted dispatch is fenced in admit().
+    let Some(_flight) = Flight::take(frozen.report) else {
+        return Err(refused("publication_in_flight"));
+    };
+    let patches = match verify_history(
+        &state,
+        &frozen.base,
+        &frozen.git,
+        &frozen.original_head,
+        &q.published_head,
+    )
+    .await?
+    {
+        Verdict::Delivered { patches } => patches,
+        Verdict::Held(code, detail) if detail.is_null() => return Err(refused(code)),
+        Verdict::Held(code, detail) => {
+            return Err(AppError::ExternalSettlementRefused(
+                code,
+                detail.to_string(),
+            ));
+        }
+    };
+
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let admission = admit(&state, &mut tx, attempt, &q, actor_id, &actor).await?;
+    match admission {
+        Admission::Replay(receipt) => return Ok(Json(receipt)),
+        Admission::Observe(current) if current != frozen => {
+            return Err(refused("external_settlement_evidence_changed"));
+        }
+        Admission::Observe(_) => {}
+    }
+    let f = frozen;
+    let previous_state = match &f.publication {
+        Publication::Profiled { state, .. } if state == "indeterminate" => "delivery_indeterminate",
+        Publication::Profiled { .. } => "not_published",
+        Publication::Granted(state) => state,
+    };
+    let recorded_at_ms = now(&state)?;
+    let receipt = json!({
+        "disposition":"delivered_externally","operation_id":q.operation_id,
+        "actor_id":actor_id,"owner_id":actor.id(),"reason":q.reason,
+        "attempt_id":attempt,"task_id":f.task,"report_id":f.report,"revision":f.revision,
+        "project_id":f.sync.project_id,"repository_id":f.git.repository_id,
+        "stop_receipt_digest":f.stop_digest,"original_head":f.original_head,
+        "published_head":f.sync.head,"source_base":f.base,
+        "main_sync":f.sync,"patches":patches,"previous_publication":previous_state,
+        "recorded_at_ms":recorded_at_ms,
+    });
+    sqlx::query("INSERT INTO profiled_external_settlements(attempt_id,report_id,operation_id,owner_id,receipt) VALUES($1,$2,$3,$4,$5)")
+        .bind(attempt).bind(f.report).bind(q.operation_id).bind(actor.id()).bind(&receipt)
+        .execute(&mut *tx).await.map_err(db)?;
+    // The previous publication evidence describes AQ's own dispatch. The
+    // external receipt is independent of that dispatch and of policy decisions.
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(receipt))
+}
+
+async fn admit(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    attempt: Uuid,
+    q: &Request,
+    actor_id: Uuid,
+    owner: &ActorPin,
+) -> Result<Admission> {
+    let node: Uuid = sqlx::query_scalar(
+        "SELECT node_id FROM execution_attempts WHERE attempt_id=$1 AND kind='profiled_v1'",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound("profiled attempt not found".into()))?;
+    sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR KEY SHARE")
+        .bind(node)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+    let row = sqlx::query(
+        "SELECT a.holds_task,h.state,encode(sha256(s.receipt_bytes),'hex') AS stop_digest
+         FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+         LEFT JOIN profiled_stopped_receipts s USING(attempt_id)
+         WHERE a.attempt_id=$1 FOR UPDATE OF a,h",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| refused("attempt_not_finished"))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("aq.external-settlement:{}", q.operation_id))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    if let Some(receipt) = sqlx::query_scalar::<_, Value>(
+        "SELECT receipt FROM profiled_external_settlements WHERE operation_id=$1",
+    )
+    .bind(q.operation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    {
+        owner.fence(tx).await?;
+        if receipt["attempt_id"] != json!(attempt)
+            || receipt["actor_id"] != json!(actor_id)
+            || receipt["published_head"] != q.published_head
+            || receipt["reason"] != q.reason
+        {
+            return Err(refused("operation_id_conflict"));
+        }
+        return Ok(Admission::Replay(receipt));
+    }
+    if !row.get::<bool, _>("holds_task") {
+        return Err(refused("attempt_not_held"));
+    }
+    let hot: Value = row.get("state");
+    if hot["status"] != "finished" {
+        return Err(refused("attempt_not_finished"));
+    }
+    let stop: Option<String> = row.get("stop_digest");
+    let stop_digest = stop
+        .filter(|digest| {
+            hot["stop"]["kind"] == "stopped" && hot["stop"]["receipt"]["digest"] == *digest
+        })
+        .ok_or_else(|| refused("attempt_stop_proof_missing"))?;
+    if hot["revoked"] != false || !hot["cancellation_id"].is_null() {
+        return Err(refused("attempt_cancelled"));
+    }
+    let report =
+        sqlx::query_scalar("SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| refused("retained_result_missing"))?;
+    let r = results::load_locked(state, tx, report).await?;
+    aq_profiled_state::result_reads::lock_settlement(tx, report)
+        .await
+        .map_err(db)?;
+    let task = r.spec.task.task_id;
+    let project = r.spec.lifecycle.project_id;
+    if r.outcome.review == ReviewRequirement::HumanOwner {
+        return Err(refused("human_review_required"));
+    }
+    let checkpoint: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM result_revision_pins p
+                       JOIN question_checkpoints c USING(report_id,report_revision)
+                       JOIN question_decisions d USING(decision_id)
+                       WHERE p.task_id=$1 AND p.project_id=$2 AND d.state='pending')",
+    )
+    .bind(task)
+    .bind(project)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if checkpoint || crate::task_workspace_resume::checkpoint_required(tx, attempt).await? {
+        return Err(refused("owner_checkpoint_pending"));
+    }
+    let settling: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_settlement_evaluations WHERE attempt_id=$1 AND disposition='accepted')
+          OR EXISTS(SELECT 1 FROM profiled_task_completions WHERE attempt_id=$1)
+          OR EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE attempt_id=$1 AND disposition IN ('prepared','possible','confirmed'))
+          OR EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$2 AND decision IN ('completed','returned'))",
+    )
+    .bind(attempt).bind(report).fetch_one(&mut **tx).await.map_err(db)?;
+    if settling {
+        return Err(refused("result_already_settling"));
+    }
+
+    let admitted = &r.spec.source;
+    let git = GitTarget {
+        repository_id: admitted.repository_id,
+        binding_generation: admitted.repository_binding_generation,
+    };
+    let (original_head, publication) =
+        if crate::profiled_execution::has_delivery_grant(&mut **tx, attempt).await? {
+            if crate::task_workspace_delivery::has_scope(state, tx, attempt, project, task).await? {
+                return Err(refused("workspace_target_acceptance_required"));
+            }
+            let identity = aq_delivery::retained_publication::identity(
+                &mut **tx,
+                project,
+                report,
+                r.receipt.report_digest.as_str(),
+                git.repository_id,
+            )
+            .await
+            .map_err(|error| match error {
+                aq_delivery::DeliveryError::InvalidInput(_) => refused("retained_source_missing"),
+                _ => unavailable(),
+            })?;
+            let status = granted_publication(tx, report).await?;
+            (identity.head, Publication::Granted(status))
+        } else {
+            let (operation, source) = crate::source_retention::first_confirmed_locked(tx, &r)
+                .await?
+                .ok_or_else(|| refused("retained_source_missing"))?;
+            let (state, evidence) = retained::publication_row(tx, attempt, operation)
+                .await?
+                .filter(|(state, _)| matches!(state.as_str(), "indeterminate" | "unpublished"))
+                .ok_or_else(|| refused("publication_state_ineligible"))?;
+            (
+                source.manifest.checkpoint.hex,
+                Publication::Profiled {
+                    operation,
+                    state,
+                    evidence,
+                },
+            )
+        };
+
+    let binding = project_binding(tx, project).await?;
+    if (binding.repository_id, binding.repository_binding_generation)
+        != (git.repository_id, git.binding_generation)
+    {
+        return Err(refused("repository_binding_changed"));
+    }
+    let target = match binding.publication {
+        Some(p) => Some(p.target),
+        None if matches!(publication, Publication::Granted(_)) => {
+            aq_delivery::commands::onboarded_target(&mut **tx, project, git.clone())
+                .await
+                .map_err(db)?
+                .map(|t| format!("refs/heads/{}", t.default_branch))
+        }
+        None => None,
+    }
+    .ok_or_else(|| refused("publication_target_missing"))?;
+    let scope = Scope::new(project, git.repository_id, git.binding_generation, &target);
+    let sync = main_sync::latest(&mut **tx, &scope)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| refused("published_main_not_synced"))?;
+    if sync.head != q.published_head {
+        return Err(refused("published_head_not_latest_main"));
+    }
+    let base = aq_machine_control::lineage_base(tx, task, &admitted.resolved_object.hex)
+        .await?
+        .ok_or_else(|| refused("source_lineage_unknown"))?;
+    owner.fence(tx).await?;
+    Ok(Admission::Observe(Box::new(Frozen {
+        report,
+        revision: r.receipt.report_digest.as_str().into(),
+        task,
+        stop_digest,
+        original_head,
+        base,
+        git,
+        sync,
+        publication,
+    })))
+}
+
+async fn project_binding(
+    tx: &mut PgConnection,
+    project: Uuid,
+) -> Result<crate::project_bindings::domain::ProjectBinding> {
+    let binding: Option<sqlx::types::Json<_>> = sqlx::query_scalar(
+        "SELECT binding FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
+    )
+    .bind(project)
+    .fetch_optional(tx)
+    .await
+    .map_err(db)?;
+    binding
+        .map(|v| v.0)
+        .ok_or_else(|| refused("project_binding_missing"))
+}
+
+async fn granted_publication(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    report: Uuid,
+) -> Result<&'static str> {
+    aq_delivery::retained_publication::lock_publication(tx, report)
+        .await
+        .map_err(db)?;
+    if aq_delivery::retained_publication::in_flight(tx, report, None)
+        .await
+        .map_err(db)?
+    {
+        return Err(refused("publication_in_flight"));
+    }
+    // A grant can retain a task ref without any outbound publication. Respect
+    // all known success receipts and treat dispatch with an unknown effect as
+    // indeterminate, even when the driver has stopped issuing commands.
+    let published: bool = sqlx::query_scalar(
+        "SELECT
+            EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
+                    AND request#>>'{result_ready,result_id}'=$1::uuid::text AND status='published')
+         OR EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
+                    AND evidence#>>'{observation,state}'='published')
+         OR EXISTS(SELECT 1 FROM delivery_ancestry_receipts WHERE report_id=$1)
+         OR EXISTS(SELECT 1 FROM delivery_external_merges WHERE report_id=$1)",
+    )
+    .bind(report)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if published {
+        return Err(refused("publication_state_ineligible"));
+    }
+    let dispatched = aq_delivery::retained_publication::dispatched(&mut **tx, Uuid::nil(), report)
+        .await
+        .map_err(db)?;
+    Ok(if dispatched {
+        "delivery_indeterminate"
+    } else {
+        "not_published"
+    })
+}

@@ -10,6 +10,7 @@ fn session(phase: &str, heartbeat: i64, idle: Option<i64>) -> SessionFacts {
         instance_id: INSTANCE,
         phase: phase.into(),
         heartbeat_at_ms: heartbeat,
+        started_at_ms: NOW - STALE * 4,
         idle_since_ms: idle,
     }
 }
@@ -46,6 +47,8 @@ fn derived(
         session: s,
         actions,
         native,
+        input_consumed_at_ms: None,
+        posted_at_ms: None,
     })
 }
 fn scope() -> SupervisorScope {
@@ -65,28 +68,34 @@ fn reading_needs_observed_input_consumption() {
         (d.activity, d.source),
         (State::Working, ActivitySource::Heartbeat)
     );
-    for read in READS {
+    // Admission alone proves neither delivery nor consumption, even for a
+    // command that normally reads input (it could fail or return no messages).
+    for read in ["message.inbox", "message.body"] {
         let d = derived(Some(&s), &[action(read, NOW - 2_000)], None);
-        assert_eq!(d.activity, State::Reading, "{read}");
-        assert_eq!(d.source, ActivitySource::Inferred);
-        assert_eq!(d.observed_at_ms, Some(NOW - 2_000));
-        assert_eq!(d.tool_name, None);
+        assert_eq!(d.activity, State::Working, "{read}");
     }
-    // A read past the hold is no longer `reading`.
-    let old = derived(
-        Some(&s),
-        &[action("message.inbox", NOW - READ_HOLD_MS - 1)],
-        None,
+    let observed = |session, at| {
+        derive(&Facts {
+            now_ms: NOW,
+            heartbeat_stale_ms: STALE,
+            enabled: true,
+            session: Some(session),
+            actions: &[],
+            native: None,
+            input_consumed_at_ms: Some(at),
+            posted_at_ms: None,
+        })
+    };
+    let d = observed(&s, NOW - 2_000);
+    assert_eq!(d.activity, State::Reading);
+    assert_eq!(d.source, ActivitySource::Inferred);
+    assert_eq!(d.observed_at_ms, Some(NOW - 2_000));
+    assert_eq!(d.tool_name, None);
+    assert_eq!(
+        observed(&s, NOW - READ_HOLD_MS - 1).activity,
+        State::Working
     );
-    assert_eq!(old.activity, State::Working);
-    // A refused read consumed nothing.
-    let mut refused = action("message.body", NOW - 2_000);
-    refused.allowed = false;
-    assert_eq!(derived(Some(&s), &[refused], None).activity, State::Working);
-    // A read before the last idle heartbeat is history.
-    let i = idle();
-    let d = derived(Some(&i), &[action("message.inbox", NOW - 2_000)], None);
-    assert_eq!(d.activity, State::Idle);
+    assert_eq!(observed(&idle(), NOW - 2_000).activity, State::Idle);
 }
 
 #[test]
@@ -188,15 +197,31 @@ fn idle_after_a_post_or_an_idle_heartbeat() {
         (d.activity, d.source, d.observed_at_ms),
         (State::Idle, ActivitySource::Heartbeat, Some(NOW - 30_000))
     );
-    // A post after the last (busy) heartbeat answers the owner.
     let s = busy();
-    let d = derived(Some(&s), &[action("supervisor.post", NOW - 200)], None);
+    // Admission is not a post; a failed post must not invent an idle state.
+    assert_eq!(
+        derived(Some(&s), &[action("supervisor.post", NOW - 200)], None).activity,
+        State::Working
+    );
+    let posted = |at| {
+        derive(&Facts {
+            now_ms: NOW,
+            heartbeat_stale_ms: STALE,
+            enabled: true,
+            session: Some(&s),
+            actions: &[],
+            native: None,
+            input_consumed_at_ms: None,
+            posted_at_ms: Some(at),
+        })
+    };
+    let d = posted(NOW - 200);
     assert_eq!(
         (d.activity, d.source),
         (State::Idle, ActivitySource::Inferred)
     );
-    // A later busy heartbeat wins over the post: the CLI is still at work.
-    let d = derived(Some(&s), &[action("supervisor.post", NOW - 2_000)], None);
+    // A later busy heartbeat wins: the CLI is still at work.
+    let d = posted(NOW - 2_000);
     assert_eq!(
         (d.activity, d.source),
         (State::Working, ActivitySource::Heartbeat)
@@ -245,6 +270,8 @@ fn stale_then_disconnected_when_heartbeats_lapse() {
         session: Some(&s),
         actions: &[],
         native: None,
+        input_consumed_at_ms: None,
+        posted_at_ms: None,
     });
     assert_eq!(disabled.activity, State::Disconnected);
 }
@@ -264,6 +291,8 @@ fn recent_actions_are_bounded_newest_first_and_mapped() {
             session: Some(&s),
             actions: &actions,
             native: None,
+            input_consumed_at_ms: None,
+            posted_at_ms: None,
         },
         scope(),
     );
@@ -322,6 +351,8 @@ fn responses_never_carry_terminal_content_arguments_or_message_text() {
                 session: Some(&s),
                 actions: &actions,
                 native,
+                input_consumed_at_ms: None,
+                posted_at_ms: None,
             },
             scope(),
         );
@@ -386,4 +417,27 @@ fn the_allowlist_is_the_registry_and_the_gh_proxy() {
     for name in ["Bash", "", "gh pr list", "task.show ", "unknown.command"] {
         assert!(!allowlisted(name), "{name:?}");
     }
+}
+
+#[test]
+fn observations_from_before_the_current_session_do_not_describe_it() {
+    let mut s = busy();
+    s.started_at_ms = NOW - 500;
+    let mut gh = action("gh", NOW - 600);
+    gh.completion = Completion::Running;
+    let thinking = native(NativeKind::Thinking, NOW - 600);
+    let d = derive(&Facts {
+        now_ms: NOW,
+        heartbeat_stale_ms: STALE,
+        enabled: true,
+        session: Some(&s),
+        actions: &[gh],
+        native: Some(&thinking),
+        input_consumed_at_ms: Some(NOW - 600),
+        posted_at_ms: Some(NOW - 600),
+    });
+    assert_eq!(
+        (d.activity, d.source),
+        (State::Working, ActivitySource::Heartbeat)
+    );
 }
