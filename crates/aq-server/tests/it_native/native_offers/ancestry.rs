@@ -1821,3 +1821,44 @@ async fn unpublished_fast_forward_sibling_race_can_retry_fresh_without_recreatin
     );
     assert!(bases.contains(&OLD.to_owned()) && bases.contains(&NEW.to_owned()));
 }
+
+#[tokio::test]
+async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref() {
+    use aq_role_settings::refusals::{self, OfferRefusal, RefusedTask, SourceFailure};
+    let f = Fixture::new(true, false).await;
+    let (state, pool) = (&f.case.env.env.state, &f.case.env.env.pool);
+    let task = f.case.env.lineage.task_id;
+    let now = (state.clock)().timestamp_millis();
+    refusals::record(
+        pool,
+        RefusedTask {
+            task,
+            project: f.case.env.lineage.project_id,
+        },
+        &OfferRefusal::SourceObservation {
+            reason: SourceFailure::ExportUnavailable,
+        },
+        now - 30_000,
+    )
+    .await;
+    f.retention_fault.store(3, Ordering::SeqCst);
+    let mut sweep = agent_access::human::offer_waits::Sweep::default();
+    sweep.tick(state).await.unwrap();
+    let reason = refusals::shown(pool, task).await.unwrap();
+    assert_eq!(reason["reason"], "commit_mismatch", "{reason}");
+    assert_eq!(reason["recorded_at_ms"], now);
+    f.retention_fault.store(0, Ordering::SeqCst);
+    // Make the next check due without expiring the synthetic worker inventory.
+    sqlx::query("UPDATE task_offer_refusals SET recorded_at_ms=$2 WHERE task_id=$1")
+        .bind(task)
+        .bind(now - 30_000)
+        .execute(pool)
+        .await
+        .unwrap();
+    sweep.tick(state).await.unwrap(); // wrap the cursor
+    sweep.tick(state).await.unwrap();
+    assert!(refusals::shown(pool, task).await.is_none());
+    let offer = f.offer().await;
+    assert_eq!(offer.offered.lifecycle_binding.task_id, task);
+    assert_eq!(f.granted_base(&offer).await.as_deref(), Some(OLD));
+}
