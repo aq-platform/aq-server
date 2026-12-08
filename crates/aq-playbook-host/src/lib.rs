@@ -705,8 +705,11 @@ fn reconcile_delivery<S: Storage>(
         let Some(answer) = host.reconcile_delivery(&intent) else {
             continue;
         };
-        let close = matches!(&answer, DispatchResult::Rejected { reason } if reason == DELIVERY_ADMISSION_EXPIRED);
-        if !close
+        let closure = match &answer {
+            DispatchResult::Rejected { reason } if delivery_closed(&intent, reason) => Some(reason),
+            _ => None,
+        };
+        if closure.is_none()
             && !matches!(
                 answer,
                 DispatchResult::Accepted { .. } | DispatchResult::Completed { .. }
@@ -715,7 +718,8 @@ fn reconcile_delivery<S: Storage>(
             continue;
         }
         let at = host.transition_time(now_ms).max(now_ms);
-        if !close || intent.reason.as_deref() != Some(DELIVERY_ADMISSION_EXPIRED) {
+        let close = closure.is_some();
+        if closure.is_none_or(|reason| intent.reason.as_ref() != Some(reason)) {
             engine
                 .record_result(&intent.id, answer, at)
                 .map_err(engine_error)?;
@@ -733,6 +737,14 @@ fn reconcile_delivery<S: Storage>(
 }
 
 pub const DELIVERY_ADMISSION_EXPIRED: &str = "delivery_request_expired_before_admission";
+
+/// Recovery found a definite refusal in the host ledger for this read.
+pub const DELIVERY_READ_REFUSED: &str = "delivery_read_refused";
+
+fn delivery_closed(intent: &Intent, reason: &str) -> bool {
+    reason == DELIVERY_ADMISSION_EXPIRED
+        || (intent.command.name == "work.read" && reason == DELIVERY_READ_REFUSED)
+}
 
 /// The reason a host gives when it refuses a command because the command's
 /// deadline had passed before the host started it. Nothing was done, so a
@@ -922,7 +934,10 @@ fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Resul
         if !DELIVERY_RECOVERY_COMMANDS.contains(&intent.command.name.as_str())
             || !(blocked_rejection
                 || (intent.status == IntentStatus::Rejected
-                    && intent.reason.as_deref() == Some(DELIVERY_ADMISSION_EXPIRED))
+                    && intent
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| delivery_closed(intent, reason)))
                 || matches!(
                     intent.status,
                     IntentStatus::Dispatched | IntentStatus::Unknown
