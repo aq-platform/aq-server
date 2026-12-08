@@ -96,6 +96,7 @@
     {"path": "/api/v1/performance/tasks/{id}", "class": "owner_admin", "note": "Owner-only dashboard read of task metrics subject to project and task visibility."},
     {"path": "/api/v1/results/{id}/evidence-waivers", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/v1/results/{id}/follow", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
+    {"path": "/api/v1/swarm/allocations", "class": "owner_admin", "note": "Owner-only dashboard snapshot of worker allocations and slot availability, with authorization rechecked before the response."},
     {"path": "/api/v1/terminals/{terminal}/access", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/v1/terminals/{terminal}/mutations", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/v1/threads/{id}/resolve", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},

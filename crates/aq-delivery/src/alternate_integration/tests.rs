@@ -341,6 +341,89 @@ async fn a_task_pr_from_before_the_attempt_base_cannot_hide_a_recovery_pr() {
     assert_eq!(candidate.evidence["retained_head"], retained);
 }
 
+/// A small byte budget models the production failure without a multi-MiB fixture.
+struct LimitedRepo<'a>(&'a Pr438);
+
+#[async_trait::async_trait]
+impl Lineage for LimitedRepo<'_> {
+    async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.0.repo.contains(ancestor, descendant).await
+    }
+
+    async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
+        let patch = self.0.repo.patch(base, target).await?;
+        if base == self.0.retained && patch.size > 1 {
+            return Err(PatchError::LimitExceeded { limit: 1 });
+        }
+        Ok(patch)
+    }
+
+    async fn original_paths_patch(
+        &self,
+        original: &Patch,
+        target: &str,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        use sha2::{Digest, Sha256};
+        assert_eq!(original.base, self.0.initial);
+        assert_eq!(original.target, self.0.retained);
+        let diff = std::process::Command::new("git")
+            .current_dir(self.0.repo.path())
+            .args([
+                "diff",
+                "--binary",
+                "--full-index",
+                &original.target,
+                target,
+                "--",
+                "host_rejection.rs",
+            ])
+            .output()
+            .unwrap();
+        assert!(diff.status.success());
+        Ok((
+            Patch {
+                base: original.target.clone(),
+                target: target.into(),
+                size: diff.stdout.len() as u64,
+                sha256: hex::encode(Sha256::digest(&diff.stdout)),
+                bytes: diff.stdout,
+            },
+            hex::encode(Sha256::digest(b"host_rejection.rs\0")),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn oversized_history_preserves_review_and_refuses_a_revert() {
+    let c = pr438();
+    for content in [EDITED, FILE] {
+        let main = c.repo.write("host_rejection.rs", content).commit();
+        let forge = Arc::new(Forge::new(
+            vec![pull(438, "verify/449148a", &c.verify, &c.merge)],
+            &main,
+        ));
+        let delivery = Delivery::new(Arc::new(NoGit), forge);
+        let result = observe(
+            &delivery,
+            &target(),
+            &identity(ORIGINAL, &c.retained),
+            &c.initial,
+            &main,
+            &LimitedRepo(&c),
+        )
+        .await;
+        if content == EDITED {
+            let found = result.unwrap();
+            assert!(!found.review.is_empty());
+            let selections = &found.evidence["original_paths_selection_sha256"];
+            assert!(selections["later"].is_string());
+            assert_eq!(selections["later"], selections["carried"]);
+        } else {
+            assert_eq!(refusal(result), REVERTED);
+        }
+    }
+}
+
 /// The production refusal: a later edit of a file the result changed. It is
 /// named for a specific review, with the evidence, instead of being refused.
 #[tokio::test]

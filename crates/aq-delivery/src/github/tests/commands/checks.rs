@@ -86,6 +86,38 @@ fn the_wait_is_bounded_by_the_longest_check_wait_setting() {
 }
 
 #[tokio::test]
+async fn a_legacy_wait_holds_explicitly_when_the_owner_moves_the_pr_head() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    mock.reply(
+        200,
+        vec![],
+        pull(
+            7,
+            json!({"head":{"ref":format!("aq/{TASK}"),"sha":sha('b')}}),
+        ),
+    );
+    let run = delivery
+        .step(
+            FrozenCommand::new(
+                Uuid::new_v4(),
+                "pull_request.await_checks",
+                &json!({"pull_request":7,"result_head":sha('a'),"deadline_at_ms":5000}),
+            ),
+            &target(),
+            1000,
+        )
+        .await
+        .unwrap();
+    let held = done(run.step.expect("a changed head must not silently wait"));
+    assert_eq!(held.outcome, "conflict");
+    assert_eq!(held.diagnostic, Some(crate::commands::PR_HEAD_HOLD));
+    assert!(held.detail.unwrap().contains("Retry delivery"));
+    assert!(run.observed.unwrap().checks_head.is_none());
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
 async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repair() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;

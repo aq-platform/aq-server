@@ -282,6 +282,24 @@ async fn a_waiting_task_at_the_head_does_not_hide_the_ready_tasks_behind_it() {
     assert!(wanted.contains(&c.env.lineage.task_id) && wanted.contains(&c.second_task));
 }
 
+/// A released head task can be offered again immediately. The next poll
+/// still reaches the eligible task on page two before repeating the head.
+#[tokio::test]
+async fn successful_head_offer_yields_to_the_next_ready_page() {
+    let c = setup().await;
+    c.mode.store(11, Ordering::SeqCst);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    let first = page.offers.remove(0).offered.offer;
+    assert_eq!(first.manifest.bindings.task_id, c.env.lineage.task_id);
+    fail_and_release(&c, first.binding.attempt_id).await;
+    assert_eq!(offered_task(&c).await, c.second_task);
+}
+
 /// Tasks recorded as waiting for a route.
 async fn waiting(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM route_needed_emissions")
@@ -661,7 +679,7 @@ async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() 
 async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_routes() {
     for source in ["owner", "router"] {
         let c = two_provider_capacity_case().await;
-        let legacy = json!({"c":"standard-high","h":["opencode"],"p":["fixture-a"],"pf":[],
+        let legacy = json!({"c":"standard-high","h":[roles::HARNESS],"p":["fixture-a"],"pf":[],
             "l":null,"i":"pinned","d":null,"s":source,"n":1});
         *c.metadata.lock().unwrap() = json!({"aq:route": legacy});
         limits(&c, 0, 1).await;
@@ -670,6 +688,24 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
         assert_eq!(holds(&c).await, 0);
         assert_eq!(skips(&c).await, 0);
     }
+}
+
+/// A current owner route (`task.route.set` stores `i: any`) limits the harnesses: the
+/// preferred open cell on another harness is not chosen, and with no capacity on the
+/// required harness the task waits instead of taking the alternate.
+#[tokio::test]
+async fn provider_capacity_honors_a_current_owner_harness_route() {
+    let owner = |h: &str| json!({"c":"standard-high","h":[h],"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner("claude")});
+    limits(&c, 1, 1).await;
+    provider_offer(&c, "anthropic", "model-b").await;
+    drop(c);
+
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner("opencode")});
+    limits(&c, 0, 1).await;
+    assert_capacity_wait(&c).await;
 }
 
 #[tokio::test]

@@ -971,6 +971,14 @@ within each reason; they describe the observed ready page, not an exhaustive
 inventory of all affected tasks. Reasons are bounded to five per finding, with
 `project_node_ineligible` retained first when present.
 
+Each worker poll starts a project's ready scan at the saved cursor, reads eight
+tasks per page, and considers at most two pages for that project. A successful
+offer also advances the cursor. On a stable set of seven pages, seven successive
+polls that scan the project therefore visit every page, even if the first page
+always supplies work. The cursor wraps at the end and resets on server restart.
+Priority orders candidates within the page; worker eligibility and task holds
+still determine whether a visited candidate receives an offer.
+
 `zero_available_slots` means the polling node advertised zero available slots.
 It blocks offers for that poll; free slots on another node or at another sample
 time do not clear that constraint. Check the node's advertised capacity and

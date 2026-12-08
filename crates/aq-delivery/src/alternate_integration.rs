@@ -178,6 +178,24 @@ async fn candidate(
     }
 }
 
+async fn later_patch(
+    lineage: &dyn Lineage,
+    original: &Patch,
+    target: &str,
+) -> Result<(Patch, Option<String>)> {
+    match lineage.patch(&original.target, target).await {
+        Ok(patch) => Ok((patch, None)),
+        Err(PatchError::LimitExceeded { .. }) => {
+            let (patch, selection) = lineage
+                .original_paths_patch(original, target)
+                .await
+                .map_err(patch_error)?;
+            Ok((patch, Some(selection)))
+        }
+        Err(error) => Err(patch_error(error)),
+    }
+}
+
 /// Verify the integration of `identity`'s exact retained head through another
 /// pull request into `main`, the latest synced head of the protected base.
 /// `base` is the retained change's source base. Reads only.
@@ -211,20 +229,12 @@ pub async fn observe(
     if original.bytes.is_empty() {
         return Err(invalid(EMPTY));
     }
-    let later = lineage
-        .patch(&identity.head, main)
-        .await
-        .map_err(patch_error)?;
-    // What the pull request carried besides the retained commit, for example
-    // another task's change: judged here only through `later`.
-    let carried = if head == identity.head {
-        None
+    let (later, later_selection) = later_patch(lineage, &original, main).await?;
+    let (carried, carried_selection) = if head == identity.head {
+        (None, None)
     } else {
-        let carried = lineage
-            .patch(&identity.head, head)
-            .await
-            .map_err(patch_error)?;
-        Some(carried.sha256)
+        let (patch, selection) = later_patch(lineage, &original, head).await?;
+        (Some(patch.sha256), selection)
     };
     let (review, edits) = match later_edits(&original.bytes, &later.bytes) {
         LaterEdits::Intact => (Vec::new(), json!({"state":"intact"})),
@@ -271,7 +281,7 @@ pub async fn observe(
     {
         return Err(invalid(CI_REQUIRED));
     }
-    let evidence = json!({
+    let mut evidence = json!({
         "route":ROUTE, "source_base":base, "retained_head":identity.head,
         "pull_request":pr.pull_request.number, "pull_request_url":pr.pull_request.url,
         "head_branch":pr.head_branch, "pull_request_head":head, "merge_sha":merge,
@@ -281,6 +291,10 @@ pub async fn observe(
         "later_edits":edits, "required_checks":checks.required,
         "pull_request_ci":"passed", "main_ci":"passed"
     });
+    if later_selection.is_some() || carried_selection.is_some() {
+        evidence["original_paths_selection_sha256"] =
+            json!({"later":later_selection,"carried":carried_selection});
+    }
     Ok(Integration {
         original,
         later,

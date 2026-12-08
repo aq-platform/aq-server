@@ -290,9 +290,21 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             row
         })
         .collect();
+    // The result's delivery hold, if any, so that a supervisor finds the
+    // decision that stopped its delivery events next to its operations.
+    let hold: Option<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT decision,reason,decided_at_ms FROM delivery_decisions WHERE result_id=$1 AND task_id=$2",
+    )
+    .bind(identity.report_id)
+    .bind(identity.task_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let decision = hold.map(
+        |(decision, reason, at)| json!({"decision":decision,"reason":reason,"decided_at_ms":at}),
+    );
     Ok(
-        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
+        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -962,6 +974,11 @@ async fn hold_when_bounded(db: &mut PgConnection, current: Current<'_>, now_ms: 
 /// The delivery hold reason of a publication refused the Settings-bounded number of times.
 pub const PUBLICATION_HOLD: &str = "publication_stuck";
 
+/// The delivery hold reason of a result whose publication was refused before
+/// dispatch, with the same reason, the Settings-bounded number of times
+/// (`crate::commands::retired`).
+pub const REFUSAL_HOLD: &str = "publication_refused";
+
 /// The host's own observation of the current dispatch, recorded like an owner's
 /// (actor nil). `None` when no dispatch is recorded or a check refuses it.
 async fn observe_dispatch(
@@ -1103,12 +1120,14 @@ pub async fn authorize_redispatch_for(
             "the exact result is already published",
         ));
     }
+    // Either publication hold: refusals after dispatch or before it.
     let cleared = sqlx::query(
-        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3",
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason IN ($3,$4)",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
     .bind(PUBLICATION_HOLD)
+    .bind(REFUSAL_HOLD)
     .execute(&mut *tx)
     .await?
     .rows_affected()
