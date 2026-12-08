@@ -30,6 +30,27 @@ pub(super) struct Pending {
     publication_at: Option<i64>,
     publication_note: Option<String>,
     pub held_event: Option<Uuid>,
+    /// A result waiting for a publication destination another operation holds.
+    destination: Option<Waiting>,
+}
+
+/// The owning operation, or else the next reconciliation of a waiting result.
+struct Waiting {
+    owner: Option<Uuid>,
+    next_check_ms: i64,
+}
+impl Waiting {
+    fn evidence(&self) -> String {
+        match self.owner {
+            Some(owner) => format!(
+                "publication destination is held by operation {owner}; the result resumes when it is released"
+            ),
+            None => format!(
+                "publication destination is free; the waiting result resumes at the reconciliation due at {} ms",
+                self.next_check_ms
+            ),
+        }
+    }
 }
 
 impl Pending {
@@ -119,10 +140,12 @@ impl Pending {
             mechanism: mechanism.into(),
             since_ms,
             expected_by_ms: since_ms.saturating_add(window),
-            evidence: vec![format!(
+            evidence: std::iter::once(format!(
                 "stopped attempt {} retained result {}; {state}",
                 self.attempt, self.report
-            )],
+            ))
+            .chain(self.destination.as_ref().map(Waiting::evidence))
+            .collect(),
             facts,
         }
     }
@@ -168,6 +191,15 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 publication_at: row.try_get("publication_at")?,
                 publication_note: row.try_get("publication_note")?,
                 held_event: row.try_get("held_event")?,
+                destination: row
+                    .try_get::<bool, _>("destination_waiting")?
+                    .then(|| -> std::result::Result<_, sqlx::Error> {
+                        Ok(Waiting {
+                            owner: row.try_get("destination_owner")?,
+                            next_check_ms: row.try_get("destination_next_check")?,
+                        })
+                    })
+                    .transpose()?,
             })
         })
         .fetch_all(pool)

@@ -931,6 +931,12 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
         groups.len(),
         if groups.len() == 1 { "group" } else { "groups" },
     );
+    if findings
+        .iter()
+        .any(|f| matches!(f.signal, Signal::Hold | Signal::NeverStarted))
+    {
+        body.push_str(" Inspect any existing repair or live wait. When work is stuck, own one repair per cause. Verify a fresh attempt or delivery for the affected task. Send shared infrastructure failures to the global supervisor.");
+    }
     // Room for the closing line about what was cut.
     const MORE: usize = 64;
     let mut cut = 0;
