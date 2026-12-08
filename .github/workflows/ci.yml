@@ -33,6 +33,10 @@ jobs:
           persist-credentials: false
           # build-budget.py compares this tree with origin/main.
           fetch-depth: 0
+      - name: Check integrated workflow YAML for duplicate keys
+        run: |
+          /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+          /usr/bin/python3 scripts/check-workflow-keys.py
       - name: Install the pinned Rust toolchain
         run: |
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
