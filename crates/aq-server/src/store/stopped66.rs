@@ -1,7 +1,7 @@
 //! Schema-66 disposition storage and the two widened release guards.
 use super::{Result, StoreError};
 use sqlx::{Postgres, Transaction};
-const EXTERNAL: &str = include_str!("../../migrations/0242_profiled_external_settlements.sql");
+const EXTERNAL: &str = include_str!("../../migrations/0246_profiled_external_settlements.sql");
 
 fn corrupt() -> StoreError {
     StoreError::Corrupt("stopped disposition66 storage drift".into())
@@ -20,7 +20,7 @@ pub(super) fn guard_overrides(supported: u32) -> Result<Vec<(&'static str, &'sta
         "settlement_claim_guard",
     ] {
         guards.retain(|(existing, _)| *existing != name);
-        let body = if supported >= 242 {
+        let body = if supported >= 246 {
             aq_profiled_state::sql_function_body(EXTERNAL, name).ok_or_else(corrupt)?
         } else {
             function_body(name)?
@@ -63,7 +63,7 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, supported: u32)
             return Err(corrupt());
         }
     }
-    if supported >= 242 {
+    if supported >= 246 {
         validate_external(tx).await?;
     }
     Ok(())
