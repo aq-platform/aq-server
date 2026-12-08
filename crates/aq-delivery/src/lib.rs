@@ -21,6 +21,10 @@ mod dispatch;
 mod refs;
 use refs::{branch, destination_key, oid};
 mod policy;
+pub use policy::{
+    CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
+    ComparedCommitMetadata,
+};
 mod protocol;
 pub mod publication_evidence;
 mod reconcile;
