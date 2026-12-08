@@ -176,6 +176,7 @@ fn credentials() -> Vec<AuthorizedCredential> {
     [("a", "fixture-a"), ("b", "fixture-b")]
         .iter()
         .map(|(suffix, provider)| AuthorizedCredential {
+            kind: Default::default(),
             profile: artifact(&format!("account-{suffix}")),
             provider: (*provider).into(),
             account_reference: format!("billing-{suffix}"),

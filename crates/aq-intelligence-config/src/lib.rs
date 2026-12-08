@@ -258,6 +258,7 @@ impl CredentialConfig {
     }
     fn load(&self) -> Result<(AuthorizedCredential, Option<String>), String> {
         let mut credential = self.credential.clone();
+        credential.kind = self.kind;
         // Canonical order keeps policy-identical spellings digest-identical.
         credential.allowed_backends =
             aq_selection::canonical_allowed_backends(&self.allowed_backends);
@@ -311,6 +312,10 @@ impl IntelligenceConfig {
             return Err("invalid intelligence registry bounds/revision".into());
         }
         for harness in &self.qualified_harnesses {
+            if harness.harness == "antigravity" {
+                aq_selection::harness_catalog::validate_antigravity(harness)
+                    .map_err(|e| e.to_string())?;
+            }
             if harness.harness == "opencode" {
                 aq_selection::harness_catalog::validate_opencode(harness)
                     .map_err(|e| e.to_string())?;
@@ -521,6 +526,19 @@ mod tests {
         assert_eq!(found("claude-q").as_deref(), Some("claude"));
         assert_eq!(found("codex-q").as_deref(), Some("codex"));
         assert_eq!(found("opencode-q").as_deref(), Some("opencode"));
+        let mut antigravity = config.qualified_harnesses[2].clone();
+        antigravity.harness = "antigravity".into();
+        antigravity.cli_version = aq_selection::harness_catalog::ANTIGRAVITY_VERSION.into();
+        antigravity.adapter.id =
+            aq_selection::Text::new(aq_selection::harness_catalog::ANTIGRAVITY_ADAPTER).unwrap();
+        config.qualified_harnesses.push(antigravity);
+        config.validate().unwrap();
+        config.qualified_harnesses[3].cli_version = "unknown".into();
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "antigravity_version_unqualified"
+        );
+        config.qualified_harnesses.pop();
         let qualification = config.qualified_harnesses[2].qualification.clone();
         assert_eq!(
             config.installed_harnesses(&[qualification]).unwrap()[0].harness,
