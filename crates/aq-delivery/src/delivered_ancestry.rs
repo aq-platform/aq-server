@@ -22,7 +22,9 @@
 //!   and so is a patch this reader cannot parse exactly: unverifiable, never
 //!   delivered.
 
+mod renumbered;
 mod text_edits;
+pub use renumbered::Renumbering;
 use std::collections::BTreeMap;
 use text_edits::{Intermediate, TextEdits};
 
@@ -72,6 +74,20 @@ fn compose<'a>(away: Transition<'a>, into: Transition<'a>) -> Option<Transition<
     })
 }
 type Paths<'a> = BTreeMap<Vec<u8>, Transition<'a>>;
+/// One rename or copy section of a patch, with its text hunks (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Move<'a> {
+    rename: bool,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    body: Vec<&'a [u8]>,
+}
+/// A parsed patch: its per-path transitions and its rename and copy sections.
+#[derive(Default)]
+struct Parsed<'a> {
+    paths: Paths<'a>,
+    moves: Vec<Move<'a>>,
+}
 
 /// Why a patch was not taken as exact evidence.
 type Refusal = (&'static str, Option<Vec<u8>>);
@@ -256,7 +272,8 @@ impl<'a> Section<'a> {
         Ok(true)
     }
     /// The section as per-path transitions.
-    fn finish(self, paths: &mut Paths<'a>, intermediate: Intermediate) -> Result<(), Refusal> {
+    fn finish(self, parsed: &mut Parsed<'a>, intermediate: Intermediate) -> Result<(), Refusal> {
+        let (paths, moves) = (&mut parsed.paths, &mut parsed.moves);
         let (pre_blob, post_blob, same_mode) = match self.index {
             Some((pre, post, mode)) => (Some(pre), Some(post), mode),
             None => (None, None, None),
@@ -282,6 +299,12 @@ impl<'a> Section<'a> {
             (Some((rename, from)), Some((same, to)))
                 if rename == same && !self.created && !self.deleted =>
             {
+                moves.push(Move {
+                    rename,
+                    from: from.clone(),
+                    to: to.clone(),
+                    body: self.body,
+                });
                 if rename {
                     let pre = side(pre_blob.clone(), old_mode.clone());
                     put(
@@ -357,8 +380,8 @@ impl<'a> Section<'a> {
 }
 
 /// A full-index patch as per-path transitions.
-fn transitions(patch: &[u8], intermediate: Intermediate) -> Result<Paths<'_>, Refusal> {
-    let mut paths = Paths::new();
+fn transitions(patch: &[u8], intermediate: Intermediate) -> Result<Parsed<'_>, Refusal> {
+    let mut paths = Parsed::default();
     if patch.is_empty() {
         return Ok(paths);
     }
@@ -403,7 +426,10 @@ pub(crate) fn related(original: &[u8], amended: &[u8]) -> bool {
         transitions(original, Intermediate::After),
         transitions(amended, Intermediate::After),
     ) {
-        (Ok(original), Ok(amended)) => original.keys().any(|path| amended.contains_key(path)),
+        (Ok(original), Ok(amended)) => original
+            .paths
+            .keys()
+            .any(|path| amended.paths.contains_key(path)),
         _ => false,
     }
 }
@@ -427,6 +453,8 @@ fn attribute(
         Judged::Ambiguous("the same file changed again later")
     }
 }
+/// Why a file the original created and a later commit moved is not delivered.
+const MOVED_CREATION: &str = "a created file moved later";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Judged {
     Intact,
@@ -462,7 +490,7 @@ fn judge(then: &Transition<'_>, later: &Transition<'_>) -> Result<Judged, &'stat
     Ok(match (then.pre.present, at_head.present) {
         // A creation: undone only by deleting the path (not by moving it).
         (false, true) if !now.present && !later.moved => Judged::Reverted,
-        (false, true) if !now.present => Judged::Ambiguous("a created file moved later"),
+        (false, true) if !now.present => Judged::Ambiguous(MOVED_CREATION),
         (false, true) => Judged::Ambiguous("a created file changed later"),
         // A deletion: undone by the exact pre-change file at the path.
         (true, false) => {
@@ -506,6 +534,18 @@ fn judge(then: &Transition<'_>, later: &Transition<'_>) -> Result<Judged, &'stat
 /// Both are `git_diff_binary_full_index_v1` patches; `later` is empty when the
 /// original head is the published main.
 pub fn survival(original: &[u8], later: &[u8]) -> Survival {
+    judge_patches(original, later, false).0
+}
+
+/// [`survival`], except that a migration the original created and the later
+/// history only renumbered (see [`Renumbering`]) counts as intact. Every other
+/// path is judged exactly as [`survival`] judges it. Returns the renumberings
+/// it accepted, in path order, for the caller's receipt.
+pub fn survival_renumbered(original: &[u8], later: &[u8]) -> (Survival, Vec<Renumbering>) {
+    judge_patches(original, later, true)
+}
+
+fn judge_patches(original: &[u8], later: &[u8], renumber: bool) -> (Survival, Vec<Renumbering>) {
     let unverifiable = |(why, path): Refusal| Survival::Unverifiable {
         path: path.map(|p| String::from_utf8_lossy(&p).into_owned()),
         why,
@@ -515,29 +555,43 @@ pub fn survival(original: &[u8], later: &[u8]) -> Survival {
         transitions(later, Intermediate::Before),
     ) {
         (Ok(o), Ok(l)) => (o, l),
-        (Err(e), _) | (_, Err(e)) => return unverifiable(e),
+        (Err(e), _) | (_, Err(e)) => return (unverifiable(e), Vec::new()),
     };
     let mut worst = (Judged::Intact, None);
-    for (path, then) in &original {
-        let Some(after) = later.get(path) else {
+    let mut renumbered = Vec::new();
+    for (path, then) in &original.paths {
+        let Some(after) = later.paths.get(path) else {
             continue;
         };
-        let judged = match judge(then, after) {
+        let mut judged = match judge(then, after) {
             Ok(j) => j,
-            Err(why) => return unverifiable((why, Some(path.clone()))),
+            Err(why) => return (unverifiable((why, Some(path.clone()))), Vec::new()),
         };
+        if renumber && judged == Judged::Ambiguous(MOVED_CREATION) {
+            judged = match renumbered::judge(path, then, after, &later) {
+                Ok(renumbering) => {
+                    renumbered.push(renumbering);
+                    Judged::Intact
+                }
+                Err(why) => Judged::Ambiguous(why),
+            };
+        }
         if judged.rank() > worst.0.rank() {
             worst = (judged, Some(path));
         }
     }
     let path = worst.1.map(|p| String::from_utf8_lossy(p).into_owned());
-    match worst.0 {
+    let survival = match worst.0 {
         Judged::Intact => Survival::Intact,
         Judged::Reverted => Survival::Reverted {
             path: path.unwrap_or_default(),
         },
         Judged::Ambiguous(why) => Survival::Unverifiable { path, why },
+    };
+    if survival != Survival::Intact {
+        renumbered.clear();
     }
+    (survival, renumbered)
 }
 
 #[cfg(test)]
