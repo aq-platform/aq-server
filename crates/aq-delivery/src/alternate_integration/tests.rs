@@ -250,6 +250,48 @@ fn pr438() -> Pr438 {
 }
 
 #[tokio::test]
+async fn an_earlier_merged_task_pr_does_not_hide_the_retained_integration() {
+    let c = pr438();
+    let id = identity(ORIGINAL, &c.retained);
+    let mut forge = Forge::new(
+        vec![pull(557, "recover/later", &c.verify, &c.merge)],
+        &c.merge,
+    );
+    forge.prior_task_head = Some(c.initial.clone());
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let candidate =
+        reviewed_revision::observe(&delivery, &target(), &id, &c.initial, &c.merge, &c.repo)
+            .await
+            .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 557);
+    assert_eq!(candidate.evidence["retained_head"], c.retained);
+}
+
+#[tokio::test]
+async fn a_task_pr_from_before_the_attempt_base_cannot_hide_a_recovery_pr() {
+    let repo = Repo::new();
+    repo.write("file.rs", FILE).commit();
+    let earlier = repo
+        .on("original-task")
+        .write("earlier.rs", "earlier\n")
+        .commit();
+    let base = repo.switch("main").write("base.rs", "base\n").commit();
+    let retained = repo.on("recover").write("file.rs", CHANGED).commit();
+    repo.switch("main");
+    repo.merge("original-task");
+    let main = repo.merge("recover");
+    let mut forge = Forge::new(vec![pull(564, "recover", &retained, &main)], &main);
+    forge.prior_task_head = Some(earlier);
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let id = identity(ORIGINAL, &retained);
+    let candidate = reviewed_revision::observe(&delivery, &target(), &id, &base, &main, &repo)
+        .await
+        .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 564);
+    assert_eq!(candidate.evidence["retained_head"], retained);
+}
+
+#[tokio::test]
 async fn a_verification_branch_integration_of_the_retained_head_is_verified() {
     let c = pr438();
     let id = identity(ORIGINAL, &c.retained);
@@ -298,48 +340,6 @@ async fn a_verification_branch_integration_of_the_retained_head_is_verified() {
     assert_eq!(candidate.evidence, found.evidence);
     assert_eq!(candidate.change.sha256, found.original.sha256);
     assert_eq!(candidate.correction.sha256, found.later.sha256);
-}
-
-#[tokio::test]
-async fn an_earlier_merged_task_pr_does_not_hide_the_retained_integration() {
-    let c = pr438();
-    let id = identity(ORIGINAL, &c.retained);
-    let mut forge = Forge::new(
-        vec![pull(557, "recover/later", &c.verify, &c.merge)],
-        &c.merge,
-    );
-    forge.prior_task_head = Some(c.initial.clone());
-    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
-    let candidate =
-        reviewed_revision::observe(&delivery, &target(), &id, &c.initial, &c.merge, &c.repo)
-            .await
-            .unwrap();
-    assert_eq!(candidate.evidence["pull_request"], 557);
-    assert_eq!(candidate.evidence["retained_head"], c.retained);
-}
-
-#[tokio::test]
-async fn a_task_pr_from_before_the_attempt_base_cannot_hide_a_recovery_pr() {
-    let repo = Repo::new();
-    repo.write("file.rs", FILE).commit();
-    let earlier = repo
-        .on("original-task")
-        .write("earlier.rs", "earlier\n")
-        .commit();
-    let base = repo.switch("main").write("base.rs", "base\n").commit();
-    let retained = repo.on("recover").write("file.rs", CHANGED).commit();
-    repo.switch("main");
-    repo.merge("original-task");
-    let main = repo.merge("recover");
-    let mut forge = Forge::new(vec![pull(564, "recover", &retained, &main)], &main);
-    forge.prior_task_head = Some(earlier);
-    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
-    let id = identity(ORIGINAL, &retained);
-    let candidate = reviewed_revision::observe(&delivery, &target(), &id, &base, &main, &repo)
-        .await
-        .unwrap();
-    assert_eq!(candidate.evidence["pull_request"], 564);
-    assert_eq!(candidate.evidence["retained_head"], retained);
 }
 
 /// A small byte budget models the production failure without a multi-MiB fixture.
