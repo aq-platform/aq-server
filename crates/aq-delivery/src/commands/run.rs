@@ -23,12 +23,23 @@ impl<'a> FrozenCommand<'a> {
     fn task(&self) -> Option<Uuid> {
         Uuid::parse_str(self.text("task")?).ok()
     }
-    fn open(&self) -> Option<OpenPullRequest<'a>> {
+    fn open<'b>(&self, retired: &'b [u64]) -> Option<OpenPullRequest<'b>>
+    where
+        'a: 'b,
+    {
         Some(OpenPullRequest {
             title: self.text("title")?,
             body: self.text("body")?,
             known_pr: self.number(),
+            retired,
         })
+    }
+    /// The finished pull requests the frozen request retired (task 5e6ef613).
+    fn retired(&self) -> Vec<u64> {
+        self.request["retired_pull_requests"]
+            .as_array()
+            .map(|numbers| numbers.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default()
     }
     /// A merge's place in a merge queue as its request froze it. A request
     /// frozen without a queue deadline has none to wait.
@@ -58,7 +69,11 @@ impl<'a> FrozenCommand<'a> {
         let refresh = self.request.get("refresh").map(Refresh::from_request);
         if let Some(number) = self.number() {
             match delivery.github.pull_request(&target.github, number).await {
-                Ok(pr) if pr.state == PullRequestState::Merged && result == pr.head_sha => {
+                Ok(pr)
+                    if pr.state == PullRequestState::Merged
+                        && pr.base_branch == target.default_branch
+                        && result == pr.head_sha =>
+                {
                     return Some(Step::Done(Completion::new(
                         "published",
                         json!({"head":pr.head_sha}),
@@ -67,6 +82,7 @@ impl<'a> FrozenCommand<'a> {
                 // A refresh AQ made of this result counts as its publication: never push over it.
                 Ok(pr)
                     if pr.state != PullRequestState::Closed
+                        && pr.base_branch == target.default_branch
                         && result != pr.head_sha
                         && delivery.accepts(target, (result, refresh), &pr).await =>
                 {
@@ -80,7 +96,10 @@ impl<'a> FrozenCommand<'a> {
                 Err(_) => return Some(Step::Retry("observe the retained pull request".into())),
             }
         }
-        None
+        delivery
+            .observe_publication(target, self.task()?, result)
+            .await
+            .map(|receipt| Step::Done(Delivery::observed_publication_completion(result, &receipt)))
     }
     async fn branch(self, delivery: &Delivery, target: &DeliveryTarget, task: Uuid) -> Step {
         if let Some(step) = self.branch_preflight(delivery, target).await {
@@ -164,6 +183,7 @@ impl<'a> FrozenCommand<'a> {
             self.request["check_log_bytes"].as_u64().unwrap_or(0),
         )
         .for_head(self.text("result_head"), frozen.is_some())
+        .with_owner(self.request["pr_head_owner_id"].as_u64())
         .with_refresh(self.request.get("refresh").map(Refresh::from_request));
         let poll = delivery
             .await_checks_step(target, request, (now_ms, deadline))
@@ -234,7 +254,8 @@ impl Delivery {
             "main.sync" => self.main_sync(command.operation, target).await,
             "branch.publish" => command.branch(self, target, command.task()?).await,
             "pull_request.open" => {
-                self.pull_request_open(target, command.task()?, command.open()?)
+                let retired = command.retired();
+                self.pull_request_open(target, command.task()?, command.open(&retired)?)
                     .await
             }
             "pull_request.merge" => {

@@ -55,6 +55,13 @@ pub async fn assess_task_in(
     {
         return Ok(Assessment::Blocked(held));
     }
+    // H5: a retained parked predecessor keeps its claim until its wait is ready.
+    if let Some(r) = assessment.replacement()
+        && r.needs_release
+        && let Some(held) = crate::hibernation::claim_hold(conn, r.predecessor, now).await?
+    {
+        return Ok(Assessment::Blocked(held));
+    }
     Ok(assessment)
 }
 
@@ -307,6 +314,15 @@ pub async fn release_as(
     if locked.predecessor != replacement.predecessor {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
     }
+    if locked.needs_release
+        && crate::hibernation::claim_hold(&mut tx, locked.predecessor, now)
+            .await?
+            .is_some()
+    {
+        return Err(AppError::Conflict(
+            "suspended predecessor keeps its task claim until its wait is ready".into(),
+        ));
+    }
     if let Some(plan) = &integration {
         super::local_integration::record(&mut tx, plan).await?;
     }
@@ -400,7 +416,8 @@ pub async fn fresh_base(
     let checked = required.verify_or_refresh(&follower, &request.base.hex, None);
     Ok(matches!(
         checked.await,
-        Err(DeliveryAncestryWait::MergeMissingFromBase { .. })
+        Err(DeliveryAncestryWait::MergeMissingFromBase { .. }
+            | DeliveryAncestryWait::PrerequisiteNotDelivered { .. })
     ))
 }
 

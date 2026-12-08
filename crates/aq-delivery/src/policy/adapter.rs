@@ -33,6 +33,84 @@ pub struct PullRequest {
     pub mergeability: Mergeability,
 }
 
+/// A task branch's pull request into a base branch, as the forge's detail
+/// read reports it: the branch it came from and, once merged, its merge commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskPullRequest {
+    pub pull_request: PullRequest,
+    /// The short head branch name (`aq/<task>`).
+    pub head_branch: String,
+    /// GitHub's `merge_commit_sha` of a merged pull request.
+    pub merge_sha: Option<String>,
+}
+
+/// A merged pull request whose commits include a given commit, as the
+/// forge's commit association and detail read report it (task 27bbf312).
+/// It may come from any branch, including another task's or a fork's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitPullRequest {
+    pub pull_request: PullRequest,
+    /// The short head branch name.
+    pub head_branch: String,
+    /// The head repository's `owner/name`; `None` when the forge omits it
+    /// (a deleted fork).
+    pub head_repository: Option<String>,
+    /// GitHub's `merge_commit_sha` of the merged pull request.
+    pub merge_sha: Option<String>,
+}
+
+/// Whether a branch is protected (classic protection or an active ruleset),
+/// and the check names that protection requires before a merge.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseProtection {
+    pub protected: bool,
+    pub required_checks: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ComparedCommit {
+    pub sha: String,
+    pub parents: Vec<CommitOid>,
+    pub author: Option<CommitAuthor>,
+    pub committer: Option<CommitAuthor>,
+    pub commit: ComparedCommitMetadata,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitOid {
+    pub sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitAuthor {
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ComparedCommitMetadata {
+    pub verification: Option<CommitVerification>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitVerification {
+    pub verified: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitComparison {
+    pub ahead_by: usize,
+    pub behind_by: usize,
+    pub merge_base_commit: CommitOid,
+    pub commits: Vec<ComparedCommit>,
+}
+
+impl CommitComparison {
+    pub fn descends_from(&self, head: &str) -> bool {
+        self.ahead_by > 0 && self.behind_by == 0 && self.merge_base_commit.sha == head
+    }
+}
+
 /// Check results for a PR's current head.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Checks {
@@ -110,6 +188,10 @@ pub enum MergeOutcome {
     NotMergeable {
         message: String,
     },
+    /// GitHub recorded an explicit removal from the merge queue.
+    QueueRemovedManually {
+        actor: Option<String>,
+    },
     /// In the base branch's merge queue: enqueued now or earlier. Look again.
     Queued,
     /// GitHub refused the merge (or the enqueue) while the checks the base
@@ -132,7 +214,7 @@ pub enum MergeOutcome {
 
 /// What a merge into a branch that requires a merge queue needs besides the
 /// head: when the operation began, so that only a removal from the queue
-/// after it counts, and whether its wait is over (take it out, enqueue none).
+/// after it counts, and whether the deadline for a new enqueue has passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QueueWait {
     pub since_ms: i64,
@@ -162,10 +244,63 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// [`Self::open_or_find`], skipping the pull requests `retired` names:
+    /// finished pull requests of earlier results of the same task branch
+    /// (task 5e6ef613). A new result of the branch gets a new pull request.
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        let _ = retired;
+        self.open_or_find(repo, head_branch, base_branch, title, body)
+            .await
+    }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// The one merged pull request from `head_branch` into `base_branch`,
+    /// read without any write. `None` when none of them merged; more than one
+    /// merged pull request for the same branch is a protocol error.
+    async fn merged_task_pull_request(
+        &self,
+        _repo: &GitHubRepository,
+        _head_branch: &str,
+        _base_branch: &str,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// The merged pull requests into `base_branch` whose commits include
+    /// `sha`, read without any write. An empty list when the forge knows no
+    /// such pull request; more than a bounded number is a protocol error.
+    async fn commit_pull_requests(
+        &self,
+        _repo: &GitHubRepository,
+        _sha: &str,
+        _base_branch: &str,
+    ) -> GitHubResult<Vec<CommitPullRequest>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Whether `branch` is protected, and the checks its protection requires.
+    async fn base_protection(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<BaseProtection> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Every reported check and commit status on the default branch head.
     async fn default_branch_checks(
+        &self,
+        _repo: &GitHubRepository,
+        _branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// All reported checks, including the required App-pinned checks, on the
+    /// current protected base. Used when reviewing an integrated revision.
+    async fn protected_branch_checks(
         &self,
         _repo: &GitHubRepository,
         _branch: &str,
@@ -235,6 +370,16 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _sha: &str,
     ) -> GitHubResult<Vec<String>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Compare immutable commits. When requested, include the complete ahead set.
+    async fn compare_commits(
+        &self,
+        _repo: &GitHubRepository,
+        _base: &str,
+        _head: &str,
+        _include_commits: bool,
+    ) -> GitHubResult<CommitComparison> {
         Err(GitHubApiError::Unconfigured)
     }
     /// Where git fetches and pushes the repository, with the HTTP header that

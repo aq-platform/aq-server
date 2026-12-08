@@ -34,6 +34,7 @@ pub mod offer_assembly;
 pub mod owner_retry;
 pub mod platform_retry;
 pub mod recent;
+pub mod skip_memo;
 pub mod slots;
 
 /// First `state_format_version` with these tables.
@@ -498,8 +499,13 @@ pub async fn set_desired(
 /// machine otherwise kept taking offers while the owner saw the machine
 /// draining (task 9d2a04a6). A report can only add this hold, never lift one.
 pub async fn accepts_new_work(conn: &mut PgConnection, node: Uuid) -> Result<bool, Error> {
-    let row = sqlx::query(
-        "SELECT n.machine_key, c.desired FROM nodes n \
+    Ok(desired_for_node(conn, node).await? == DesiredState::Running)
+}
+
+/// Desired state used at admission, including the machine reported by a keyless node.
+pub async fn desired_for_node(conn: &mut PgConnection, node: Uuid) -> Result<DesiredState, Error> {
+    let desired: Option<String> = sqlx::query_scalar(
+        "SELECT c.desired FROM nodes n \
          LEFT JOIN node_machine_reports r ON r.node_id = n.id AND n.machine_key IS NULL \
          LEFT JOIN machine_controls c \
            ON c.machine_key = COALESCE(n.machine_key, r.report #>> '{machine,key}') \
@@ -509,8 +515,9 @@ pub async fn accepts_new_work(conn: &mut PgConnection, node: Uuid) -> Result<boo
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(Error::NotFound)?;
-    let desired: Option<String> = row.try_get("desired")?;
-    Ok(desired.is_none_or(|d| d == "running"))
+    desired
+        .as_deref()
+        .map_or(Ok(DesiredState::Running), desired_of)
 }
 
 /// The offer gate of a polling node: why it gets no new offer, or None. Holds
@@ -785,3 +792,5 @@ pub async fn attempt_released(pool: &sqlx::PgPool, attempt: uuid::Uuid, node: uu
 }
 
 pub mod task_needs;
+
+pub mod slot_availability;

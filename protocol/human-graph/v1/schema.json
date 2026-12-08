@@ -990,6 +990,14 @@
             ],
             "description": "When the server last recorded an observation event of the attempt, in epoch milliseconds; null when none has arrived. A granted attempt with a null or old value is silent: a hung launch or a quiet run."
           },
+          "assignment_generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The assignment generation of the attempt's launch binding: the value `result.delivery.ancestry` and `result.delivery.merged` name for this attempt's result. Null only when the attempt's record carries none."
+          },
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           }
@@ -1000,7 +1008,8 @@
           "session_id",
           "status",
           "node_id",
-          "last_event_at_ms"
+          "last_event_at_ms",
+          "assignment_generation"
         ],
         "additionalProperties": false
       },
@@ -1243,6 +1252,24 @@
                   ],
                   "additionalProperties": false
                 }
+              },
+              "offer_assembly": {
+                "type": "object",
+                "description": "Live scheduling observation of the current process-local offer assembler. The task and project are those of this work read.",
+                "properties": {
+                  "claim_id": { "type": "string", "format": "uuid" },
+                  "poll_operation_id": { "type": "string", "format": "uuid" },
+                  "owner_node": { "type": "string", "format": "uuid" },
+                  "owner_slot": { "type": "integer", "minimum": 1 },
+                  "stage": { "type": "string", "minLength": 1, "maxLength": 96 },
+                  "waiting_for": { "type": "string", "minLength": 1, "maxLength": 96 },
+                  "git_operation_id": { "type": "string", "format": "uuid" },
+                  "wait_ms": { "type": "integer", "minimum": 0 },
+                  "stage_ms": { "type": "integer", "minimum": 0 },
+                  "claim_ms": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["claim_id", "poll_operation_id", "owner_node", "owner_slot", "stage", "waiting_for", "wait_ms", "stage_ms", "claim_ms"],
+                "additionalProperties": false
               },
               "reasons": {
                 "type": "array",
@@ -2231,6 +2258,9 @@
         "required": ["code", "provider", "intelligence_class", "message"],
         "additionalProperties": false
       },
+      "HumanSourceFailure": {
+        "enum": ["read_contention", "git_service_unavailable", "git_read_busy", "git_operation_failed", "git_transport", "git_protocol", "source_database", "binding_expired", "binding_changed", "binding_unverified", "policy_changed", "commit_mismatch", "retained_object_mismatch", "observation_expired", "invalid_observation", "export_unavailable", "export_mismatch"]
+      },
       "HumanOfferRefusalReason": {
         "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
         "oneOf": [
@@ -2266,6 +2296,57 @@
           {
             "type": "object",
             "properties": {
+              "code": { "const": "delivery_ancestry_wait" },
+              "wait": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["graph_context_incomplete", "merge_evidence_unavailable", "main_sync_unavailable", "source_base_changed"] }
+                    },
+                    "required": ["reason"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "const": "main_sync_failed" },
+                      "failure": { "$ref": "#/components/schemas/HumanSourceFailure" }
+                    },
+                    "required": ["reason", "failure"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["prerequisite_incomplete", "prerequisite_not_delivered"] },
+                      "prerequisite": { "type": "string", "format": "uuid" }
+                    },
+                    "required": ["reason", "prerequisite"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["ancestry_unavailable", "merge_missing_from_base"] },
+                      "prerequisite": { "type": "string", "format": "uuid" },
+                      "merge_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+                      "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+                    },
+                    "required": ["reason", "prerequisite", "merge_sha", "base"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "wait", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "code": { "enum": ["platform_text_missing"] },
               "environment": { "type": "string", "minLength": 1, "maxLength": 512 },
               "message": { "type": "string", "maxLength": 512 },
@@ -2295,6 +2376,42 @@
               "recorded_at_ms": { "type": "integer" }
             },
             "required": ["code", "environment", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "source_observation" },
+              "reason": { "$ref": "#/components/schemas/HumanSourceFailure" },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "reason", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "enum": ["environment_workers_ineligible"] },
+              "environment": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "capacity": {
+                "type": "object",
+                "properties": {
+                  "reporting_nodes": { "type": "integer", "minimum": 1 },
+                  "draining_nodes": { "type": "integer", "minimum": 0 },
+                  "stopped_nodes": { "type": "integer", "minimum": 0 },
+                  "unauthorized_nodes": { "type": "integer", "minimum": 0 },
+                  "offer_held_nodes": { "type": "integer", "minimum": 0 },
+                  "eligible_nodes": { "const": 0 },
+                  "eligible_idle_slots": { "const": 0 }
+                },
+                "required": ["reporting_nodes", "draining_nodes", "stopped_nodes", "unauthorized_nodes", "offer_held_nodes", "eligible_nodes", "eligible_idle_slots"],
+                "additionalProperties": false
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "observed_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "environment", "capacity", "message", "observed_at_ms"],
             "additionalProperties": false
           },
           {

@@ -8,8 +8,9 @@ use super::{
 };
 use super::{log_excerpt, log_tail};
 use crate::policy::{
-    BranchDeletion, Checks, ChecksState, GitHubAdapter, GitHubRepository, MergeMethod,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait,
+    BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, CommitPullRequest,
+    GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal, Mergeability,
+    PullRequest, PullRequestState, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checks;
+pub use checks::ProtectedChecks;
 mod merge;
 mod queue;
 
@@ -27,8 +29,14 @@ const GITHUB_MAX_PER_PAGE: usize = 100;
 #[derive(Deserialize)]
 struct WireRef {
     sha: String,
+    #[serde(default)]
+    repo: Option<PullRepository>,
     #[serde(rename = "ref")]
     name: String,
+}
+#[derive(Deserialize)]
+struct PullRepository {
+    full_name: String,
 }
 #[derive(Deserialize)]
 struct WireGitRef {
@@ -167,6 +175,32 @@ impl<'a> Session<'a> {
         }
         Ok(pull)
     }
+    /// The task branch's unique pull request into `base`, apart from the
+    /// `retired` ones (finished pull requests of the branch's earlier results).
+    async fn find_pull(
+        &self,
+        (head_filter, head, base): (&str, &str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<Option<PullRequest>> {
+        let mut found: Vec<WirePull> = self
+            .call(ApiRequest::new(Method::GET, "/pulls").query(&[
+                ("state", "all"),
+                ("head", head_filter),
+                ("base", base),
+            ]))
+            .await?;
+        found.retain(|pull| !retired.contains(&pull.number));
+        match found.as_slice() {
+            [] => Ok(None),
+            [found] if found.head.name == head && found.base.name == base => {
+                // The detail endpoint distinguishes closed from merged.
+                Ok(Some(self.pull(found.number).await?.pull()?))
+            }
+            _ => Err(GitHubApiError::Protocol(
+                "could not identify the task branch's unique pull request".into(),
+            )),
+        }
+    }
     /// Every page of a list endpoint; `items` picks the page's entries.
     async fn pages(
         &self,
@@ -218,6 +252,15 @@ impl GitHubAdapter for GitHubApp {
             failing,
         })
     }
+    async fn protected_branch_checks(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<crate::default_branch_checks::HeadChecks> {
+        let s = Session::new(self, repo).await?;
+        s.protected_branch_checks(short_branch(branch)?).await
+    }
+
     async fn open_or_find(
         &self,
         repo: &GitHubRepository,
@@ -226,6 +269,17 @@ impl GitHubAdapter for GitHubApp {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest> {
+        self.open_or_find_after(repo, (head_branch, base_branch), (title, body), &[])
+            .await
+    }
+
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
         let head = short_branch(head_branch)?;
         let base = short_branch(base_branch)?;
         if title.trim().is_empty() {
@@ -233,35 +287,161 @@ impl GitHubAdapter for GitHubApp {
         }
         let s = Session::new(self, repo).await?;
         let head_filter = format!("{}:{head}", repo.owner);
-        let found: Vec<WirePull> = s
-            .call(ApiRequest::new(Method::GET, "/pulls").query(&[
-                ("state", "all"),
-                ("head", &head_filter),
-                ("base", base),
-            ]))
-            .await?;
-        match found.as_slice() {
-            [] => {}
-            [found] if found.head.name == head && found.base.name == base => {
-                // The detail endpoint distinguishes closed from merged.
-                return s.pull(found.number).await?.pull();
-            }
-            _ => {
-                return Err(GitHubApiError::Protocol(
-                    "could not identify the task branch's unique pull request".into(),
-                ));
-            }
+        if let Some(found) = s.find_pull((&head_filter, head, base), retired).await? {
+            return Ok(found);
         }
         let body = json!({"title": title, "head": head, "base": base, "body": body});
-        let created: WirePull = s
-            .call(ApiRequest::new(Method::POST, "/pulls").json(&body))
-            .await?;
-        created.pull()
+        match s
+            .call::<WirePull>(ApiRequest::new(Method::POST, "/pulls").json(&body))
+            .await
+        {
+            Ok(created) => created.pull(),
+            // A PR created since the first read can also make GitHub answer 422.
+            Err(error @ GitHubApiError::Invalid { .. }) => s
+                .find_pull((&head_filter, head, base), retired)
+                .await?
+                .ok_or(error),
+            Err(error) => Err(error),
+        }
     }
 
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest> {
         let s = Session::new(self, repo).await?;
         s.pull(pr).await?.pull()
+    }
+
+    async fn merged_task_pull_request(
+        &self,
+        repo: &GitHubRepository,
+        head_branch: &str,
+        base_branch: &str,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        /// More pull requests than this for one task branch are not a task's.
+        const MOST: usize = 10;
+        let head = short_branch(head_branch)?;
+        let base = short_branch(base_branch)?;
+        let s = Session::new(self, repo).await?;
+        let head_filter = format!("{}:{head}", repo.owner);
+        let found: Vec<WirePull> = s
+            .call(ApiRequest::new(Method::GET, "/pulls").query(&[
+                ("state", "closed"),
+                ("head", &head_filter),
+                ("base", base),
+            ]))
+            .await?;
+        if found.len() > MOST {
+            return Err(GitHubApiError::Protocol(
+                "too many pull requests for one task branch".into(),
+            ));
+        }
+        let full_name = format!("{}/{}", repo.owner, repo.name);
+        let mut merged = None;
+        for listed in found
+            .iter()
+            .filter(|p| p.head.name == head && p.base.name == base)
+        {
+            // The detail endpoint distinguishes closed from merged.
+            let detail = s.pull(listed.number).await?;
+            if detail.head.name != head
+                || detail.base.name != base
+                || [&detail.head, &detail.base].iter().any(|endpoint| {
+                    endpoint
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| !r.full_name.eq_ignore_ascii_case(&full_name))
+                })
+            {
+                continue;
+            }
+            let pull_request = detail.pull()?;
+            if pull_request.state != PullRequestState::Merged {
+                continue;
+            }
+            if merged.is_some() {
+                return Err(GitHubApiError::Protocol(
+                    "more than one merged pull request for the task branch".into(),
+                ));
+            }
+            let merge_sha = detail
+                .merge_commit_sha
+                .as_deref()
+                .and_then(|sha| commit_sha(sha).ok())
+                .map(str::to_owned);
+            merged = Some(TaskPullRequest {
+                pull_request,
+                head_branch: detail.head.name.clone(),
+                merge_sha,
+            });
+        }
+        Ok(merged)
+    }
+
+    async fn commit_pull_requests(
+        &self,
+        repo: &GitHubRepository,
+        sha: &str,
+        base_branch: &str,
+    ) -> GitHubResult<Vec<CommitPullRequest>> {
+        /// More pull requests than this for one commit are no integration.
+        const MOST: usize = 10;
+        let sha = commit_sha(sha)?;
+        let base = short_branch(base_branch)?;
+        let s = Session::new(self, repo).await?;
+        let listed: Vec<WirePull> = match s
+            .call(ApiRequest::new(
+                Method::GET,
+                &format!("/commits/{sha}/pulls"),
+            ))
+            .await
+        {
+            Ok(listed) => listed,
+            // GitHub does not know the commit: no pull request contains it.
+            Err(GitHubApiError::NotFound | GitHubApiError::Invalid { .. }) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if listed.len() > MOST {
+            return Err(GitHubApiError::Protocol(
+                "too many pull requests contain the commit".into(),
+            ));
+        }
+        let full_name = format!("{}/{}", repo.owner, repo.name);
+        let mut merged = Vec::new();
+        for listed in listed.iter().filter(|p| p.base.name == base) {
+            // The detail endpoint distinguishes closed from merged.
+            let detail = s.pull(listed.number).await?;
+            let base_repository = detail.base.repo.as_ref().map(|r| r.full_name.as_str());
+            if detail.base.name != base
+                || base_repository.is_some_and(|name| !name.eq_ignore_ascii_case(&full_name))
+            {
+                continue;
+            }
+            let pull_request = detail.pull()?;
+            if pull_request.state != PullRequestState::Merged {
+                continue;
+            }
+            let merge_sha = detail
+                .merge_commit_sha
+                .as_deref()
+                .and_then(|sha| commit_sha(sha).ok())
+                .map(str::to_owned);
+            merged.push(CommitPullRequest {
+                pull_request,
+                head_branch: detail.head.name.clone(),
+                head_repository: detail.head.repo.as_ref().map(|r| r.full_name.clone()),
+                merge_sha,
+            });
+        }
+        Ok(merged)
+    }
+
+    async fn base_protection(
+        &self,
+        repo: &GitHubRepository,
+        branch: &str,
+    ) -> GitHubResult<BaseProtection> {
+        let branch = short_branch(branch)?;
+        let s = Session::new(self, repo).await?;
+        s.protection(branch).await
     }
 
     async fn checks(
@@ -470,6 +650,65 @@ impl GitHubAdapter for GitHubApp {
             ));
         }
         Ok(commit.parents.into_iter().map(|p| p.sha).collect())
+    }
+
+    async fn compare_commits(
+        &self,
+        repo: &GitHubRepository,
+        base: &str,
+        head: &str,
+        include_commits: bool,
+    ) -> GitHubResult<CommitComparison> {
+        let path = format!("/compare/{}...{}", commit_sha(base)?, commit_sha(head)?);
+        let session = Session::new(self, repo).await?;
+        let read = |page: usize| {
+            let session = &session;
+            let path = &path;
+            async move {
+                let size = if include_commits { "100" } else { "1" };
+                session
+                    .call::<CommitComparison>(
+                        ApiRequest::new(Method::GET, path)
+                            .query(&[("per_page", size), ("page", &page.to_string())]),
+                    )
+                    .await
+            }
+        };
+        let mut comparison = read(1).await?;
+        commit_sha(&comparison.merge_base_commit.sha)?;
+        if !include_commits {
+            return Ok(comparison);
+        }
+        let invalid = || GitHubApiError::Protocol("incomplete commit comparison".into());
+        let mut page = 1;
+        while comparison.commits.len() < comparison.ahead_by {
+            if comparison.commits.len() != page * GITHUB_MAX_PER_PAGE {
+                return Err(invalid());
+            }
+            page += 1;
+            let next = read(page).await?;
+            if next.ahead_by != comparison.ahead_by
+                || next.behind_by != comparison.behind_by
+                || next.merge_base_commit.sha != comparison.merge_base_commit.sha
+                || next.commits.is_empty()
+            {
+                return Err(invalid());
+            }
+            comparison.commits.extend(next.commits);
+        }
+        let mut unique = BTreeSet::new();
+        for commit in &comparison.commits {
+            if !unique.insert(commit_sha(&commit.sha)?) {
+                return Err(invalid());
+            }
+            for parent in &commit.parents {
+                commit_sha(&parent.sha)?;
+            }
+        }
+        if unique.len() != comparison.ahead_by {
+            return Err(invalid());
+        }
+        Ok(comparison)
     }
     /// The repository over git's smart HTTP on the forge's web host, with the
     /// installation token as git's HTTPS credential (`x-access-token`).

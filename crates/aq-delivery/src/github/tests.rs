@@ -16,6 +16,7 @@ const APP_ID: u64 = 4242;
 
 mod commands;
 mod pulls;
+mod release_checks;
 
 /// (private PKCS#1 PEM, public SPKI PEM), generated once per test process.
 fn keys() -> &'static (String, String) {
@@ -548,3 +549,5 @@ fn delivery_task_allowlist_narrows_enrolled_projects() {
     assert!(parse(Some(vec![Uuid::nil()])).is_err());
     assert!(deserialize(json!({"project_allowlist": [project]})).is_err());
 }
+
+mod rest_quota;

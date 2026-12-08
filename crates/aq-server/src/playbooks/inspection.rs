@@ -94,7 +94,7 @@ impl Driver {
                 Duration::from_secs(2),
             )
             .await
-            .map_err(|_| Error::Unknown)?;
+            .map_err(aq_playbook_domain::inspection::owner_read_error)?;
         let page = project_page(
             &self.service.namespace,
             raw,
@@ -188,9 +188,10 @@ impl Driver {
         self.enrich_runs(&mut found).await?;
         let run = found.into_iter().next().ok_or(Error::Forbidden)?;
         let steps = self.step_timeline(&run).await?;
-        let effects = self
+        let mut effects = self
             .public_page(actor, InspectionRead::effects(id.clone()), query.first(25))
             .await?;
+        self.effect_rejections(&mut effects.items).await?;
         let receipts = self
             .public_page(actor, InspectionRead::receipts(id), query)
             .await?;
@@ -205,6 +206,28 @@ impl Driver {
             receipts,
             observation_is_atomic: false,
         })
+    }
+}
+impl Driver {
+    /// The host's classified cause of a refusal or recovery closure.
+    async fn effect_rejections(&self, effects: &mut [EffectView]) -> Result<()> {
+        let rejected: Vec<String> = (effects.iter())
+            .filter(|effect| effect.status == "rejected")
+            .map(|effect| effect.id.clone())
+            .collect();
+        if rejected.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.service.tx().await?;
+        let namespace = &self.service.namespace;
+        let causes =
+            aq_playbook_domain::host_rejection::closed_causes(&mut tx, namespace, &rejected);
+        let causes = causes.await?;
+        tx.commit().await?;
+        for effect in effects {
+            effect.rejection = causes.get(&effect.id).cloned();
+        }
+        Ok(())
     }
 }
 pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
@@ -251,7 +274,8 @@ async fn read_gate(
     };
     let mut response = tokio::time::timeout(Duration::from_secs(3), next.run(request))
         .await
-        .unwrap_or_else(|_| Error::Unknown.into_response());
+        // Busy, not broken: the reader retries (task c7a1e3f0).
+        .unwrap_or_else(|_| Error::Overloaded.into_response());
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),

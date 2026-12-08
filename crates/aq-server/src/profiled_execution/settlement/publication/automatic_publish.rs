@@ -30,10 +30,14 @@ static IN_FLIGHT: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
 struct Flight(Uuid);
 impl Flight {
     fn take(report: Uuid) -> Option<Self> {
-        let mut set = IN_FLIGHT.lock().ok()?;
-        set.get_or_insert_with(HashSet::new)
-            .insert(report)
-            .then_some(Self(report))
+        let inserted = IN_FLIGHT
+            .lock()
+            .ok()?
+            .get_or_insert_with(HashSet::new)
+            .insert(report);
+        // Dropping a Flight acquires IN_FLIGHT and removes the report. Only
+        // construct one for the request that actually inserted the entry.
+        if inserted { Some(Self(report)) } else { None }
     }
 }
 impl Drop for Flight {
@@ -63,16 +67,26 @@ pub async fn deliver_then_settle(
         return Ok(None);
     };
     let Some(settled) = settle_after_record(state, report_id).await? else {
+        waiters::forget(state, report_id).await?;
         return Ok(None);
     };
     if !awaits_delivery(&settled) {
+        // Settled, cancelled or no longer accepted: a destination waiter ends.
+        waiters::forget(state, report_id).await?;
         return Ok(Some(settled));
     }
-    match publish(state, delivery, report_id).await? {
+    // Boxed: the publication future is large, and callers await this inline.
+    match Box::pin(publish(state, delivery, report_id)).await? {
+        // A destination waiter stays remembered (see `waiters`).
         Step::Held => Ok(Some(settled)),
         // Evidence was recorded, or acceptance no longer holds (for example a
-        // cancellation landed): D3 re-evaluates either way.
-        Step::Recorded | Step::NotAccepted => settle_after_record(state, report_id).await,
+        // cancellation landed): D3 re-evaluates either way. The waiter ends
+        // only after that settlement, so a failed one is still resumed.
+        Step::Recorded | Step::NotAccepted => {
+            let settled = settle_after_record(state, report_id).await?;
+            waiters::forget(state, report_id).await?;
+            Ok(settled)
+        }
     }
 }
 
@@ -85,9 +99,11 @@ enum Step {
 }
 
 mod admission;
+pub mod ancestry;
 mod candidate;
 mod dispatch;
 mod evidence;
+mod waiters;
 use crate::delivery::{
     publication_evidence::{
         Candidate, PublicationStatus, PublicationTarget, Recorded, SavedCheckpoint, moved_target,
@@ -97,6 +113,7 @@ use crate::delivery::{
 use admission::{Fence, fence, release_fence};
 use candidate::Publication;
 use evidence::Prepared;
+pub use waiters::{Resumed, resume_waiters};
 
 /// Publish only the retained source selected for this result.
 async fn publish(state: &AppState, delivery: &DeliveryService, report_id: Uuid) -> Result<Step> {

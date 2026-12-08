@@ -13,14 +13,14 @@ use crate::{
     delivery_runs::DeliveryOps,
     host9::WorkFacts,
     host10::{
-        self, DELIVERY_BINDING, PullRequestFacts, ResultEmission, ResultFacts, ResultReady,
-        branch_of, facts_digest, result_ready_due,
+        self, DELIVERY_BINDING, PullRequestFacts, ResultEmission, ResultFacts, ResultReady, Wake,
+        branch_of, facts_digest, result_ready_wake,
     },
     stable_id,
 };
 use aq_playbook_host::model::{EventContract, EventEnvelope};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -205,6 +205,7 @@ impl DeliveryPort for PgDelivery {
             "JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
             "WHERE h.attempt_id=$1 AND NOT ",
             aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+            " AND NOT EXISTS (SELECT 1 FROM reviewed_revision_deliveries d WHERE d.report_id=h.report_id) ",
             " AND NOT EXISTS (SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id ",
             "AND s.disposition='rework_required' AND s.reason='branch_publication_rejected') FOR UPDATE OF h",
         ))
@@ -430,10 +431,67 @@ fn explicit_blocker_field(conclusion: &str) -> bool {
     conclusion.split(';').next() == Some("Outcome: blocked")
 }
 
+/// A result the emitter could not look at in a pass: it goes behind the
+/// others (it is marked as looked at) and the pass reports it, so that one
+/// result never stops the announcement of every other one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    /// `None` when no single pending result is to blame (the held-result recheck).
+    pub pending: Option<Pending>,
+    pub error: crate::Error,
+}
+
+/// What one pass of the emitter found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Planned {
+    /// The results to announce now.
+    pub due: Vec<Due>,
+    /// Results looked at and not due now (marked as looked at).
+    pub waiting: usize,
+    /// What each waiting result waits for, by task: one per `waiting`.
+    pub wakes: Vec<(Uuid, Wake)>,
+    /// Results whose check failed, each in its own savepoint.
+    pub failed: Vec<Failed>,
+}
+
+impl Planned {
+    /// The earliest clock wake of the waiting results; `None` when none
+    /// waits for the clock (each waits for its run to finish).
+    pub fn next_wake_ms(&self) -> Option<i64> {
+        self.wakes.iter().filter_map(|(_, wake)| wake.at_ms()).min()
+    }
+    /// How many waiting results wait for each reason, as `reason=count`
+    /// pairs in a fixed order (`run_unfinished=2 repeat_interval=14`).
+    pub fn wake_summary(&self) -> String {
+        let reasons = [
+            Wake::RunFinishes.reason(),
+            Wake::Repeat { at_ms: 0 }.reason(),
+            Wake::RejectionBackoff { at_ms: 0 }.reason(),
+        ];
+        let counts = reasons.map(|reason| {
+            let n = self
+                .wakes
+                .iter()
+                .filter(|(_, w)| w.reason() == reason)
+                .count();
+            (reason, n)
+        });
+        let parts: Vec<String> = counts
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(reason, n)| format!("{reason}={n}"))
+            .collect();
+        parts.join(" ")
+    }
+}
+
 /// The results to announce now: none unless an artifact is active on the
 /// delivery binding of the namespace. A held result can rejoin delivery after
 /// the forge verifies that the original publication, check or merge barrier cleared, or that
-/// its pull request merged outside delivery.
+/// its pull request merged outside delivery. Each result is checked in its own
+/// savepoint: a failure is reported in [`Planned::failed`] and that result
+/// goes behind the others, instead of rolling back the whole pass (and, since
+/// the pass's own bookkeeping rolls back with it, every later pass).
 pub async fn plan(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
@@ -442,31 +500,58 @@ pub async fn plan(
     limit: u32,
     now_ms: i64,
     limits: &aq_role_settings::delivery::DeliveryLimits,
-) -> Result<Vec<Due>> {
+) -> Result<Planned> {
     let repeat_ms = limits.decision_repeat_ms as i64;
     let timing = Timing {
         repeat_ms,
         run_bound_ms: (limits.longest_check_wait_ms as i64).saturating_add(repeat_ms),
         rejection_repeat_ms: (limits.hold_followup_interval_ms as i64).max(repeat_ms),
     };
+    let mut planned = Planned::default();
     if !active(db, namespace).await? {
-        return Ok(vec![]);
+        return Ok(planned);
     }
-    let resumed = recover_held_delivery(db, operations, project, now_ms, repeat_ms).await?;
-    let mut ready = due(
+    let mut savepoint = db.begin().await?;
+    let resumed = recover_held_delivery(&mut savepoint, operations, project, now_ms, limits).await;
+    let resumed = match resumed {
+        Ok(resumed) => {
+            savepoint.commit().await?;
+            resumed
+        }
+        Err(error) => {
+            savepoint.rollback().await?;
+            planned.failed.push(Failed {
+                pending: None,
+                error,
+            });
+            None
+        }
+    };
+    let held = resumed.into_iter().collect();
+    due(
         db,
         (namespace, port),
-        resumed.into_iter().collect(),
+        held,
         now_ms,
         timing,
         true,
+        &mut planned,
     )
     .await?;
     let pending = port
-        .pending(project, limit.saturating_sub(ready.len() as u32))
+        .pending(project, limit.saturating_sub(planned.due.len() as u32))
         .await?;
-    ready.extend(due(db, (namespace, port), pending, now_ms, timing, false).await?);
-    Ok(ready)
+    due(
+        db,
+        (namespace, port),
+        pending,
+        now_ms,
+        timing,
+        false,
+        &mut planned,
+    )
+    .await?;
+    Ok(planned)
 }
 
 /// Recheck one held result per pass. Failed probes move behind other holds.
@@ -478,11 +563,16 @@ async fn recover_held_delivery(
     operations: &dyn DeliveryOps,
     project: Option<Uuid>,
     now_ms: i64,
-    repeat_ms: i64,
+    limits: &aq_role_settings::delivery::DeliveryLimits,
 ) -> Result<Option<Pending>> {
     let row = sqlx::query(
-        "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,
+        "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
+         COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
+                  FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+                  AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
+                  AND m.completed_at_ms<=d.decided_at_ms
+                  ORDER BY m.completed_at_ms DESC,m.operation_id DESC LIMIT 1),'') = 'merge_queue_manual_removal' AS manually_removed,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,
          (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
          l.execution_spec#>>'{source,repository_binding_generation}' AS repository_generation
@@ -499,7 +589,8 @@ async fn recover_held_delivery(
              JOIN profiled_result_reports r ON r.report_id=h.report_id AND r.attempt_id=a.attempt_id
              JOIN delivery_pull_requests pr ON pr.task_id=a.task_id AND pr.state='open'
              WHERE o.subject_id=a.task_id::text AND o.command_name='pull_request.await_checks'
-             AND o.status IN ('conflict','failed','passed') AND o.completed_at_ms<=d.decided_at_ms
+             AND o.status IN ('conflict','failed','passed','timeout')
+             AND (o.completed_at_ms<=d.decided_at_ms OR d.reason=$3)
              AND ah.state->>'status'='finished' AND ah.state->'revoked'='false'::jsonb
              AND o.request#>>'{result_ready,task_id}'=a.task_id::text
              AND o.request#>>'{result_ready,project_id}'=l.execution_spec#>>'{lifecycle,project_id}'
@@ -510,23 +601,27 @@ async fn recover_held_delivery(
              AND jsonb_typeof(o.request->'check_target')='object' AND o.request?'required'
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
-         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable')
+         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
          WHERE d.decision='held' AND a.holds_task
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
-              OR (d.reason='returns_exhausted' AND check_run.status='failed'
+              OR (d.reason=$3 AND check_run.status IS NOT NULL)
+              OR (d.reason='checks_timed_out' AND check_run.status='timeout')
+              OR (d.reason='returns_exhausted' AND check_run.status IN ('failed','timeout','conflict')
               AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.attempt_id=a.attempt_id)
               AND NOT EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.status NOT IN ('conflict','refused','not_mergeable')
                   AND m.request#>>'{result_ready,result_id}'=h.report_id::text)))
          AND ah.state#>>'{stop,kind}'='stopped' AND p.head IS NOT NULL
+         AND p.task_ref='refs/heads/aq/'||a.task_id::text
          AND ($1::uuid IS NULL OR l.execution_spec#>>'{lifecycle,project_id}'=$1::uuid::text)
          AND GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0))<=$2
          ORDER BY GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0)),h.report_id
          LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
     )
     .bind(project)
-    .bind(now_ms.saturating_sub(repeat_ms))
+    .bind(now_ms.saturating_sub(limits.decision_repeat_ms as i64))
+    .bind(aq_delivery::commands::PR_HEAD_HOLD)
     .fetch_optional(&mut *db)
     .await?;
     let Some(row) = row else { return Ok(None) };
@@ -535,6 +630,7 @@ async fn recover_held_delivery(
     let repository: Uuid = row.get("repository_id");
     let generation: Option<&str> = row.get("repository_generation");
     let reason: &str = row.get("reason");
+    let check_status: Option<&str> = row.get("status");
     let check_request: Option<Value> = row.get("request");
     let refusal: Option<String> = row.get("refusal");
     sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
@@ -553,14 +649,30 @@ async fn recover_held_delivery(
         {
             return Ok(false);
         }
+        // A verified external merge delivers this result even when the original
+        // publication lease conflicted. Rejoin the playbook using its immutable
+        // receipt, including receipts recorded before this recovery path existed.
+        if reason == "publish_conflict"
+            && aq_delivery::external_merge::replay(
+                db,
+                (project, task, row.get("attempt_id"), row.get("report_id")),
+                &target,
+            )
+            .await
+            .map_err(|_| crate::Error::Unknown)?
+            .is_some_and(|merged| merged.result_head == head)
+        {
+            return Ok(true);
+        }
         let Some(commands) = operations.commands().await else {
             return Ok(false);
         };
         if reason == "publish_conflict" {
-            return Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
-                .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?);
+            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
+                .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?;
+            return Ok(recovered || commands.observe_publication(&target, task, head).await.is_some());
         }
-        let Some(request) = check_request.filter(|request| {
+        let Some(mut request) = check_request.filter(|request| {
             old.as_deref() == Some(accepted)
                 && serde_json::to_value(&target)
                     .is_ok_and(|target| request["check_target"] == target)
@@ -570,11 +682,7 @@ async fn recover_held_delivery(
         let Some(pr) = request["pull_request"].as_u64() else {
             return Ok(false);
         };
-        let Ok(required) =
-            serde_json::from_value::<Option<Vec<String>>>(request["required"].clone())
-        else {
-            return Ok(false);
-        };
+        request["pr_head_owner_id"] = serde_json::json!(limits.pr_head_owner_id);
         if reason == "not_mergeable" {
             // A merge outside delivery (the merge queue, the owner) lands the result: it rejoins,
             // and the playbook's merge records that merge's evidence and completes the task.
@@ -587,14 +695,18 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
+                    if row.get::<bool, _>("manually_removed") {
+                        return Ok(false);
+                    }
                 }
-                _ => return Ok(false),
+                _ => {}
             }
         }
         // Clean and green again: a transient refusal is retried by the playbook's merge.
         Ok::<_, crate::Error>(
             commands
-                .held_checks_passed(&target, pr, accepted, required.as_deref())
+                .held_head_ready(&target, &request, accepted,
+                    reason == "returns_exhausted" && check_status == Some("conflict"))
                 .await,
         )
     })
@@ -801,6 +913,45 @@ fn publication_refusal_text(r: &Refusal<'_>) -> String {
     text
 }
 
+/// The evidence of a result held as `publication_refused` (task 5e6ef613): its
+/// publication refused before dispatch with one reason, repeatedly. Names the
+/// latest refused operation, the reason, the pull request and the lease it was
+/// frozen with, and how often and over what window, so that a supervisor can
+/// find the delivery operations of this one result.
+pub async fn preflight_refusal(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    let refusal = sqlx::query(
+        "SELECT o.operation_id,o.output->>'reason' AS reason,o.request->>'expected_old' AS lease,
+                o.request->>'pull_request' AS pull_request,o.request->>'result_head' AS head,
+                o.completed_at_ms,count(*) OVER() AS refused,min(o.completed_at_ms) OVER() AS first_ms
+         FROM playbook_host_operations o
+         WHERE o.command_name='branch.publish' AND o.status='refused'
+           AND o.request#>>'{result_ready,result_id}'=$1::text
+           AND o.request->>'answer_note'='publication_not_dispatched'
+         ORDER BY o.completed_at_ms DESC,o.operation_id LIMIT 1",
+    )
+    .bind(result)
+    .fetch_optional(db)
+    .await?;
+    Ok(refusal.map(|row| {
+        let id: Uuid = row.get("operation_id");
+        let text = |name: &str| row.get::<Option<String>, _>(name);
+        let (refused, first, last): (i64, Option<i64>, Option<i64>) = (
+            row.get("refused"),
+            row.get("first_ms"),
+            row.get("completed_at_ms"),
+        );
+        format!(
+            "Publication of commit {} was refused before dispatch ({}) {refused} times, first at {} ms, latest at {} ms; latest delivery operation {id}, frozen with pull request {} and lease {}. A pull request of an earlier result that is merged or closed is retired when the next publication is accepted. result.publication.show lists every publication operation of this result; result.publication.redispatch lifts this hold and queues the publication again.",
+            text("head").as_deref().unwrap_or("unknown"),
+            text("reason").as_deref().unwrap_or("unknown"),
+            first.map_or("unknown".into(), |ms| ms.to_string()),
+            last.map_or("unknown".into(), |ms| ms.to_string()),
+            text("pull_request").as_deref().unwrap_or("none"),
+            text("lease").as_deref().unwrap_or("none"),
+        )
+    }))
+}
+
 /// A check operation still running for this exact result, attempt and published head.
 pub async fn checking_pr(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
     let check: Option<(String, String)> = sqlx::query_as(
@@ -818,6 +969,27 @@ pub async fn checking_pr(db: &mut PgConnection, result: Uuid) -> Result<Option<S
     .await?;
     Ok(check.map(|(number, head)| {
         format!("AQ is waiting for required checks on PR #{number} at commit {head}.")
+    }))
+}
+
+/// The stable reason code of a result whose branch delivery published while no
+/// pull request is open or being opened for the task (task 2c3d4e5f).
+pub const PUBLISHED_WITHOUT_PULL_REQUEST: &str = "published_without_pull_request";
+
+/// The held result's own publication when delivery has not gone on
+/// to its pull request: no pull request is recorded for the task and no
+/// `pull_request.open` of this result is running or opened. Names only the
+/// operation and the commit.
+pub async fn published_without_pull_request(
+    db: &mut PgConnection,
+    result: Uuid,
+) -> Result<Option<String>> {
+    use aq_delivery::retained_publication::{PublicationRead, published_result};
+    let published = published_result(db, result, PublicationRead::AwaitingPullRequest).await?;
+    Ok(published.map(|(operation, head)| {
+        format!(
+            "Delivery published commit {head} for this result (operation {operation}) and has not opened its pull request ({PUBLISHED_WITHOUT_PULL_REQUEST}). The next delivery run reuses this publication without pushing again and opens or finds the task's pull request."
+        )
     }))
 }
 
@@ -867,26 +1039,35 @@ pub async fn returned_result_evidence(
 
 /// Last final PR failure observed by AQ on this result's published head.
 pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
-    let observed: Option<(String, String, String, Uuid, bool)> = sqlx::query_as(
-        "SELECT o.command_name,o.status,p.head,a.task_id,COALESCE(o.request->>'answer_note'='behind_base',false) FROM delivery_pushed_results p
+    let observed: Option<(String, String, String, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note' FROM delivery_pushed_results p
          JOIN profiled_result_heads h ON h.report_id=p.report_id JOIN execution_attempts a ON a.attempt_id=h.attempt_id
          JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
          WHERE p.report_id=$1 AND o.request#>>'{result_ready,result_id}'=p.report_id::text
            AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
            AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
            AND ((o.command_name='pull_request.await_checks' AND o.status IN ('conflict','failed'))
-             OR (o.command_name='pull_request.merge' AND o.status='conflict'))
+             OR (o.command_name='pull_request.merge' AND o.status='conflict')
+             OR (o.command_name IN ('pull_request.await_checks','pull_request.merge')
+                 AND o.request->>'answer_note' LIKE $2))
          ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id LIMIT 1",
     )
     .bind(result)
+    .bind(format!("{}: %", aq_delivery::commands::PR_HEAD_HOLD))
     .fetch_optional(&mut *db)
     .await?;
-    let Some((command, status, head, task, behind)) = observed else {
+    let Some((command, status, head, task, note)) = observed else {
         return Ok(None);
     };
     let mut evidence = format!("AQ recorded {status} from {command} on published head {head}.");
-    if behind {
+    if note.as_deref() == Some("behind_base") {
         evidence.push_str(" GitHub reported that this head is behind its base branch.");
+    }
+    if let Some((code, detail)) = note.as_deref().and_then(|note| note.split_once(": "))
+        && code == aq_delivery::commands::PR_HEAD_HOLD
+    {
+        evidence.push(' ');
+        evidence.push_str(detail);
     }
     if aq_delivery::git_grant::held_report(&mut *db, task).await? == Some(result) {
         evidence.push_str(
@@ -1024,6 +1205,9 @@ pub async fn active(db: &mut PgConnection, namespace: (Uuid, i64)) -> Result<boo
 pub struct Due {
     pub pending: Pending,
     pub facts: String,
+    /// The queued first-publication request (`result.publication.redispatch`)
+    /// this announcement carries, if any.
+    pub redispatch: Option<Uuid>,
 }
 impl Due {
     /// The ids the event carries, for the task at `version`.
@@ -1074,15 +1258,15 @@ async fn event_outstanding(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
     event: Uuid,
-) -> Result<Option<bool>> {
-    let status = sqlx::query_scalar::<_, Option<bool>>(
+) -> Result<Option<(bool, bool)>> {
+    let status = sqlx::query_as::<_, (Option<bool>, bool)>(
         "SELECT CASE
            WHEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
            WHEN status='engine_accepted' AND jsonb_typeof(engine_receipt->'runs')='array' THEN
              EXISTS (SELECT 1 FROM jsonb_array_elements_text(engine_receipt->'runs') AS r(id)
                      WHERE NOT playbook_run_finished($1,$2,r.id))
            WHEN status='unknown' THEN FALSE
-         END
+         END, fanout_complete
          FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1' AND event_id=$3",
     )
@@ -1091,7 +1275,7 @@ async fn event_outstanding(
     .bind(event)
     .fetch_optional(db)
     .await?;
-    Ok(status.flatten())
+    Ok(status.and_then(|(outstanding, fanned_out)| Some((outstanding?, fanned_out))))
 }
 
 #[derive(Clone, Copy)]
@@ -1101,8 +1285,10 @@ struct Timing {
     rejection_repeat_ms: i64,
 }
 
-/// The pending results to send now ([`result_ready_due`]); the others are
-/// marked as looked at, so that they go behind those not looked at yet.
+/// The pending results to send now ([`host10::result_ready_due`]) go to
+/// `planned.due`; the others are marked as looked at, so that they go behind
+/// those not looked at yet. A result whose check fails is rolled back to its
+/// savepoint, marked as looked at and reported in `planned.failed`.
 /// `run_bound_ms` bounds the work.read fallback for legacy emissions without
 /// an exact event receipt.
 async fn due(
@@ -1112,47 +1298,131 @@ async fn due(
     now_ms: i64,
     timing: Timing,
     recovering_hold: bool,
-) -> Result<Vec<Due>> {
+    planned: &mut Planned,
+) -> Result<()> {
     if pending.is_empty() {
-        return Ok(vec![]);
+        return Ok(());
     }
     let results: Vec<Uuid> = pending.iter().map(|p| p.result_id).collect();
     let decided: Vec<Uuid> =
-        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable'))")
+        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$3))")
             .bind(&results)
             .bind(recovering_hold)
+            .bind(aq_delivery::commands::PR_HEAD_HOLD)
             .fetch_all(&mut *db)
             .await?;
-    let mut out = vec![];
     for p in pending
         .into_iter()
         .filter(|p| !decided.contains(&p.result_id))
     {
-        let emission = emission(db, namespace, &p, (now_ms, timing.run_bound_ms)).await?;
-        let moving = result_facts(db, p.task_id, p.project_id, None).await?;
-        let facts = facts_digest(&moving.main_head, moving.pull_request.as_ref());
-        let due = result_ready_due(&emission, p.result_id, &facts, now_ms, timing.repeat_ms);
-        let timer_repeat = emission.emitted_result == Some(p.result_id)
-            && emission.emitted_facts.as_deref() == Some(facts.as_str());
-        if due
-            && (!timer_repeat
-                || publication_rejected_at(db, namespace, port, &p)
-                    .await?
-                    .is_none_or(|at| {
-                        now_ms.saturating_sub(at.max(emission.emitted_at_ms))
-                            >= timing.rejection_repeat_ms
-                    }))
-        {
-            out.push(Due { pending: p, facts });
-        } else {
-            sqlx::query("UPDATE delivery_tasks SET checked_at_ms=$2 WHERE task_id=$1")
-                .bind(p.task_id)
-                .bind(now_ms)
-                .execute(&mut *db)
-                .await?;
+        let mut savepoint = db.begin().await?;
+        let looked = due_one(&mut savepoint, (namespace, port), &p, now_ms, timing).await;
+        match looked {
+            Ok(Looked::Due(facts, redispatch)) => {
+                savepoint.commit().await?;
+                planned.due.push(Due {
+                    pending: p,
+                    facts,
+                    redispatch,
+                });
+            }
+            Ok(Looked::Waits(wake)) => {
+                savepoint.commit().await?;
+                checked(db, p.task_id, now_ms).await?;
+                planned.waiting += 1;
+                planned.wakes.push((p.task_id, wake));
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                checked(db, p.task_id, now_ms).await?;
+                planned.failed.push(Failed {
+                    pending: Some(p),
+                    error,
+                });
+            }
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// What looking at one pending result found.
+enum Looked {
+    /// The facts digest it is due under now, and the queued first-publication
+    /// request it carries.
+    Due(String, Option<Uuid>),
+    /// Not due now: what makes it due.
+    Waits(Wake),
+}
+
+/// Whether `p` is due to be announced now ([`Looked::Due`]) or what it waits
+/// for ([`Looked::Waits`]).
+async fn due_one(
+    db: &mut PgConnection,
+    (namespace, port): ((Uuid, i64), &dyn DeliveryPort),
+    p: &Pending,
+    now_ms: i64,
+    timing: Timing,
+) -> Result<Looked> {
+    let mut first_request: Option<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM retained_publication_redispatch_requests
+         WHERE report_id=$1 AND publication_operation_id IS NULL",
+    )
+    .bind(p.result_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    if first_request.is_some()
+        && aq_delivery::retained_publication::superseded_first(db, p.result_id)
+            .await?
+            .is_some()
+    {
+        first_request = None;
+    }
+    let bound = (now_ms, timing.run_bound_ms);
+    let emission = emission(db, namespace, p, bound, first_request.is_some()).await?;
+    let moving = result_facts(db, p.task_id, p.project_id, None).await?;
+    let mut facts = facts_digest(&moving.main_head, moving.pull_request.as_ref());
+    let mut requeued = false;
+    if let Some(operation) = first_request {
+        // One fresh event even if the old run stalled before creating a
+        // publication operation. The normal dispatch fence still owns the push.
+        let suffix = format!("/{operation}");
+        requeued = !emission
+            .emitted_facts
+            .as_deref()
+            .is_some_and(|f| f.ends_with(&suffix));
+        facts.push_str(&suffix);
+    }
+    if !requeued
+        && let Some(wake) =
+            result_ready_wake(&emission, p.result_id, &facts, now_ms, timing.repeat_ms)
+    {
+        return Ok(Looked::Waits(wake));
+    }
+    let timer_repeat = emission.emitted_result == Some(p.result_id)
+        && emission.emitted_facts.as_deref() == Some(facts.as_str());
+    if timer_repeat && let Some(at) = publication_rejected_at(db, namespace, port, p).await? {
+        let at_ms = at
+            .max(emission.emitted_at_ms)
+            .saturating_add(timing.rejection_repeat_ms);
+        if now_ms < at_ms {
+            return Ok(Looked::Waits(Wake::RejectionBackoff { at_ms }));
+        }
+    }
+    Ok(Looked::Due(facts, first_request))
+}
+
+/// Records that the emitter looked at `task` at `now_ms` without sending, so
+/// that it goes behind the results not looked at for longer. A task with no
+/// emission row yet gets one: otherwise a result that is never sent (its task
+/// is no longer active, its Graph read fails) would stay first in line and,
+/// with enough of them, keep every other result from being looked at.
+pub async fn checked(db: &mut PgConnection, task: Uuid, now_ms: i64) -> Result<()> {
+    sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
+        .bind(task)
+        .bind(now_ms)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// A finished result run whose latest publication of the same head and lease
@@ -1205,6 +1475,7 @@ async fn emission(
     namespace: (Uuid, i64),
     pending: &Pending,
     (now_ms, run_bound_ms): (i64, i64),
+    queued: bool,
 ) -> Result<ResultEmission> {
     let row = sqlx::query("SELECT emitted_result_id,emitted_at_ms,emitted_facts FROM delivery_tasks WHERE task_id=$1 FOR UPDATE")
         .bind(pending.task_id)
@@ -1225,7 +1496,22 @@ async fn emission(
             None => None,
         };
         emission.run_unfinished = match exact {
-            Some(outstanding) => outstanding,
+            Some((outstanding, fanned_out)) => {
+                // A completed fanout can lose its run before the first publish.
+                // Pending fanout still owns ordinary delivery. Explicit recovery
+                // retains its existing timeout even before fanout completes.
+                let bounded = outstanding
+                    && (queued || fanned_out)
+                    && now_ms.saturating_sub(emission.emitted_at_ms) >= run_bound_ms
+                    && !publication_requested(db, namespace, pending).await?;
+                host10::announcement_held(
+                    outstanding,
+                    emission.emitted_at_ms,
+                    now_ms,
+                    run_bound_ms,
+                    bounded,
+                )
+            }
             None => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=$1 AND e.generation=$2 \
                  AND e.command_name='work.read' AND e.receipt->'subject'->>'id'=$3 \
@@ -1243,13 +1529,34 @@ async fn emission(
     Ok(emission)
 }
 
+/// Whether a run of this namespace requested the publication of `pending`'s
+/// result (a `branch.publish` operation names it, whatever its outcome).
+async fn publication_requested(
+    db: &mut PgConnection,
+    (namespace, generation): (Uuid, i64),
+    pending: &Pending,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_host_operations
+         WHERE namespace_id=$1 AND generation=$2 AND subject_id=$3
+           AND command_name='branch.publish' AND request#>>'{result_ready,result_id}'=$4)",
+    )
+    .bind(namespace)
+    .bind(generation)
+    .bind(pending.task_id.to_string())
+    .bind(pending.result_id.to_string())
+    .fetch_one(db)
+    .await?)
+}
+
 /// Records that `aq.work.result_ready` was sent for `due` at `now_ms`.
-pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64) -> Result<()> {
-    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts) VALUES($1,$2,$3,$4) ON CONFLICT(task_id) DO UPDATE SET emitted_result_id=$2,emitted_at_ms=$3,emitted_facts=$4,checked_at_ms=0")
+pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64, event: Uuid) -> Result<()> {
+    sqlx::query("INSERT INTO delivery_tasks(task_id,emitted_result_id,emitted_at_ms,emitted_facts,emitted_event_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(task_id) DO UPDATE SET emitted_result_id=$2,emitted_at_ms=$3,emitted_facts=$4,emitted_event_id=$5,checked_at_ms=0")
         .bind(due.pending.task_id)
         .bind(due.pending.result_id)
         .bind(now_ms)
         .bind(&due.facts)
+        .bind(event)
         .execute(db)
         .await?;
     Ok(())
@@ -1258,6 +1565,34 @@ pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64) -> Result<()> {
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
+
+    #[test]
+    fn a_pass_with_results_waiting_names_what_they_wait_for() {
+        let task = |n| Uuid::from_u128(n);
+        let planned = Planned {
+            waiting: 3,
+            wakes: vec![
+                (task(1), Wake::RunFinishes),
+                (task(2), Wake::Repeat { at_ms: 9_000 }),
+                (task(3), Wake::RejectionBackoff { at_ms: 7_000 }),
+            ],
+            ..Default::default()
+        };
+        assert!(planned.due.is_empty());
+        assert_eq!(planned.wakes.len(), planned.waiting);
+        assert_eq!(planned.next_wake_ms(), Some(7_000));
+        assert_eq!(
+            planned.wake_summary(),
+            "run_unfinished=1 repeat_interval=1 publication_rejected=1"
+        );
+        let running = Planned {
+            waiting: 1,
+            wakes: vec![(task(1), Wake::RunFinishes)],
+            ..Default::default()
+        };
+        assert_eq!(running.next_wake_ms(), None);
+        assert_eq!(running.wake_summary(), "run_unfinished=1");
+    }
 
     fn text(note: Option<&str>, lease: Option<&str>) -> String {
         publication_refusal_text(&Refusal {

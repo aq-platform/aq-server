@@ -31,6 +31,8 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 use std::{sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
+mod release_checks;
+
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
 const SETTLE_EVERY: Duration = Duration::from_secs(5);
@@ -57,6 +59,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/server/restart", post(restart))
         .route("/api/server/deploy", post(deploy))
         .route("/api/server/operations", get(operations))
+        .route(
+            "/api/server/release-checks/{commit}",
+            get(release_checks::read),
+        )
 }
 
 const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id";

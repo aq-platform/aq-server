@@ -62,6 +62,8 @@ pub async fn waiting(
     if let Some(reason) = hold {
         let evidence = if reason == "publication_stuck" {
             store::publication_refusal(&mut db, result).await
+        } else if reason == "publication_refused" {
+            store::preflight_refusal(&mut db, result).await
         } else {
             store::held_pr_evidence(&mut db, result).await
         }
@@ -85,10 +87,17 @@ pub async fn waiting(
     let mut waiting = crate::result_waiting(h.attempt_id, result, active);
     let detail = match store::checking_pr(&mut db, result).await {
         Ok(Some(check)) => Some(check),
-        _ => store::publication_refusal(&mut db, result)
-            .await
-            .ok()
-            .flatten(),
+        _ => match store::publication_refusal(&mut db, result).await {
+            Ok(Some(refusal)) => Some(refusal),
+            // Task 2c3d4e5f: the stage that has not run, with a stable code.
+            _ => store::published_without_pull_request(&mut db, result)
+                .await
+                .ok()
+                .flatten()
+                .inspect(|_| {
+                    waiting["reason_code"] = json!(store::PUBLISHED_WITHOUT_PULL_REQUEST);
+                }),
+        },
     };
     if let Some(detail) = detail
         && let Some(Value::String(message)) = waiting.get_mut("message")

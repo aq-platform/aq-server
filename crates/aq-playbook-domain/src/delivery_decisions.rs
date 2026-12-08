@@ -21,6 +21,9 @@ use sqlx::{PgConnection, PgPool};
 use std::{sync::Mutex, time::Duration};
 use uuid::Uuid;
 
+mod deliverable;
+pub use deliverable::*;
+
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -37,6 +40,11 @@ pub enum Settled {
     Stale,
     /// Dispatched with no Graph answer yet: a replay sends the same payload.
     Pending,
+    /// Refused by the guard ([`deliverable()`]): the result's process outcome
+    /// is not success, or it has no source receipt. Nothing was completed,
+    /// the attempt keeps the task, and the result is held with
+    /// [`NOT_DELIVERABLE`].
+    NotDeliverable,
 }
 
 /// The server's settlement, as `work.complete` and `work.return` call it. A
@@ -58,6 +66,9 @@ pub struct Recovery(Mutex<RecoveryCursor>);
 struct RecoveryCursor {
     ledger: String,
     engine: Option<String>,
+    /// Where the engine's recovery queue continues (its dispatched and
+    /// unknown operations, task 5d1e2f30).
+    queue: Option<String>,
 }
 
 impl Recovery {
@@ -77,13 +88,19 @@ impl Recovery {
                 aq_playbook_host::Request::ReconcileDelivery {
                     intents,
                     scan_after: cursor.engine,
+                    queue_after: cursor.queue,
                     now_ms,
                 },
                 deadline,
             )
             .await?;
         let engine = serde_json::from_value(page["next_after"].clone())?;
-        *self.0.lock().map_err(|_| Error::Unknown)? = RecoveryCursor { ledger, engine };
+        let queue = serde_json::from_value(page["queue_next"].clone())?;
+        *self.0.lock().map_err(|_| Error::Unknown)? = RecoveryCursor {
+            ledger,
+            engine,
+            queue,
+        };
         // A routing run retired for a command that was never started leaves
         // its task unrouted: ask about the task again (bounded per version).
         let retired: Vec<Uuid> = (page["retired_tasks"].as_array().into_iter().flatten())
@@ -250,6 +267,9 @@ pub fn settled(command: &str, settled: Settled) -> Option<(HostResult, Option<&'
             Some((answer(own), Some(own)))
         }
         Settled::Stale => Some((refused("stale_result"), None)),
+        // The catalog's refusal reasons are fixed; the hold the settlement
+        // recorded names the cause (`delivery_decisions.reason`).
+        Settled::NotDeliverable => Some((refused("stale_result"), None)),
         _ => None,
     }
 }
@@ -610,6 +630,9 @@ mod tests {
             assert_eq!(stale, Some((refused("stale_result"), None)));
             assert_eq!(settled(command, Settled::Pending), None);
         }
+        // A refused completion is answered at once; its hold is already recorded.
+        let refusal = settled("work.complete", Settled::NotDeliverable);
+        assert_eq!(refusal, Some((refused("stale_result"), None)));
         // A settlement that answers for the other command is never taken as this one's.
         assert_eq!(settled("work.complete", Settled::Returned), None);
         assert_eq!(settled("work.return", Settled::Completed), None);

@@ -123,16 +123,18 @@ actual owner can reconcile them; a narrowed list cannot authorize parking.
 Native admission remains the existing poll/accept/prepare/initial-grant flow,
 with its exact server-derived lifecycle Binding in OfferedLaunch and
 ProfiledExecutionSpec (`vendor/aq-admission-0.3.3/src/transport.rs` and
-`execution_spec.rs`). The worker first obtains a fresh native successor through
-that authority. POST `/continuation` then binds it to the retained suspension.
-It does not create an attempt, grant, replacement, or task hold. The attachment
-`admission_id` is the existing native execution grant UUID.
+`execution_spec.rs`). The worker never fabricates a successor: it obtains the
+one AQ hands the task claim to (below) through that authority. POST
+`/continuation` then binds it to the retained suspension. The route creates no
+attempt, grant, replacement or task hold. The attachment `admission_id` is the
+existing native execution grant UUID.
 
 Send the exact `successor` Binding and the canonical digest of its retained
 `NativeOffer.offered.offer` as `fresh_offer_digest`. The route reloads and
 verifies the original native publication and live admitted successor under
 authority locks. Missing/ungranted, cancelled, stopped, expired, different boot,
-binding or offer bytes cannot attach. The wait must have a ready outcome,
+binding or offer bytes cannot attach, and neither can any attempt other than the
+suspension's handoff successor (409). The wait must have a ready outcome,
 parking must be RetainedSuspended, and the exact central receipts must still
 exist and be active. Remaining budgets come from the original task's existing
 wake ledger and configured policy, never request fields. The attachment carries
@@ -140,15 +142,63 @@ the predecessor, successor, exact outcome, retained references, pending
 operation UUIDs and remaining budgets. Same continuation/successor/offer replays
 the stored packet without refreshing budgets; another tuple is 409.
 
-No change here authorizes automatic predecessor claim release or creates a
-successor. If the native owner has not admitted one, the worker must stay held;
-it must not fabricate admission from the wake scheduler's proposed UUIDs.
+### Compute release, drain, claim release and successor creation
+
+This is a server-owned contract (migration 0230,
+`crates/aq-server/src/hibernation/handoff.rs`). Its steps are:
+
+1. **Compute release.** A RetainedSuspended parking report recorded on
+   `/packets` (after the acknowledged checkpoint), **and** the predecessor's
+   own stopped-writer proof recorded by the Stopped owner
+   (`/v1/worker/profiled/stopped`: the Started guardian and pane, kernel
+   `waitpid` ECHILD, and the hot authority's exact `aq.native-stopped` receipt).
+   Together they release the predecessor's compute: the SQL proof
+   `hibernation_parked_stopped` makes `native_attempt_holds_compute` false, and
+   the slot guard (`native_compute_reuse_proven`) and the publication gate
+   (`compute::free_locked`) then let the slot be assigned again. The stored
+   release (`execution_attempt_compute`) follows whichever of the two lands
+   last. Neither fact alone releases anything. The parking report's
+   `stop`/`compute_released` fields are worker claims, and a stop without
+   retained parking keeps the claim holder's compute, as before.
+2. **Installer drain eligibility.** The same release removes the predecessor
+   from the machine's used count (`management::capacity().machine_used`), so
+   installers that wait for a drained machine (server subscription logins) may
+   proceed. A stopped predecessor is never a running attempt for
+   `worker.stop` handoff requests.
+3. **Claim and question stay.** The predecessor keeps `holds_task` and its open
+   wait. A question answered while it is parked is delivered to the wait
+   (`delivery.kind = "wait"`), not as task mail, although its stop revoked the
+   agent credential. B4 replacement is held (`hibernation_suspended`) while the
+   suspension is directed (until its deadline), held, or retained without a
+   ready wait outcome. The native poll offers nothing for the task, and
+   `replacement::release` refuses under its locks. The poll's remembered hold
+   includes the suspension and resume-intent rows, so a ready outcome is
+   assessed on the very next poll.
+4. **Predecessor claim release.** Once the wait has a ready resume intent and
+   the predecessor is retained and stopped, the ordinary B4 owner releases the
+   predecessor's claim with its durable `profiled_replacement_releases` record.
+   It needs the predecessor's stop, retained source and quiescent effects
+   receipts, and the lineage budget.
+5. **Successor creation.** The next native poll on any eligible node publishes
+   the successor (`inputs.replacement` names the predecessor). In the same
+   publication transaction AQ records it as `handoff_attempt_id`. That column
+   is set once and is immutable, and only that attempt can receive the
+   continuation (a database guard also refuses a `successor_attempt_id` that
+   differs from it). The successor is accepted and granted through the existing
+   routes. A replayed poll redelivers the same offer, and a replayed
+   `/continuation` returns the same packet with the same continuation identity.
+
+`hibernation::parking_release(continuation_id)` reads this state:
+`compute_released`, `slot_free`, `drain_eligible`, `task_claim_held`,
+`outcome_ready` and `handoff_attempt_id`.
+
 After installing the attachment the agent acknowledges through the existing
 `/v1/agent/waits/ack` route (`protocol/agent-waits/v1`). For a suspended wait,
 that acknowledgment must match the issued attachment's admission UUID, binding,
 continuation, outcome and attachment digest. Only then may the worker send the
 exact BootstrapAck on `/packets`. The existing AQ acknowledgment receipt is
-required; neither acknowledgment settles the original task or result.
+required; neither acknowledgment settles the original task or result. Any
+settlement of the predecessor's result stays a `suspended` hold.
 
 `/v1/execution/permits` is the deployed equivalent backing
 `SuccessorCredentials::issue`. The request uses the successor's native attempt,
@@ -182,6 +232,12 @@ Focused runtime fixtures:
   registered owner commands on a disposable waiting question; it checks the
   unanswered state before answering, command replay, unchanged pending review
   and original result, and no replacement attempt.
+* `crates/aq-server/tests/it_native/native_offers/hibernation.rs`: the
+  native published/accepted/granted predecessor parks with real retention
+  receipts and its actual stop. Registered `wait.suspend` and `question.answer`
+  run, and the native poll/accept/prepare routes hand the claim to exactly one
+  successor that alone receives the continuation. There are negative cases for
+  retained parking without a stop and for a stop without retained parking.
 * `crates/aq-server/tests/it_profiled/profiled_results/waits.rs`: sealed
   checkpoint/parking/continuation/BootstrapAck replay and stale-generation
   rejection. These older fixtures use synthetic retention and successor
@@ -190,3 +246,17 @@ Focused runtime fixtures:
 No original Review Marketplace decision is part of this workflow. Running a
 live worker suspension, local input gating, dispatch/parking/recovery and
 continuation launch remain the aq-worker task's responsibility.
+
+### Discover an admitted successor before attachment
+
+A worker with a fresh native grant can POST its exact lifecycle `successor`
+binding and `fresh_offer_digest` to `/v1/worker/lifecycle/continuation/lookup`.
+The read uses the same runner credentials and validates the same live admission
+as attachment. It returns HTTP 200 with `{"continuation_id":"<uuid>"}` when AQ
+has handed the predecessor's claim to this attempt, or
+`{"continuation_id":null}` for an ordinary admitted launch. The worker supplies
+the returned ID to the existing continuation POST. A refused lookup cannot be
+interpreted as an ordinary launch. Repeating this read creates no attachment.
+
+This additive route lets earlier clients keep their current offer and directives
+formats. The worker owns harness checkpoint production and the input fence.

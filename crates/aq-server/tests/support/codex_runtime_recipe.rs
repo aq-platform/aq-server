@@ -612,6 +612,7 @@ impl Prepared {
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: aq_selection::AuthorizedCredential {
+                    kind: Default::default(),
                     profile: self.credential.clone(),
                     provider: "openai".into(),
                     account_reference: "finite-responses-account".into(),

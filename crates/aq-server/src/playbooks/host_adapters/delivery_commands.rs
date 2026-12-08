@@ -33,6 +33,30 @@ impl ServerDelivery {
         }
     }
 }
+impl ServerDelivery {
+    /// The merge of exactly `origin`'s result that an owner or the project
+    /// supervisor recorded after it merged outside delivery
+    /// (`result.delivery.merged`), at the project's current target.
+    async fn external_merge(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        origin: &aq_playbook_domain::host10::ResultReady,
+    ) -> Result<Option<aq_delivery::external_merge::Recorded>> {
+        let Some(target) = self.target(origin.project_id).await? else {
+            return Ok(None);
+        };
+        let result = (
+            origin.project_id,
+            origin.task_id,
+            origin.attempt_id,
+            origin.result_id,
+        );
+        aq_delivery::external_merge::replay(tx, result, &target)
+            .await
+            .map_err(|_| Error::Unknown)
+    }
+}
+
 #[async_trait::async_trait]
 impl DeliveryOps for ServerDelivery {
     async fn target(&self, project: Uuid) -> Result<Option<DeliveryTarget>> {
@@ -78,6 +102,14 @@ impl DeliveryOps for ServerDelivery {
         command: &str,
     ) -> Result<Option<delivery::Completion>> {
         use crate::task_workspace_delivery as workspaces;
+        if let Some(recorded) = self.external_merge(tx, origin).await? {
+            return Ok(aq_delivery::external_merge::replay_completion(
+                command, &recorded,
+            ));
+        }
+        if command == "pull_request.await_checks" {
+            return Ok(None);
+        }
         if !workspaces::has_scope(
             &self.state,
             tx,
@@ -105,6 +137,9 @@ impl DeliveryOps for ServerDelivery {
         origin: &aq_playbook_domain::host10::ResultReady,
     ) -> Result<delivery_runs::MergeReadiness> {
         use crate::task_workspace_delivery as workspaces;
+        if self.external_merge(tx, origin).await?.is_some() {
+            return Ok(delivery_runs::MergeReadiness::AlreadyDelivered);
+        }
         if !workspaces::has_scope(
             &self.state,
             tx,
@@ -246,17 +281,26 @@ impl Service {
         )
         .await?;
         tx.commit().await?;
-        let mut completed = 0;
+        use crate::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET};
+        let (claimed, mut completed, mut failed) = (due.len(), 0, 0);
         for operation in due {
             match self.run_delivery(operation).await {
-                Ok(true) => completed += 1,
+                Ok(true) => {
+                    tracing::info!(target: DISPATCH_TARGET, %namespace, %operation,
+                        "delivery dispatch completed an operation");
+                    completed += 1
+                }
                 Err(Error::Overloaded) => return Err(Error::Overloaded),
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%operation, ?error, "delivery step failed; retried next pass")
+                    failed += 1;
+                    tracing::warn!(target: DISPATCH_TARGET, %namespace, %operation, ?error,
+                        "delivery step failed; retried next pass")
                 }
             }
         }
+        tracing::debug!(target: DISPATCH_TICK_TARGET, %namespace, claimed, completed, failed,
+            "delivery dispatch tick: operations");
         Ok(completed)
     }
 
@@ -294,6 +338,12 @@ impl Service {
         let Some(completion) = completion else {
             return Ok(false);
         };
+        // Task 2c3d4e5f: each delivery decision is visible to supervisors
+        // (`platform.diagnostics`), by command, outcome and diagnostic code only.
+        tracing::info!(target: crate::platform_diagnostics::DISPATCH_TARGET,
+            namespace = %self.namespace.namespace_id, %operation, command = %op.command,
+            outcome = completion.outcome, diagnostic = completion.diagnostic.unwrap_or("none"),
+            "delivery operation answered");
         let note = match (completion.diagnostic, &completion.detail) {
             (Some(diagnostic), Some(detail)) => Some(format!("{diagnostic}: {detail}")),
             (diagnostic, _) => diagnostic.map(str::to_owned),

@@ -16,10 +16,36 @@ tokio::task_local! {
     /// The approving owner while a bridged request runs. Owner checks that
     /// see only headers (manual agents, supervisor controls) read it.
     pub static DELEGATED_OWNER: ReadOwner;
+    static OWNER_CREDENTIAL_DIGEST: String;
 }
 
+/// Recheck the precise supervisor lease inside a handler's final write
+/// transaction after the bridge dropped the admission locks for I/O.
+pub async fn fence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at_ms: u64,
+) -> Result<Option<ReadOwner>, aq_manual_sessions::Error> {
+    let Some(admitted) = crate::read::acting_supervisor() else {
+        return Ok(None);
+    };
+    let revoked =
+        || aq_manual_sessions::Error(StatusCode::UNAUTHORIZED, "Supervisor owner lease changed");
+    let digest = OWNER_CREDENTIAL_DIGEST
+        .try_with(Clone::clone)
+        .map_err(|_| revoked())?;
+    let current = crate::session::authenticate_digest(tx, &digest, "owner", at_ms)
+        .await?
+        .ok_or_else(revoked)?;
+    if current.actor_id != admitted.actor_id || current.project_id != admitted.project_id {
+        return Err(revoked());
+    }
+    crate::read::owner(tx, current.actor_id).await.map(Some)
+}
+
+mod activity;
 mod attempts;
 mod questions;
+mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
@@ -59,30 +85,46 @@ async fn project_body(
         .await
         .map_err(IntoResponse::into_response)?;
     let refusal = || {
-        aq_manual_sessions::Error(
+        crate::read::Refused(
             StatusCode::FORBIDDEN,
             "Project supervisor can act only on its own project",
         )
         .into_response()
     };
+    if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
+        return Err(aq_manual_sessions::Error(
+            StatusCode::FORBIDDEN,
+            "Project supervisors cannot operate hand-started sessions",
+        )
+        .into_response());
+    }
+    if sessions::authorize(pool, project, method, uri.path()).await? {
+        return Ok(body);
+    }
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
-    if attempts::authorize(pool, project, method, uri.path()).await? {
+    if attempts::authorize(pool, project, method, uri.path()).await?
+        || attempts::authorize_routes(pool, project, method, uri.path()).await?
+        || activity::authorize(pool, project, method, uri.path()).await?
+    {
         return Ok(body);
     }
     if !names_only(project, method, uri.path(), json.as_ref()) {
         return Err(refusal());
     }
-    // An owner handler binds tasks to its project's Graph workspace. Shared workspaces are
-    // refused, except for reading the project's own binding: that writes nothing, and
-    // `repo_sync` needs it (the repository id) whatever the workspace sharing.
-    if !reads_own_binding(project, method, uri.path()) {
+    // Graph actions require an exclusive workspace. These routes bind their
+    // data directly to the project.
+    if !reads_own_project(project, method, uri.path())
+        && !project_result_delivery(method, uri.path())
+    {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
             .fetch_one(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
         if !owned {
             return Err(refusal());
         }
@@ -90,7 +132,49 @@ async fn project_body(
     Ok(body)
 }
 
-/// Whether the request is `GET /api/projects/<project>` (no query), the `project.show` read.
+fn project_result_delivery(method: &Method, path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "publication",
+            "reconcile" | "redispatch",
+        ] => method == Method::POST,
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "delivery",
+            "overlap",
+        ] => matches!(*method, Method::GET | Method::POST),
+        _ => false,
+    }
+}
+
+/// These reads are scoped by a project key in AQ storage. `attempt.activity`
+/// selects attempts by their launch's project, as `attempt.cancel` does.
+fn reads_own_project(project: uuid::Uuid, method: &Method, path: &str) -> bool {
+    if let Some(binding) = path
+        .strip_suffix("/admission-capacity")
+        .or_else(|| path.strip_suffix("/attempt-activity"))
+    {
+        return reads_own_binding(project, method, binding);
+    }
+    reads_own_binding(project, method, path)
+}
+
+/// Whether the request is the project's binding read.
 pub fn reads_own_binding(project: uuid::Uuid, method: &Method, path: &str) -> bool {
     method == Method::GET
         && matches!(path.split('/').collect::<Vec<_>>()[..],
@@ -116,16 +200,11 @@ pub async fn approving_owner(
 /// is `project`: each segment after `projects` in `path` (no query), and for
 /// `POST /api/v1/actions` the body's `payload.project_id` and project subject.
 /// Replacing the binding (`project.set`) and any `playbook.*` action are
-/// refused: either would reach past the project. So is
-/// `result.publication.redispatch`, which only an owner or the global
-/// supervisor may authorize.
+/// refused: either would reach past the project.
 pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option<&Value>) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     // project.set could repoint the binding at another project's workspace.
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
-        return false;
-    }
-    if segments.ends_with(&["publication", "redispatch"]) {
         return false;
     }
     // An unparsable id still counts as named, so it can only refuse.
@@ -167,7 +246,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         async move {
             let permit = match auth(request.headers().clone()).await {
                 Ok(p) => p,
-                Err(e) => return e.into_response(),
+                Err(e) => return crate::read::Refused::from(e).into_response(),
             };
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);
@@ -201,8 +280,16 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
                 forwarded.extensions_mut().insert(*peer);
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
-            let response: Response = DELEGATED_OWNER
-                .scope(permit.owner, owner_app.oneshot(forwarded))
+            forwarded.extensions_mut().insert(permit.supervisor);
+            let response: Response = OWNER_CREDENTIAL_DIGEST
+                .scope(
+                    permit.credential_digest,
+                    DELEGATED_OWNER.scope(
+                        permit.owner,
+                        crate::read::DELEGATED_SUPERVISOR
+                            .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    ),
+                )
                 .await
                 .unwrap_or_else(|never| match never {});
             response
@@ -214,7 +301,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{names_only, reads_own_binding};
+    use super::{names_only, reads_own_project};
     use axum::http::Method;
     use serde_json::json;
     use uuid::Uuid;
@@ -229,21 +316,40 @@ mod tests {
     }
 
     #[test]
-    fn only_the_own_binding_read_skips_the_shared_workspace_check() {
+    fn project_storage_reads_skip_the_shared_workspace_check() {
         let own = format!("/api/projects/{P}");
-        assert!(reads_own_binding(P, &Method::GET, &own));
-        assert!(!reads_own_binding(P, &Method::POST, &own));
-        assert!(!reads_own_binding(
+        assert!(reads_own_project(P, &Method::GET, &own));
+        assert!(reads_own_project(
+            P,
+            &Method::GET,
+            &format!("{own}/admission-capacity")
+        ));
+        assert!(!reads_own_project(
+            Q,
+            &Method::GET,
+            &format!("{own}/admission-capacity")
+        ));
+        for suffix in ["admission-capacity", "attempt-activity"] {
+            let read = format!("{own}/{suffix}");
+            assert!(names_only(P, &Method::GET, &read, None), "{read}");
+            assert!(reads_own_project(P, &Method::GET, &read), "{read}");
+            let other = format!("/api/projects/{Q}/{suffix}");
+            assert!(!names_only(P, &Method::GET, &other, None), "{other}");
+            assert!(!reads_own_project(P, &Method::GET, &other), "{other}");
+            assert!(!reads_own_project(P, &Method::POST, &read), "{read}");
+        }
+        assert!(!reads_own_project(P, &Method::POST, &own));
+        assert!(!reads_own_project(
             P,
             &Method::GET,
             &format!("/api/projects/{Q}")
         ));
-        assert!(!reads_own_binding(
+        assert!(!reads_own_project(
             P,
             &Method::GET,
             &format!("{own}/disable")
         ));
-        assert!(!reads_own_binding(
+        assert!(!reads_own_project(
             P,
             &Method::GET,
             &format!("/api/human/projects/{P}/tasks")
@@ -283,6 +389,25 @@ mod tests {
         for path in ["/api/server/restart", "/api/server/deploy"] {
             assert!(!names_only(P, &Method::POST, path, None), "{path}");
         }
+        // `server.release_checks` is the global supervisor's read before a deploy.
+        let read = format!("/api/server/release-checks/{}", "a".repeat(40));
+        assert!(!names_only(P, &Method::GET, &read, None), "{read}");
+    }
+
+    /// `supervisor.owner_escalate` and its status read name no project, even
+    /// when the body names the supervisor's own: only the global supervisor
+    /// reaches the owner directly.
+    #[test]
+    fn project_supervisors_cannot_escalate_to_the_owner_directly() {
+        let body = json!({"project_id": P.to_string()});
+        assert!(!names_only(
+            P,
+            &Method::POST,
+            "/api/owner-escalations",
+            Some(&body)
+        ));
+        let show = format!("/api/owner-escalations/{Q}/revisions/1");
+        assert!(!names_only(P, &Method::GET, &show, None));
     }
 
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
@@ -298,7 +423,14 @@ mod tests {
     #[test]
     fn retained_publication_inspection_and_recovery_stay_in_the_supervisors_project() {
         let result = Uuid::from_u128(3);
-        for suffix in ["publication", "publication/reconcile", "integration/check"] {
+        for suffix in [
+            "publication",
+            "publication/reconcile",
+            "publication/redispatch",
+            "integration/check",
+            "delivery/ancestry",
+            "delivery/merged",
+        ] {
             let path = |project| {
                 format!(
                     "/api/projects/{project}/results/{result}/revisions/{}/{suffix}",
@@ -312,20 +444,6 @@ mod tests {
             };
             assert!(names_only(P, &method, &path(P), None));
             assert!(!names_only(P, &method, &path(Q), None));
-        }
-    }
-
-    /// A publication redispatch is for the owner or the global supervisor (no
-    /// project, so no `names_only` check), never a project supervisor.
-    #[test]
-    fn project_supervisors_cannot_redispatch_a_publication() {
-        let result = Uuid::from_u128(3);
-        for project in [P, Q] {
-            let path = format!(
-                "/api/projects/{project}/results/{result}/revisions/{}/publication/redispatch",
-                "a".repeat(64)
-            );
-            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
         }
     }
 

@@ -10,6 +10,8 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -75,7 +77,7 @@ async fn add_node(pool: &sqlx::PgPool, name: &str, seen_ms: Option<u64>) -> Uuid
     id
 }
 
-async fn mark_seen(pool: &sqlx::PgPool, node: Uuid, now: u64) {
+pub(super) async fn mark_seen(pool: &sqlx::PgPool, node: Uuid, now: u64) {
     sqlx::query(
         "UPDATE nodes SET last_seen_at=to_timestamp($2::double precision/1000) WHERE id=$1",
     )
@@ -100,16 +102,212 @@ async fn swarm_requires_owner() {
     sqlx::query("INSERT INTO users(id,email,role,issuer,subject,created_at) VALUES($1,'swarm-viewer@localhost','viewer','dev','swarm-viewer@localhost',now())")
         .bind(Uuid::new_v4()).execute(&pool).await.unwrap();
     let app = aq_server::build_admin_router(f.state.clone());
-    let viewer = app
-        .oneshot(
-            Request::get("/api/v1/swarm")
-                .header("x-aq-dev-email", "swarm-viewer@localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    for path in ["/api/v1/swarm", "/api/v1/swarm/allocations"] {
+        let viewer = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("x-aq-dev-email", "swarm-viewer@localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+async fn timed_read(app: &Router, path: &str) -> (StatusCode, Value) {
+    let start = Instant::now();
+    let (status, body) = read(app, path).await;
+    eprintln!(
+        "{path} HTTP {} {}ms",
+        status.as_u16(),
+        start.elapsed().as_millis()
+    );
+    (status, body)
+}
+
+pub(super) async fn journal(pool: &sqlx::PgPool, node_id: Uuid, boot_id: Uuid, now: u64) {
+    let mut report = windows_report();
+    report.observed_at_ms = now;
+    report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        node_id,
+        boot_id,
+        observed_at_ms: now,
+        unavailable: vec![],
+    });
+    aq_swarm::machine::record(pool, node_id, &report, now)
         .await
         .unwrap();
-    assert_eq!(viewer.status(), StatusCode::FORBIDDEN);
+}
+
+fn allocation_node(body: &Value, id: Uuid) -> &Value {
+    body["data"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["nodes"].as_array().unwrap())
+        .find(|n| n["node_id"] == json!(id))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rollout_snapshot_refreshes_and_fails_closed_without_dashboard_database_reads() {
+    let mut f = common::profiled::fixture().await;
+    make_running(&mut f);
+    let now = common::profiled::NOW;
+    f.profiled.grant.as_mut().unwrap().expires_at_ms = now + 120_000;
+    f.profiled.execution_deadline_ms = Some(now + 120_000);
+    let attempt = common::profiled::insert(&f).await;
+    let pool = f.db.pool().await;
+    let (node, boot) = (f.node.node_id, f.node.boot_id);
+    let sibling = add_node(&pool, "sibling", Some(now)).await;
+    let sibling_boot = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+    )
+    .bind(sibling)
+    .bind(sibling_boot)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE nodes SET machine_key='rollout', slot=CASE WHEN id=$1 THEN 1 ELSE 2 END WHERE id IN ($1,$2)")
+        .bind(node).bind(sibling).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state)
+         SELECT gen_random_uuid(),gen_random_uuid(),n,gen_random_uuid(),gen_random_uuid(),
+                'profiled_v1','{\"schema_version\":1,\"status\":\"offered\"}'
+         FROM unnest($1::uuid[]) AS n",
+    )
+    .bind(vec![node, node, node, sibling, sibling, sibling, sibling])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let session = Uuid::new_v4();
+    sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,'{}','pending','test',1,1)")
+        .bind(session).bind(f.actor).bind(node).bind(f.selection.lineage.project_id)
+        .execute(&pool).await.unwrap();
+    let app = aq_server::build_admin_router(f.state.clone()).layer(
+        axum::extract::connect_info::MockConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))),
+    );
+    let path = "/api/v1/swarm/allocations";
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .with_env_filter("aq_server::swarm_read=debug")
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+
+    // Exercise multiple report refreshes while the same attempt and manual
+    // session keep their allocations. The fixture clock advances without sleeps.
+    for at in [now, now + 20_000, now + 40_000] {
+        f.time.store(at as i64, Ordering::SeqCst);
+        let refresh = async {
+            for (id, boot_id) in [(node, boot), (sibling, sibling_boot)] {
+                mark_seen(&pool, id, at).await;
+                journal(&pool, id, boot_id, at).await;
+            }
+        };
+        if at == now {
+            refresh.await;
+        } else {
+            let ((), (status, body)) = tokio::join!(refresh, timed_read(&app, path));
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                allocation_node(&body, node)["allocation"]["compute_claims"],
+                4
+            );
+            assert_eq!(
+                allocation_node(&body, sibling)["slot_availability"]["state"],
+                "fresh"
+            );
+        }
+        let (status, body) = timed_read(&app, path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row = allocation_node(&body, node);
+        assert_eq!(row["boot_id"], json!(boot));
+        assert_eq!(row["slot_availability"]["state"], "fresh");
+        assert_eq!(row["slot_availability"]["report"]["observed_at_ms"], at);
+        assert_eq!(
+            row["allocation"]["observed_at"],
+            body["observation"]["observed_at"]
+        );
+        assert_eq!(row["allocation"]["compute_claims"], 4);
+        assert_eq!(row["allocation"]["manual_sessions"], 1);
+        assert_eq!(
+            allocation_node(&body, sibling)["allocation"]["compute_claims"],
+            4
+        );
+    }
+
+    let mut blocked = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE node_storage_reports IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocked)
+        .await
+        .unwrap();
+    let ((dashboard, _), (allocation, _), (ready, _)) = tokio::join!(
+        timed_read(&app, "/api/v1/swarm"),
+        timed_read(&app, path),
+        timed_read(&app, "/readyz")
+    );
+    assert_eq!(dashboard, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(allocation, StatusCode::OK);
+    assert_eq!(ready, StatusCode::OK);
+    blocked.rollback().await.unwrap();
+    let (status, dashboard) = timed_read(&app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK, "{dashboard}");
+    assert_eq!(dashboard["data"]["server"]["running_agents"], 1);
+
+    let at = now + 100_000;
+    f.time.store(at as i64, Ordering::SeqCst);
+    mark_seen(&pool, node, at).await;
+    let (_, stale) = timed_read(&app, path).await;
+    let row = allocation_node(&stale, node);
+    assert_eq!(row["slot_availability"]["state"], "stale");
+    assert!(row["allocation"].is_null() && row["fresh_until"].is_null());
+
+    let next_boot = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')
+                 ON CONFLICT (node_id) DO UPDATE SET boot_id=EXCLUDED.boot_id",
+    )
+    .bind(node)
+    .bind(next_boot)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, superseded) = timed_read(&app, path).await;
+    let row = allocation_node(&superseded, node);
+    assert_eq!(row["slot_availability"]["state"], "superseded_boot");
+    assert!(row["allocation"].is_null());
+    journal(&pool, node, next_boot, at).await;
+    let (_, renewed) = timed_read(&app, path).await;
+    let row = allocation_node(&renewed, node);
+    assert_eq!(row["boot_id"], json!(next_boot));
+    assert_eq!(row["allocation"]["compute_claims"], 4);
+    assert_eq!(row["allocation"]["manual_sessions"], 1);
+    let held: bool =
+        sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(held);
+
+    let mut blocked = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE execution_attempts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocked)
+        .await
+        .unwrap();
+    assert_eq!(
+        timed_read(&app, path).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    blocked.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -240,8 +438,8 @@ async fn swarm_keeps_an_attempt_finishing_when_its_stop_is_unverified() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["server"]["running_agents"], 0, "{body}");
     assert_eq!(
-        body["data"]["machines"][0]["nodes"][0]["slots"]["occupied"], 1,
-        "a stopped status without proof still holds the slot: {body}"
+        body["data"]["machines"][0]["nodes"][0]["slots"]["occupied"], 2,
+        "a stopped unbound allocation without proof blocks every configured slot: {body}"
     );
     let listed = listed_agents(&body);
     assert_eq!(listed.len(), 1, "{body}");
@@ -524,8 +722,8 @@ async fn a_node_nothing_measured_has_no_measurement_hold() {
 }
 
 /// Every attempt that holds a slot is listed under its own node with its
-/// phase, title, times and `ran_with`; the rows of a node equal its occupied
-/// slots; a settled attempt is not listed.
+/// phase, title, times and `ran_with`; unavailable slots can exceed the listed
+/// agents when an unbound allocation blocks the node; settled attempts are omitted.
 #[tokio::test]
 async fn swarm_lists_every_slot_holding_attempt_with_its_phase() {
     let mut f = common::profiled::fixture().await;

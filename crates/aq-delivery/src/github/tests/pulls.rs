@@ -125,6 +125,178 @@ async fn a_closed_task_pr_is_reconciled_without_creating_a_replacement() {
     }
 }
 
+/// Task d5ea8d9f: the task branch's merged pull request, found by reads only;
+/// a closed unmerged one beside it is not the delivery.
+#[tokio::test]
+async fn the_merged_task_pull_request_is_found_by_reads_only() {
+    let (app, mock) = ready().await;
+    let merged = |n| {
+        json!({"state": "closed", "merged": true, "merge_commit_sha": "e".repeat(40),
+        "head": {"ref": "aq/task-1", "sha": moved()}, "number": n,
+        "html_url": format!("https://github.com/Acme/widgets/pull/{n}")})
+    };
+    mock.reply(
+        200,
+        vec![],
+        json!([pull(6, json!({"state": "closed"})), pull(32, merged(32))]),
+    );
+    mock.reply(200, vec![], pull(6, json!({"state": "closed"})));
+    mock.reply(200, vec![], pull(32, merged(32)));
+    let found = app
+        .merged_task_pull_request(&repo(), "refs/heads/aq/task-1", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (found.pull_request.number, found.pull_request.state),
+        (32, PullRequestState::Merged)
+    );
+    assert_eq!(
+        (found.head_branch.as_str(), found.pull_request.head_sha),
+        ("aq/task-1", moved())
+    );
+    assert_eq!(found.merge_sha, Some("e".repeat(40)));
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", "/pulls"),
+            req("GET", "/pulls/6"),
+            req("GET", "/pulls/32")
+        ]
+    );
+    assert_eq!(
+        mock.seen()[1].query.as_deref(),
+        Some("state=closed&head=Acme%3Aaq%2Ftask-1&base=main")
+    );
+
+    // None merged; two merged pull requests of one task branch are refused.
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], json!([]));
+    let none = app
+        .merged_task_pull_request(&repo(), "aq/task-1", "main")
+        .await;
+    assert!(none.unwrap().is_none());
+    let (app, mock2) = ready().await;
+    mock2.reply(
+        200,
+        vec![],
+        json!([pull(31, merged(31)), pull(32, merged(32))]),
+    );
+    mock2.reply(200, vec![], pull(31, merged(31)));
+    mock2.reply(200, vec![], pull(32, merged(32)));
+    let two = app
+        .merged_task_pull_request(&repo(), "aq/task-1", "main")
+        .await;
+    assert_eq!(two.unwrap_err().code(), "github_protocol");
+    drop(mock);
+}
+
+/// Task 27bbf312: the merged pull requests that carry a commit, from any
+/// branch; one into another base and an unmerged one are not integrations.
+#[tokio::test]
+async fn commit_pull_requests_lists_merged_integrations_of_any_branch() {
+    let (app, mock) = ready().await;
+    let sha = "4".repeat(40);
+    let carried = |n: u64, branch: &str, base: &str, merged: bool| {
+        pull(
+            n,
+            json!({"state": "closed", "merged": merged, "merge_commit_sha": "e".repeat(40),
+            "head": {"ref": branch, "sha": moved(), "repo": {"full_name": "acme/widgets"}},
+            "base": {"ref": base, "sha": "c".repeat(40), "repo": {"full_name": "Acme/widgets"}}}),
+        )
+    };
+    mock.reply(
+        200,
+        vec![],
+        json!([
+            carried(438, "verify/449148a", "main", true),
+            carried(9, "verify/449148a", "release", true),
+            carried(10, "aq/task-2", "main", false)
+        ]),
+    );
+    mock.reply(200, vec![], carried(438, "verify/449148a", "main", true));
+    mock.reply(200, vec![], carried(10, "aq/task-2", "main", false));
+    let found = app
+        .commit_pull_requests(&repo(), &sha, "refs/heads/main")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].pull_request.number, found[0].head_branch.as_str()),
+        (438, "verify/449148a")
+    );
+    assert_eq!(found[0].head_repository.as_deref(), Some("acme/widgets"));
+    assert_eq!(found[0].merge_sha, Some("e".repeat(40)));
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", &format!("/commits/{sha}/pulls")),
+            req("GET", "/pulls/438"),
+            req("GET", "/pulls/10")
+        ]
+    );
+
+    // GitHub does not know the commit: no integration, not an error.
+    let (app, mock) = ready().await;
+    mock.reply(404, vec![], json!({"message": "Not Found"}));
+    assert!(
+        app.commit_pull_requests(&repo(), &sha, "main")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        app.commit_pull_requests(&repo(), "not-a-sha", "main")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn base_protection_counts_classic_protection_and_rulesets() {
+    for (rules, branch, protected, required) in [
+        (
+            json!([]),
+            json!({"name": "main", "protected": false}),
+            false,
+            vec![],
+        ),
+        (
+            json!([]),
+            json!({"name": "main", "protected": true, "protection": {
+                "required_status_checks": {"contexts": ["tests"]}}}),
+            true,
+            vec!["tests"],
+        ),
+        (
+            json!([{"type": "required_status_checks", "ruleset_id": 1, "parameters":
+                {"required_status_checks": [{"context": "ci", "integration_id": 1}]}}]),
+            json!({"name": "main", "protected": false}),
+            true,
+            vec!["ci"],
+        ),
+    ] {
+        let (app, mock) = ready().await;
+        mock.reply(200, vec![], rules);
+        mock.reply(200, vec![], branch);
+        let seen = app.base_protection(&repo(), "main").await.unwrap();
+        assert_eq!(
+            (seen.protected, seen.required_checks),
+            (
+                protected,
+                required.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(
+            requests(&mock),
+            [
+                req("GET", "/rules/branches/main"),
+                req("GET", "/branches/main")
+            ]
+        );
+    }
+}
+
 #[tokio::test]
 async fn open_or_find_opens_a_pull_request_when_none_is_open() {
     let (app, mock) = ready().await;
@@ -146,7 +318,7 @@ async fn open_or_find_opens_a_pull_request_when_none_is_open() {
 }
 
 #[tokio::test]
-async fn open_or_find_refusals_are_typed_and_not_retried() {
+async fn open_or_find_refusals_are_typed_and_do_not_repeat_the_post() {
     let (app, mock) = ready().await;
     assert_invalid_open(&app, &mock).await;
     mock.reply(200, vec![], json!([]));
@@ -155,6 +327,7 @@ async fn open_or_find_refusals_are_typed_and_not_retried() {
         vec![],
         json!({"message": "Validation Failed", "errors": [{"message": "No commits between main and aq/task-1"}]}),
     );
+    mock.reply(200, vec![], json!([]));
     let err = app
         .open_or_find(&repo(), "aq/task-1", "main", "Task 1", "")
         .await
@@ -165,7 +338,37 @@ async fn open_or_find_refusals_are_typed_and_not_retried() {
             message: "Validation Failed; No commits between main and aq/task-1".into()
         }
     );
-    assert_eq!(mock.seen().len(), 3, "token, find, open; no retry");
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", "/pulls"),
+            req("POST", "/pulls"),
+            req("GET", "/pulls")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn open_or_find_recovers_a_pull_request_created_between_lookup_and_post() {
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], json!([]));
+    mock.reply(422, vec![], json!({"message": "Validation Failed"}));
+    mock.reply(200, vec![], json!([pull(8, json!({}))]));
+    mock.reply(200, vec![], pull(8, json!({})));
+    let pr = app
+        .open_or_find(&repo(), "aq/task-1", "main", "Task 1", "Report")
+        .await
+        .unwrap();
+    assert_eq!(pr.number, 8);
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", "/pulls"),
+            req("POST", "/pulls"),
+            req("GET", "/pulls"),
+            req("GET", "/pulls/8")
+        ]
+    );
 }
 
 #[tokio::test]

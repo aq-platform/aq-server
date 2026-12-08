@@ -1,6 +1,6 @@
 //! Owner/project-supervisor publication recovery. The only remote operation is a read.
-//! `redispatch` (owner or global supervisor) authorizes the host to push the same
-//! exact commit once more under its lease; it calls no remote itself.
+//! `redispatch` queues first publication or authorizes another push of the same
+//! exact commit under its lease.
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use aq_delivery::retained_publication::{self as publication, Identity};
@@ -29,7 +29,7 @@ struct Redispatch {
     operation_id: Uuid,
 }
 type Key = (Uuid, Uuid, String);
-fn error(e: aq_delivery::DeliveryError) -> AppError {
+pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
     match e {
         aq_delivery::DeliveryError::InvalidInput(s) => AppError::BadRequest(s.into()),
         aq_delivery::DeliveryError::IdempotencyConflict => {
@@ -38,7 +38,7 @@ fn error(e: aq_delivery::DeliveryError) -> AppError {
         _ => AppError::Busy,
     }
 }
-async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
+async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()> {
     let page = Page {
         profile: Some(ReadProfile::RecordedNativeV2),
         project_id: Some(key.0),
@@ -46,6 +46,10 @@ async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Id
         limit: Some(1),
     };
     read_as(s, user, &page, Some((key.1, &key.2))).await?;
+    Ok(())
+}
+pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
+    authorize(s, user, key).await?;
     publication::identity(&s.store.pool, key.0, key.1, &key.2, repo)
         .await
         .map_err(error)
@@ -129,9 +133,40 @@ async fn redispatch(
     Json(q): Json<Redispatch>,
 ) -> Result<Json<Value>> {
     let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
-    let id = identity(&s, &user, &key, q.repository_id).await?;
-    let receipt = publication::authorize_redispatch(&s.store.pool, &id, q.operation_id, user.id)
-        .await
-        .map_err(error)?;
+    if q.operation_id.is_nil() {
+        return Err(error(aq_delivery::DeliveryError::InvalidInput(
+            "redispatch needs its own operation ID",
+        )));
+    }
+    authorize(&s, &user, &key).await?;
+    let load = || publication::identity(&s.store.pool, key.0, key.1, &key.2, q.repository_id);
+    let id = match load().await {
+        Err(aq_delivery::DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
+            super::super::results::repair(&s, (key.0, key.1, &key.2), q.repository_id).await?;
+            load().await
+        }
+        result => result,
+    }
+    .map_err(error)?;
+    #[cfg(feature = "supervisor_full_access")]
+    let expected = crate::stall::followthrough::RECOVERY
+        .try_with(|recovery| {
+            (recovery.operation == q.operation_id)
+                .then_some(recovery.publication)
+                .flatten()
+        })
+        .ok()
+        .flatten();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let expected = None;
+    let receipt = publication::authorize_redispatch_for(
+        &s.store.pool,
+        &id,
+        q.operation_id,
+        user.id,
+        expected,
+    )
+    .await
+    .map_err(error)?;
     Ok(Json(receipt))
 }

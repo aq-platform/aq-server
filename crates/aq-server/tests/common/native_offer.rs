@@ -72,21 +72,26 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false, None).await
+    setup_with(additional, false, None, None).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true, None)).await
+    Box::pin(setup_with(None, true, None, None)).await
 }
 
 pub async fn setup_with_task_body(body: &str) -> Case {
-    Box::pin(setup_with(None, false, Some(body))).await
+    Box::pin(setup_with(None, false, Some(body), None)).await
+}
+
+pub async fn setup_with_policy(policy: &str) -> Case {
+    Box::pin(setup_with(None, false, None, Some(policy))).await
 }
 
 async fn setup_with(
     additional: Option<aq_selection::TaskLineage>,
     secondary: bool,
     body: Option<&str>,
+    policy: Option<&str>,
 ) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
@@ -304,7 +309,7 @@ async fn setup_with(
         .await
         .unwrap(),
     ));
-    let policy_body = "Synthetic owner policy: scoped read and mandatory review.";
+    let policy_body = policy.unwrap_or("Synthetic owner policy: scoped read and mandatory review.");
     env.env.body["policy"] = json!({"identity":"native-test-policy","revision":"1","digest":Digest::of(policy_body.as_bytes())});
     env.env.app = aq_server::build_admin_router(env.env.state.clone());
     let (status, body) = selection::call(
@@ -524,6 +529,8 @@ async fn setup_with(
             "inspect"=>{let hex=if r["params"]["oid"]["hex"]==HANDOFF_CANDIDATE{HANDOFF_CANDIDATE.to_owned()}else{"a".repeat(40)};json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})},
             "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if id==handle.to_string(){json!({"version":1,"id":handle,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":"a".repeat(40)}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);std::fs::create_dir_all(&dir).unwrap();let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});std::fs::write(dir.join("objects.bundle"),bundle).unwrap();std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
+            // The journal of an export this peer performed; any other operation is not journaled.
+            "operation.show"=>{let op=r["params"]["target_operation_id"].as_str().unwrap().to_owned();match retained.lock().unwrap().get(&op){Some((false,_))=>json!({"version":1,"id":op,"status":"complete","phase":"complete","error":null,"payload":{"operation":"artifact.export"}}),_=>json!({"refused":{"code":"operation_not_found"}})}},
             // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
             "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             // Spec 0016 §5.1: a branch of the fake git-HTTP repository

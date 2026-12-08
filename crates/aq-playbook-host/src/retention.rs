@@ -83,8 +83,18 @@ pub const TABLES: [(&str, &str); 9] = [
     (
         "playbook_host_operations",
         // A completed operation is evidence candidate.publish reads: kept
-        // while the run that requested it is not finished.
-        "DELETE FROM playbook_host_operations WHERE operation_id IN (SELECT o.operation_id FROM playbook_host_operations o WHERE o.namespace_id=$1 AND o.generation=$2 AND o.status<>'running' AND NOT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation AND e.intent_id=o.intent_id AND NOT playbook_run_finished($1,$2,e.run_id)) ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id DESC OFFSET $3 LIMIT $4) AND $5::bigint>0",
+        // while the run that requested it is not finished. A publication a
+        // retained result's immutable fences name (migrations 0189 and 0212)
+        // is kept for good: deleting it violated their foreign keys, so every
+        // pass of this table failed with playbook_storage_unknown and nothing
+        // was deleted (task 5d1e2f30).
+        "DELETE FROM playbook_host_operations WHERE operation_id IN (SELECT o.operation_id FROM playbook_host_operations o WHERE o.namespace_id=$1 AND o.generation=$2 AND o.status<>'running' AND NOT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation AND e.intent_id=o.intent_id AND NOT playbook_run_finished($1,$2,e.run_id)) \
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches r WHERE r.operation_id=o.operation_id) \
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_recovery_requests r WHERE r.publication_operation_id=o.operation_id) \
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_recoveries r WHERE r.publication_operation_id=o.operation_id) \
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests r WHERE r.publication_operation_id=o.operation_id) \
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches r WHERE r.operation_id=o.operation_id OR r.previous_operation_id=o.operation_id) \
+         ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id DESC OFFSET $3 LIMIT $4) AND $5::bigint>0",
     ),
     // Health scans once reconciled or expired (an expired scan cannot be).
     (
@@ -135,6 +145,42 @@ mod tests {
             assert!(!r.valid(), "{keep} {batch}");
         }
         assert!(serde_json::from_str::<Retention>(r#"{"keep":1}"#).is_err());
+    }
+    /// Task 5d1e2f30: the retained publication fences reference host
+    /// operations without `ON DELETE CASCADE` and are immutable, so the
+    /// statement must never pick an operation they name. The schema-wide
+    /// check is `it_playbook::playbook_bridge::retention_never_deletes_a_referenced_row`.
+    #[test]
+    fn host_operations_keep_every_publication_a_retained_result_names() {
+        let (_, sql) = TABLES
+            .iter()
+            .find(|(table, _)| *table == "playbook_host_operations")
+            .unwrap();
+        for (table, column) in [
+            ("retained_publication_dispatches", "operation_id"),
+            (
+                "retained_publication_recovery_requests",
+                "publication_operation_id",
+            ),
+            (
+                "retained_publication_recoveries",
+                "publication_operation_id",
+            ),
+            (
+                "retained_publication_redispatch_requests",
+                "publication_operation_id",
+            ),
+            ("retained_publication_redispatches", "operation_id"),
+            ("retained_publication_redispatches", "previous_operation_id"),
+        ] {
+            let guard = format!("FROM {table} r WHERE ");
+            let at = sql.find(&guard).unwrap_or_else(|| panic!("{table}"));
+            let clause = &sql[at..at + sql[at..].find(')').unwrap()];
+            assert!(
+                clause.contains(&format!("r.{column}=o.operation_id")),
+                "{table}.{column}"
+            );
+        }
     }
     #[test]
     fn every_statement_binds_the_same_five_parameters_and_never_touches_work_in_progress() {

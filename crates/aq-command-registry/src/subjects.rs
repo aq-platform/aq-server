@@ -160,7 +160,8 @@ fn operation_subject(kind: &str) -> Option<SubjectRule> {
             Id::Payload("decision_id"),
             Some(("expected_decision_revision", "decision")),
         ),
-        "question.answer" => rule(
+        // agent_access/questions/action.rs; checkpoint_feedback/action.rs
+        "question.answer" | "question.comment_decide" => rule(
             "decision",
             Id::Param("decision_id"),
             Some(("expected_revision", "decision")),

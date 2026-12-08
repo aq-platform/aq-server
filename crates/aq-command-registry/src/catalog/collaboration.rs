@@ -13,6 +13,18 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "conversation_id")],
     ))),
 
+    // A project supervisor reaches it for its own conversation only
+    // (aq-supervisor-control `owner/activity.rs`).
+    read(
+        "supervisor.activity",
+        "dashboard.read",
+        TargetRule::Own,
+        "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/activity",
+        &[("id", "conversation_id")],
+    ))),
+
     owner_write(
         "supervisor.nudge",
         "supervisor.control",
@@ -46,18 +58,40 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","decision_needed"],"properties":{"project_id":{"type":"string","format":"uuid","description":"Your project's ID"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"decision_needed":{"type":"string","minLength":1,"maxLength":4096,"description":"The decision needed, and why it is not yours to make"}}}"#,
         ),
     ),
+    // Global only: the path names no project, so the owner bridge refuses a
+    // project supervisor. The supervisor routes are set in `catalog()`.
+    owner_write(
+        "supervisor.owner_escalate",
+        op::MESSAGE_SEND,
+        "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+        post_route(
+            "/api/owner-escalations",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","decision_id","revision","decision","choices","recommended_choice"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"task_title":{"type":"string","minLength":1,"maxLength":120,"description":"Only with task_id"},"decision_id":{"type":"string","format":"uuid","description":"The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it"},"revision":{"type":"integer","minimum":1,"description":"The decision's revision; raise it when the decision or choices change"},"decision":{"type":"string","minLength":1,"maxLength":600,"description":"The exact decision needed"},"choices":{"type":"array","minItems":2,"maxItems":10,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200}},"recommended_choice":{"type":"string","minLength":1,"maxLength":200,"description":"One of choices"},"rationale":{"type":"string","minLength":1,"maxLength":300},"resolved":{"type":"boolean","default":false,"description":"true closes this decision revision once the owner answered"}}}"#,
+        ),
+    ),
+    read(
+        "supervisor.owner_escalation.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "One owner escalation's notification and delivery state: whether a Discord route exists, each delivery's status (failed, unknown, retrying or accepted with the Discord message ID that a reply refers to). Acceptance is not an owner answer (global supervisor and owner)",
+    )
+    .with_owner(Some(Route::get(
+        "/api/owner-escalations/{decision_id}/revisions/{revision}",
+        &[],
+    ))),
     agent(
         mutation(
             "question.ask",
             op::QUESTION_ASK,
             TargetRule::Own,
-            "Ask the owner a question; wait on it with question.show",
+            "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
         ),
         Route::post(
             "/v1/agent/questions",
             Body::Versioned,
             Params::Inline(
-                r#"{"type":"object","additionalProperties":false,"required":["operation_id","question"],"properties":{"operation_id":{"type":"string","format":"uuid"},"question":{"type":"string","minLength":1,"maxLength":4096}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","question"],"properties":{"operation_id":{"type":"string","format":"uuid"},"question":{"type":"string","minLength":1,"maxLength":4096},"options":{"type":"array","minItems":2,"maxItems":10,"description":"Choices the owner picks from, in display order; omit for a free-text question. IDs are unique; labels are unique ignoring case and surrounding space","items":{"type":"object","additionalProperties":false,"required":["option_id","label"],"properties":{"option_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,63}$"},"label":{"type":"string","minLength":1,"maxLength":200,"description":"Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen"}}}},"result":{"type":"object","additionalProperties":false,"required":["result_id","revision"],"description":"Link the question to one exact result revision of your project","properties":{"result_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},"checkpoint":{"type":"object","additionalProperties":false,"required":["result_id","revision"],"description":"Bind the question to the result revision it asks the owner to review","properties":{"result_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"signoff":{"enum":["comment","explicit"],"description":"comment (default): the supervisor may record approval from the owner's unambiguous Results comment; explicit: only the owner's answer approves"}}}}}"#,
             ),
         ),
     ),

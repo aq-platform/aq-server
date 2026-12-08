@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-fn routes(f: &Fixture) -> (Router, Router) {
+pub(super) fn routes(f: &Fixture) -> (Router, Router) {
     let owner_id = f.user.id;
     let auth: Auth = Arc::new(move |headers| {
         Box::pin(async move {
@@ -41,7 +41,7 @@ fn routes(f: &Fixture) -> (Router, Router) {
     let machine = owner::routes(owner.clone(), f.pool.clone(), Arc::new(|| 1_000_000));
     (owner, machine)
 }
-async fn call(
+pub(super) async fn call(
     app: &Router,
     method: &str,
     path: &str,

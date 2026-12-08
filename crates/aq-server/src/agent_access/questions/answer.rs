@@ -1,62 +1,193 @@
 use super::*;
 use sqlx::postgres::PgRow;
-/// Record the owner's answer at `expected_revision`. Replay of the same owner
-/// operation with the same text returns the original receipt.
+/// Record the owner's free-text answer to a legacy question at
+/// `expected_revision`. Replay of the same owner operation with the same text
+/// returns the original receipt.
 pub async fn answer(
     state: &AppState,
     owner: Uuid,
     decision: DecisionRevision,
     submission: Submission<'_>,
 ) -> Result<Value> {
+    let mut tx = state.store.pool.begin().await?;
+    let (receipt, recorded) = answer_in(state, &mut tx, owner, decision, submission).await?;
+    tx.commit().await?;
+    if let Some(recorded) = recorded {
+        recorded.notify(state).await;
+    }
+    Ok(receipt)
+}
+
+/// A newly recorded answer. After commit, [`Recorded::notify`] resolves the
+/// question's notification episode.
+pub struct Recorded {
+    origin: aq_notifications::policy::Origin,
+    decision: Uuid,
+}
+
+impl Recorded {
+    pub async fn notify(self, state: &AppState) {
+        notify(state, self.origin, self.decision, false).await;
+    }
+}
+
+/// [`answer`] inside the caller's transaction, so another receipt can commit
+/// with it. Answers the receipt and, for a new answer, what to notify.
+pub async fn answer_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    submission: Submission<'_>,
+) -> Result<(Value, Option<Recorded>)> {
     if !submission.valid(MAX_ANSWER_BYTES) {
         return Err(QuestionError("invalid_request"));
     }
+    record_in(
+        state,
+        tx,
+        owner,
+        decision,
+        submission.operation_id,
+        Reply::Text(submission.text),
+    )
+    .await
+}
+/// Record the owner's choice of one of a choice question's options at
+/// `expected_revision`. The option's label is recorded as the answer text.
+pub async fn answer_choice(
+    state: &AppState,
+    owner: Uuid,
+    decision: DecisionRevision,
+    operation_id: Uuid,
+    option_id: &str,
+) -> Result<Value> {
+    if operation_id.is_nil() {
+        return Err(QuestionError("invalid_request"));
+    }
     let mut tx = state.store.pool.begin().await?;
+    let (receipt, recorded) = record_in(
+        state,
+        &mut tx,
+        owner,
+        decision,
+        operation_id,
+        Reply::Choice(option_id),
+    )
+    .await?;
+    tx.commit().await?;
+    if let Some(recorded) = recorded {
+        recorded.notify(state).await;
+    }
+    Ok(receipt)
+}
+/// A reply that does not fit the question (text for a choice question, an
+/// option for a free-text question, an unknown option) is `invalid_request`.
+/// An answered question refuses another operation's answer as
+/// `stale_revision`; the answering operation's replay with other bytes is
+/// `id_conflict`.
+pub(crate) async fn record_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    operation_id: Uuid,
+    reply: Reply<'_>,
+) -> Result<(Value, Option<Recorded>)> {
+    record_with_delivery(state, tx, owner, decision, operation_id, reply, None).await
+}
+
+/// The caller holds the pending technical question and has appended its
+/// task comment in this transaction. The answer wakes the existing wait and
+/// points to that comment, including when the original attempt has ended.
+pub(crate) async fn record_handoff_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    submission: Submission<'_>,
+    delivery: Value,
+) -> Result<Option<Recorded>> {
+    let (_, recorded) = record_with_delivery(
+        state,
+        tx,
+        owner,
+        decision,
+        submission.operation_id,
+        Reply::Text(submission.text),
+        Some(delivery),
+    )
+    .await?;
+    Ok(recorded)
+}
+
+async fn record_with_delivery(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    operation_id: Uuid,
+    reply: Reply<'_>,
+    delivery: Option<Value>,
+) -> Result<(Value, Option<Recorded>)> {
     let row = sqlx::query("SELECT * FROM question_decisions WHERE decision_id=$1 FOR UPDATE")
         .bind(decision.id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(QuestionError("not_found"))?;
+    let options = shape(&row).options;
+    if options.is_none() && row.get::<Option<Value>, _>("options").is_some() {
+        // A stored choice list that cannot be read is never answered as free text.
+        return Err(QuestionError("internal"));
+    }
+    let (text, chosen) = reply.resolve(options.as_deref()).map_err(QuestionError)?;
     let answer = Answer {
         owner,
         decision,
-        submission,
+        submission: Submission::new(operation_id, &text),
+        option_id: chosen.map(|o| o.option_id.as_str()),
     };
     if row.get::<String, _>("state") == "answered" {
-        return answer.replay(&row);
+        return answer.replay(&row).map(|receipt| (receipt, None));
     }
     let revision = answer.current_revision(&row)?;
-    require_owner(&mut tx, owner).await?;
+    require_owner(tx, owner).await?;
     let next = revision + 1;
     let at = now(state);
-    let receipt_digest = submission.receipt_digest(owner, decision.id, next)?;
+    let receipt_digest =
+        answer
+            .submission
+            .choice_receipt_digest(owner, decision.id, next, answer.option_id)?;
     let scope = wire::Scope {
         project_id: row.get("project_id"),
         workspace_id: row.get("workspace_id"),
     };
     let recorded_at = AnswerTime { next, at };
-    let delivery = answer.delivery(&mut tx, &row, recorded_at).await?;
+    let delivery = match delivery {
+        Some(delivery) => delivery,
+        None => answer.delivery(tx, &row, recorded_at).await?,
+    };
     let recorded = RecordedAnswer {
         time: recorded_at,
         digest: receipt_digest,
         delivery,
     };
-    let row = answer.write(&mut tx, recorded).await?;
-    tx.commit().await?;
-    notify(
-        state,
-        aq_notifications::policy::Origin::new(submission.operation_id, scope),
-        decision.id,
-        false,
-    )
-    .await;
-    Ok(receipt(&row))
+    let row = answer.write(tx, recorded).await?;
+    crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
+    Ok((
+        receipt(&row),
+        Some(Recorded {
+            origin: aq_notifications::policy::Origin::new(operation_id, scope),
+            decision: decision.id,
+        }),
+    ))
 }
 
 struct Answer<'a> {
     owner: Uuid,
     decision: DecisionRevision,
     submission: Submission<'a>,
+    option_id: Option<&'a str>,
 }
 #[derive(Clone, Copy)]
 struct AnswerTime {
@@ -74,11 +205,15 @@ impl Answer<'_> {
         let operation =
             row.get::<Option<Uuid>, _>("answer_operation_id") == Some(self.submission.operation_id);
         let text = row.get::<Option<String>, _>("answer").as_deref() == Some(self.submission.text);
-        let same_operation = owner && operation;
-        if same_operation && text {
-            Ok(receipt(row))
-        } else {
-            Err(QuestionError("id_conflict"))
+        let option = row
+            .get::<Option<String>, _>("selected_option_id")
+            .as_deref()
+            == self.option_id;
+        match (owner && operation, text && option) {
+            (true, true) => Ok(receipt(row)),
+            (true, false) => Err(QuestionError("id_conflict")),
+            // Another answer won: the question is no longer at the caller's revision.
+            (false, _) => Err(QuestionError("stale_revision")),
         }
     }
     fn current_revision(&self, row: &PgRow) -> Result<i64> {
@@ -108,13 +243,17 @@ impl Answer<'_> {
             project_id: row.get("project_id"),
             task_id: row.get("task_id"),
         };
+        let choice = self
+            .option_id
+            .map(|id| format!("\n\n(chosen option_id: {id})"))
+            .unwrap_or_default();
         let message = Send {
             operation_id,
             message_id,
             thread_id: decision_id,
             recipient,
             body: format!(
-                "AQ answer to your question (decision {decision_id}, revision {next}):\n\n{answer}"
+                "AQ answer to your question (decision {decision_id}, revision {next}):\n\n{answer}{choice}"
             ),
         };
         question_send_in_tx(tx, message, at)
@@ -127,7 +266,7 @@ impl Answer<'_> {
         tx: &mut Transaction<'_, Postgres>,
         recorded: RecordedAnswer,
     ) -> Result<PgRow> {
-        sqlx::query("UPDATE question_decisions SET state='answered',decision_revision=$2,answer=$3,answered_by=$4,answer_operation_id=$5,receipt_digest=$6,answered_at_ms=$7,delivery=$8 WHERE decision_id=$1 RETURNING *")
+        sqlx::query("UPDATE question_decisions SET state='answered',decision_revision=$2,answer=$3,answered_by=$4,answer_operation_id=$5,receipt_digest=$6,answered_at_ms=$7,delivery=$8,selected_option_id=$9 WHERE decision_id=$1 RETURNING *")
             .bind(self.decision.id)
             .bind(recorded.time.next)
             .bind(self.submission.text)
@@ -136,6 +275,7 @@ impl Answer<'_> {
             .bind(recorded.digest)
             .bind(i64::try_from(recorded.time.at).map_err(|_|QuestionError("internal"))?)
             .bind(recorded.delivery)
+            .bind(self.option_id)
             .fetch_one(&mut **tx)
             .await
             .map_err(|error|match error {
@@ -164,18 +304,24 @@ fn mail_error(error: OwnerSendError) -> QuestionError {
     }
 }
 fn receipt(row: &sqlx::postgres::PgRow) -> Value {
-    json!({
+    let mut receipt = json!({
         "decision_id": row.get::<Uuid, _>("decision_id"),
         "decision_revision": row.get::<i64, _>("decision_revision").to_string(),
         "receipt_digest": row.get::<Option<String>, _>("receipt_digest"),
         "delivery": row.get::<Option<Value>, _>("delivery"),
-    })
+    });
+    if let Some(selected) = row.get::<Option<String>, _>("selected_option_id") {
+        receipt["selected_option_id"] = json!(selected);
+    }
+    receipt
 }
 /// The asking attempt can no longer receive a wait wake: it released the task,
 /// was cancelled, or its launch binding was revoked. A merely stopped attempt
-/// with a live wait is a hibernated continuation and still wakes by the wait.
+/// with a live wait is a hibernated continuation and still wakes by the wait:
+/// H5 retained parking keeps the task claim and the open question, so the
+/// credential its stop revoked does not end it.
 async fn ended(tx: &mut Transaction<'_, Postgres>, attempt: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT NOT e.holds_task OR e.state->>'cancellation_id' IS NOT NULL OR COALESCE(b.revoked,FALSE) FROM execution_attempts e LEFT JOIN agent_launch_bindings b USING(attempt_id) WHERE e.attempt_id=$1")
+    Ok(sqlx::query_scalar("SELECT NOT e.holds_task OR e.state->>'cancellation_id' IS NOT NULL OR (COALESCE(b.revoked,FALSE) AND NOT EXISTS(SELECT 1 FROM hibernation_suspensions s WHERE s.predecessor_attempt_id=e.attempt_id AND s.phase='parked_retained')) FROM execution_attempts e LEFT JOIN agent_launch_bindings b USING(attempt_id) WHERE e.attempt_id=$1")
         .bind(attempt)
         .fetch_optional(&mut **tx)
         .await?

@@ -190,6 +190,48 @@ async fn routed_task_is_offered_on_the_level_document_of_its_class() {
     assert!(stored_route(&c).is_some(), "a placed route is kept");
 }
 
+/// A ready routed task with an eligible node is never skipped silently: while
+/// its project is skipped whole, each poll names the task with the reason;
+/// released, it is offered within one poll (2026-12-07: a held project's
+/// routed task had no attempt for hours and no record named it).
+#[tokio::test]
+async fn a_skipped_routed_task_is_named_with_its_reason_and_offered_once_released() {
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pause = "UPDATE project_execution_bindings SET paused=$2 WHERE project_id=$1";
+    let set = async |paused: Option<Value>| {
+        let query = sqlx::query(pause).bind(project).bind(paused);
+        query.execute(&c.env.env.pool).await.unwrap();
+    };
+    set(Some(json!({}))).await;
+    assert_eq!(not_offered(&c).await, 0, "a skip is not a refusal");
+    let named = decisions();
+    assert!(
+        named.contains(&(Some(task), "project_paused".to_owned())),
+        "every skipped poll names the ready task: {named:?}"
+    );
+    set(None).await;
+    c.request.operation_id = Uuid::new_v4();
+    let level = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let level = offered_on(&c).await;
+        assembled(&c).await;
+        level
+    })
+    .await
+    .expect("a released routed task with an eligible idle node is offered within one poll");
+    assert_eq!(level, LEVEL);
+    assert!(
+        !decisions()
+            .iter()
+            .any(|(_, reason)| reason == "project_paused"),
+        "released, the task is no longer skipped"
+    );
+}
+
 #[tokio::test]
 async fn unrouted_task_is_not_offered_when_routing_is_on_and_is_offered_when_off() {
     let mut c = setup().await;
@@ -238,6 +280,24 @@ async fn a_waiting_task_at_the_head_does_not_hide_the_ready_tasks_behind_it() {
         "the task on the second page waits for a route too"
     );
     assert!(wanted.contains(&c.env.lineage.task_id) && wanted.contains(&c.second_task));
+}
+
+/// A released head task can be offered again immediately. The next poll
+/// still reaches the eligible task on page two before repeating the head.
+#[tokio::test]
+async fn successful_head_offer_yields_to_the_next_ready_page() {
+    let c = setup().await;
+    c.mode.store(11, Ordering::SeqCst);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    let first = page.offers.remove(0).offered.offer;
+    assert_eq!(first.manifest.bindings.task_id, c.env.lineage.task_id);
+    fail_and_release(&c, first.binding.attempt_id).await;
+    assert_eq!(offered_task(&c).await, c.second_task);
 }
 
 /// Tasks recorded as waiting for a route.
@@ -619,7 +679,7 @@ async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() 
 async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_routes() {
     for source in ["owner", "router"] {
         let c = two_provider_capacity_case().await;
-        let legacy = json!({"c":"standard-high","h":["opencode"],"p":["fixture-a"],"pf":[],
+        let legacy = json!({"c":"standard-high","h":[roles::HARNESS],"p":["fixture-a"],"pf":[],
             "l":null,"i":"pinned","d":null,"s":source,"n":1});
         *c.metadata.lock().unwrap() = json!({"aq:route": legacy});
         limits(&c, 0, 1).await;
@@ -628,6 +688,24 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
         assert_eq!(holds(&c).await, 0);
         assert_eq!(skips(&c).await, 0);
     }
+}
+
+/// A current owner route (`task.route.set` stores `i: any`) limits the harnesses: the
+/// preferred open cell on another harness is not chosen, and with no capacity on the
+/// required harness the task waits instead of taking the alternate.
+#[tokio::test]
+async fn provider_capacity_honors_a_current_owner_harness_route() {
+    let owner = |h: &str| json!({"c":"standard-high","h":[h],"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner("claude")});
+    limits(&c, 1, 1).await;
+    provider_offer(&c, "anthropic", "model-b").await;
+    drop(c);
+
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner("opencode")});
+    limits(&c, 0, 1).await;
+    assert_capacity_wait(&c).await;
 }
 
 #[tokio::test]

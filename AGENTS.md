@@ -54,7 +54,7 @@ again. Follow them in interactive sessions and in AQ task sessions.
 
   | Binary | Modules |
   | --- | --- |
-  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `lifecycle_artifacts` |
+  | `it_profiled` | `profiled_*`, `profile_*`, `replacement_*`, `source_retention`, `stopped_dispositions`, `terminal_retention`, `lifecycle_artifacts` |
   | `it_native` | `native_*`, `never_granted`, `granted_closure`, `delegated_permit*`, `permit_fixture_conformance`, `scoped_presence_inventory`, `subscription_refresh` |
   | `it_phase` | `phase_*`, `terminal_tail` |
   | `it_schema` | `schema*`, `store`, `migration_catalog`, `*_migration`, `row_retention` |
@@ -162,7 +162,7 @@ crate's lib lines may not be higher than on main.
 | Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
-**Pull requests run the fast gate; the merge queue runs everything** (owner, 2026-11-29). On `pull_request` the heavy jobs (test archive and shards, feature-on runs, doctests, the smoke, execution, recovery and update-lifecycle suites) are skipped, which GitHub and AQ delivery count as passed; `fmt and clippy` (with migration numbering and the build budget), agent-contract conformance, musl and postgres-only still run. The full suite runs once on the `merge_group` run, which is what guards `main`, and on pushes to `main`. A green pull request therefore proves only the fast gate: run the tests you touched before handing off.
+**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the four image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Pushes to main and manual CI runs always exercise the full suite. Run affected tests locally before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):
@@ -178,9 +178,7 @@ Before the split the single job took 17m51s. Measured locally on 24 cores
 (not CI): the workspace archive holds 2511 tests and is 1.0 GB, and the six
 hash shards list 405, 430, 453, 403, 419 and 401 tests (sum 2511, so the same
 set as the unsharded run). Measured in CI on 2026-11-19 (PR #192): `tests` takes 9m25s (build 5m39s plus the slowest shard, 3m46s), down from 17m51s. Wall time of `tests` is the build
-job plus the slowest shard (or the feature-on job, if it is longer). The shard
-count is `6` in two places in `ci.yml` (the matrix and `--partition hash:i/6`);
-change both together, and fill the table above from a CI run.
+job plus the slowest shard (or the feature-on job, if it is longer). The six named shard jobs share services and steps in `ci.yml`. Each starts only after the archive succeeds. A merge group restricted to integration test binaries with at most 300 archived tests uses the first two jobs and partitions the entire archive in two. Larger archives and protected main use all six. Keep the required job names, active partitions and aggregate coverage check in sync.
 
 `timeout-minutes` in `ci.yml` is a hang guard, not the budget. A job that goes
 over budget on main is a defect, not a fact of life. Open a task the same day
@@ -203,8 +201,14 @@ by raising the budget. Raising a budget needs the owner's review, as for
   A third way, which rebuilds only the crates whose inputs changed, is
   `scripts/content-mtimes.py` in the same `RUN`, as in
   `Dockerfile.supervisor-host`. It needs a cache id that only builds running
-  the script use (change the id when the scheme changes);
+  the script use (change the id when the scheme changes), and it clears that
+  target cache, and only it, when the cache is ahead of the clock;
   `python3 scripts/test-content-mtimes.py` checks it against real cargo.
+  MS1 release builds use a cache id that `scripts/supervisor-release-cache.py`
+  derives from the toolchain, features, build recipe and scheme
+  ([`docs/operations/supervisor-release-cache.md`](docs/operations/supervisor-release-cache.md)).
+  Never name an `aq-supervisor-host-protected-*` id in a Dockerfile: those
+  caches are for protected main builds only.
 - **Release-only settings stay out of CI images.** ThinLTO and opt-level 3
   live only in `[profile.release]`. CI, smoke and test images build with
   `--build-arg CARGO_PROFILE=ci-image`: no LTO, workspace crates at

@@ -604,6 +604,37 @@ async fn project_supervisor_can_submit_the_retry_form_from_a_budget_notification
     );
 }
 
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn project_supervisor_sets_postgres_on_an_existing_task() {
+    let o = project_owner().await;
+    let (task, _) = o.draft();
+    let mut updated = o.graph.nodes.lock().unwrap()[&task].clone();
+    updated["version"] = json!(4);
+    updated["metadata"]["aq:needs"] = json!(["postgres"]);
+    *o.graph.reply.lock().unwrap() = Some((200, change_set(vec![updated])));
+    let request = json!({"operation_id":Uuid::new_v4(),"params":{
+        "project_id":o.project,"task_id":task,"expected_version":"3",
+        "needs":[{"service":"postgres"}]
+    }});
+    let mut other = request.clone();
+    other["params"]["project_id"] = json!(o.other);
+    let (status, out) = o.command("task.needs.set", other).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    let (status, out) = o.command("task.needs.set", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
+    let (status, replay) = o.command("task.needs.set", request).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], out["data"]);
+    let posts = o.graph.posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0]["operations"][0]["patch"]["metadata"]["aq:needs"],
+        json!(["postgres"])
+    );
+}
+
 #[tokio::test]
 async fn project_supervisor_is_refused_outside_its_project() {
     let o = project_owner().await;
@@ -1152,6 +1183,40 @@ mod platform_diagnostics {
         assert_eq!((texts, warnings, errors), (vec!["line 4", "line 3"], 4, 1));
     }
 
+    /// Task b4c5d6e7: the delivery dispatcher's ticks, claims and failures
+    /// reach `delivery_dispatch`, whatever their level; ticks are kept apart
+    /// so passes do not push out claims; other targets keep the WARN floor.
+    #[test]
+    fn the_server_layer_keeps_the_dispatchers_ticks_claims_and_failures() {
+        use aq_server::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET, ring_layer};
+        use tracing_subscriber::layer::SubscriberExt;
+        let id = Uuid::new_v4();
+        let subscriber = tracing_subscriber::registry().with(ring_layer());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: DISPATCH_TICK_TARGET, %id, "tick");
+            tracing::info!(target: DISPATCH_TARGET, %id, "claim");
+            tracing::warn!(target: DISPATCH_TARGET, %id, "failure");
+            tracing::info!(%id, "other info");
+            tracing::debug!(%id, "other debug");
+        });
+        let ring = LogRing::global();
+        let mine = |lines: Vec<LogLine>| -> Vec<(String, String)> {
+            let lines = lines
+                .into_iter()
+                .filter(|l| l.text.contains(&id.to_string()));
+            lines.map(|l| (l.level.to_owned(), l.text)).collect()
+        };
+        let (ticks, lines) = ring.dispatch_recent(10_000);
+        let text = |level: &str, message: &str| (level.to_owned(), format!("{message} id={id}"));
+        assert_eq!(mine(ticks), [text("DEBUG", "tick")]);
+        assert_eq!(
+            mine(lines),
+            [text("WARN", "failure"), text("INFO", "claim")]
+        );
+        // Only the failure is also a server warning.
+        assert_eq!(mine(ring.recent(10_000).0), [text("WARN", "failure")]);
+    }
+
     #[tokio::test]
     async fn global_supervisor_and_owner_read_diagnostics_and_a_project_supervisor_is_refused() {
         let path = owner_path("platform.diagnostics");
@@ -1172,7 +1237,13 @@ mod platform_diagnostics {
         let (status, out) = o.supervisor("GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["bounds"], json!({"rows": 200, "query_chars": 200}));
-        for part in ["server_log", "postgres", "owner_loop", "event_rate"] {
+        for part in [
+            "server_log",
+            "delivery_dispatch",
+            "postgres",
+            "owner_loop",
+            "event_rate",
+        ] {
             assert!(out[part].is_object(), "{part} in {out}");
         }
         let text = out.to_string();
@@ -1183,6 +1254,45 @@ mod platform_diagnostics {
         let scoped = project_owner().await;
         let (status, out) = scoped.supervisor("GET", path, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_rank_proxy_rest_requests_per_supervisor_in_the_window() {
+        let o = owner().await;
+        let now = Utc::now();
+        let limits = SupervisorLimits::default();
+        let (heavy, light) = (Uuid::new_v4(), Uuid::new_v4());
+        for (caller, requests, at) in [
+            (heavy, Some(7), now.timestamp_millis()),
+            (heavy, Some(3), now.timestamp_millis()),
+            (light, Some(2), now.timestamp_millis()),
+            (light, None, now.timestamp_millis()), // audit from before measurement
+            (
+                light,
+                Some(100),
+                now.timestamp_millis() - limits.digest_throughput_window_ms as i64 - 1,
+            ),
+        ] {
+            sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,command,target,decision,request_id) VALUES($1,$2,'supervisor',$3,'gh',$4,'allow',$1)")
+                .bind(Uuid::new_v4()).bind(at).bind(caller)
+                .bind(requests.map_or(json!({}), |n| json!({"rest_requests":n})))
+                .execute(&o.f.pool).await.unwrap();
+        }
+        let out = collect(&o.f.pool, &LogRing::default(), &limits, now)
+            .await
+            .unwrap();
+        let consumers = out["github_rest"]["gh_proxy"]["consumers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            consumers[0],
+            json!({"supervisor_id":heavy,"commands":2,"rest_requests":10})
+        );
+        assert_eq!(
+            consumers[1],
+            json!({"supervisor_id":light,"commands":2,"rest_requests":2})
+        );
+        assert!(out["github_rest"]["forge"].is_array());
     }
 
     #[tokio::test]
@@ -1282,4 +1392,9 @@ mod platform_diagnostics {
 
 mod settings;
 
+mod handoffs;
 mod questions;
+
+mod decisions;
+
+mod sessions;

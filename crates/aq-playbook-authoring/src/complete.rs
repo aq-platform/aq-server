@@ -136,7 +136,11 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let previous = previous(pool, &run.source_id).await?;
     let catalog = s.catalog(&now.record)?;
-    let files = request::workspace_files(
+    #[cfg(feature = "playbook_calls")]
+    let callables = crate::calls::callables(s, &now.record).await?;
+    #[cfg(not(feature = "playbook_calls"))]
+    let callables = Default::default();
+    let files = request::workspace_files_with_callables(
         &now.record,
         request::WorkspaceSource {
             markdown: &now.markdown,
@@ -145,6 +149,7 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
         },
         &catalog,
         previous.as_ref(),
+        callables,
     );
     let files = match files {
         Ok(files) => files,
@@ -334,6 +339,9 @@ pub(crate) async fn rollback_target(
 pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
+    #[cfg(feature = "playbook_calls")]
+    let (_gate, mut tx) = crate::calls::lock(pool).await?;
+    #[cfg(not(feature = "playbook_calls"))]
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
         .bind(source)
@@ -345,6 +353,12 @@ pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
         ));
     };
     let artifact: Artifact = serde_json::from_value(artifact).map_err(|_| Error::Corrupt)?;
+    #[cfg(feature = "playbook_calls")]
+    {
+        let callers = crate::calls::callers(s, &mut *tx, &record.binding).await?;
+        crate::calls::verify_callers(&artifact, &callers)
+            .map_err(|refused| Error::Conflict(refused.owner))?;
+    }
     s.ensure_grant(source, &record.capabilities).await?;
     s.install(&artifact).await?;
     s.activate(source, &record.binding, &artifact.digest)

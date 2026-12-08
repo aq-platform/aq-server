@@ -455,6 +455,26 @@ fn an_open_blocker_among_the_omitted_ones_makes_the_task_wait_and_is_named() {
 }
 
 #[test]
+fn fresh_aggregate_clears_a_sampled_blocker_that_completed_between_reads() {
+    let id = Uuid::new_v4();
+    let sampled = vec![json!({"id":id,"title":"Prerequisite","satisfied":false})];
+    let done = BlockerSummary::parse(&aggregate(true, 120, 120, &[], false)).unwrap();
+    let blockers = done.settle(sampled.clone(), 800);
+    assert_eq!(blockers[0]["title"], "Prerequisite");
+    let view = readiness(
+        Some("active"),
+        None,
+        None,
+        TaskDependencies::new(blockers, true),
+    );
+    assert_eq!(view["state"], "ready");
+
+    let partial =
+        BlockerSummary::parse(&aggregate(false, 300, 0, &[Uuid::new_v4()], true)).unwrap();
+    assert_eq!(partial.settle(sampled, 800)[0]["satisfied"], false);
+}
+
+#[test]
 fn a_blocker_missing_from_the_context_is_open_only_when_graph_names_it() {
     let (source, other) = (Uuid::new_v4(), Uuid::new_v4());
     let unseen = vec![
@@ -864,6 +884,32 @@ fn exhausted_delivery_names_the_retry_owner_and_original_result() {
     assert_eq!(reason["result_id"], json!(result));
     assert_eq!(reason["blocker_owner"], "project_owner");
     assert_eq!(reason["wake_condition"], "owner_retry_authorized");
+}
+
+#[test]
+fn a_publication_refused_before_dispatch_names_the_cause_and_the_redispatch_command() {
+    // Task 5e6ef613: the 25a7152b loop, refused `no_branch` before dispatch.
+    let attempt = Uuid::new_v4();
+    let result = Uuid::new_v4();
+    let stopped = Hold::from_authority(attempt, &authority("finished", "stopped", Value::Null));
+    let reason = delivery_hold(
+        &stopped,
+        result,
+        "publication_refused",
+        Some("Publication of commit x was refused before dispatch (no_branch) 5 times."),
+    );
+    assert_eq!(reason["hold_reason"], "publication_refused");
+    assert_eq!(reason["result_id"], json!(result));
+    assert_eq!(reason["blocker_owner"], "project_owner");
+    assert_eq!(reason["wake_condition"], "owner_publication_redispatch");
+    let message = reason["message"].as_str().unwrap();
+    assert!(message.contains(&result.to_string()), "{message}");
+    assert!(message.contains("result.publication.show"), "{message}");
+    assert!(
+        message.contains("result.publication.redispatch"),
+        "{message}"
+    );
+    assert!(message.ends_with("(no_branch) 5 times."), "{message}");
 }
 
 #[test]

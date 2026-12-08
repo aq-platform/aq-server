@@ -69,7 +69,7 @@ pub mod op {
 /// Operations no agent can hold (§6.2). Answers, decisions, verification,
 /// waivers, playbook control, administration and grant changes stay with the
 /// owner, so nothing an agent writes can approve its own work.
-pub const OWNER_ONLY: [&str; 10] = [
+pub const OWNER_ONLY: [&str; 11] = [
     "question.answer",
     "decision.resolve",
     "knowledge.verify",
@@ -80,6 +80,7 @@ pub const OWNER_ONLY: [&str; 10] = [
     "worker.admin",
     "project.admin",
     "grant.admin",
+    "settings.admin",
 ];
 pub fn owner_only(operation: &str) -> bool {
     OWNER_ONLY.contains(&operation)
@@ -351,6 +352,8 @@ impl std::error::Error for InvalidGrant {}
 pub enum Target {
     /// The caller's own attempt (its questions, waits and mail).
     OwnAttempt,
+    /// The caller's own task through an operation granted to its attempt.
+    AttemptTask(Uuid),
     /// A task in `project`, related to the attempt's task as `relation`.
     Task { project: Uuid, relation: Relation },
     /// A project-wide target (a list, a search, a top-level create).
@@ -377,6 +380,10 @@ pub struct Holder {
 pub fn allows(scope: Scope, holder: Holder, target: Target) -> bool {
     match (scope, target) {
         (_, Target::OwnAttempt) => true,
+        (Scope::Project(p), Target::AttemptTask(project)) => {
+            p == project && project == holder.project
+        }
+        (_, Target::AttemptTask(project)) => project == holder.project,
         (Scope::Project(p), Target::Task { project, .. } | Target::Project(project)) => {
             p == project
         }
@@ -532,10 +539,7 @@ pub fn route_grant(
             relation,
         }
     } else if *grant == op::WORKSPACE_REQUEST {
-        Target::Task {
-            project: holder.project,
-            relation: Relation::Own,
-        }
+        Target::AttemptTask(holder.project)
     } else if *grant == op::RESULT_READ || grant.starts_with("environment.") {
         // Results are read, and environments tried, by project:
         // `project:self` reaches them and no narrower scope does.
@@ -553,6 +557,9 @@ impl Target {
         use serde_json::json;
         match self {
             Self::OwnAttempt => json!({"kind":"own_attempt"}),
+            Self::AttemptTask(project) => {
+                json!({"kind":"task","project_id":project,"relation":"own"})
+            }
             Self::Task { project, relation } => {
                 json!({"kind":"task","project_id":project,"relation":match relation {
                     Relation::Own => "own".to_string(),

@@ -185,6 +185,24 @@ pub async fn offer(
     })
 }
 
+/// Verify the recorded base head remains fetchable on its task branch before
+/// granting a dependent attempt. The grant still leases the dependent's ref.
+#[cfg(feature = "research_loops")]
+pub async fn base_task_ref_matches(
+    socket: &Path,
+    source: &SourceAdmission,
+    base_task: Uuid,
+) -> Result<bool, GitFailure> {
+    let target = GitTarget {
+        repository_id: source.repository_id,
+        binding_generation: source.repository_binding_generation,
+    };
+    let head = SocketGit::new(socket)
+        .show_ref(&target, &task_branch(base_task))
+        .await?;
+    Ok(head.as_deref() == Some(source.resolved_object.hex.as_str()))
+}
+
 /// The head central aq-git shows now for `attempt`'s granted task ref (`Some(None)`: no such
 /// branch); `None` when the attempt has no grant, or aq-git is not configured or did not answer.
 pub async fn granted_ref_head(
@@ -564,7 +582,8 @@ pub async fn pushed_of(
     report: Uuid,
 ) -> sqlx::Result<Option<PushedRef>> {
     let row = sqlx::query(
-        "SELECT task_ref,head FROM delivery_pushed_results WHERE report_id=$1 AND head IS NOT NULL",
+        "SELECT task_ref,head FROM delivery_pushed_results
+         WHERE report_id=$1 AND head IS NOT NULL AND source_receipt_id IS NULL",
     )
     .bind(report)
     .fetch_optional(db)

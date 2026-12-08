@@ -1,5 +1,12 @@
 //! Dispatch and recover one engine intent through its owning bridge service.
 use super::*;
+use aq_playbook_domain::host_rejection::{DispatchPath, DispatchRefusal};
+/// The host's answer to a command whose authority names no playbook grant.
+fn grant_refused() -> DispatchResult {
+    DispatchResult::Rejected {
+        reason: "grant binding refused".into(),
+    }
+}
 pub(super) struct MailHost {
     pub(super) service: Service,
     pub(super) runtime: RuntimeOwner,
@@ -11,6 +18,21 @@ pub(super) struct MailHost {
     pub(super) lose_host_reply: Arc<Mutex<Option<String>>>,
 }
 impl DomainHost for MailHost {
+    fn plugin_lookup_failed(
+        &self,
+        intent: &Intent,
+        failure: aq_playbook_host::PluginLookupFailure,
+        at: i64,
+    ) -> DispatchResult {
+        use aq_playbook_host::PluginLookupFailure;
+        let path = match failure {
+            PluginLookupFailure::ArtifactPins => DispatchPath::PluginArtifactLookup,
+            PluginLookupFailure::Run => DispatchPath::PluginRunLookup,
+        };
+        let result = failure.outcome();
+        self.diagnose(intent, &result, path, at);
+        result
+    }
     fn transition_time(&self, _: i64) -> i64 {
         self.service.current_time()
     }
@@ -19,6 +41,18 @@ impl DomainHost for MailHost {
     }
     fn reconcile_delivery(&mut self, intent: &Intent) -> Option<DispatchResult> {
         let command = intent.command.name.as_str();
+        if command == "work.read" {
+            return Some(match self.reconcile(intent) {
+                DispatchResult::Rejected { reason }
+                    if reason != aq_playbook_host::DELIVERY_ADMISSION_EXPIRED =>
+                {
+                    DispatchResult::Rejected {
+                        reason: aq_playbook_host::DELIVERY_READ_REFUSED.into(),
+                    }
+                }
+                answer => answer,
+            });
+        }
         if !matches!(command, "work.complete" | "work.return") {
             return Some(self.reconcile(intent));
         }
@@ -30,7 +64,16 @@ impl DomainHost for MailHost {
         }
     }
     fn dispatch_unavailable_plugin(&mut self, intent: &Intent) -> DispatchResult {
-        self.dispatch_adapter(intent, false)
+        let received_ms = self.service.current_time();
+        let (result, path) = match grant_actor(&intent.authority) {
+            Ok(grant) => (
+                self.dispatch_adapter(intent, grant, false, received_ms),
+                DispatchPath::UnavailablePlugin,
+            ),
+            Err(_) => (grant_refused(), DispatchPath::GrantBinding),
+        };
+        self.diagnose(intent, &result, path, received_ms);
+        result
     }
 }
 impl Host for MailHost {
@@ -53,46 +96,16 @@ impl Host for MailHost {
             ))
             .is_ok()
     }
+    /// The one place the engine hands this host a command: every answer
+    /// that is not a completion or an admission gets one diagnostic line
+    /// here, whichever branch gave it (task f2779dda).
     fn dispatch(&mut self, intent: &Intent) -> DispatchResult {
-        if self.host_command(intent) {
-            return self.dispatch_adapter(intent, true);
-        }
-        let Ok((id, revision)) = grant_actor(&intent.authority) else {
-            return DispatchResult::Rejected {
-                reason: "grant binding refused".into(),
-            };
-        };
-        if intent.command.name == "decision.request" {
-            let result = self.handle.block_on(self.service.request_decision(
-                &self.runtime,
-                GrantRevision::new(id, revision),
-                intent,
-            ));
-            #[cfg(feature = "test-support")]
-            if result.is_ok()
-                && self
-                    .lose_decision_reply
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
-            {
-                return DispatchResult::Unknown {
-                    reason: "synthetic lost host reply after owner commit".into(),
-                };
-            }
-            return decision_dispatch(result);
-        }
-        if intent.command.name == "operation.get" {
-            return decision_dispatch(self.handle.block_on(self.service.operation_get(
-                &self.runtime,
-                GrantRevision::new(id, revision),
-                intent,
-            )));
-        }
-        let sent =
-            self.handle.block_on(
-                self.service
-                    .send_message(&self.runtime, id, revision, intent),
-            );
-        message_dispatch(sent)
+        // The host's own clock when it took the command: the engine stamps
+        // dispatch and answer with the one time it read before dispatch.
+        let received_ms = self.service.current_time();
+        let (result, path) = self.answer(intent, received_ms);
+        self.diagnose(intent, &result, path, received_ms);
+        result
     }
     fn reconcile(&mut self, intent: &Intent) -> DispatchResult {
         if self.mode != HostMode::Reconcile {
@@ -177,13 +190,59 @@ impl Host for MailHost {
     }
 }
 impl MailHost {
-    fn dispatch_adapter(&mut self, intent: &Intent, plugin_available: bool) -> DispatchResult {
+    /// Which branch answers `intent`, and its answer. A refused grant
+    /// binding answers before any branch is called, with the answer each
+    /// branch gave for it before.
+    fn answer(&mut self, intent: &Intent, received_ms: i64) -> (DispatchResult, DispatchPath) {
         let Ok((id, revision)) = grant_actor(&intent.authority) else {
-            return DispatchResult::Rejected {
-                reason: "grant binding refused".into(),
-            };
+            return (grant_refused(), DispatchPath::GrantBinding);
         };
-        let result = self.handle.block_on(async {
+        if self.host_command(intent) {
+            let result = self.dispatch_adapter(intent, (id, revision), true, received_ms);
+            return (result, DispatchPath::HostAdapter);
+        }
+        if intent.command.name == "decision.request" {
+            let result = self.handle.block_on(self.service.request_decision(
+                &self.runtime,
+                GrantRevision::new(id, revision),
+                intent,
+            ));
+            #[cfg(feature = "test-support")]
+            if result.is_ok()
+                && self
+                    .lose_decision_reply
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let lost = DispatchResult::Unknown {
+                    reason: "synthetic lost host reply after owner commit".into(),
+                };
+                return (lost, DispatchPath::DecisionOwner);
+            }
+            return (decision_dispatch(result), DispatchPath::DecisionOwner);
+        }
+        if intent.command.name == "operation.get" {
+            let found = self.handle.block_on(self.service.operation_get(
+                &self.runtime,
+                GrantRevision::new(id, revision),
+                intent,
+            ));
+            return (decision_dispatch(found), DispatchPath::OperationLookup);
+        }
+        let sent =
+            self.handle.block_on(
+                self.service
+                    .send_message(&self.runtime, id, revision, intent),
+            );
+        (message_dispatch(sent), DispatchPath::Mailbox)
+    }
+    fn dispatch_adapter(
+        &mut self,
+        intent: &Intent,
+        (id, revision): (Uuid, i64),
+        plugin_available: bool,
+        received_ms: i64,
+    ) -> DispatchResult {
+        let mut result = self.handle.block_on(async {
             if plugin_available {
                 self.service
                     .host_dispatch(&self.runtime, id, revision, intent)
@@ -198,6 +257,30 @@ impl MailHost {
                     .await
             }
         });
+        if let Err(error) = &result
+            && *error != Error::Unknown
+            && intent.command.name == "work.read"
+            && self.service.profile.is_delivery()
+        {
+            let command = super::super::host_adapters::HostIntent::new(id, revision, intent);
+            let receipt =
+                self.service
+                    .retain_read_refusal(&self.runtime, command, received_ms, error);
+            match self.handle.block_on(receipt) {
+                Ok(retained) => result = Ok(retained),
+                Err(storage) => {
+                    tracing::warn!(run = %intent.run, intent = %intent.id, %storage,
+                        "could not retain the work.read refusal");
+                    // If storage could not retain a transient refusal, let
+                    // the engine keep its cause for delivery recovery.
+                    if matches!(error, Error::Overloaded | Error::DeadlineExpired) {
+                        return DispatchResult::Unknown {
+                            reason: error.to_string(),
+                        };
+                    }
+                }
+            }
+        }
         // D11 GATE-05 fixture: the AQ effect and its final row committed,
         // then the reply is lost before the runner records it.
         #[cfg(feature = "test-support")]
@@ -208,25 +291,27 @@ impl MailHost {
         }
         match result {
             Ok(result) => host_result(result, intent),
+            // Not a rejection yet, but recovery closes it if its deadline
+            // passes unsettled (task c7a1e3f0).
             Err(Error::Unknown) => DispatchResult::Unknown {
-                reason: "host effect outcome unknown; retained lookup required".into(),
+                reason: aq_playbook_domain::host_rejection::HOST_OUTCOME_UNKNOWN.into(),
             },
-            Err(error) => {
-                // The engine's receipt of this answer (`operation_rejected`)
-                // carries no reason, so the host's own reason is recorded
-                // here with the command and run it belongs to.
-                let reason = error.to_string();
-                tracing::warn!(
-                    command = %intent.command.name,
-                    intent = %intent.id,
-                    run = %intent.run,
-                    deadline_at_ms = intent.deadline_at_ms,
-                    now_ms = self.service.current_time(),
-                    %reason,
-                    "playbook host rejected a command"
-                );
-                DispatchResult::Rejected { reason }
-            }
+            Err(error) => DispatchResult::Rejected {
+                reason: error.to_string(),
+            },
+        }
+    }
+    /// The engine's receipt of a refusal (`operation_rejected` or
+    /// `operation_unknown`) carries no reason, public inspection redacts the
+    /// host's, and a refusal before the effect row exists leaves no row. So
+    /// the answer is logged here once, classified, with the command's run
+    /// and intent, the branch that answered and both clocks: the deadline
+    /// the engine set and the host's time when it took and answered the
+    /// command. No input, output, reason text or session data.
+    fn diagnose(&self, intent: &Intent, result: &DispatchResult, path: DispatchPath, at: i64) {
+        let answered_ms = self.service.current_time();
+        if let Some(refusal) = DispatchRefusal::of(intent, result, path, (at, answered_ms)) {
+            refusal.emit();
         }
     }
     #[cfg(feature = "test-support")]

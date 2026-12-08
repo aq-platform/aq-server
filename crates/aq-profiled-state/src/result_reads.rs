@@ -14,24 +14,38 @@ use uuid::Uuid;
 /// A page holds 1 to 25 reports (default 10).
 pub const DEFAULT_LIMIT: u32 = 10;
 
-/// Whether a result read's filters are well formed: a limit of 1 to 25, no nil
-/// project or cursor, and an exact revision that is 64 lowercase hex digits.
-pub fn query_is_valid(
+/// What an exact result read accepts as `revision`: the report digest, as a
+/// listed item's `revision` names it.
+pub const REVISION_FORM: &str = "revision must be the result's report digest: 64 lowercase hex characters, the `revision` of a result.list item (not an ordinal such as \"1\")";
+
+/// Why a result read's filters are not well formed, naming the accepted
+/// form of the first malformed field; `None` when they are: a limit of 1 to
+/// 25, no nil project, cursor or result, and an exact revision that is 64
+/// lowercase hex digits.
+pub fn query_error(
     limit: u32,
     project: Option<Uuid>,
     after: Option<Uuid>,
     exact: Option<(Uuid, &str)>,
-) -> bool {
-    (1..=25).contains(&limit)
-        && !project.is_some_and(|v| v.is_nil())
-        && !after.is_some_and(|v| v.is_nil())
-        && !exact.is_some_and(|(id, revision)| {
-            id.is_nil()
-                || revision.len() != 64
-                || !revision
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+) -> Option<&'static str> {
+    if !(1..=25).contains(&limit) {
+        return Some("limit must be an integer from 1 to 25");
+    }
+    if project.is_some_and(|v| v.is_nil()) {
+        return Some("project_id must be a non-nil UUID");
+    }
+    if after.is_some_and(|v| v.is_nil()) {
+        return Some("after must be a non-nil report UUID: the next_after of the previous page");
+    }
+    let (id, revision) = exact?;
+    if id.is_nil() {
+        return Some("result_id must be a non-nil report UUID");
+    }
+    let digest = revision.len() == 64
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (!digest).then_some(REVISION_FORM)
 }
 
 /// Bounds the transaction's lock and statement waits.

@@ -21,6 +21,8 @@ mod git_author;
 mod git_grant;
 #[path = "native_offers/handoff.rs"]
 mod handoff;
+#[path = "native_offers/hibernation.rs"]
+mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
 #[path = "native_offers/holds.rs"]
@@ -33,6 +35,8 @@ mod lost;
 mod placement;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/source_export_pressure.rs"]
+mod source_export_pressure;
 #[path = "native_offers/truncated_context.rs"]
 mod truncated_context;
 

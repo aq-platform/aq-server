@@ -80,6 +80,7 @@ async fn capacity_reports_slots_eligibility_availability_and_storage() {
 
 fn configure_accounts(f: &mut common::profiled::Fixture) -> AuthorizedCredential {
     let credential = |profile: &str, account: &str, enabled: bool| AuthorizedCredential {
+        kind: Default::default(),
         allowed_backends: aq_selection::default_allowed_backends(),
         profile: ArtifactRef {
             id: Text::new(profile).unwrap(),
@@ -189,20 +190,20 @@ fn assert_capacity(body: &Value, boat: Uuid, native_id: Uuid) {
     assert_fields(
         &data["slots"],
         json!({
-            "total":{"value":4,"accuracy":"exact"}, "idle":{"value":4,"accuracy":"exact"},
+            "total":{"value":4,"accuracy":"exact"}, "idle":{"value":null,"accuracy":"unknown"},
             "occupied":{"value":0,"accuracy":"exact"}
         }),
     );
-    assert_eq!(data["slots"]["coverage"]["state"], "complete");
-    assert_eq!(body["coverage"]["state"], "complete");
+    assert_eq!(data["slots"]["coverage"]["state"], "partial");
+    assert_eq!(body["coverage"]["state"], "partial");
     assert_fields(
         &node(native_id, body),
-        json!({"health":"online","slots":{"total":2,"occupied":0,"idle":2},"backend_kind":null}),
+        json!({"health":"online","slots":{"total":2,"occupied":0,"idle":2,"availability":{"state":"unreported","age_ms":null,"report":null}},"backend_kind":null}),
     );
     let b = node(boat, body);
     assert_fields(
         &b,
-        json!({"backend_kind":"boat","slots":{"total":2,"occupied":0,"idle":2},
+        json!({"backend_kind":"boat","slots":{"total":2,"occupied":0,"idle":2,"availability":{"state":"unreported","age_ms":null,"report":null}},
         "eligibility":{"state":"eligible","reasons":[]},"capability_observed_at":"1970-01-01T00:16:39.995Z",
         "capability_fresh_until":"1970-01-01T00:17:10.000Z"}),
     );
@@ -269,13 +270,211 @@ fn assert_revoked_capacity(body: &Value, boat: Uuid, native_id: Uuid) {
     );
     assert_eq!(
         body["data"]["slots"]["idle"],
-        json!({"value": 2, "accuracy": "exact"})
+        json!({"value": null, "accuracy": "unknown"})
     );
-    assert_eq!(body["coverage"]["state"], "complete");
+    assert_eq!(body["coverage"]["state"], "partial");
 }
 
 fn assert_fields(actual: &Value, expected: Value) {
     for (field, value) in expected.as_object().unwrap() {
         assert_eq!(&actual[field], value, "{field} in {actual}");
     }
+}
+
+/// Synthetic journal reports exercise the live read and the supervisor's source.
+#[tokio::test]
+async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatically() {
+    use aq_dashboard_contract::{SlotAvailabilityReport, UnavailableSlot};
+    use aq_playbook_domain::supervisor_digest::{self, Signal};
+    let now = common::profiled::NOW;
+    let mut f = common::profiled::fixture().await;
+    let accounts = configure_accounts(&mut f);
+    let pool = f.db.pool().await;
+    let id = f.node.node_id;
+    let sibling = seed_nodes(&pool, id, accounts, now).await;
+    for (node, machine_slot) in [(id, 1), (sibling, 2)] {
+        sqlx::query("UPDATE nodes SET machine_key='recovery-test-machine', slot=$2 WHERE id=$1")
+            .bind(node)
+            .bind(machine_slot)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE worker_settings SET max_agents=12 WHERE kind='node' AND id=$1")
+        .bind(id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut report: aq_swarm::machine::MachineReport = serde_json::from_str(include_str!(
+        "../../../../../protocol/worker-machine/v1/fixtures/report-linux.json"
+    ))
+    .unwrap();
+    report.observed_at_ms = now;
+    report.sandbox_admission = None;
+    report.slot_availability = Some(SlotAvailabilityReport {
+        node_id: id,
+        boot_id: f.node.boot_id,
+        observed_at_ms: now,
+        unavailable: (1..=7)
+            .map(|slot| UnavailableSlot {
+                slot,
+                code: "local_recovery".into(),
+                since_ms: now - 5_000,
+            })
+            .collect(),
+    });
+    aq_swarm::machine::record(&pool, id, &report, now)
+        .await
+        .unwrap();
+    let app = aq_server::build_admin_router(f.state.clone());
+    let (status, body) = read(&app, "/api/v1/capacity").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let slots = node(id, &body)["slots"].clone();
+    assert_eq!(
+        (
+            slots["total"].as_u64(),
+            slots["occupied"].as_u64(),
+            slots["idle"].as_u64()
+        ),
+        (Some(12), Some(7), Some(5))
+    );
+    assert_eq!(slots["availability"]["state"], "fresh");
+    assert_fields(
+        &swarm_allocation(&app, id).await,
+        json!({"compute_claims":0,"manual_sessions":0}),
+    );
+    assert_eq!(node(sibling, &body)["slots"]["idle"], 2);
+    assert_eq!(
+        node(sibling, &body)["slots"]["availability"]["state"],
+        "unreported"
+    );
+    let limits = aq_role_settings::supervisor::SupervisorLimits::default();
+    let sources = supervisor_digest::store::gather(
+        &pool,
+        (now + 1_000) as i64,
+        &limits,
+        supervisor_digest::WorkerScope {
+            projects: &Default::default(),
+            offline_after_secs: 60,
+        },
+    )
+    .await
+    .unwrap();
+    let settings = supervisor_digest::Settings {
+        limits: limits.clone(),
+        longest_merge_queue_wait_ms: 0,
+    };
+    let findings = supervisor_digest::compose(
+        supervisor_digest::Scope::Global,
+        (now + 1_000) as i64,
+        &settings,
+        &sources,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.signal == Signal::WorkerAvailability
+                && f.subject == id.to_string()
+                && f.detail.contains("7 occupied/unavailable, 5 idle")
+                && f.detail.contains("local_recovery for 5000ms"))
+    );
+    // A delayed old payload without slot coverage cannot erase newer recovery holds.
+    let mut absent = report.clone();
+    absent.observed_at_ms = now - 1;
+    absent.slot_availability = None;
+    aq_swarm::machine::record(&pool, id, &absent, now + 1)
+        .await
+        .unwrap();
+    let (_, body) = read(&app, "/api/v1/capacity").await;
+    assert_eq!(node(id, &body)["slots"]["occupied"], 7);
+    // A foreign authenticated node cannot publish this snapshot, even on the same machine.
+    assert!(
+        aq_swarm::machine::record(&pool, sibling, &report, now + 1)
+            .await
+            .is_err()
+    );
+    // A newer empty snapshot clears recovery. A late old snapshot cannot restore it.
+    report.observed_at_ms += 1;
+    let clear = report.slot_availability.as_mut().unwrap();
+    clear.observed_at_ms += 1;
+    clear.unavailable.clear();
+    aq_swarm::machine::record(&pool, id, &report, now + 1)
+        .await
+        .unwrap();
+    f.time
+        .store((now + 1) as i64, std::sync::atomic::Ordering::SeqCst);
+    let (_, body) = read(&app, "/api/v1/capacity").await;
+    assert_eq!(node(id, &body)["slots"]["idle"], 12);
+    let mut older = report.clone();
+    older.observed_at_ms = now;
+    older.slot_availability.as_mut().unwrap().observed_at_ms = now;
+    older
+        .slot_availability
+        .as_mut()
+        .unwrap()
+        .unavailable
+        .push(UnavailableSlot {
+            slot: 1,
+            code: "local_recovery".into(),
+            since_ms: now,
+        });
+    aq_swarm::machine::record(&pool, id, &older, now + 2)
+        .await
+        .unwrap();
+    f.time
+        .store((now + 2) as i64, std::sync::atomic::Ordering::SeqCst);
+    let (_, body) = read(&app, "/api/v1/capacity").await;
+    assert_eq!(node(id, &body)["slots"]["idle"], 12);
+    report.slot_availability.as_mut().unwrap().boot_id = Uuid::new_v4();
+    assert!(
+        aq_swarm::machine::record(&pool, id, &report, now + 3)
+            .await
+            .is_err()
+    );
+}
+
+async fn swarm_allocation(app: &axum::Router, id: uuid::Uuid) -> Value {
+    let (status, body) = read(app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|machine| machine["nodes"].as_array().unwrap())
+        .find(|node| node["node"]["id"] == json!(id))
+        .unwrap()["allocation"]
+        .clone()
+}
+
+#[tokio::test]
+async fn rollout_allocations_include_pending_manual_sessions_and_exclude_released_compute() {
+    let f = common::profiled::fixture().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    let app = aq_server::build_admin_router(f.state.clone());
+    let attempt = common::profiled::insert(&f).await;
+    let project = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,'{}',1,'{}')").bind(project).execute(&pool).await.unwrap();
+    let session = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms) SELECT $1,id,$2,$3,'{}','pending','test',1,1 FROM users LIMIT 1").bind(session).bind(node).bind(project).execute(&pool).await.unwrap();
+    let first = swarm_allocation(&app, node).await;
+    assert_fields(
+        &first,
+        json!({"schema_version":1,"compute_claims":1,"manual_sessions":1}),
+    );
+    assert!(chrono::DateTime::parse_from_rfc3339(first["observed_at"].as_str().unwrap()).is_ok());
+    sqlx::query("UPDATE execution_attempt_compute SET released=true WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE manual_agent_sessions SET status='stopped',stopped_at_ms=2 WHERE id=$1")
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_fields(
+        &swarm_allocation(&app, node).await,
+        json!({"compute_claims":0,"manual_sessions":0}),
+    );
 }

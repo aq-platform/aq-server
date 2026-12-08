@@ -248,11 +248,14 @@ async fn explicit_registry_keyed_replay_and_reconcile_mode_do_not_redispatch() {
         .unwrap();
     assert_eq!(counts.dispatch.load(Ordering::SeqCst), 1);
     counts.revoked.store(true, Ordering::SeqCst);
-    owner
+    let recovered = owner
         .call(Request::Recover { now_ms: 12_001 }, DEADLINE)
         .await
         .unwrap();
     assert_eq!(counts.reconcile.load(Ordering::SeqCst), 1);
+    // Task 5d1e2f30: the reconciled answer moved the run on, so it counts.
+    assert_eq!(recovered["reconciled"], 1, "{recovered}");
+    assert_eq!(recovered["unresolved"], serde_json::json!([]));
     assert_eq!(counts.dispatch.load(Ordering::SeqCst), 1);
     assert_eq!(store.load("registered").unwrap().state.runs.len(), 1);
 }
@@ -449,6 +452,7 @@ async fn recovery_retires_a_routing_deadline_only_before_any_dispatch() {
             Request::ReconcileDelivery {
                 intents: vec![],
                 scan_after: None,
+                queue_after: None,
                 now_ms: 2_000,
             },
             DEADLINE,
@@ -612,6 +616,29 @@ async fn a_bounded_drive_hands_the_command_it_created_to_the_host_before_it_retu
 }
 
 #[tokio::test]
+async fn bounded_drive_does_not_commit_empty_dispatches_after_a_pure_step() {
+    let store = MemoryStorage::default();
+    let counts = Counts::default();
+    let (owner, _) = registered(&counts, store.clone(), &contract()).await;
+    common::install(&owner).await;
+    let before = store.load("registered").unwrap().revision;
+    let done = owner
+        .call(
+            Request::Drive {
+                now_ms: 1,
+                transitions: 1,
+                budget_ms: 60_000,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["transitions"], 1);
+    assert_eq!(done["dispatched"], 0);
+    assert_eq!(store.load("registered").unwrap().revision, before + 1);
+}
+
+#[tokio::test]
 async fn seventy_runs_are_driven_to_the_end_with_every_command_inside_its_deadline() {
     let f = paced("drive-wave", 70).await;
     // Two commands per run, 200 ms of host time each: 28 s of host time
@@ -634,4 +661,258 @@ async fn seventy_runs_are_driven_to_the_end_with_every_command_inside_its_deadli
     assert_eq!(f.dispatched.load(Ordering::SeqCst), 140);
     assert_eq!(f.shortest_window.load(Ordering::SeqCst), 1000);
     assert!(f.store.load("drive-wave").unwrap().state.runs.is_empty());
+}
+
+/// Counts the events it receives.
+struct Counted(Arc<AtomicUsize>);
+impl tracing::Subscriber for Counted {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Task f2779dda: what the host logs on the owner thread reaches the
+/// subscriber of the thread that started the owner, so a fixture that
+/// captures the server's log also captures the host's dispatch diagnostics.
+#[tokio::test]
+async fn the_owner_thread_logs_to_the_starting_threads_subscriber() {
+    let events = Arc::new(AtomicUsize::new(0));
+    let _trace = tracing::subscriber::set_default(Counted(events.clone()));
+    let owner = Owner::start_registered(
+        Registration::new(
+            "traced".into(),
+            aq_playbook_host::Limits::default(),
+            Registry::default(),
+        ),
+        || Ok(MemoryStorage::default()),
+        |_| {
+            assert_eq!(std::thread::current().name(), Some("aq-playbook-owner"));
+            tracing::warn!("host logged on the owner thread");
+            Ok(Peer {
+                counts: Counts::default(),
+                mode: HostMode::Dispatch,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.load(Ordering::SeqCst), 1);
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
+}
+
+/// A delivery peer whose `branch.publish` reply is always lost: what the
+/// retained lookup answers is set by the test.
+struct Publisher {
+    mode: HostMode,
+    dispatched: Arc<AtomicUsize>,
+    retained: Arc<std::sync::Mutex<DispatchResult>>,
+}
+fn publish_contract() -> CommandContract {
+    CommandContract {
+        name: "branch.publish".into(),
+        recovery: Recovery::KeyedIdempotent,
+        ..contract()
+    }
+}
+impl Host for Publisher {
+    fn authorize(&self, _: &Authority, c: &CommandContract) -> bool {
+        c == &publish_contract()
+    }
+    fn dispatch(&mut self, _: &Intent) -> DispatchResult {
+        self.dispatched.fetch_add(1, Ordering::SeqCst);
+        DispatchResult::Unknown {
+            reason: "synthetic lost publication reply".into(),
+        }
+    }
+    fn reconcile(&mut self, _: &Intent) -> DispatchResult {
+        assert_eq!(self.mode, HostMode::Reconcile);
+        self.retained.lock().unwrap().clone()
+    }
+}
+impl DomainHost for Publisher {
+    fn transition_time(&self, now_ms: i64) -> i64 {
+        now_ms
+    }
+    fn set_mode(&mut self, mode: HostMode) {
+        self.mode = mode
+    }
+    fn reconcile_delivery(&mut self, intent: &Intent) -> Option<DispatchResult> {
+        Some(self.reconcile(intent))
+    }
+}
+struct Publication {
+    owner: Owner,
+    store: MemoryStorage,
+    dispatched: Arc<AtomicUsize>,
+    retained: Arc<std::sync::Mutex<DispatchResult>>,
+}
+/// One run whose `branch.publish` was dispatched at 1 ms (deadline 1001 ms)
+/// and whose reply was lost: the engine holds it as unknown.
+async fn lost_publication(name: &str) -> Publication {
+    let store = MemoryStorage::default();
+    let dispatched = Arc::new(AtomicUsize::new(0));
+    let retained = Arc::new(std::sync::Mutex::new(DispatchResult::Unknown {
+        reason: "no retained host result; no new effect admitted".into(),
+    }));
+    let command = publish_contract();
+    let registry = Registry {
+        commands: BTreeMap::from([(command.name.clone(), command.clone())]),
+        events: BTreeMap::new(),
+    };
+    let host = (dispatched.clone(), retained.clone());
+    let owner = Owner::start_registered(
+        Registration::new(
+            name.into(),
+            aq_playbook_host::Limits::default(),
+            registry.clone(),
+        ),
+        {
+            let store = store.clone();
+            move || Ok(store)
+        },
+        move |_| {
+            Ok(Publisher {
+                mode: HostMode::Dispatch,
+                dispatched: host.0,
+                retained: host.1,
+            })
+        },
+    )
+    .await
+    .unwrap();
+    let mut content = common::artifact().content;
+    content.registry = registry;
+    content.playbook.entries.get_mut("main").unwrap().start = "publish".into();
+    content.playbook.steps.insert(
+        "publish".into(),
+        Step {
+            op: Operation::Invoke {
+                command: ContractRef {
+                    name: command.name.clone(),
+                    fingerprint: command.fingerprint().unwrap(),
+                },
+                input: Expr::literal(Value::Null),
+                bind: "result".into(),
+                retry: None,
+            },
+            edges: BTreeMap::from([("queued".into(), "done".into())]),
+            on_error: Some("done".into()),
+        },
+    );
+    let artifact = Artifact::seal(content).unwrap();
+    let digest = artifact.digest.clone();
+    let install = Request::Install {
+        artifact: Box::new(artifact),
+    };
+    owner.call(install, DEADLINE).await.unwrap();
+    let activate = Request::Activate {
+        binding: "test".into(),
+        artifact: digest,
+        authority: common::authority(),
+    };
+    owner.call(activate, DEADLINE).await.unwrap();
+    let admit = Request::Admit {
+        binding: "test".into(),
+        entry: "main".into(),
+        input: Value::Null,
+        authority: common::authority(),
+        now_ms: 1,
+    };
+    owner.call(admit, DEADLINE).await.unwrap();
+    drive(&owner, 1).await;
+    assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+    let state = store.load(name).unwrap().state;
+    let intent = state.intents.values().next().unwrap();
+    assert_eq!(intent.status, runner::IntentStatus::Unknown);
+    assert_eq!(intent.deadline_at_ms, 1_001);
+    Publication {
+        owner,
+        store,
+        dispatched,
+        retained,
+    }
+}
+async fn drive(owner: &Owner, now_ms: i64) {
+    let drive = Request::Drive {
+        now_ms,
+        transitions: 16,
+        budget_ms: 60_000,
+    };
+    owner.call(drive, DEADLINE).await.unwrap();
+}
+fn reconcile_page(now_ms: i64, scan_after: Option<&str>) -> Request {
+    Request::ReconcileDelivery {
+        intents: vec![],
+        scan_after: scan_after.map(str::to_owned),
+        queue_after: None,
+        now_ms,
+    }
+}
+
+/// Task 5d1e2f30: a publication whose reply was lost is reconciled by the
+/// driver's own delivery recovery, without `Recover`, whether or not its
+/// deadline has passed and wherever the scan of every intent stands. Before,
+/// only the ledger's rotation or the scan reached it, and the result waited
+/// at `publication_in_flight` for a manual `playbook.driver.recover`.
+#[tokio::test]
+async fn delivery_recovery_reconciles_a_lost_publication_from_the_recovery_queue() {
+    for (name, now_ms) in [("queued-live", 500), ("queued-expired", 5_000)] {
+        let f = lost_publication(name).await;
+        // Nothing retained yet: the publication stays unknown, nothing counts.
+        let page = f.owner.call(reconcile_page(now_ms, Some("~")), DEADLINE);
+        let page = page.await.unwrap();
+        assert_eq!(page["reconciled"], 0, "{name}: {page}");
+        assert_eq!(page["queue_next"], Value::Null, "{name}: {page}");
+        *f.retained.lock().unwrap() = DispatchResult::Completed {
+            outcome: "queued".into(),
+            output: Value::Null,
+        };
+        let page = f.owner.call(reconcile_page(now_ms, Some("~")), DEADLINE);
+        let page = page.await.unwrap();
+        assert_eq!(page["reconciled"], 1, "{name}: {page}");
+        drive(&f.owner, now_ms).await;
+        // The run reached its decision (here: its end) and nothing was sent
+        // again.
+        let state = f.store.load(name).unwrap().state;
+        assert!(state.runs.is_empty(), "{name}: run still waits");
+        assert_eq!(f.dispatched.load(Ordering::SeqCst), 1, "{name}");
+        f.owner.call(Request::Stop, DEADLINE).await.unwrap();
+    }
+}
+
+/// Task 5d1e2f30: `Recover` counts only operations it moved on. An expired
+/// publication whose outcome stays unknown is reported with its reason, not
+/// as reconciled.
+#[tokio::test]
+async fn recover_reports_reconciled_only_when_the_operation_moved_on() {
+    let f = lost_publication("recover-report").await;
+    let recover = |now_ms| Request::Recover { now_ms };
+    let report = f.owner.call(recover(5_000), DEADLINE).await.unwrap();
+    assert_eq!(report["attempted"], 1, "{report}");
+    assert_eq!(report["reconciled"], 0, "{report}");
+    assert_eq!(report["unresolved_count"], 1, "{report}");
+    let unresolved = &report["unresolved"][0];
+    assert_eq!(unresolved["command"], "branch.publish", "{report}");
+    assert_eq!(unresolved["status"], "unknown", "{report}");
+    assert!(
+        unresolved["reason"].as_str().unwrap().contains("expired"),
+        "{report}"
+    );
+    // Before its deadline a keyed publication is dispatched again by the
+    // next drive: requeued, not reconciled.
+    let f = lost_publication("recover-requeue").await;
+    let report = f.owner.call(recover(500), DEADLINE).await.unwrap();
+    assert_eq!(report["reconciled"], 0, "{report}");
+    assert_eq!(report["requeued"], 1, "{report}");
+    assert_eq!(report["unresolved"], serde_json::json!([]), "{report}");
 }

@@ -7,6 +7,9 @@ mod client;
 mod log_excerpt;
 mod log_tail;
 mod pulls;
+pub mod rest_quota;
+pub use pulls::ProtectedChecks;
+pub mod release_checks;
 
 pub use auth::{AppCredentials, AppJwtClaims, InstallationToken};
 
@@ -189,9 +192,11 @@ pub enum GitHubApiError {
     NoInstallation { owner: String },
     #[error("github_invalid_input: {0}")]
     InvalidInput(&'static str),
-    /// Primary or secondary rate limit (403/429). `reset_at` is GitHub's
-    /// reported reset (`retry-after` or `x-ratelimit-reset`) when it gave one.
-    #[error("github_retryable: rate limited until {reset_at:?}")]
+    /// Primary/secondary rate limit (403/429), or the installation's 20% REST
+    /// reserve. `reset_at` reports when observation may resume.
+    #[error(
+        "github_retryable: GitHub quota hold (rate limit or 20% REST reserve) until {reset_at:?}"
+    )]
     Retryable {
         reset_at: Option<chrono::DateTime<chrono::Utc>>,
     },
