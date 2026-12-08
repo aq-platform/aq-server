@@ -324,3 +324,53 @@ An entry with `dismissible: true` may be cleared with
 (owner only). The [published dismissal contract](../../../docs/api/attention-dismissal.md)
 describes revision conflicts, stable replay responses, protected review gates,
 and persistence. The former `/attention/dismissals` mutation is no longer exposed.
+
+## Supervisor activity
+
+`GET /api/supervisors/{conversation_id}/activity` (command `supervisor.activity`,
+grant `dashboard.read`, served by aq-supervisor-control `activity.rs`) returns
+`SupervisorActivity` (`api_version` `supervisor-activity-1`, fixture
+`supervisor-activity.json`): what the global supervisor or one project
+supervisor is doing now, for the owner chat. The owner reads every
+conversation. Through the owner bridge (`/v1/supervisor/owner/…`) the global
+supervisor reads every conversation, and a project supervisor reads only its
+own project's conversation: the global conversation and another project's are
+403, an unknown conversation 404. Conversation IDs come from `GET /api/supervisors`.
+
+| Field | Meaning |
+| --- | --- |
+| `scope` | `{kind: global_supervisor \| project_supervisor, conversation_id, project_id}`; `project_id` is null for the global supervisor |
+| `session_instance_id` | the current supervisor session instance; null with no session. A new instance is a restart: drop earlier activity |
+| `phase` | the session phase the controller recorded (`starting`, `running`, `restarting`, `stopping`, `stopped`, `crashlooping`), or null |
+| `activity` | `reading`, `thinking`, `running_tool`, `working`, `idle`, `disconnected` or `unknown` |
+| `tool_name` | only with `running_tool`, and only a name on the server allowlist (registered command names and the `gh` proxy); otherwise null |
+| `observed_at_ms` | the time of the observation backing `activity` |
+| `freshness`, `fresh_until_ms` | `fresh` until the heartbeat plus `heartbeat_stale_ms` (Settings `supervisor`, default 120 s); then `stale`; `disconnected` past twice that |
+| `source` | `native_event`, `heartbeat` (controller phase and idle observation) or `inferred` (a command the server recorded) |
+| `recent_actions` | at most 10 commands the supervisor issued, newest first: `{command_name, at_ms, outcome: ok \| refused \| failed}` |
+
+Rules, first match wins:
+
+1. No session, a disabled supervisor, or phase `stopping`, `stopped` or
+   `crashlooping`: `disconnected`. A heartbeat older than twice
+   `heartbeat_stale_ms`: `disconnected`; older than `heartbeat_stale_ms`:
+   `unknown` with `stale`.
+2. Phase `starting` or `restarting`: `working` (heartbeat).
+3. The newest observation after the last idle heartbeat and within
+   `heartbeat_stale_ms`: a native event (`thinking`, `running_tool`, `idle`,
+   else `working`), or a recorded command. `message.inbox` or `message.body`
+   within 15 s is `reading` (observed input consumption); `supervisor.post` is
+   `idle` until the next heartbeat; an unfinished `gh` call is `running_tool`;
+   any other command is `working`.
+4. Otherwise the heartbeat: `idle` when the controller observed the CLI idle
+   (`observed_at_ms` is when it went idle), else `working`.
+
+No feed records native session events for supervisors yet, so `thinking` and
+`source: native_event` are not produced today; the projection never infers
+them. AQ commands record no completion, so only the `gh` proxy (which records
+its exit code) can show `running_tool`. `recent_actions` reuses the
+`supervisor.inspect` action rows and keeps only the name (null when not on the
+allowlist), the time and the outcome: `refused` for an authorization refusal,
+`failed` for a recorded non-zero exit, otherwise `ok` (admitted, no failure
+reported). The read never returns terminal content, notes, command arguments,
+targets, request or operation IDs, or message text, and it is not progress.

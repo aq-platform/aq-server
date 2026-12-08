@@ -512,8 +512,7 @@ pub async fn plan(
         return Ok(planned);
     }
     let mut savepoint = db.begin().await?;
-    let resumed =
-        recover_held_delivery(&mut savepoint, operations, project, now_ms, repeat_ms).await;
+    let resumed = recover_held_delivery(&mut savepoint, operations, project, now_ms, limits).await;
     let resumed = match resumed {
         Ok(resumed) => {
             savepoint.commit().await?;
@@ -564,10 +563,10 @@ async fn recover_held_delivery(
     operations: &dyn DeliveryOps,
     project: Option<Uuid>,
     now_ms: i64,
-    repeat_ms: i64,
+    limits: &aq_role_settings::delivery::DeliveryLimits,
 ) -> Result<Option<Pending>> {
     let row = sqlx::query(
-        "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,
+        "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,
          (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
@@ -585,7 +584,8 @@ async fn recover_held_delivery(
              JOIN profiled_result_reports r ON r.report_id=h.report_id AND r.attempt_id=a.attempt_id
              JOIN delivery_pull_requests pr ON pr.task_id=a.task_id AND pr.state='open'
              WHERE o.subject_id=a.task_id::text AND o.command_name='pull_request.await_checks'
-             AND o.status IN ('conflict','failed','passed') AND o.completed_at_ms<=d.decided_at_ms
+             AND o.status IN ('conflict','failed','passed','timeout')
+             AND (o.completed_at_ms<=d.decided_at_ms OR d.reason=$3)
              AND ah.state->>'status'='finished' AND ah.state->'revoked'='false'::jsonb
              AND o.request#>>'{result_ready,task_id}'=a.task_id::text
              AND o.request#>>'{result_ready,project_id}'=l.execution_spec#>>'{lifecycle,project_id}'
@@ -596,23 +596,27 @@ async fn recover_held_delivery(
              AND jsonb_typeof(o.request->'check_target')='object' AND o.request?'required'
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
-         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable')
+         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
          WHERE d.decision='held' AND a.holds_task
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
-              OR (d.reason='returns_exhausted' AND check_run.status='failed'
+              OR (d.reason=$3 AND check_run.status IS NOT NULL)
+              OR (d.reason='checks_timed_out' AND check_run.status='timeout')
+              OR (d.reason='returns_exhausted' AND check_run.status IN ('failed','timeout','conflict')
               AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.attempt_id=a.attempt_id)
               AND NOT EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.status NOT IN ('conflict','refused','not_mergeable')
                   AND m.request#>>'{result_ready,result_id}'=h.report_id::text)))
          AND ah.state#>>'{stop,kind}'='stopped' AND p.head IS NOT NULL
+         AND p.task_ref='refs/heads/aq/'||a.task_id::text
          AND ($1::uuid IS NULL OR l.execution_spec#>>'{lifecycle,project_id}'=$1::uuid::text)
          AND GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0))<=$2
          ORDER BY GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0)),h.report_id
          LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
     )
     .bind(project)
-    .bind(now_ms.saturating_sub(repeat_ms))
+    .bind(now_ms.saturating_sub(limits.decision_repeat_ms as i64))
+    .bind(aq_delivery::commands::PR_HEAD_HOLD)
     .fetch_optional(&mut *db)
     .await?;
     let Some(row) = row else { return Ok(None) };
@@ -621,6 +625,7 @@ async fn recover_held_delivery(
     let repository: Uuid = row.get("repository_id");
     let generation: Option<&str> = row.get("repository_generation");
     let reason: &str = row.get("reason");
+    let check_status: Option<&str> = row.get("status");
     let check_request: Option<Value> = row.get("request");
     let refusal: Option<String> = row.get("refusal");
     sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
@@ -643,10 +648,11 @@ async fn recover_held_delivery(
             return Ok(false);
         };
         if reason == "publish_conflict" {
-            return Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
-                .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?);
+            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
+                .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?;
+            return Ok(recovered || commands.observe_publication(&target, task, head).await.is_some());
         }
-        let Some(request) = check_request.filter(|request| {
+        let Some(mut request) = check_request.filter(|request| {
             old.as_deref() == Some(accepted)
                 && serde_json::to_value(&target)
                     .is_ok_and(|target| request["check_target"] == target)
@@ -656,11 +662,7 @@ async fn recover_held_delivery(
         let Some(pr) = request["pull_request"].as_u64() else {
             return Ok(false);
         };
-        let Ok(required) =
-            serde_json::from_value::<Option<Vec<String>>>(request["required"].clone())
-        else {
-            return Ok(false);
-        };
+        request["pr_head_owner_id"] = serde_json::json!(limits.pr_head_owner_id);
         if reason == "not_mergeable" {
             // A merge outside delivery (the merge queue, the owner) lands the result: it rejoins,
             // and the playbook's merge records that merge's evidence and completes the task.
@@ -674,13 +676,14 @@ async fn recover_held_delivery(
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
                 }
-                _ => return Ok(false),
+                _ => {}
             }
         }
         // Clean and green again: a transient refusal is retried by the playbook's merge.
         Ok::<_, crate::Error>(
             commands
-                .held_checks_passed(&target, pr, accepted, required.as_deref())
+                .held_head_ready(&target, &request, accepted,
+                    reason == "returns_exhausted" && check_status == Some("conflict"))
                 .await,
         )
     })
@@ -974,26 +977,35 @@ pub async fn returned_result_evidence(
 
 /// Last final PR failure observed by AQ on this result's published head.
 pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
-    let observed: Option<(String, String, String, Uuid, bool)> = sqlx::query_as(
-        "SELECT o.command_name,o.status,p.head,a.task_id,COALESCE(o.request->>'answer_note'='behind_base',false) FROM delivery_pushed_results p
+    let observed: Option<(String, String, String, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note' FROM delivery_pushed_results p
          JOIN profiled_result_heads h ON h.report_id=p.report_id JOIN execution_attempts a ON a.attempt_id=h.attempt_id
          JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
          WHERE p.report_id=$1 AND o.request#>>'{result_ready,result_id}'=p.report_id::text
            AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
            AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
            AND ((o.command_name='pull_request.await_checks' AND o.status IN ('conflict','failed'))
-             OR (o.command_name='pull_request.merge' AND o.status='conflict'))
+             OR (o.command_name='pull_request.merge' AND o.status='conflict')
+             OR (o.command_name IN ('pull_request.await_checks','pull_request.merge')
+                 AND o.request->>'answer_note' LIKE $2))
          ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id LIMIT 1",
     )
     .bind(result)
+    .bind(format!("{}: %", aq_delivery::commands::PR_HEAD_HOLD))
     .fetch_optional(&mut *db)
     .await?;
-    let Some((command, status, head, task, behind)) = observed else {
+    let Some((command, status, head, task, note)) = observed else {
         return Ok(None);
     };
     let mut evidence = format!("AQ recorded {status} from {command} on published head {head}.");
-    if behind {
+    if note.as_deref() == Some("behind_base") {
         evidence.push_str(" GitHub reported that this head is behind its base branch.");
+    }
+    if let Some((code, detail)) = note.as_deref().and_then(|note| note.split_once(": "))
+        && code == aq_delivery::commands::PR_HEAD_HOLD
+    {
+        evidence.push(' ');
+        evidence.push_str(detail);
     }
     if aq_delivery::git_grant::held_report(&mut *db, task).await? == Some(result) {
         evidence.push_str(
@@ -1231,9 +1243,10 @@ async fn due(
     }
     let results: Vec<Uuid> = pending.iter().map(|p| p.result_id).collect();
     let decided: Vec<Uuid> =
-        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable'))")
+        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$3))")
             .bind(&results)
             .bind(recovering_hold)
+            .bind(aq_delivery::commands::PR_HEAD_HOLD)
             .fetch_all(&mut *db)
             .await?;
     for p in pending
