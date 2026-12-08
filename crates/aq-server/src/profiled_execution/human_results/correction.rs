@@ -641,12 +641,12 @@ pub(crate) async fn alternate_review(
     {
         return Ok(Err("publication_in_flight".into()));
     }
-    let frozen = match freeze(state, &mut tx, &id, &r).await {
+    let frozen = match freeze(state, &mut tx, &id, &r, Kind::Correction).await {
         Ok(frozen) => frozen,
         Err(error) => return declined(error),
     };
     tx.rollback().await.map_err(db)?;
-    let basis = match observe(state, &id, &frozen).await {
+    let basis = match observe(state, &id, &r, &frozen).await {
         Ok((_, basis)) => basis,
         Err(error) => return declined(error),
     };
