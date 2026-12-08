@@ -9,9 +9,6 @@ use chrono::{DateTime, Utc};
 
 const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
-const DEQUEUE: &str =
-    "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{state}}}";
-
 #[derive(Deserialize)]
 struct Look {
     repository: Option<Repository>,
@@ -124,7 +121,7 @@ impl MergeTarget<'_> {
             queued.merge_queue_entry.is_some(),
             queued.since(self.queue.since_ms),
         ) {
-            (true, _) if self.queue.give_up => self.dequeue(s, &queued.id).await?,
+            // A live entry may belong to a newer enqueue than this operation.
             (true, _) | (false, Since::Added) => MergeOutcome::Queued,
             (false, Since::Removed(reason, group)) => self.removed(s, reason, group).await?,
             (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
@@ -142,16 +139,6 @@ impl MergeTarget<'_> {
             }
         };
         Ok(Some(outcome))
-    }
-    async fn dequeue(&self, s: &Session<'_>, id: &str) -> GitHubResult<MergeOutcome> {
-        match s.graphql::<Value>(DEQUEUE, json!({"id": id})).await {
-            Ok(_) => Ok(MergeOutcome::NotMergeable {
-                message: "the merge queue did not merge it before the deadline".into(),
-            }),
-            // GitHub is merging it already: the next look sees the merge.
-            Err(GitHubApiError::Invalid { .. }) => Ok(MergeOutcome::Queued),
-            Err(e) => Err(e),
-        }
     }
     async fn removed(
         &self,
