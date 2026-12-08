@@ -181,7 +181,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         Ok(MergeOutcome::Queued)
     }
@@ -193,7 +193,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         observation.pull = Some(self.pull());
