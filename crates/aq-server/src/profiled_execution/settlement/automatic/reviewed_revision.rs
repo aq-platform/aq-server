@@ -51,9 +51,12 @@ pub(crate) async fn reviewed_revision_owner_gates(
     r: &results::RecordedResult,
 ) -> Result<()> {
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')",
+        "SELECT EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')
+             OR EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
+                       WHERE s.report_id=$2 AND d.state='pending')",
     )
     .bind(r.report.binding.attempt_id)
+    .bind(r.report.report_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;

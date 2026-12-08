@@ -1,4 +1,7 @@
-//! Review and delivery of a corrected revision on protected main.
+//! Review and delivery of a corrected revision on protected main, or of the
+//! exact retained commit integrated through another pull request's branch
+//! (task 27bbf312): its basis names `route: alternate_branch`, and every
+//! later edit of a changed file it lists needs its own review evidence.
 use super::*;
 use crate::{
     playbooks::host_adapters::{DeliveryOps, ServerDelivery},
@@ -35,6 +38,10 @@ struct Review {
     review_digest: String,
     acceptance: BTreeMap<String, String>,
     commands: Vec<CiCommand>,
+    /// Evidence, per path the basis lists under `later_edits`, that its later
+    /// edit keeps every pinned criterion. Absent when none is listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    later_edits: BTreeMap<String, String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -195,6 +202,7 @@ async fn retain(
             "review evidence is stale or belongs to another revision",
         ));
     }
+    validate_later_edits(&basis, q)?;
 
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     super::super::results::load_locked(state, &mut tx, id.report_id).await?;
@@ -265,13 +273,16 @@ async fn retain(
     let merge_sha = basis["integration"]["merge_sha"]
         .as_str()
         .ok_or(AppError::Internal)?;
-    let receipt = json!({"kind":"aq.reviewed-revision-delivery.v1","operation_id":q.operation_id,
+    let mut receipt = json!({"kind":"aq.reviewed-revision-delivery.v1","operation_id":q.operation_id,
         "reviewer":reviewer,"request_digest":request,"review_digest":q.review_digest,"basis":basis,
         "original_outcome":r.report.outcome,"fulfills_task":true,
         "acceptance":q.acceptance,"commands":q.commands,"superseded_first_publication":superseded,
         "previous_settlement":previous.map(|(_, _, evidence)| evidence),
         "previous_delivery_decision":delivery_hold,
         "recorded_at_ms":(state.clock)().timestamp_millis()});
+    if !q.later_edits.is_empty() {
+        receipt["later_edits"] = json!(q.later_edits);
+    }
     let inserted = sqlx::query(
         "INSERT INTO reviewed_revision_deliveries
             (report_id,operation_id,task_id,repository_id,binding_generation,merge_sha,receipt)
@@ -323,6 +334,30 @@ fn validate_review(r: &RecordedResult, q: &Review) -> Result<()> {
     {
         return Err(refused(
             "evidence is required for every pinned acceptance criterion",
+        ));
+    }
+    Ok(())
+}
+
+/// An integration through another branch lists each later edit of a changed
+/// file that the patches cannot prove harmless. The review must give evidence
+/// for exactly those paths; any other review names none.
+fn validate_later_edits(basis: &Value, q: &Review) -> Result<()> {
+    let listed: std::collections::BTreeSet<&str> = basis["integration"]["later_edits"]["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["path"].as_str())
+        .collect();
+    let given: std::collections::BTreeSet<&str> =
+        q.later_edits.keys().map(String::as_str).collect();
+    if listed != given
+        || q.later_edits
+            .values()
+            .any(|e| e.trim().is_empty() || e.len() > 2048)
+    {
+        return Err(refused(
+            "evidence is required for exactly each later edit listed for review",
         ));
     }
     Ok(())
@@ -423,6 +458,72 @@ async fn observe(state: &AppState, id: &Identity, f: &Frozen) -> Result<(Candida
         "assignment_generation":f.assignment_generation,"main_retention_handle":f.retention_handle,
         "integration":candidate.evidence});
     Ok((candidate, basis))
+}
+
+/// Supervisor follow-through (task 27bbf312): the review that a retained
+/// result integrated through another pull request's branch needs, without
+/// its patches, under the same eligibility, freeze and forge and Git reads as
+/// `result.delivery.correction.show`. `Ok(Err(reason))`: no such integration
+/// verifies now (or its review is already recorded).
+pub(crate) async fn alternate_review(
+    state: &AppState,
+    (project, report, revision, repository): (Uuid, Uuid, &str, Uuid),
+) -> Result<std::result::Result<Value, String>> {
+    let declined = |error: AppError| match error {
+        AppError::Conflict(_) | AppError::BadRequest(_) | AppError::NotFound(_) => {
+            Ok(Err(error.to_api_error().message))
+        }
+        error => Err(error),
+    };
+    let id = match publication::identity(&state.store.pool, project, report, revision, repository)
+        .await
+    {
+        Ok(id) => id,
+        Err(error) => return declined(super::publication::error(error)),
+    };
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    if reviewed_revision::receipt(&mut tx, report)
+        .await
+        .map_err(delivery_error)?
+        .is_some()
+    {
+        return Ok(Err("a reviewed correction is already recorded".into()));
+    }
+    let eligible = super::merged::eligible(state, &mut tx, &id).await;
+    let (_, r) = match eligible {
+        Ok(found) => found,
+        Err(error) => return declined(error),
+    };
+    // Acceptance would refuse these: the review waits for them.
+    if let Err(error) = super::super::settlement::reviewed_revision_owner_gates(&mut tx, &r).await {
+        return declined(error);
+    }
+    let superseded = safe_first_publication(&mut tx, &id).await?;
+    if publication::in_flight(&mut tx, id.report_id, superseded)
+        .await
+        .map_err(db)?
+    {
+        return Ok(Err("publication_in_flight".into()));
+    }
+    let frozen = match freeze(state, &mut tx, &id, &r).await {
+        Ok(frozen) => frozen,
+        Err(error) => return declined(error),
+    };
+    tx.rollback().await.map_err(db)?;
+    let basis = match observe(state, &id, &frozen).await {
+        Ok((_, basis)) => basis,
+        Err(error) => return declined(error),
+    };
+    if basis["integration"]["route"] != aq_delivery::alternate_integration::ROUTE {
+        return Ok(Err(
+            "protected main carries an amended task branch, not another branch".into(),
+        ));
+    }
+    Ok(Ok(json!({
+        "project_id":project,"report_id":report,"revision":revision,"repository_id":repository,
+        "review_digest":digest(&basis)?,"integration":basis["integration"],
+        "acceptance_criteria":r.outcome.acceptance_criteria,
+    })))
 }
 
 fn digest(value: &Value) -> Result<String> {
