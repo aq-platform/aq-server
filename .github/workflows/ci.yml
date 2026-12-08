@@ -24,6 +24,7 @@ env:
 jobs:
   lint:
     needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
     name: fmt and clippy
     runs-on: ubuntu-latest
     # Allow cold runners to finish all four clippy feature configurations.
@@ -81,20 +82,16 @@ jobs:
       - name: Verify the pinned independent lifecycle contract
         run: python3 scripts/check-lifecycle-contract.py
       - name: cargo clippy (default features)
-        if: needs.postgres-only.outputs.scope != 'docs'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo clippy (all features, including long-running supervisors)
-        if: needs.postgres-only.outputs.scope != 'docs'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo clippy (aq-updater with test-verifier)
-        if: needs.postgres-only.outputs.scope != 'docs'
         run: cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings
       # The feature only changes src/execution.rs, src/execution/api.rs,
       # src/store.rs and tests/it_server/execution.rs; lint the lib and the
       # it_server test binary (execution and readiness, which the test job runs
       # with the feature), not every test binary again.
       - name: cargo clippy (recovery fixture)
-        if: needs.postgres-only.outputs.scope != 'docs'
         run: cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings
 
   agent-contract:
