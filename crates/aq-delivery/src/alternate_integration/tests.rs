@@ -81,6 +81,7 @@ impl GitHubAdapter for Forge {
             .find(|p| p.pull_request.number == pr)
             .expect("checks of a listed pull request");
         Ok(Checks {
+            required_progress: None,
             state: self.pull_ci,
             failed: failed(self.pull_ci),
             required: vec!["tests".into()],
