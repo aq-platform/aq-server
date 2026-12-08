@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod ancestry;
 mod correction;
+pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
 mod publication;
