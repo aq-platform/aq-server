@@ -9,12 +9,31 @@ description = "Research loops: the pure batch planner, the task output file pars
 # aq-server's `research_loops` (epic research-loops, Part B), off by default.
 # The planner, the output parser and the summary are pure and always built;
 # the feature gates what the server adds on top of them.
-research_loops = ["dep:aq-delivery", "dep:sqlx", "aq-delivery/research_loops"]
+research_loops = [
+    "dep:anyhow",
+    "dep:aq-delivery",
+    "dep:aq-human-work",
+    "dep:aq-role-settings",
+    "dep:async-trait",
+    "dep:chrono",
+    "dep:futures-util",
+    "dep:sqlx",
+    "dep:tracing",
+    "aq-delivery/research_loops",
+    "aq-role-settings/research_loops",
+]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
 aq-delivery = { path = "../aq-delivery", optional = true }
+aq-human-work = { path = "../aq-human-work", optional = true }
+aq-role-settings = { path = "../aq-role-settings", optional = true }
+async-trait = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+futures-util = { version = "0.3", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
+tracing = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v5"] }

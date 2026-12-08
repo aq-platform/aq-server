@@ -275,7 +275,7 @@ pub async fn start(
 }
 
 pub(crate) async fn delivery_state(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     repository: Uuid,
     generation: u64,
@@ -299,7 +299,7 @@ pub(crate) async fn delivery_state(
     .bind(project)
     .bind(repository)
     .bind(generation)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     let [(state, publication)] = rows.as_slice() else {
         return Ok(None);

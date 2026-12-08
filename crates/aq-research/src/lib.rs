@@ -16,4 +16,6 @@ pub mod output;
 pub mod plan;
 #[cfg(feature = "research_loops")]
 pub mod project_execution;
+#[cfg(feature = "research_loops")]
+pub mod start;
 pub mod summary;

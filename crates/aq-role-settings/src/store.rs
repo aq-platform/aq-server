@@ -1,6 +1,6 @@
 use crate::*;
 use aq_profiles::roles::{self, SourceDocument};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
@@ -277,6 +277,7 @@ async fn activate(
 }
 
 mod mutation;
+pub mod settings_backend;
 pub use mutation::{apply, apply_referenced};
 
 /// Create or replace one document. `expected_revision` is the document's
@@ -434,10 +435,10 @@ pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
 }
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
-pub async fn driver_limits(pool: &PgPool) -> Result<driver::DriverLimits> {
+pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::DriverLimits> {
     let stored: Option<Option<serde_json::Value>> =
         sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await?;
     let Some(Some(value)) = stored else {
         return Ok(Default::default());

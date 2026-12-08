@@ -23,19 +23,31 @@ impl<'a> FrozenCommand<'a> {
     fn task(&self) -> Option<Uuid> {
         Uuid::parse_str(self.text("task")?).ok()
     }
-    fn open(&self) -> Option<OpenPullRequest<'a>> {
+    fn open<'b>(&self, retired: &'b [u64]) -> Option<OpenPullRequest<'b>>
+    where
+        'a: 'b,
+    {
         Some(OpenPullRequest {
             title: self.text("title")?,
             body: self.text("body")?,
             known_pr: self.number(),
+            retired,
         })
+    }
+    /// The finished pull requests the frozen request retired (task 5e6ef613).
+    fn retired(&self) -> Vec<u64> {
+        self.request["retired_pull_requests"]
+            .as_array()
+            .map(|numbers| numbers.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default()
     }
     /// A merge's place in a merge queue as its request froze it. A request
     /// frozen without a queue deadline has none to wait.
-    pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait {
+    pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait<'static> {
         QueueWait {
             since_ms: self.request["queued_since_ms"].as_i64().unwrap_or(0),
             give_up: now_ms >= self.request["queue_deadline_at_ms"].as_i64().unwrap_or(0),
+            ..QueueWait::default()
         }
     }
     fn required(&self) -> Option<Vec<String>> {
@@ -243,7 +255,8 @@ impl Delivery {
             "main.sync" => self.main_sync(command.operation, target).await,
             "branch.publish" => command.branch(self, target, command.task()?).await,
             "pull_request.open" => {
-                self.pull_request_open(target, command.task()?, command.open()?)
+                let retired = command.retired();
+                self.pull_request_open(target, command.task()?, command.open(&retired)?)
                     .await
             }
             "pull_request.merge" => {

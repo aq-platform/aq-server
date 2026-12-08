@@ -50,6 +50,11 @@ async fn actual_worker_phase_execution_launches_and_stops_actual_tmux_host() {
     run_worker(Mode::Host).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned current worker, aq-git/Git, host helper, synthetic ELF and actual tmux"]
+async fn actual_worker_starts_once_after_phase_prepare_recovers_under_bulk_pressure() {
+    run_worker(Mode::RecoveredHost).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned history-capable worker and actual aq-git/Git"]
 async fn actual_worker_reads_history_after_withheld_first_execution_reply() {
     run_worker(Mode::LostExecutionReply).await;

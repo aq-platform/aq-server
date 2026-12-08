@@ -3,8 +3,7 @@
 //! point for survival, and the retained SHA as the source of the result.
 use super::*;
 use aq_delivery::{
-    external_merge, offer_source,
-    retained_publication::Identity,
+    external_merge, offer_source, retained_publication,
     source_checks::{Repository, commit_matches},
 };
 
@@ -16,9 +15,7 @@ pub(super) async fn exact_merge(
     state: &AppState,
     tx: &mut sqlx::PgConnection,
     scope: &Scope,
-    r: &results::RecordedResult,
     s: &Subject<'_>,
-    head: &str,
 ) -> Result<Option<Exact>> {
     let target =
         aq_delivery::commands::onboarded_target(&state.store.pool, s.project, scope.into())
@@ -29,16 +26,15 @@ pub(super) async fn exact_merge(
     else {
         return Ok(None);
     };
-    let id = Identity {
-        project_id: s.project,
-        repository_id: scope.repository_id,
-        binding_generation: scope.binding_generation,
-        task_id: r.spec.task.task_id,
-        attempt_id: r.report.binding.attempt_id,
-        report_id: s.report,
-        revision: s.revision.into(),
-        head: head.to_owned(),
-    };
+    let id = retained_publication::identity(
+        &mut *tx,
+        s.project,
+        s.report,
+        s.revision,
+        scope.repository_id,
+    )
+    .await
+    .map_err(|_| unavailable())?;
     external_merge::exact(tx, &id, &target)
         .await
         .map_err(|_| unavailable())
@@ -101,7 +97,15 @@ async fn verify(
     {
         return Err(refused("squash_parent_differs"));
     }
-    let verdict = verify_survival(socket, &f.git, &f.base, o, &merge.merge_sha).await?;
+    let verdict = verify_survival(
+        socket,
+        &f.git,
+        &f.base,
+        &o.original_head,
+        &merge.merge_sha,
+        &o.published_head,
+    )
+    .await?;
     let proof = json!({"merge_operation_id":merge.merge_operation_id,"pull_request":merge.pull_request,
         "merge_sha":merge.merge_sha,"parent":parent["hex"],"tree":merged["tree"]["hex"],
         "repository_id":repo.id,"binding_generation":repo.generation});

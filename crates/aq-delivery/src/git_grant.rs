@@ -582,7 +582,8 @@ pub async fn pushed_of(
     report: Uuid,
 ) -> sqlx::Result<Option<PushedRef>> {
     let row = sqlx::query(
-        "SELECT task_ref,head FROM delivery_pushed_results WHERE report_id=$1 AND head IS NOT NULL",
+        "SELECT task_ref,head FROM delivery_pushed_results
+         WHERE report_id=$1 AND head IS NOT NULL AND source_receipt_id IS NULL",
     )
     .bind(report)
     .fetch_optional(db)

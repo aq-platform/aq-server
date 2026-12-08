@@ -1,6 +1,8 @@
 //! Schema-66 disposition storage and the two widened release guards.
 use super::{Result, StoreError};
 use sqlx::{Postgres, Transaction};
+const EXTERNAL: &str = include_str!("../../migrations/0246_profiled_external_settlements.sql");
+
 fn corrupt() -> StoreError {
     StoreError::Corrupt("stopped disposition66 storage drift".into())
 }
@@ -18,7 +20,12 @@ pub(super) fn guard_overrides(supported: u32) -> Result<Vec<(&'static str, &'sta
         "settlement_claim_guard",
     ] {
         guards.retain(|(existing, _)| *existing != name);
-        guards.push((name, function_body(name)?));
+        let body = if supported >= 246 {
+            aq_profiled_state::sql_function_body(EXTERNAL, name).ok_or_else(corrupt)?
+        } else {
+            function_body(name)?
+        };
+        guards.push((name, body));
     }
     // Format 102 also admits a stop backed by its lost-attempt release (D2 ruling C).
     if supported >= 102 {
@@ -55,6 +62,37 @@ pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, supported: u32)
         if !guarded {
             return Err(corrupt());
         }
+    }
+    if supported >= 246 {
+        validate_external(tx).await?;
+    }
+    Ok(())
+}
+
+async fn validate_external(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    let expected =
+        aq_profiled_state::sql_function_body(EXTERNAL, "profiled_external_settlement_guard")
+            .ok_or_else(corrupt)?;
+    let guarded: bool = sqlx::query_scalar(
+        "SELECT count(*)=3 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+         WHERE t.tgrelid=to_regclass('profiled_external_settlements')
+           AND NOT t.tgisinternal AND t.tgenabled='O' AND t.tgnargs=0 AND t.tgqual IS NULL
+           AND (
+             (t.tgname='profiled_external_settlement_guard' AND t.tgtype=7
+              AND p.oid=to_regprocedure('profiled_external_settlement_guard()')
+              AND p.prosrc=$1 AND NOT p.prosecdef AND p.proconfig IS NULL)
+             OR (t.tgname='profiled_external_settlement_immutable' AND t.tgtype=27
+                 AND p.oid=to_regprocedure('delivery_immutable()'))
+             OR (t.tgname='profiled_external_settlement_committed' AND t.tgtype=5
+                 AND t.tgdeferrable AND t.tginitdeferred
+                 AND p.oid=to_regprocedure('profiled_stopped_disposition_committed()'))
+           )",
+    )
+    .bind(expected)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !guarded {
+        return Err(corrupt());
     }
     Ok(())
 }

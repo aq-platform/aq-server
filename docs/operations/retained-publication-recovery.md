@@ -13,6 +13,44 @@ Agent grants are unchanged. The configured `source_retention.git_socket` must
 reach the **original** aq-git installation; a supervisor-host `operation.show`
 is a different journal. Its `not_found` says nothing about the push.
 
+## Bind a reported central receipt before first publication
+
+In the reported G11b case, the success report named a central import in
+`source_receipt_ids` and carried no push headers. The server wrote the
+`delivery_pushed_results` row only when it confirmed push headers, and
+enrolled settlement and publication both read their retained head from that
+table. The phase registry refresh path validated and stored the report and
+its stopped origin through the common report owner, leaving the central
+receipt unbound to delivery.
+
+Migration 0240 adds the receipt link to `delivery_pushed_results`. The
+common report writer binds the first confirmed checkpoint named in a
+successful delivery report when there is no recorded push or push conflict.
+The receipt must match the attempt, launch binding and admitted source.
+The delivery host publishes a candidate at that exact checkpoint under
+the existing forge lease.
+
+For an older, still-held result where `result.publication.show` replies
+`exact retained result not found`, an authorized owner or project supervisor
+can repair the binding and queue first publication with the recorded project,
+repository, report and revision. Use a fresh operation UUID and preserve it
+for retries of the same request.
+
+```sh
+aq run result.publication.redispatch \
+  --param project_id="$project" \
+  --param repository_id="$repository" \
+  --param report_id="$report" \
+  --param revision="$revision" \
+  --param operation_id="$operation" --json
+```
+
+The response returns `state: "queued"` and the bound checkpoint identity.
+Use `result.publication.show` to follow the delivery host's first dispatch.
+The report and its revision are reused. Git must still be able to resolve
+the retained checkpoint, and the normal delivery holds and forge lease
+apply. A missing or unconfirmed receipt leaves the result unavailable.
+
 ## Read the original request and journal
 
 First read `result.review.show` for the exact report digest. That authenticated
@@ -340,6 +378,52 @@ operation and commit. The operation runner logs each answer under
 outcome and diagnostic code), and a reused publication logs
 `reason=published_by_host_operation`; `platform.diagnostics` returns both under
 `delivery_dispatch`.
+
+## A new result on a branch whose earlier pull request already finished
+
+Task 5e6ef613 (live 2026-12-08, task 25a7152b, result 4986698e): an earlier
+attempt's pull request #442 for `aq/<task>` was merged on 2026-12-06. A later
+retained result of the same task was frozen for `branch.publish` with that
+pull request and a lease (`expected_old`) that was not the forge branch's
+head. The read-only preflight saw a merged pull request at another head and
+refused `no_branch` with diagnostic `publication_not_dispatched` on every run,
+18 times or more. Those refusals never reached aq-git, so the dispatch bound
+above did not count them. `branch.renumber_migrations` then answered
+`head_changed`, and `pull_request.await_checks` waited on #442, which could
+never match.
+
+Now the host checks the task's recorded pull request on the forge when it
+accepts `branch.publish`. A pull request that is merged or closed and is at
+neither the result head nor a refresh AQ recorded for it is **retired**:
+
+- The frozen request names no pull request. It leases on the head the forge
+  branch is at now (or creates the branch when the forge deleted it), and it
+  records `retired_pull_request`. The push replaces the branch under that exact
+  lease. The old pull request's commits are already merged or abandoned.
+- `pull_request.open` freezes `retired_pull_requests` and does not reuse those
+  numbers. It finds an open pull request of the branch or opens a new one. The
+  new pull request replaces the task's `delivery_pull_requests` row, and later
+  checks and merges use it.
+- If either forge read fails, the request is frozen as before, and a later
+  acceptance tries again.
+
+Repeated identical refusals before dispatch are bounded. When one exact
+result's `branch.publish` has been refused before dispatch with the same reason
+Settings `delivery-limits.publication_refusal_limit` times since its last
+`result.publication.redispatch`, the host records the delivery hold
+`publication_refused`. That stops the result's announcements and so its
+delivery events, and the hold reaches the project supervisor. The supervisor's
+task read names the latest refused operation, the reason, the frozen pull
+request and lease, and the count and window. `result.publication.show` lists
+every publication operation of the result (`diagnostic:
+publication_not_dispatched`, `reason`) and its `delivery_decision`.
+
+Recovery is `result.publication.redispatch` on the result. It lifts a
+`publication_refused` hold as it lifts `publication_stuck`, and queues the
+first publication again. That publication is frozen afresh, so it retires the
+finished pull request as above. `result.publication.redispatch` takes no
+branch name: delivery always publishes to the task branch `aq/<task>` and opens
+a new pull request for it, so a fresh branch name is not needed.
 
 ## Record a pull request merged outside delivery
 

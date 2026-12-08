@@ -264,7 +264,7 @@ async fn basis(
     })
 }
 
-async fn publication_row(
+pub(super) async fn publication_row(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
     source: Uuid,
@@ -483,7 +483,15 @@ pub(crate) async fn recovery_candidate(
     };
     o.original_head.clone_from(&f.original);
     o.published_head.clone_from(&main.head);
-    match verify_change(state, &f.base, &f.git(), &o).await? {
+    match verify_history(
+        state,
+        &f.base,
+        &f.git(),
+        &o.original_head,
+        &o.published_head,
+    )
+    .await?
+    {
         Verdict::Delivered { .. } => Ok((o, Some(main))),
         Verdict::Held(reason, detail) => Err(refused(&format!("{reason}: {detail}"))),
     }

@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 use uuid::Uuid;
 
+mod delete;
+
 #[tokio::test]
 async fn missing_intelligence_registry_refuses_new_selection_and_offer_fence_explicitly() {
     use aq_server::intelligence::resolver::{self, ResolveRequest};
