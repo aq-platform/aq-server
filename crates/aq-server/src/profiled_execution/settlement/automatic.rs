@@ -249,7 +249,8 @@ pub async fn record_replacement_facts(
     state: &AppState,
     report_id: Uuid,
 ) -> Result<ReplacementFacts> {
-    Ok(replacement_facts(state, report_id, false, None).await?.0)
+    let (facts, _) = Box::pin(replacement_facts(state, report_id, false, None)).await?;
+    Ok(facts)
 }
 
 /// Task b5e1c7a3: once a verified delivery completed the task (the result's

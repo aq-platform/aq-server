@@ -448,15 +448,18 @@ pub(crate) fn retry_escalation(
     refusal: Option<&str>,
 ) -> Option<Value> {
     (disposition == "rejected" && refusal == Some("owner_retry_evidence_wait_expired")).then(|| {
-        let mut message = "The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence.".to_owned();
-        // A failed checkpoint's missing proof stays named, with who acts on it.
-        if let Some(gap) = reason
+        // A failed checkpoint's missing proof stays named, with who acts on it, within the
+        // 512-character message bound.
+        let message = match reason
             .as_deref()
             .and_then(aq_machine_control::failed_checkpoint::Gap::from_code)
         {
-            let (owner, _, next) = gap.explain();
-            message = format!("{message} Missing proof ({owner}): {next}");
-        }
+            Some(gap) => {
+                let (owner, _, next) = gap.explain();
+                format!("The owner retry expired; the original attempt still holds the task and another approval alone cannot resolve it. Missing proof ({owner}): {next}")
+            }
+            None => "The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence.".to_owned(),
+        };
         json!({"code":"owner_retry_evidence_wait_expired","operation_id":operation,
             "attempt_id":predecessor,"hold_reason":reason,"blocker_owner":"aq_operator",
             "wake_condition":"original_retry_evidence_reviewed","message":message})

@@ -292,3 +292,19 @@ async fn approved_retry_hands_a_failed_partial_checkpoint_to_one_successor_after
     );
     assert_eq!(env.writes.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn every_missing_proof_is_admitted_by_the_human_work_contract() {
+    let root: Value = serde_json::from_str(include_str!(
+        "../../../../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let schema = &root["components"]["schemas"]["HumanOwnerRetryWait"];
+    for gap in Gap::ALL {
+        let (owner, wake, message) = gap.explain();
+        let reason = json!({"code":"owner_retry_pending","operation_id":Uuid::nil(),
+            "attempt_id":Uuid::nil(),"hold_reason":gap.code(),"message":message,
+            "blocker_owner":owner,"wake_condition":wake,"next_check_at_ms":1});
+        assert!(aq_agent_api::check(&root, schema, &reason), "{gap:?}");
+    }
+}
