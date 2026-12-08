@@ -536,17 +536,18 @@ pub async fn run_step(
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {
-            if command == "branch.publish" {
+            let admitted = if command == "branch.publish" {
                 if request
                     .get("publication_target")
                     .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
                 {
                     return Ok(Some(Completion::refused("no_branch")));
                 }
-                let report = crate::retained_publication::validate_target(pool, frozen, target)
+                let identity =
+                    crate::retained_publication::validate_target(pool, frozen, target).await?;
+                if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
-                    .report_id;
-                if crate::retained_publication::dispatched(pool, operation, report).await? {
+                {
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,
@@ -554,7 +555,10 @@ pub async fn run_step(
                         .await?,
                     ));
                 }
-            }
+                Some(identity)
+            } else {
+                None
+            };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
             let with = match task.filter(|_| refreshing) {
                 Some(task) => {
@@ -568,8 +572,7 @@ pub async fn run_step(
                 None => None,
             };
             let prepared = FrozenCommand::new(operation, command, with.as_ref().unwrap_or(request));
-            let run = if command == "branch.publish" {
-                let task = task.ok_or(DeliveryError::InvalidInput("task"))?;
+            let run = if let Some(identity) = admitted {
                 let step = if let Some(mut step) = prepared.branch_preflight(delivery, target).await
                 {
                     // Only a terminal read-only refusal proves this request
@@ -590,6 +593,8 @@ pub async fn run_step(
                         }
                     }
                     step
+                } else if identity.prepare_source(delivery, target).await.is_err() {
+                    Step::Retry("prepare the retained checkpoint".into())
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
@@ -599,10 +604,11 @@ pub async fn run_step(
                     )
                 } else {
                     delivery
-                        .branch_publish(
-                            TaskOperation::new(operation, target, task),
+                        .branch_publish_from(
+                            TaskOperation::new(operation, target, identity.task_id),
                             request["expected_old"].as_str(),
                             request["result_head"].as_str(),
+                            identity.candidate(),
                         )
                         .await
                 };

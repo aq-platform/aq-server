@@ -2,6 +2,7 @@
 //! clears a held task, releases source/effects, or changes the graph.
 use super::artifacts;
 mod origin;
+mod retained_source;
 use crate::{
     AppState,
     error::AppError,
@@ -14,6 +15,7 @@ use aq_admission::{
     transport::ResultReport,
 };
 use aq_profiled_state::result_reads::Stored;
+pub(super) use retained_source::repair;
 use sqlx::Row;
 use uuid::Uuid;
 fn conflict() -> AppError {
@@ -202,6 +204,9 @@ async fn record_only(
         .await?;
         let checkpoint =
             crate::task_workspace_resume::checkpoint_required(&mut tx, binding.attempt_id).await?;
+        if !checkpoint {
+            retained_source::bind_locked(&mut tx, report, &spec).await?;
+        }
         tx.commit().await.map_err(db)?;
         return Ok((receipt, checkpoint));
     }
@@ -223,7 +228,7 @@ async fn record_only(
         report_id: report.report_id,
         binding: binding.clone(),
         report_digest: digest.clone(),
-        expected_outcome: spec.outcome_artifact,
+        expected_outcome: spec.outcome_artifact.clone(),
         stopped_receipt: stopped.artifact().map_err(|_| AppError::Internal)?,
         recorded_at_ms: now,
         disposition: Disposition::Recorded,
@@ -270,6 +275,9 @@ async fn record_only(
     let checkpoint = !view.revoked
         && view.cancellation_id.is_none()
         && super::settlement::settle_workspace_checkpoint_locked(&mut tx, &receipt).await?;
+    if !checkpoint {
+        retained_source::bind_locked(&mut tx, report, &spec).await?;
+    }
     tx.commit().await.map_err(db)?;
     Ok((receipt, checkpoint))
 }

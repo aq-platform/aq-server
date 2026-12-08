@@ -27,6 +27,7 @@ pub(crate) use automatic::{
     reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
 };
 pub use facts::record_facts;
+pub(super) use facts::record_facts_locked;
 
 /// The review requirement an offer must name for this validation policy body:
 /// D3's default completion policy is settled by the policy actor, every other
