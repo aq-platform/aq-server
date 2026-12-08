@@ -191,6 +191,46 @@ async fn the_merged_task_pull_request_is_found_by_reads_only() {
     drop(mock);
 }
 
+#[tokio::test]
+async fn a_numbered_delivery_pr_preserves_merge_metadata_and_requires_both_repositories() {
+    let (app, mock) = ready().await;
+    let recovery = |head_repo: &str, base_repo: &str| {
+        pull(
+            555,
+            json!({
+                "state": "closed", "merged": true, "merge_commit_sha": "e".repeat(40),
+                "head": {"ref": "recover/d1bdd28e", "sha": moved(), "repo": {"full_name": head_repo}},
+                "base": {"ref": "main", "sha": "c".repeat(40), "repo": {"full_name": base_repo}}
+            }),
+        )
+    };
+    mock.reply(200, vec![], recovery("acme/widgets", "Acme/widgets"));
+    let pr = app
+        .delivery_pull_request(&repo(), 555)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.pull_request.state, PullRequestState::Merged);
+    assert_eq!(pr.pull_request.number, 555);
+    assert_eq!(pr.head_branch, "recover/d1bdd28e");
+    assert_eq!(pr.merge_sha, Some("e".repeat(40)));
+    mock.reply(200, vec![], recovery("fork/widgets", "Acme/widgets"));
+    assert!(
+        app.delivery_pull_request(&repo(), 555)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    mock.reply(200, vec![], recovery("Acme/widgets", "Acme/other"));
+    assert!(
+        app.delivery_pull_request(&repo(), 555)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(requests(&mock), vec![req("GET", "/pulls/555"); 3]);
+}
+
 /// Task 27bbf312: the merged pull requests that carry a commit, from any
 /// branch; one into another base and an unmerged one are not integrations.
 #[tokio::test]

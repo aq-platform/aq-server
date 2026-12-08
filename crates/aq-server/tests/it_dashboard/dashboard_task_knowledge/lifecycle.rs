@@ -158,6 +158,38 @@ async fn owner_retry_with_pending_recovery_and_unretained_source_reaches_a_bound
     sweep.await.unwrap();
     let result = result.expect("retry terminates on the first due check after its deadline");
     assert_eq!(result["reason"], "owner_retry_evidence_wait_expired");
+    // Simulate a restart after the terminal refusal. The original evidence
+    // wait is no longer due, but the live claim still needs recovery.
+    for _ in 0..2 {
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let sweep = tokio::spawn(aq_server::profiled_execution::expiry::run(
+            x.f.state.clone(),
+            receiver,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let notice: Option<String> = sqlx::query_scalar(
+                    "SELECT m.body FROM mailbox_operations o JOIN mailbox_messages m
+                     ON m.message_id=(o.response->>'message_id')::uuid WHERE o.operation_id=$1
+                     AND o.response->>'contract'='internal-work-supervisor-notice-1'",
+                )
+                .bind(operation)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+                if let Some(body) = notice {
+                    assert!(body.contains(&start.binding.attempt_id.to_string()));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("recovery is handed to the supervisor after restart");
+        let _ = stop.send(true);
+        sweep.await.unwrap();
+    }
+
     let escalation = aq_human_work::owner_retry_wait(&pool, x.project(), task)
         .await
         .expect("an expired retry remains visible with its original blocker");

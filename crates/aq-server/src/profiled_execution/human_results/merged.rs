@@ -1,8 +1,8 @@
 //! `result.delivery.merged` (task d5ea8d9f): an owner's or project
 //! supervisor's report that a Git-granted retained result's pull request was
-//! opened and merged outside delivery. The server finds the task branch's
-//! merged pull request on the forge itself, verifies it against the exact
-//! retained identity ([`aq_delivery::external_merge::verify`]) and records
+//! opened and merged outside delivery. The server reads the task branch's
+//! merged pull request or a named recovery pull request on the forge, verifies
+//! it against the exact retained identity ([`aq_delivery::external_merge::verify`]) and records
 //! the merge once per result under the same fences as settlement. It pushes,
 //! merges, settles and approves nothing: the delivery playbook replays its
 //! publication, pull request, checks and merge against the recorded merge and
