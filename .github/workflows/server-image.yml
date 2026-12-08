@@ -23,8 +23,6 @@ on:
       - Dockerfile.supervisor-host
       - .github/workflows/server-image.yml
 
-  workflow_dispatch:
-
 permissions:
   contents: read
 

@@ -284,6 +284,24 @@ const INTERNAL_RUNS: &[QueryParam] = &[
     opt("limit", r#"{"type":"integer","minimum":1,"maximum":100}"#),
 ];
 
+const SETTINGS_LIST: &[QueryParam] = &[
+    opt("prefix", r#"{"type":"string","default":""}"#),
+    PROJECT,
+    opt("depth", r#"{"enum":["units","fields"],"default":"units"}"#),
+    opt("after", CURSOR),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":200,"default":100}"#,
+    ),
+];
+const SETTINGS_GET: &[QueryParam] = &[
+    req("key", r#"{"type":"string","minLength":1}"#),
+    opt(
+        "after",
+        r#"{"type":"string","pattern":"^[1-9][0-9]*$","description":"Journal page cursor from the previous settings.get"}"#,
+    ),
+];
+
 /// The declared query of the GET route at `path`. A supervisor read
 /// (`/v1/supervisor/read/...`, or the owner bridge) is the owner's handler
 /// behind a gate that passes the query string through, so it takes the owner
@@ -294,6 +312,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         .or_else(|| path.strip_prefix(crate::OWNER_PREFIX))
         .unwrap_or(path);
     Some(match path {
+        "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
+        "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
         // agent_access/human.rs::tasks, ::knowledge
         "/api/human/projects/{project}/tasks" | "/api/human/projects/{project}/knowledge" => {
             HUMAN_PAGE
@@ -348,7 +368,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
-        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction"
+        | "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap" => {
             const { &[req("repository_id", UUID)] }
         }
         // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
@@ -419,6 +440,9 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
         "/api/projects/{project}/source-transfers/{transfer}"
         | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // profiled_execution/source_exports/pressure.rs::show, ::reconcile
+        "/api/projects/{project}/source-exports"
+        | "/api/projects/{project}/source-exports/{operation}/reconcile" => NONE,
         // observations/activity.rs::read (`ActivityQuery`)
         "/api/projects/{project}/attempt-activity" => {
             const {

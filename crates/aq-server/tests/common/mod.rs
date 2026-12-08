@@ -154,6 +154,8 @@ pub mod retry;
 pub mod presence;
 /// Spec 0008 relational-only seeding for sealed history counting tests.
 pub mod sealed;
+/// Runtimes with the production default worker stack size.
+pub mod stack;
 
 /// Runs a test body on its own thread with a large stack and a current-thread
 /// runtime (as `#[tokio::test]` uses). For bodies whose debug-build async poll

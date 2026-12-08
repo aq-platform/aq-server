@@ -1,6 +1,7 @@
 //! The shared completion owner checks the accepted correction's basis before
 //! first dispatch. In-flight Graph work retains its frozen CAS and receipt.
 use super::*;
+use aq_admission::TaskRevision;
 use aq_delivery::main_sync::{self, Scope};
 
 pub(super) async fn receipt(tx: &mut PgConnection, report: Uuid) -> Result<Option<Value>> {
@@ -10,12 +11,17 @@ pub(super) async fn receipt(tx: &mut PgConnection, report: Uuid) -> Result<Optio
 }
 
 pub(super) async fn check_basis(
-    tx: &mut PgConnection,
+    tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     receipt: &Value,
 ) -> Result<()> {
-    reviewed_revision_owner_gates(tx, r).await?;
     let basis = &receipt["basis"];
+    let overlap = basis["integration"]["kind"] == "fast_forward_overlap";
+    if overlap {
+        reviewed_overlap_owner_gates(tx, r).await?;
+    } else {
+        reviewed_revision_owner_gates(tx, r).await?;
+    }
     let branch = basis["target"]["default_branch"]
         .as_str()
         .ok_or_else(conflict)?;
@@ -24,7 +30,7 @@ pub(super) async fn check_basis(
         "SELECT revision FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
     )
     .bind(project)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
     let scope = Scope::new(
@@ -33,14 +39,78 @@ pub(super) async fn check_basis(
         r.spec.source.repository_binding_generation,
         &format!("refs/heads/{branch}"),
     );
-    let main = main_sync::latest(tx, &scope)
+    if overlap {
+        main_sync::lock_scope(tx, &scope)
+            .await
+            .map_err(|_| unavailable())?;
+    }
+    let main = main_sync::latest(&mut **tx, &scope)
         .await
         .map_err(|_| unavailable())?;
     if basis["project_revision"] != revision
-        || !main.is_some_and(|sync| basis["integration"]["main_head"] == sync.head)
+        || !main.is_some_and(|sync| {
+            basis["integration"]["main_head"] == sync.head
+                && (!overlap || basis["main_retention_handle"] == json!(sync.retention_handle))
+        })
     {
         return Err(AppError::Conflict(
             "the reviewed delivery basis changed before settlement".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn observe_reviewed_overlap_task(
+    state: &AppState,
+    r: &results::RecordedResult,
+) -> Result<TaskRevision> {
+    let runtime = state.agent_access.as_deref().ok_or_else(unavailable)?;
+    let pinned = &r.spec.task;
+    let current = runtime
+        .scheduling_context_latest(pinned, state)
+        .await
+        .map_err(|_| unavailable())?;
+    if current.revision == *pinned {
+        return Ok(current.revision);
+    }
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let original = rebase::retained_context(&mut tx, r).await;
+    tx.rollback().await.map_err(db)?;
+    original
+        .and_then(|original| aq_profiled_state::task_content::rebased(pinned, &original, &current))
+        .ok_or_else(|| AppError::Conflict("the task's pinned acceptance basis changed".into()))
+}
+
+pub(crate) async fn reviewed_overlap_owner_gates(
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<()> {
+    reviewed_revision_owner_gates(tx, r).await?;
+    let attempt = r.report.binding.attempt_id;
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)
+           OR EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$2)
+           OR EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
+                     WHERE s.report_id=$3 AND d.state='pending')
+           OR EXISTS(SELECT 1 FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
+                     WHERE i.predecessor=$1 AND i.released_at IS NULL
+                       AND d.disposition IN ('pending','unknown'))",
+    )
+    .bind(attempt)
+    .bind(r.spec.task.task_id)
+    .bind(r.report.report_id)
+    .fetch_one(&mut **tx)
+    .await.map_err(db)?;
+    if blocked
+        || crate::hibernation::suspended_hold(tx, attempt)
+            .await?
+            .is_some()
+        || aq_profiled_state::result_reads::owner_settled(tx, attempt)
+            .await
+            .map_err(db)?
+    {
+        return Err(AppError::Conflict(
+            "an explicit owner decision or another settlement path is required".into(),
         ));
     }
     Ok(())
@@ -51,9 +121,12 @@ pub(crate) async fn reviewed_revision_owner_gates(
     r: &results::RecordedResult,
 ) -> Result<()> {
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')",
+        "SELECT EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')
+             OR EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
+                       WHERE s.report_id=$2 AND d.state='pending')",
     )
     .bind(r.report.binding.attempt_id)
+    .bind(r.report.report_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(db)?;

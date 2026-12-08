@@ -13,6 +13,8 @@ mod budget;
 mod credentials;
 #[path = "selection/evidence.rs"]
 mod evidence;
+#[path = "selection/opencode.rs"]
+mod opencode;
 #[path = "selection/placement.rs"]
 mod placement;
 #[path = "selection/routing.rs"]

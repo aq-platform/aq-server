@@ -8,7 +8,7 @@ use aq_profiles::roles::{
 use aq_selection::*;
 use common::*;
 
-const HARNESS: &str = "opencode";
+const HARNESS: &str = "codex";
 fn document(kind: Kind, id: &str, text: String) -> SourceDocument {
     SourceDocument {
         kind,
@@ -46,6 +46,8 @@ fn offer_inputs(snapshot: &Snapshot) -> SelectionInputs {
     input.project.intelligence_profile = launch.intelligence.id.clone();
     input.project.execution_profile = launch.execution.id.clone();
     input.project.role_snapshot_digest = serde_json::from_value(snapshot.digest().into()).unwrap();
+    input.credentials[0].provider = "openai".into();
+    input.observations[0].scope.provider = "openai".into();
     input.node.harnesses.truncate(1);
     for harness in &mut input.node.harnesses {
         harness.harness = HARNESS.into();
@@ -78,7 +80,7 @@ fn selected(snapshot: &Snapshot, input: &SelectionInputs) -> SelectionOutcome {
 #[test]
 fn a_model_no_harness_lists_runs_on_an_installed_harness_with_its_stated_reasoning() {
     let snapshot = snapshot(
-        &[("fixture-a", "a-model-no-harness-lists", "high")],
+        &[("openai", "a-model-no-harness-lists", "high")],
         &defaults(),
     );
     let mut input = offer_inputs(&snapshot);
@@ -94,7 +96,7 @@ fn a_model_no_harness_lists_runs_on_an_installed_harness_with_its_stated_reasoni
     // the prepared launch it chose and the snapshot it was resolved from.
     assert_eq!(
         resolved.choice.profile_candidate_id,
-        "fixture-a:a-model-no-harness-lists:high"
+        "openai:a-model-no-harness-lists:high"
     );
     assert_eq!(resolved.choice.launch_digest, input.launches[0].digest);
     assert_eq!(resolved.role_snapshot_digest.as_str(), snapshot.digest());
@@ -108,7 +110,7 @@ fn a_model_no_harness_lists_runs_on_an_installed_harness_with_its_stated_reasoni
 fn a_reasoning_the_harness_does_not_accept_is_unsupported_and_never_substituted() {
     // The document validator refuses such a level; a stored snapshot is
     // re-checked at selection all the same.
-    let good = snapshot(&[("fixture-a", "model-a", "high")], &defaults());
+    let good = snapshot(&[("openai", "model-a", "high")], &defaults());
     let mut content: serde_json::Value = serde_json::from_slice(good.canonical_bytes()).unwrap();
     let candidate = &mut content["intelligence"]["standard-high"]["candidates"][0];
     assert_eq!(candidate["reasoning"], "high");
@@ -126,7 +128,7 @@ fn a_reasoning_the_harness_does_not_accept_is_unsupported_and_never_substituted(
 
 #[test]
 fn a_harness_the_node_lacks_or_without_the_required_capabilities_is_not_selected() {
-    let snapshot = snapshot(&[("fixture-a", "model-a", "default")], &defaults());
+    let snapshot = snapshot(&[("openai", "model-a", "default")], &defaults());
     let mut input = offer_inputs(&snapshot);
     input.node.harnesses[0].capabilities.clear();
     let outcome = selected(&snapshot, &input);
@@ -147,7 +149,7 @@ fn a_harness_the_node_lacks_or_without_the_required_capabilities_is_not_selected
 
 #[test]
 fn live_offer_selection_leaves_at_least_29_seconds_after_assembly_latency() {
-    let snapshot = snapshot(&[("fixture-a", "model-a", "high")], &defaults());
+    let snapshot = snapshot(&[("openai", "model-a", "high")], &defaults());
     let input = offer_inputs(&snapshot);
     let selected = selected(&snapshot, &input).resolved.unwrap();
     assert_eq!(selected.expires_at_ms - input.now_ms, 30_000);
@@ -163,7 +165,7 @@ fn live_offer_selection_still_expires_with_each_underlying_fact() {
             // Observed at 1000, selected at 2000; age becomes stale at 3000.
             defaults.observation_max_age_ms = 1_999;
         }
-        let snapshot = snapshot(&[("fixture-a", "model-a", "high")], &defaults);
+        let snapshot = snapshot(&[("openai", "model-a", "high")], &defaults);
         let mut input = offer_inputs(&snapshot);
         let expiry = input.now_ms + 1_000;
         match fact {
@@ -181,7 +183,7 @@ fn live_offer_selection_still_expires_with_each_underlying_fact() {
 
 #[test]
 fn a_launch_that_differs_from_the_project_snapshot_or_exceeds_its_startup_limit_is_refused() {
-    let snapshot = snapshot(&[("fixture-a", "model-a", "high")], &defaults());
+    let snapshot = snapshot(&[("openai", "model-a", "high")], &defaults());
     let launch = snapshot.resolve("developer", "standard-high").unwrap();
     let mut other_role = offer_inputs(&snapshot);
     other_role.project.role = "reviewer".into();

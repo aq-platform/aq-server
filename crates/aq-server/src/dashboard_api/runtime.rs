@@ -80,6 +80,7 @@ pub struct Runtime {
     pub pool: PgPool,
     pub(super) performance_pool: PgPool,
     pub gate: Semaphore,
+    pub(super) allocation_gate: Semaphore,
     pub quota: super::quota::Collector,
     pub(super) codec: CursorCodec,
     snapshots: Mutex<BTreeMap<Uuid, Snapshot>>,
@@ -113,6 +114,7 @@ impl Runtime {
                 .idle_timeout(aq_machine_control::connections::SECONDARY_IDLE)
                 .connect_lazy_with(options),
             gate: Semaphore::new(4),
+            allocation_gate: Semaphore::new(2),
             reviews: None,
             quota: super::quota::shared().clone(),
             codec: CursorCodec::default(),
@@ -199,6 +201,7 @@ mod tests {
                 .connect_lazy("postgres://localhost/unused")
                 .unwrap(),
             gate: Semaphore::new(4),
+            allocation_gate: Semaphore::new(2),
             reviews: None,
             quota: super::super::quota::shared().clone(),
             codec: CursorCodec::default(),

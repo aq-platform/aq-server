@@ -368,7 +368,7 @@ fn credit_preference_never_bypasses_concurrency_or_required_composition() {
     assert_eq!(chosen(&fx, &full).0, "fixture-b");
     input.route = Some(RouteLimits {
         balancing: Some(BalancingPolicy {
-            required_harnesses: vec!["opencode".into()],
+            required_harnesses: vec!["gemini".into()],
             ..Default::default()
         }),
         ..Default::default()
