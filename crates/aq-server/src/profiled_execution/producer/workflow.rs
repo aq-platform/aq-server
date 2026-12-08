@@ -837,6 +837,7 @@ async fn offers(
     // Review I5: a successor refused at a backstop is skipped and selection
     // goes on with the next eligible task, at most MAX_SKIPPED times a poll.
     let mut skipped = std::collections::BTreeSet::new();
+    let mut retry_pages = std::collections::BTreeMap::new();
     loop {
         if skips_spent(&skipped) {
             diagnostics.record(None, "poll_skip_limit");
@@ -881,7 +882,12 @@ async fn offers(
                 }
                 continue;
             }
-            let mut cursor = rotation::get(policy.project_id);
+            // The shared cursor serves the next worker poll. If this poll
+            // rejected a candidate during assembly, exhaust the other eligible
+            // tasks on its page before moving on.
+            let mut cursor = retry_pages
+                .remove(&policy.project_id)
+                .unwrap_or_else(|| rotation::get(policy.project_id));
             for _ in 0..2 {
                 let read = on_heap(|| {
                     graph.scheduling_ready_for_project(
@@ -1040,6 +1046,7 @@ async fn offers(
                         Some(Placement::Routed(route)) => Some(route.clone()),
                         _ => None,
                     };
+                    retry_pages.insert(policy.project_id, cursor);
                     chosen = Some((policy, record, ready, task, assessment, route));
                     break 'projects;
                 }
