@@ -23,18 +23,20 @@ pub async fn ran_in(pool: &PgPool, attempt: Uuid) -> Option<String> {
 /// is listed by the inventory a node stores after reporting its template
 /// ready (spec 0017 §6.3), which carries the definition pinning that digest.
 pub async fn listed(pool: &PgPool, environment: &str, now_ms: i64) -> bool {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM intelligence_node_snapshots s, \
-         jsonb_array_elements(s.snapshot->'harnesses') h \
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $2 \
-         AND $1 IN (h#>>'{environment,id}', (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')))",
-    )
+    sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM intelligence_node_snapshots s WHERE {LISTS_ENVIRONMENT})"
+    ))
     .bind(environment)
     .bind(now_ms)
     .fetch_one(pool)
     .await
     .unwrap_or(true)
 }
+
+/// Inventory predicate for snapshot alias `s`, environment $1 and time $2.
+pub const LISTS_ENVIRONMENT: &str = "(s.snapshot->>'expires_at_ms')::bigint > $2 \
+    AND EXISTS(SELECT 1 FROM jsonb_array_elements(s.snapshot->'harnesses') h \
+    WHERE $1 IN (h#>>'{environment,id}', (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')))";
 
 /// The environment limits (spec 0017 §6.7): a Settings value of their own,
 /// read at every use and sent to the builder inside each job. The defaults

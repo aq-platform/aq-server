@@ -129,6 +129,7 @@ pub fn catalog() -> Vec<CommandSpec> {
     ]
     .concat();
     commands.extend(settings::commands());
+    commands.extend(operations::held_slot_diagnostics());
     #[cfg(feature = "research_loops")]
     commands.push(project_execution::COMMAND);
     // Every supervisor lists projects here, with full access too.

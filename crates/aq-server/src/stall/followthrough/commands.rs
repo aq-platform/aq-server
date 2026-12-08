@@ -1,5 +1,5 @@
 use super::{
-    RECOVERY, Recovery, Result, admission, ancestry,
+    RECOVERY, Recovery, Result, admission,
     observe::{self, Pending},
 };
 use crate::{AppState, profiled_execution::settlement::publication::ancestry as delivery_ancestry};
@@ -28,8 +28,8 @@ const PLAYBOOK_COMMANDS: &[&str] = &["playbook.event.retry", "playbook.driver.re
 /// The same owner approval and scope as the supervisor owner bridge. Shared
 /// Graph workspaces and installation-wide playbook control require global scope.
 pub(super) struct Authority {
-    actor_id: Uuid,
-    can_write: bool,
+    pub(super) actor_id: Uuid,
+    pub(super) can_write: bool,
 }
 
 pub(super) async fn authorities(pool: &PgPool) -> Result<BTreeMap<Actor, Authority>> {
@@ -116,7 +116,7 @@ async fn request(
     command: &str,
     id: Uuid,
     version: u64,
-    granted_ancestry: Option<&Value>,
+    ancestry_params: Option<&Value>,
 ) -> Result<Option<CommandRequest>> {
     let (project, report, revision, repository) =
         (row.project, row.report, &row.revision, row.repository);
@@ -132,18 +132,14 @@ async fn request(
         "playbook.event.retry" if row.held_event.is_some() => json!({"event_id":row.held_event}),
         "playbook.driver.recover" => json!({}),
         "task.retry" => {
-            let fresh = row.settlement_hold.as_deref() == Some("delivery_unpublished");
+            let fresh = row.can_integrate;
             if !fresh && !observe::terminal_publication_refusal(state, row.report).await? {
                 return Ok(None);
             }
             json!({"project_id":project,"task_id":row.task,"expected_version":version.to_string(),"fresh":fresh})
         }
-        "result.delivery.ancestry" if row.git_granted => match granted_ancestry {
+        "result.delivery.ancestry" => match ancestry_params {
             Some(params) => params.clone(),
-            None => return Ok(None),
-        },
-        "result.delivery.ancestry" => match ancestry::evidence(state, row).await? {
-            Some(params) => params,
             None => return Ok(None),
         },
         _ => return Ok(None),
@@ -167,7 +163,7 @@ pub(super) async fn run(
     router: &Router,
     effect: &Effect,
     active: bool,
-    granted_ancestry: &BTreeMap<Uuid, Value>,
+    ancestry_params: &BTreeMap<Uuid, Value>,
 ) -> Result<Outcome> {
     let Effect::Run {
         id,
@@ -230,8 +226,12 @@ pub(super) async fn run(
                 "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE operation_id=$1)
                  OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE operation_id=$1)
                  OR EXISTS(SELECT 1 FROM owner_task_retry_intents WHERE operation_id=$1 AND released_at IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$2
-                       AND state='published' AND evidence->>'operation_id'=$1::uuid::text)
+                 OR ($4 AND EXISTS(SELECT 1 FROM profiled_auto_settlements s
+                     WHERE s.report_id=$3 AND s.attempt_id=$2 AND s.disposition='confirmed'
+                       AND (s.evidence#>'{delivery,landing}' IS NOT NULL
+                            OR EXISTS(SELECT 1 FROM profiled_delivery_evidence p
+                                      WHERE p.attempt_id=s.attempt_id AND p.state='published'
+                                        AND p.evidence->>'operation_id'=$1::uuid::text))))
                  OR ($4 AND EXISTS(
                      SELECT 1 FROM delivery_ancestry_receipts x JOIN profiled_auto_settlements s
                        USING (report_id, attempt_id)
@@ -288,11 +288,11 @@ pub(super) async fn run(
             command,
             *id,
             version,
-            granted_ancestry.get(subject),
+            ancestry_params.get(subject),
         )
         .await?
         else {
-            if command == "result.delivery.ancestry" && row.git_granted {
+            if command == "result.delivery.ancestry" {
                 return Ok(Outcome::Superseded {
                     reason: "the current protected delivery evidence changed".into(),
                 });
@@ -360,12 +360,50 @@ pub(super) async fn run(
             None => anyhow::bail!("ancestry delivery omitted its settlement outcome"),
         }
     }
+    if status.is_success() && command == "result.delivery.ancestry" {
+        if body["verdict"] == "held" {
+            return Ok(refused(
+                body["reason"]
+                    .as_str()
+                    .unwrap_or("delivery proof was refused"),
+            ));
+        }
+        return match body["settlement"]["disposition"].as_str() {
+            Some("confirmed") => Ok(Outcome::Done),
+            Some("prepared" | "possible") => {
+                anyhow::bail!("ancestry settlement is awaiting a Graph receipt")
+            }
+            Some("held" | "rework_required")
+                if body["landing"].get("source_operation_id").is_some()
+                    && body["settlement"]["evidence"]["delivery"]["landing"].is_null()
+                    && matches!(
+                        body["settlement"]["reason"].as_str(),
+                        Some(
+                            "delivery_evidence_missing"
+                                | "delivery_indeterminate"
+                                | "delivery_unpublished"
+                                | "required_check_evidence_missing"
+                        )
+                    ) =>
+            {
+                Ok(Outcome::Superseded {
+                    reason: "the verified landing is no longer current for settlement".into(),
+                })
+            }
+            _ => Ok(refused(
+                body["settlement"]["reason"]
+                    .as_str()
+                    .unwrap_or("the result did not settle"),
+            )),
+        };
+    }
     if status == StatusCode::CONFLICT
         && command == "result.delivery.ancestry"
         && let Some(message) = body["message"].as_str()
         && [
             delivery_ancestry::PUBLISHED_HEAD_CHANGED,
             delivery_ancestry::SYNC_CHANGED,
+            delivery_ancestry::LANDING_CHANGED,
             delivery_ancestry::PUBLICATION_IN_FLIGHT,
         ]
         .iter()
@@ -395,17 +433,28 @@ pub(super) async fn run(
             Some("rejected" | "conflict" | "refused")
         )
     {
-        return Ok(refused(
-            body["reason"]
-                .as_str()
-                .or_else(|| body["message"].as_str())
-                .unwrap_or_else(|| status.canonical_reason().unwrap_or("command refused")),
-        ));
+        return Ok(refused(&refusal_reason(status, &body)));
     }
     if command == "playbook.driver.recover" {
         return driver_recovery_outcome(&body);
     }
     Ok(Outcome::Done)
+}
+
+/// The refusal a route answered: its reason or message, else its typed code
+/// (`{"code":"playbook_runtime_fenced",...}`), with the status.
+fn refusal_reason(status: StatusCode, body: &Value) -> String {
+    let typed = ["reason", "message", "code", "error"]
+        .iter()
+        .find_map(|key| body[*key].as_str());
+    match typed {
+        Some(reason) => reason.to_owned(),
+        None => format!(
+            "{} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("command refused")
+        ),
+    }
 }
 
 fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
@@ -431,5 +480,19 @@ mod tests {
             Outcome::Done
         );
         assert!(driver_recovery_outcome(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_typed_driver_refusal_keeps_its_code() {
+        let fenced =
+            json!({"code":"playbook_runtime_fenced","disposition":"refused","retryable":false});
+        assert_eq!(
+            refusal_reason(StatusCode::CONFLICT, &fenced),
+            "playbook_runtime_fenced"
+        );
+        assert_eq!(
+            refusal_reason(StatusCode::NOT_FOUND, &json!({})),
+            "404 Not Found"
+        );
     }
 }

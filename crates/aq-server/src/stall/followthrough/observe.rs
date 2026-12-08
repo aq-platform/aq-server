@@ -21,7 +21,8 @@ pub(super) struct Pending {
     pub ancestry_dispatched: bool,
     result_at: i64,
     delivery_hold: Option<String>,
-    pub settlement_hold: Option<String>,
+    settlement_hold: Option<String>,
+    pub can_integrate: bool,
     settlement_at: Option<i64>,
     pub publication: Option<Uuid>,
     pub dispatch: Option<Uuid>,
@@ -29,6 +30,27 @@ pub(super) struct Pending {
     publication_at: Option<i64>,
     publication_note: Option<String>,
     pub held_event: Option<Uuid>,
+    /// A result waiting for a publication destination another operation holds.
+    destination: Option<Waiting>,
+}
+
+/// The owning operation, or else the next reconciliation of a waiting result.
+struct Waiting {
+    owner: Option<Uuid>,
+    next_check_ms: i64,
+}
+impl Waiting {
+    fn evidence(&self) -> String {
+        match self.owner {
+            Some(owner) => format!(
+                "publication destination is held by operation {owner}; the result resumes when it is released"
+            ),
+            None => format!(
+                "publication destination is free; the waiting result resumes at the reconciliation due at {} ms",
+                self.next_check_ms
+            ),
+        }
+    }
 }
 
 impl Pending {
@@ -57,6 +79,19 @@ impl Pending {
                 "delivery_indeterminate",
                 "forge_publication",
                 self.settlement_at,
+                limits.digest_operation_running_ms,
+            ),
+            (
+                _,
+                _,
+                Some(reason @ ("delivery_evidence_missing" | "required_check_evidence_missing")),
+            ) => (
+                Stage::Publication,
+                reason,
+                "forge_publication",
+                // Replaying an unchanged policy hold can advance its update
+                // time. Measure the recovery window from the stopped result.
+                None,
                 limits.digest_operation_running_ms,
             ),
             (_, _, Some("delivery_unpublished")) => (
@@ -93,7 +128,7 @@ impl Pending {
         let mut facts = BTreeSet::new();
         // The owner retry route performs the final applicability, retention and
         // exact-predecessor checks. An indeterminate push alone proves neither.
-        if self.settlement_hold.as_deref() == Some("delivery_unpublished") {
+        if self.can_integrate {
             facts.insert(catalog::RETAINED_PATCH.into());
         }
         Transition {
@@ -105,10 +140,12 @@ impl Pending {
             mechanism: mechanism.into(),
             since_ms,
             expected_by_ms: since_ms.saturating_add(window),
-            evidence: vec![format!(
+            evidence: std::iter::once(format!(
                 "stopped attempt {} retained result {}; {state}",
                 self.attempt, self.report
-            )],
+            ))
+            .chain(self.destination.as_ref().map(Waiting::evidence))
+            .collect(),
             facts,
         }
     }
@@ -146,6 +183,7 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 result_at: row.try_get("result_at")?,
                 delivery_hold: row.try_get("delivery_hold")?,
                 settlement_hold: row.try_get("settlement_hold")?,
+                can_integrate: row.try_get("can_integrate")?,
                 settlement_at: row.try_get("settlement_at")?,
                 publication: row.try_get("publication")?,
                 dispatch: row.try_get("dispatch")?,
@@ -153,6 +191,15 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 publication_at: row.try_get("publication_at")?,
                 publication_note: row.try_get("publication_note")?,
                 held_event: row.try_get("held_event")?,
+                destination: row
+                    .try_get::<bool, _>("destination_waiting")?
+                    .then(|| -> std::result::Result<_, sqlx::Error> {
+                        Ok(Waiting {
+                            owner: row.try_get("destination_owner")?,
+                            next_check_ms: row.try_get("destination_next_check")?,
+                        })
+                    })
+                    .transpose()?,
             })
         })
         .fetch_all(pool)
@@ -265,40 +312,30 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-            if row.git_granted {
-                let authorized = obs.grants.iter().any(|g| {
-                    g.command == "result.delivery.ancestry"
-                        && (g.actor == Actor::GlobalSupervisor
-                            || g.actor == Actor::ProjectSupervisor(row.project))
-                });
-                if authorized {
-                    match ancestry::granted_evidence(state, &row).await {
-                        Ok(Ok(params)) => {
-                            t.facts.insert(catalog::HEAD_IN_MAIN.into());
-                            t.facts.insert(catalog::GRANTED_HEAD_IN_MAIN.into());
-                            ancestry_params.insert(row.report, params);
-                        }
-                        Ok(Err(reason)) => t.evidence.push(reason),
-                        Err(error) => {
-                            tracing::warn!(report = %row.report, %error, "granted ancestry evidence deferred");
-                            t.evidence
-                                .push("protected delivery evidence could not be read".into());
-                        }
-                    }
-                } else {
-                    t.evidence
-                        .push("supervisor ancestry authority unavailable".into());
-                }
-            } else if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
+            let authorized = obs.grants.iter().any(|g| {
+                g.command == "result.delivery.ancestry"
+                    && (g.actor == Actor::GlobalSupervisor
+                        || g.actor == Actor::ProjectSupervisor(row.project))
+            });
+            if authorized {
                 match ancestry::evidence(state, &row).await {
-                    Ok(Some(_)) => {
+                    Ok(Ok(params)) => {
                         t.facts.insert(catalog::HEAD_IN_MAIN.into());
+                        if row.git_granted {
+                            t.facts.insert(catalog::GRANTED_HEAD_IN_MAIN.into());
+                        }
+                        ancestry_params.insert(row.report, params);
                     }
-                    Ok(None) => {}
+                    Ok(Err(reason)) => t.evidence.push(reason),
                     Err(error) => {
-                        tracing::warn!(report = %row.report, %error, "ancestry evidence deferred")
+                        tracing::warn!(report = %row.report, %error, "ancestry evidence deferred");
+                        t.evidence
+                            .push("protected delivery evidence could not be read".into());
                     }
                 }
+            } else {
+                t.evidence
+                    .push("supervisor ancestry authority unavailable".into());
             }
             if let Some((_, candidate)) = early {
                 let project_matches = project_of(&raw).map_or_else(

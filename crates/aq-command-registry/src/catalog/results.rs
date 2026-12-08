@@ -19,7 +19,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/ancestry",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","operation_id","attempt_id","assignment_generation","original_head","published_head","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1},"original_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","operation_id","attempt_id","assignment_generation","original_head","published_head","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's assignment generation, as attempt.show and task.work's execution show it"},"original_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","minimum":-2147483648,"maximum":2147483647}}}}}}"#,
         ),
     ),
     owner_write(
@@ -29,7 +29,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The merged pull request you saw; omitted: the one AQ finds for the task branch"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's assignment generation, as attempt.show and task.work's execution show it"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The merged pull request you saw; omitted: the one AQ finds for the task branch"}}}"#,
         ),
     ),
     read(
@@ -65,7 +65,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.publication.reconcile",
         "result.publication.reconcile",
-        "Recover a receipt for an exact retained result by observation only; never publishes, forces, releases or accepts",
+        "Recover a receipt for an exact retained result by observation, or by resuming the current dispatch's own pre-dispatch aq-git intent; never sends a new publication, forces, releases or accepts",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/reconcile",
             &[],

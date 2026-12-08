@@ -275,7 +275,7 @@ impl Driver {
                 self.deadline,
             )
             .await
-            .map_err(|_| Error::Unknown)
+            .map_err(aq_playbook_domain::driver_outcomes::recover_error)
     }
     /// Trusted host registration; runtime ownership never crosses worker APIs.
     pub async fn put_schedule(

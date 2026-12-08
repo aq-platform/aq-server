@@ -1,5 +1,5 @@
 //! First-offer source reads and export identity.
-use crate::{DeliveryError, Result};
+use crate::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -8,37 +8,71 @@ use uuid::Uuid;
 
 const MAX_FRAME: usize = 262_144;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error("source Git socket unavailable")]
+    Unreachable,
+    #[error("source Git read busy")]
+    Busy,
+    #[error("source Git read failed")]
+    Failed,
+}
+
 /// Read a fixed public source observation through the central aq-git socket.
 pub async fn read(
     socket: &Path,
     repository: crate::source_checks::Repository,
     operation: &str,
     params: Value,
-) -> Result<Value> {
+) -> std::result::Result<Value, ReadError> {
     let id = format!("profiled-source-{}", Uuid::new_v4());
     let request = json!({"protocol_version":1,"request_id":id,"operation":operation,"repository_id":repository.id,"expected_binding_generation":repository.generation,"params":params,"deadline_ms":5000});
-    let exchange = async {
-        let mut socket = tokio::net::UnixStream::connect(socket).await?;
-        let mut request = serde_json::to_vec(&request)?;
+    let exchange = || async {
+        let mut socket = tokio::net::UnixStream::connect(socket)
+            .await
+            .map_err(|_| ReadError::Unreachable)?;
+        let mut request = serde_json::to_vec(&request).map_err(|_| ReadError::Failed)?;
         request.push(b'\n');
-        socket.write_all(&request).await?;
+        socket
+            .write_all(&request)
+            .await
+            .map_err(|_| ReadError::Failed)?;
         let mut frame = Vec::new();
         BufReader::new(socket)
             .take((MAX_FRAME + 1) as u64)
             .read_until(b'\n', &mut frame)
-            .await?;
+            .await
+            .map_err(|_| ReadError::Failed)?;
         if frame.len() > MAX_FRAME || frame.last() != Some(&b'\n') {
-            return Err(DeliveryError::Protocol);
+            return Err(ReadError::Failed);
         }
-        let value: Value = serde_json::from_slice(&frame).map_err(|_| DeliveryError::Protocol)?;
-        if !crate::source_transport::successful_reply(&value, &Value::String(id)) {
-            return Err(DeliveryError::Protocol);
+        let value: Value = serde_json::from_slice(&frame).map_err(|_| ReadError::Failed)?;
+        let id = Value::String(id.clone());
+        if crate::source_transport::successful_reply(&value, &id) {
+            return value.get("result").cloned().ok_or(ReadError::Failed);
         }
-        value.get("result").cloned().ok_or(DeliveryError::Protocol)
+        if value["protocol_version"] == 1
+            && value["request_id"] == id
+            && value["ok"] == false
+            && value.get("result").is_none()
+            && serde_json::from_value::<crate::GitError>(value["error"].clone())
+                .is_ok_and(|error| error.retryable_candidate())
+        {
+            return Err(ReadError::Busy);
+        }
+        Err(ReadError::Failed)
     };
-    tokio::time::timeout(Duration::from_secs(5), exchange)
-        .await
-        .map_err(|_| DeliveryError::Protocol)?
+    tokio::time::timeout(Duration::from_secs(5), async {
+        match exchange().await {
+            Err(ReadError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                exchange().await
+            }
+            result => result,
+        }
+    })
+    .await
+    .map_err(|_| ReadError::Failed)?
 }
 
 pub struct ExportScope {

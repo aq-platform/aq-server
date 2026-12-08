@@ -57,6 +57,7 @@ pub(super) async fn ask_full(
     {
         return Err(QuestionError("invalid_request"));
     }
+    let handoff = handoff::Request::parse(submission.text, shape, checkpoint)?;
     let digest = wire::Digest::of(submission.text.as_bytes());
     let mut tx = state.store.pool.begin().await?;
     let caller = waits::load_caller(state, &mut tx, node, attempt).await?;
@@ -98,6 +99,9 @@ pub(super) async fn ask_full(
     let row = decision.insert(&mut tx).await?;
     if let Some(bound) = &bound {
         bound.insert(&mut tx, wait.decision_id).await?;
+    }
+    if let Some(handoff) = handoff {
+        handoff.register(&mut tx, wait.decision_id).await?;
     }
     let request = wait.registration(&caller.fence, waits::default_policy().reference)?;
     let response = waits::register_locked(state, &mut tx, &caller, &request).await?;

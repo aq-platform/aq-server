@@ -455,6 +455,26 @@ fn an_open_blocker_among_the_omitted_ones_makes_the_task_wait_and_is_named() {
 }
 
 #[test]
+fn fresh_aggregate_clears_a_sampled_blocker_that_completed_between_reads() {
+    let id = Uuid::new_v4();
+    let sampled = vec![json!({"id":id,"title":"Prerequisite","satisfied":false})];
+    let done = BlockerSummary::parse(&aggregate(true, 120, 120, &[], false)).unwrap();
+    let blockers = done.settle(sampled.clone(), 800);
+    assert_eq!(blockers[0]["title"], "Prerequisite");
+    let view = readiness(
+        Some("active"),
+        None,
+        None,
+        TaskDependencies::new(blockers, true),
+    );
+    assert_eq!(view["state"], "ready");
+
+    let partial =
+        BlockerSummary::parse(&aggregate(false, 300, 0, &[Uuid::new_v4()], true)).unwrap();
+    assert_eq!(partial.settle(sampled, 800)[0]["satisfied"], false);
+}
+
+#[test]
 fn a_blocker_missing_from_the_context_is_open_only_when_graph_names_it() {
     let (source, other) = (Uuid::new_v4(), Uuid::new_v4());
     let unseen = vec![

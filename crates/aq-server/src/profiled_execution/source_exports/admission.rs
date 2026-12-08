@@ -33,11 +33,13 @@ impl Admission {
         }
         let retained = retained_observation(tx, request).await?;
         let value: Value = serde_json::from_slice(&retained.bytes).map_err(|_| unavailable())?;
-        let handoff = is_handoff(tx, request, &value).await?;
-        if !policy_handle && !handoff {
+        let fixed = is_handoff(tx, request, &value).await?;
+        #[cfg(feature = "research_loops")]
+        let fixed = fixed || research_base(tx, request, &value).await?;
+        if !policy_handle && !fixed {
             return Err(refused("source_export_handle_not_configured"));
         }
-        let observation = validate_observation(request, &configured, &value, handoff)?;
+        let observation = validate_observation(request, &configured, &value, fixed)?;
         Ok(Self {
             retained,
             observation,
@@ -86,6 +88,31 @@ async fn installed_policy(
     Ok(configured)
 }
 
+#[cfg(feature = "research_loops")]
+async fn research_base(
+    tx: &mut Tx<'_>,
+    request: &Request,
+    value: &Value,
+) -> Result<bool, AppError> {
+    let Some(origin) = value["evidence"].get("research_base") else {
+        return Ok(false);
+    };
+    let origin = serde_json::from_value(origin.clone()).map_err(|_| unavailable())?;
+    let repository = aq_delivery::commands::GitTarget {
+        repository_id: request.repository_id,
+        binding_generation: request.binding_generation,
+    };
+    aq_research::base::authorizes(
+        &mut **tx,
+        request.project_id,
+        &repository,
+        origin,
+        &request.base.hex,
+        request.source_retention_handle,
+    )
+    .await
+    .map_err(database)
+}
 async fn fence_project(
     tx: &mut Tx<'_>,
     config: &ProfiledConfig,

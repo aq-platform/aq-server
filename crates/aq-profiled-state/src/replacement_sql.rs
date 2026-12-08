@@ -244,14 +244,20 @@ pub async fn predecessor_project_revision<'e>(
 /// server-owned (no worker text, no input). `None` when `attempt` is not a profiled attempt.
 /// `blockers` names each fact that keeps this attempt from being replaced
 /// ([`crate::replacement::blockers`]); `in_history` is false for an attempt B4 does not count
-/// (never granted, or left out by an owner's fresh start).
+/// (never granted, or left out by an owner's fresh start). `assignment_generation` is the
+/// generation of the attempt's launch binding: the value an owner or supervisor names in
+/// `result.delivery.ancestry` and `result.delivery.merged` for this attempt's result.
 pub async fn inspect(
     conn: &mut sqlx::PgConnection,
     attempt: uuid::Uuid,
     now: u64,
 ) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
     use sqlx::Row;
-    let Some(row) = sqlx::query("SELECT a.task_id,a.holds_task,h.state FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'")
+    let Some(row) = sqlx::query(concat!(
+        "SELECT a.task_id,a.holds_task,h.state,",
+        aq_machine_control::current_lineage_sql!(generation "a"),
+        " AS assignment_generation FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'"
+    ))
         .bind(attempt).fetch_optional(&mut *conn).await?
     else {
         return Ok(None);
@@ -278,6 +284,7 @@ pub async fn inspect(
     Ok(Some(serde_json::json!({
         "kind": "profiled_v1", "attempt_id": attempt, "task_id": task,
         "holds_task": row.get::<bool, _>("holds_task"), "status": hot["status"],
+        "assignment_generation": row.get::<Option<i64>, _>("assignment_generation"),
         "execution_deadline_ms": hot["execution_deadline_ms"], "stop": hot["stop"],
         "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,

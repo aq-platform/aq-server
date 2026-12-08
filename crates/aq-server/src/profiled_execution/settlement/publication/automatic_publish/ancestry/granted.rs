@@ -9,8 +9,9 @@
 //! the task and releases the claim on a validated Graph receipt, and the
 //! result's delivery decision becomes `completed`. Nothing is pushed or
 //! forced, and no human phase is approved. A publication operation still in
-//! flight (running, or a queued or authorized dispatch not yet sent) keeps the
-//! refusal: the playbook owns that result until its operation finishes.
+//! flight keeps the refusal. An unissued first retry can be superseded by the
+//! exact external merge under the publication lock. The ancestry receipt
+//! permanently links both records when the change and exact-head CI are verified.
 use super::*;
 use aq_delivery::external_merge::Exact;
 use aq_playbook_domain::delivery_decisions::{self as decisions, Decision, Settled};
@@ -76,6 +77,16 @@ async fn recorded(
     report: Uuid,
     o: &Observation,
 ) -> Result<Option<Value>> {
+    let no_grant: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_delivery_landings WHERE operation_id=$1)",
+    )
+    .bind(o.operation_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if no_grant {
+        return Err(refused("operation ID already used"));
+    }
     let used: Option<Uuid> = sqlx::query_scalar(
         "SELECT report_id FROM delivery_ancestry_receipts WHERE operation_id=$1",
     )
@@ -260,11 +271,7 @@ pub(crate) async fn fence_recovery_settlement(
 async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Freeze> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let r = results::load_locked(state, &mut tx, s.report).await?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     if let Some(delivery) = recorded(&mut tx, s.report, o).await? {
         tx.rollback().await.map_err(db)?;
         return Ok(Freeze::Recorded(delivery));
@@ -325,14 +332,23 @@ async fn current_scope(
     r: &results::RecordedResult,
     project: Uuid,
 ) -> Result<Scope> {
+    let binding = crate::project_bindings::current(state, project)
+        .await?
+        .binding;
+    scope_for(state, r, project, binding).await
+}
+
+async fn scope_for(
+    state: &AppState,
+    r: &results::RecordedResult,
+    project: Uuid,
+    binding: crate::project_bindings::domain::ProjectBinding,
+) -> Result<Scope> {
     let admitted = &r.spec.source;
     let identity = (
         admitted.repository_id,
         admitted.repository_binding_generation,
     );
-    let binding = crate::project_bindings::current(state, project)
-        .await?
-        .binding;
     if !binding.enabled
         || (binding.repository_id, binding.repository_binding_generation) != identity
         || binding.graph_workspace_id != r.spec.task.workspace_id
@@ -356,18 +372,16 @@ async fn current_scope(
     Ok(Scope::new(project, identity.0, identity.1, &target))
 }
 
-async fn locked_scope(
+pub(super) async fn locked_scope(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     r: &results::RecordedResult,
     project: Uuid,
 ) -> Result<Scope> {
-    sqlx::query("SELECT 1 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE")
-        .bind(project)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
-    current_scope(state, r, project).await
+    let binding = crate::project_bindings::current_locked(tx, project)
+        .await?
+        .binding;
+    scope_for(state, r, project, binding).await
 }
 
 #[cfg(feature = "supervisor_full_access")]
@@ -386,11 +400,7 @@ pub(crate) async fn recovery_candidate(
         published_head: String::new(),
         commands: Vec::new(),
     };
-    if !bound(&r, s, &observation) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, &observation)?;
     recovery_gate(&mut tx, &r, s.report).await?;
     let receipt: Option<Value> =
         sqlx::query_scalar("SELECT evidence FROM delivery_ancestry_receipts WHERE report_id=$1")
@@ -445,15 +455,12 @@ async fn record(
     aq_profiled_state::result_reads::lock_settlement(&mut tx, s.report)
         .await
         .map_err(db)?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     #[cfg(feature = "supervisor_full_access")]
     if recovering() {
         recovery_gate(&mut tx, &r, s.report).await?;
     }
+    lock_operation(&mut tx, o.operation_id).await?;
     if let Some(delivery) = recorded(&mut tx, s.report, o).await? {
         tx.rollback().await.map_err(db)?;
         return Ok(delivery);
@@ -533,5 +540,18 @@ async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin, squash: bool)
         .await
         .map_err(|_| unavailable())?;
     tx.commit().await.map_err(db)?;
+    if settled == Settled::Completed {
+        // The delivered attempt's retention and effects settle too (task
+        // b5e1c7a3). Best effort: a failure changes no settlement, and a
+        // replay of the same observation records them again.
+        match automatic::record_delivered_facts(state, report).await {
+            Ok(facts) if facts.changed => tracing::info!(%report,
+                source_retained = facts.source_retained,
+                effects_quiescent = facts.effects_quiescent,
+                "delivered attempt facts recorded"),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%report, ?error, "delivered attempt facts deferred"),
+        }
+    }
     Ok(json!({"settled":settled,"decision":decided}))
 }
