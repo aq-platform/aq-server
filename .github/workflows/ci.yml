@@ -350,7 +350,7 @@ jobs:
   tests-doc:
     needs: postgres-only
     name: tests (doctests)
-    if: github.event_name != 'pull_request' && contains(fromJSON('["delivery","full"]'), needs.postgres-only.outputs.scope)
+    if: github.event_name != 'pull_request' && contains(fromJSON('["rust","full"]'), needs.postgres-only.outputs.scope)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -398,17 +398,17 @@ jobs:
           import json, os
           jobs = json.loads(os.environ["JOBS"])
           scope = jobs["postgres-only"]["outputs"].get("scope")
-          if scope not in {"full", "delivery", "domains", "docs"}:
+          if scope not in {"full", "rust", "domains", "docs"}:
               raise SystemExit("CI selection missing or invalid")
           shards = {f"tests-shard-{i}" for i in range(1, 7)}
           expected = {"postgres-only"}
-          if scope in {"full", "delivery"}:
+          if scope in {"full", "rust"}:
               expected.add("musl")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra"])
                   expected.update(shards)
-              if scope in {"full", "delivery"}:
+              if scope in {"full", "rust"}:
                   expected.add("tests-doc")
               if scope == "full":
                   expected.update(["smoke", "execution-smoke", "recovery-smoke", "update-lifecycle"])

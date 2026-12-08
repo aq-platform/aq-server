@@ -18,9 +18,14 @@ class Selection(unittest.TestCase):
         playbook = "crates/aq-server/tests/it_playbook/main.rs"
         delivery = "crates/aq-delivery/src/commands.rs"
         for paths, expected in [
+            (["crates/aq-stall-ladder/src/followthrough.rs"], ("rust", [])),
+            (["crates/aq-stall-ladder/src/followthrough/tests/pickup.rs", schema], ("rust", [])),
+            (["crates/aq-supervisor-host/tests/supervisor_session/deliver.rs"], ("rust", [])),
+            (["crates/aq-stall-ladder/src/followthrough.rs", "Dockerfile"], ("full", [])),
+            (["crates/aq-supervisor-host/src/session.rs"], ("full", [])),
             ([docs], ("docs", [])),
             ([schema, playbook, docs], ("domains", ["it_playbook", "it_schema"])),
-            ([delivery, schema], ("delivery", [])),
+            ([delivery, schema], ("rust", [])),
             ([delivery, "Cargo.lock"], ("full", [])),
             ([schema, "crates/aq-server/tests/common/native_offer.rs"], ("full", [])),
             (["crates/aq-server/migrations/1234.sql"], ("full", [])),
