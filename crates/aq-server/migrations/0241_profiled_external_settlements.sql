@@ -80,4 +80,4 @@ BEGIN
  RETURN NEW;
 END $$;
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='239' WHERE key='state_format_version';
+UPDATE meta SET value='241' WHERE key='state_format_version';
