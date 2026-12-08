@@ -368,12 +368,17 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     )
     .await;
     assert_eq!(denied.1["reason"], "slot_not_reported_held");
-    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{status}',to_jsonb('cancelling'::text)) WHERE attempt_id=$1")
+    let hot =
+        json!(aq_server::execution::authority::hot::HotState::from_compat(&f.profiled).unwrap());
+    sqlx::query("INSERT INTO profiled_authority_hot(attempt_id,state,record_revision,authority_revision,grant_revision) VALUES($1,$2,1,1,0)")
+        .bind(attempt).bind(hot).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE profiled_authority_hot SET state=state || '{\"status\":\"cancelling\",\"revoked\":true}'::jsonb WHERE attempt_id=$1")
         .bind(attempt).execute(&pool).await.unwrap();
     let available_id = Uuid::new_v4();
     let req = json!({"operation_id":available_id,"target":target});
     assert_eq!(queue(&outside, req.clone()).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(queue(&supervisor, req).await.1["status"], "queued");
+    let queued = queue(&supervisor, req).await.1;
+    assert_eq!(queued["status"], "queued", "{queued}");
     assert_eq!(
         compatible_poll(&worker, &f.credential).await["operation_id"],
         json!(available_id)
