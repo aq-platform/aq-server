@@ -15,6 +15,10 @@ mod frozen {
         use super::*;
         include!("phase_results/compute.rs");
     }
+    mod inventory {
+        use super::*;
+        include!("phase_results/receipt_inventory.rs");
+    }
     mod human_metadata {
         use super::*;
         include!("phase_results/human_results.rs");
@@ -32,6 +36,10 @@ mod refresh {
     mod compute {
         use super::*;
         include!("phase_results/compute.rs");
+    }
+    mod inventory {
+        use super::*;
+        include!("phase_results/receipt_inventory.rs");
     }
     mod human_metadata {
         use super::*;

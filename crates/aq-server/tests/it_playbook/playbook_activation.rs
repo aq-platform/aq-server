@@ -605,6 +605,84 @@ async fn installation_routing_is_refused_without_host_v9() {
     assert!(toml::from_str::<Config>(&with("host_v9", on)).is_ok());
     assert!(toml::from_str::<Config>(&with("host_v9", "")).is_ok());
 }
+// A workspace operator pausing the installation's host project (binding
+// `enabled=false`) stops worker admission there, not the installation routing
+// driver: the server restarts with the driver and its status read served, and
+// the pause is kept. A project-scoped namespace of the paused project is still
+// refused, naming the namespace, the binding revision and the remedy (the text
+// the playbook routes' 503 shows).
+#[tokio::test]
+async fn a_paused_host_project_restarts_the_installation_driver_and_names_a_project_refusal() {
+    let s = setup().await;
+    let mut state = s.f.state.clone();
+    let token = s._dir.path().join("graph-token");
+    private(&token, "g".repeat(48));
+    state.agent_access = Some(Arc::new(
+        aq_server::agent_access::Runtime::new(&aq_server::agent_access::AgentAccessConfig {
+            graph_url: "http://127.0.0.1:9/".into(),
+            graph_token_file: token,
+            credential_ttl_ms: 10000,
+            mutation_actor_id: None,
+        })
+        .await
+        .unwrap(),
+    ));
+    let (head, _) = s.text.split_once("[[playbooks.deployments]]").unwrap();
+    let installation = head.replace(
+        "profile=\"human_review_v2\"",
+        "profile=\"host_v9\"\ndeployments=[]\ninstallation_routing=true",
+    );
+    let load = |text: &str| toml::from_str::<Config>(text).unwrap();
+    let pool = s.f.db.pool().await;
+    let project = s.f.selection.lineage.project_id;
+    state.config = Arc::new(load(&installation));
+    // Live: the driver runs while the operator pauses the host project.
+    let opened = state.config.playbooks.clone().unwrap();
+    let runtime = aq_server::playbooks::runtime::Runtime::start(&state, opened)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=binding||'{\"enabled\":false}' WHERE project_id=$1")
+        .bind(project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    runtime.driver.stop().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    // Restart while paused: the routes and the driver come up.
+    let (base, stop, task) = launch(state.clone()).await;
+    ready(&base, &task).await;
+    let status = get(&base, "/api/playbooks/status").await;
+    assert_eq!(status["namespace"]["namespace_id"], s.namespace.to_string());
+    assert_eq!(status["automatic_driver"], true, "{status}");
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (revision, binding): (i64, Value) = sqlx::query_as(
+        "SELECT revision,binding FROM project_execution_bindings WHERE project_id=$1",
+    )
+    .bind(project)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((revision, &binding["enabled"]), (2, &json!(false)));
+    // A project-scoped namespace still needs its project enabled.
+    let scoped = installation.replace("installation_routing=true", "installation_routing=false");
+    let refused =
+        aq_server::playbooks::runtime::Runtime::start(&state, load(&scoped).playbooks.unwrap())
+            .await;
+    let why = refused.err().unwrap().to_string();
+    for part in [
+        format!("playbook namespace \"activation-{}\"", s.namespace),
+        format!("generation 1) of project {project}"),
+        "binding revision 2 has enabled=false".into(),
+        "enable the project's binding, or set installation_routing=true".into(),
+    ] {
+        assert!(why.contains(&part), "{part}: {why}");
+    }
+}
 #[tokio::test]
 async fn config_refuses_disabled_tcp_unsafe_files_unknown_fields_and_changed_socket_directory() {
     let s = setup().await;

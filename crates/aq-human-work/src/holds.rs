@@ -185,6 +185,9 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         "returns_exhausted" => "the delivery playbook reached its repair-return limit",
         "publish_conflict" => "the forge branch could not be published under the recorded lease",
         "publication_stuck" => "the host stopped retrying a publication it could not prove or send",
+        "publication_refused" => {
+            "the host stopped a publication refused before dispatch the Settings-bounded number of times"
+        }
         _ => "the delivery playbook held the recorded result",
     };
     let mut shown = task_hold(
@@ -205,6 +208,12 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["wake_condition"] = json!("owner_publication_redispatch");
         shown["message"] = json!(format!(
             "Delivery stopped retrying the publication of result {result}: its dispatch was refused as reconciliation_required the Settings-bounded number of times (delivery-limits.publication_refusal_limit) and AQ could not prove the push never landed. Inspect it with result.publication.show. The owner, global supervisor or project supervisor can run result.publication.redispatch for this result to publish the same commit once more under the recorded lease."
+        ));
+    } else if reason == "publication_refused" {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("owner_publication_redispatch");
+        shown["message"] = json!(format!(
+            "Delivery stopped the publication of result {result}: it was refused before dispatch with the same reason the Settings-bounded number of times (delivery-limits.publication_refusal_limit), and the result is no longer announced. Inspect it with result.publication.show. The owner, global supervisor or project supervisor can run result.publication.redispatch for this result to lift the hold and publish it again."
         ));
     } else if reason == "publish_conflict" {
         shown["blocker_owner"] = json!("repository_maintainer");

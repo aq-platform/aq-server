@@ -1,8 +1,8 @@
 //! `result.delivery.merged` (task d5ea8d9f): an owner's or project
 //! supervisor's report that a Git-granted retained result's pull request was
-//! opened and merged outside delivery. The server finds the task branch's
-//! merged pull request on the forge itself, verifies it against the exact
-//! retained identity ([`aq_delivery::external_merge::verify`]) and records
+//! opened and merged outside delivery. The server reads the task branch's
+//! merged pull request or a named recovery pull request on the forge, verifies
+//! it against the exact retained identity ([`aq_delivery::external_merge::verify`]) and records
 //! the merge once per result under the same fences as settlement. It pushes,
 //! merges, settles and approves nothing: the delivery playbook replays its
 //! publication, pull request, checks and merge against the recorded merge and
@@ -173,18 +173,27 @@ pub(super) async fn eligible(
             "the attempt has no delivery grant; use result.delivery.ancestry",
         ));
     }
-    let held: Option<bool> = sqlx::query_scalar(
-        "SELECT a.holds_task AND ah.state#>>'{stop,kind}'='stopped'
-           AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+           WHEN a.holds_task IS NOT TRUE THEN 'the attempt no longer holds its task'
+           WHEN (ah.state#>>'{stop,kind}') IS DISTINCT FROM 'stopped'
+             THEN 'the attempt has no confirmed stop'
+           WHEN ah.state->'revoked'='true'::jsonb THEN 'the attempt authority was revoked'
+           WHEN (ah.state->'revoked') IS DISTINCT FROM 'false'::jsonb
+             THEN 'the authority record has no valid revocation state'
+           WHEN ah.state->>'cancellation_id' IS NOT NULL
+             THEN 'the attempt has a cancellation request'
+         END
          FROM execution_attempts a JOIN profiled_authority_hot ah USING(attempt_id)
          WHERE a.attempt_id=$1",
     )
     .bind(id.attempt_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(db)?;
-    if held != Some(true) {
-        return Err(refused("the attempt no longer holds its task"));
+    .map_err(db)?
+    .ok_or_else(|| refused("the attempt or its authority record is missing"))?;
+    if let Some(reason) = refusal {
+        return Err(refused(&reason));
     }
     let decision: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")

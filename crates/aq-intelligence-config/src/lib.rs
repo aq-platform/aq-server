@@ -258,6 +258,7 @@ impl CredentialConfig {
     }
     fn load(&self) -> Result<(AuthorizedCredential, Option<String>), String> {
         let mut credential = self.credential.clone();
+        credential.kind = self.kind;
         // Canonical order keeps policy-identical spellings digest-identical.
         credential.allowed_backends =
             aq_selection::canonical_allowed_backends(&self.allowed_backends);
@@ -309,6 +310,16 @@ impl IntelligenceConfig {
         let within_capacity = self.credentials.len() <= 32 && self.qualified_harnesses.len() <= 16;
         if !valid_revision(self.revision) || !within_capacity {
             return Err("invalid intelligence registry bounds/revision".into());
+        }
+        for harness in &self.qualified_harnesses {
+            if harness.harness == "antigravity" {
+                aq_selection::harness_catalog::validate_antigravity(harness)
+                    .map_err(|e| e.to_string())?;
+            }
+            if harness.harness == "opencode" {
+                aq_selection::harness_catalog::validate_opencode(harness)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         self.accounting.validate()?;
         let mut keys = BTreeSet::new();
@@ -459,11 +470,11 @@ mod tests {
         assert!(on(2, std::slice::from_ref(&negative), 1_000).is_empty());
         assert_eq!(on(2, std::slice::from_ref(&negative), 2_000).len(), 1);
     }
-    /// The `vault.production.example/config.toml` shape: a Claude and a Codex
+    /// The `vault.production.example/config.toml` shape, extended with OpenCode:
     /// docker-local qualification side by side, each found by its own exact
     /// qualification reference.
     #[test]
-    fn claude_and_codex_qualified_harnesses_register_side_by_side() {
+    fn claude_codex_and_opencode_qualified_harnesses_register_side_by_side() {
         let artifact = |id: &str| {
             format!(
                 "{{ id = \"{id}\", version = \"1\", digest = \"{}\" }}",
@@ -483,7 +494,7 @@ mod tests {
             )
         };
         let text = format!(
-            "revision = 2\n{}{}",
+            "revision = 2\n{}{}{}",
             harness(
                 "claude",
                 "2.1.318",
@@ -496,8 +507,14 @@ mod tests {
                 "aq.codex-docker-result-local-adapter",
                 "codex-q"
             ),
+            harness(
+                "opencode",
+                aq_selection::harness_catalog::OPENCODE_VERSION,
+                aq_selection::harness_catalog::OPENCODE_ADAPTER,
+                "opencode-q"
+            ),
         );
-        let config: IntelligenceConfig = toml::from_str(&text).unwrap();
+        let mut config: IntelligenceConfig = toml::from_str(&text).unwrap();
         config.validate().unwrap();
         let found = |qualification: &str| {
             config
@@ -508,6 +525,30 @@ mod tests {
         };
         assert_eq!(found("claude-q").as_deref(), Some("claude"));
         assert_eq!(found("codex-q").as_deref(), Some("codex"));
+        assert_eq!(found("opencode-q").as_deref(), Some("opencode"));
+        let mut antigravity = config.qualified_harnesses[2].clone();
+        antigravity.harness = "antigravity".into();
+        antigravity.cli_version = aq_selection::harness_catalog::ANTIGRAVITY_VERSION.into();
+        antigravity.adapter.id =
+            aq_selection::Text::new(aq_selection::harness_catalog::ANTIGRAVITY_ADAPTER).unwrap();
+        config.qualified_harnesses.push(antigravity);
+        config.validate().unwrap();
+        config.qualified_harnesses[3].cli_version = "unknown".into();
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "antigravity_version_unqualified"
+        );
+        config.qualified_harnesses.pop();
+        let qualification = config.qualified_harnesses[2].qualification.clone();
+        assert_eq!(
+            config.installed_harnesses(&[qualification]).unwrap()[0].harness,
+            "opencode"
+        );
+        config.qualified_harnesses[2].cli_version = "unknown".into();
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "opencode_version_unqualified"
+        );
     }
     /// The example's accounting block is the text an operator pastes: it must
     /// parse, validate, and cover the docker-local Claude and Codex harnesses.

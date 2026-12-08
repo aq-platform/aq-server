@@ -23,8 +23,6 @@ on:
       - Dockerfile.supervisor-host
       - .github/workflows/server-image.yml
 
-  workflow_dispatch:
-
 permissions:
   contents: read
 
@@ -229,6 +227,11 @@ jobs:
           name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ms1-release.json
           if-no-files-found: error
+
+      - name: Expose the uploaded image digests as text
+        run: |
+          receipt=$(cat "$RUNNER_TEMP/ms1-release.json")
+          printf '::notice title=MS1 release image digests::%s\n' "$receipt"
 
       - name: Move :main if this is still main's head
         env:

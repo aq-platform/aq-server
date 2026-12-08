@@ -1,6 +1,7 @@
 //! GitHub CLI proxy. Only the isolated GitHub child receives the selected token.
 //! The native agent receives redacted output and never inherits GH_TOKEN.
 mod queue_cleanup;
+mod rest_usage;
 
 use crate::{credentials::SecretFile, service::ServiceConfig};
 use anyhow::{Result, ensure};
@@ -89,6 +90,19 @@ pub async fn start(config: ServiceConfig, pool: PgPool) -> Result<Broker> {
 }
 
 async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool) -> Result<Reply> {
+    rest_usage::REQUESTS
+        .scope(
+            std::cell::Cell::new(0),
+            request_measured(stream, config, pool),
+        )
+        .await
+}
+
+async fn request_measured(
+    stream: &mut UnixStream,
+    config: &ServiceConfig,
+    pool: &PgPool,
+) -> Result<Reply> {
     let mut bytes = Vec::new();
     (&mut *stream).take(65537).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() <= 65536, "GitHub request too large");
@@ -155,7 +169,7 @@ async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool)
                 code: 1,
             })
     };
-    let mut result = json!({"exit_code":reply.code});
+    let mut result = json!({"exit_code":reply.code,"rest_requests":rest_usage::REQUESTS.with(std::cell::Cell::get)});
     if cleanup && reply.code != 0 {
         result["cleanup_error"] = json!(reply.stderr.trim());
     }
@@ -172,7 +186,8 @@ const GITHUB_IDENTITY: crate::subscription::Identity = crate::subscription::Iden
     ..crate::subscription::Identity::NATIVE
 };
 async fn execute(binary: &Path, args: &[String], token: &str) -> Result<Reply> {
-    execute_as(binary, args, token, GITHUB_IDENTITY, None).await
+    let args = rest_usage::poll_args(args);
+    execute_as(binary, &args, token, GITHUB_IDENTITY, None).await
 }
 async fn execute_as(
     binary: &Path,
@@ -196,6 +211,7 @@ async fn execute_as(
             .env("GH_CONFIG_DIR", &home)
             .env("GH_TOKEN", token)
             .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_DEBUG", "api")
             .env("GH_BROWSER", "/bin/false")
             .env("GH_PAGER", "cat")
             .env("PATH", "/usr/bin:/bin")
@@ -244,9 +260,11 @@ async fn execute_as(
         }
         reads?;
         let status = child.wait().await?;
+        let (stderr, rest_requests) = rest_usage::extract(&String::from_utf8_lossy(&stderr));
+        let _ = rest_usage::REQUESTS.try_with(|count| count.set(count.get() + rest_requests));
         Ok(Reply {
             stdout: scrub(&String::from_utf8_lossy(&stdout), token),
-            stderr: scrub(&String::from_utf8_lossy(&stderr), token),
+            stderr: scrub(&stderr, token),
             code: status.code().unwrap_or(1),
         })
     };
@@ -387,6 +405,35 @@ case "$1" in auth|repo) exit 0;; *) exit 7;; esac
             .is_err()
         );
     }
+    #[tokio::test]
+    async fn execution_counts_rest_exchanges_and_strips_http_traces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("gh");
+        std::fs::write(&binary, r#"#!/bin/sh
+[ "$GH_DEBUG" = api ] || exit 94
+printf 'result\n'
+printf '* Request at now\n> GET /repos/a/b HTTP/1.1\nprivate body\n* Request took 1ms\nnormal error\n' >&2
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        rest_usage::REQUESTS
+            .scope(std::cell::Cell::new(0), async {
+                let reply = execute_as(
+                    &binary,
+                    &[],
+                    &Uuid::new_v4().to_string(),
+                    crate::subscription::Identity::current(),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply.code, 0);
+                assert_eq!(reply.stdout, "result\n");
+                assert_eq!(reply.stderr, "normal error\n");
+                assert_eq!(rest_usage::REQUESTS.with(std::cell::Cell::get), 1);
+            })
+            .await;
+    }
+
     #[test]
     fn opt_in_and_scope() {
         let mut limits = SupervisorLimits::default();

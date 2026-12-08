@@ -3598,6 +3598,67 @@ mod delivery {
         }
 
         #[tokio::test]
+        async fn a_recorded_external_merge_recovers_a_conflicted_publication_lease() {
+            use aq_delivery::{external_merge as merge, retained_publication::Identity};
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "publish_conflict").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE playbook_host_operations SET status='conflict',output='{}' WHERE command_name='branch.publish'")
+                .execute(&pool).await.unwrap();
+            let identity = Identity {
+                project_id: h.scope.project_id,
+                repository_id: Uuid::from_u128(1),
+                binding_generation: 1,
+                task_id: task,
+                attempt_id: attempt,
+                report_id: result,
+                revision: oid('f'),
+                head: oid('a'),
+                checkpoint: None,
+            };
+            let merged = merge::Merged {
+                pull_request: 7,
+                url: "https://example.test/pr/7".into(),
+                pull_request_head: oid('e'),
+                merge_sha: oid('d'),
+                base_branch: "main".into(),
+                required_checks: vec!["lint".into()],
+                fit: merge::Fit::Updated,
+                patches: None,
+            };
+            let mut tx = pool.begin().await.unwrap();
+            merge::record(
+                &mut tx,
+                (&default_target(), &identity),
+                (Uuid::new_v4(), h.f.actor),
+                &merged,
+                h.clock(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            // The branch still differs from the result, and the old lease is
+            // still conflicted. Only the recorded merge can wake delivery.
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty());
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM playbook_host_operations WHERE command_name='branch.publish'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "conflict");
+        }
+
+        #[tokio::test]
         async fn a_publication_hold_rejoins_delivery_when_the_forge_contains_the_result() {
             let (h, forge) = harness().await;
             let (attempt, task, result, branch) =
@@ -4147,6 +4208,47 @@ mod delivery {
             sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
                 .bind(h.scope.project_id).execute(&pool).await.unwrap();
             assert!(h.service.initialize(h.f.actor).await.is_err());
+        }
+
+        /// The pause lifts only the host project's `enabled` check: another
+        /// owner, generation or catalog is still refused, and the paused
+        /// project's own results get no delivery target.
+        #[tokio::test]
+        async fn paused_namespace_project_still_refuses_owner_generation_catalog_and_own_delivery()
+        {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=binding||'{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.service.initialize_refusal().await.unwrap(), None);
+            assert!(h.service.initialize(Uuid::new_v4()).await.is_err());
+            for (generation, profile) in [(2, CatalogProfile::Host10), (1, CatalogProfile::Host9)] {
+                let mut namespace = h.service.namespace.clone();
+                namespace.generation = generation;
+                let keys = Arc::new(crate::playbook_fixtures::keyring());
+                let graph = h.graph.clone();
+                let other = Service::new_host2(
+                    &h.f.state, namespace, keys, profile, graph, None, None, None,
+                );
+                let mut other = other.await.unwrap();
+                other.installation_routing = true;
+                let refused = other.initialize(h.f.actor).await;
+                assert!(refused.is_err(), "generation {generation}, {profile:?}");
+            }
+            let demote = "UPDATE users SET role=$2 WHERE id=$1";
+            let role = |role: &'static str| sqlx::query(demote).bind(h.f.actor).bind(role);
+            role("viewer").execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            let why = h.service.initialize_refusal().await.unwrap().unwrap();
+            assert!(why.contains("is not an owner"), "{why}");
+            role("owner").execute(&pool).await.unwrap();
+            let host = aq_server::playbooks::host_adapters::ServerDelivery::new(h.f.state.clone());
+            assert!(host.target(h.scope.project_id).await.unwrap().is_none());
         }
 
         #[tokio::test]

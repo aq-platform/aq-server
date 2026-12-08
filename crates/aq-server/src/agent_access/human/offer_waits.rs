@@ -35,9 +35,13 @@ pub(super) async fn refresh(
         Wait::GraphContextIncomplete
         | Wait::MergeEvidenceUnavailable
         | Wait::MainSyncUnavailable
+        | Wait::MainSyncFailed { .. }
         | Wait::SourceBaseChanged => None,
     };
-    if matches!(wait, Wait::MainSyncUnavailable) {
+    if matches!(
+        wait,
+        Wait::MainSyncUnavailable | Wait::MainSyncFailed { .. }
+    ) {
         // A successful sync for another project's ref is not recovery of this
         // task's source. Wait for a fresh observation of its configured ref.
         let source = state.config.profiled_execution.as_ref().and_then(|config| {

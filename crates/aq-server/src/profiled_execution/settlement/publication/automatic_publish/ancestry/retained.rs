@@ -104,7 +104,7 @@ pub(super) async fn observe(
         match prepared {
             Prepared::Refresh(scope) => refreshed = Some(refresh(state, &scope).await?),
             Prepared::Verify(frozen, main) => {
-                let verdict = verify(state, &frozen.base, &frozen.git(), o).await?;
+                let verdict = verify(state, Some(&frozen.base), &frozen.git(), o).await?;
                 break record(state, actor, s, o, &frozen, &main, verdict).await?;
             }
             Prepared::Recorded(evidence) => break (evidence, None),
@@ -483,7 +483,7 @@ pub(crate) async fn recovery_candidate(
     };
     o.original_head.clone_from(&f.original);
     o.published_head.clone_from(&main.head);
-    match verify_change(state, &f.base, &f.git(), &o).await? {
+    match verify_change(state, Some(&f.base), &f.git(), &o).await? {
         Verdict::Delivered { .. } => Ok((o, Some(main))),
         Verdict::Held(reason, detail) => Err(refused(&format!("{reason}: {detail}"))),
     }

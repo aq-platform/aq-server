@@ -650,6 +650,21 @@ async fn recover_held_delivery(
         {
             return Ok(false);
         }
+        // A verified external merge delivers this result even when the original
+        // publication lease conflicted. Rejoin the playbook using its immutable
+        // receipt, including receipts recorded before this recovery path existed.
+        if reason == "publish_conflict"
+            && aq_delivery::external_merge::replay(
+                db,
+                (project, task, row.get("attempt_id"), row.get("report_id")),
+                &target,
+            )
+            .await
+            .map_err(|_| crate::Error::Unknown)?
+            .is_some_and(|merged| merged.result_head == head)
+        {
+            return Ok(true);
+        }
         let Some(commands) = operations.commands().await else {
             return Ok(false);
         };
@@ -897,6 +912,45 @@ fn publication_refusal_text(r: &Refusal<'_>) -> String {
         " {action} Use result.publication.show for the exact result revision and operation history, then result.publication.reconcile to observe and recover the receipt. Recovery never forces the push and records the receipt without pushing when the exact commit is already there. A refusal requires operator inspection before any separately authorized retry."
     ));
     text
+}
+
+/// The evidence of a result held as `publication_refused` (task 5e6ef613): its
+/// publication refused before dispatch with one reason, repeatedly. Names the
+/// latest refused operation, the reason, the pull request and the lease it was
+/// frozen with, and how often and over what window, so that a supervisor can
+/// find the delivery operations of this one result.
+pub async fn preflight_refusal(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    let refusal = sqlx::query(
+        "SELECT o.operation_id,o.output->>'reason' AS reason,o.request->>'expected_old' AS lease,
+                o.request->>'pull_request' AS pull_request,o.request->>'result_head' AS head,
+                o.completed_at_ms,count(*) OVER() AS refused,min(o.completed_at_ms) OVER() AS first_ms
+         FROM playbook_host_operations o
+         WHERE o.command_name='branch.publish' AND o.status='refused'
+           AND o.request#>>'{result_ready,result_id}'=$1::text
+           AND o.request->>'answer_note'='publication_not_dispatched'
+         ORDER BY o.completed_at_ms DESC,o.operation_id LIMIT 1",
+    )
+    .bind(result)
+    .fetch_optional(db)
+    .await?;
+    Ok(refusal.map(|row| {
+        let id: Uuid = row.get("operation_id");
+        let text = |name: &str| row.get::<Option<String>, _>(name);
+        let (refused, first, last): (i64, Option<i64>, Option<i64>) = (
+            row.get("refused"),
+            row.get("first_ms"),
+            row.get("completed_at_ms"),
+        );
+        format!(
+            "Publication of commit {} was refused before dispatch ({}) {refused} times, first at {} ms, latest at {} ms; latest delivery operation {id}, frozen with pull request {} and lease {}. A pull request of an earlier result that is merged or closed is retired when the next publication is accepted. result.publication.show lists every publication operation of this result; result.publication.redispatch lifts this hold and queues the publication again.",
+            text("head").as_deref().unwrap_or("unknown"),
+            text("reason").as_deref().unwrap_or("unknown"),
+            first.map_or("unknown".into(), |ms| ms.to_string()),
+            last.map_or("unknown".into(), |ms| ms.to_string()),
+            text("pull_request").as_deref().unwrap_or("none"),
+            text("lease").as_deref().unwrap_or("none"),
+        )
+    }))
 }
 
 /// A check operation still running for this exact result, attempt and published head.

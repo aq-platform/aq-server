@@ -1,0 +1,113 @@
+"""Regression checks for merge queue selection and protected-main coverage."""
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("ci-scope.py").resolve()
+classify = runpy.run_path(SCRIPT)["classify"]
+
+
+class Selection(unittest.TestCase):
+    def test_feature_commands_keep_only_targeted_binaries_for_test_edits(self):
+        select = runpy.run_path(SCRIPT.with_name("ci-feature-run.py"))["selected"]
+        command = ["cargo", "nextest", "run", "--features", "project_environments",
+                   "--test", "it_playbook", "--test", "it_profiled", "-E", "test(/example/)"]
+        for scope in ("full", "rust"):
+            self.assertEqual(select(command, scope, []), command)
+        self.assertEqual(select(command, "domains", ["it_profiled"]), command[:5] + command[7:])
+        self.assertEqual(select(command, "domains", ["it_playbook", "it_profiled"]), command)
+        self.assertEqual(select(command, "domains", ["it_schema"]), [])
+        self.assertEqual(select(["cargo", "nextest", "run", "--lib"], "domains", ["it_schema"]), [])
+        with self.assertRaises(ValueError):
+            select(command, "domains", [])
+
+    def test_supervisor_inbox_keeps_rust_coverage_and_defers_image_exercises(self):
+        changes = [
+            "crates/aq-supervisor-control/src/read/inbox.rs",
+            "crates/aq-supervisor-host/src/session/deliver.rs",
+            "crates/aq-supervisor-host/src/session/goal.rs",
+            "crates/aq-supervisor-host/src/session/global_role.txt",
+            "crates/aq-supervisor-host/src/session/project_role.txt",
+            "crates/aq-supervisor-host/tests/fixtures/fake-cli.sh",
+            "crates/aq-supervisor-host/tests/supervisor_session/deliver.rs",
+            "docs/implementation/supervisor-inline-inbox.md",
+        ]
+        self.assertEqual(classify(changes), ("rust", []))
+        for path in changes:
+            with self.subTest(path=path):
+                self.assertEqual(classify([path]), ("rust", []))
+        for path in ["crates/aq-supervisor-host/src/session.rs",
+                     "crates/aq-supervisor-host/tests/fixtures/install.sh",
+                     "docs/implementation/supervisor-data.json", "Dockerfile"]:
+            self.assertEqual(classify([*changes, path]), ("full", []))
+
+    def test_mixed_changes_take_broader_scope(self):
+        docs = "docs/operations/install.md"
+        schema = "crates/aq-server/tests/it_schema/example.rs"
+        playbook = "crates/aq-server/tests/it_playbook/main.rs"
+        delivery = "crates/aq-delivery/src/commands.rs"
+        for paths, expected in [
+            (["crates/aq-stall-ladder/src/followthrough.rs"], ("rust", [])),
+            (["crates/aq-stall-ladder/src/followthrough/tests/pickup.rs", schema], ("rust", [])),
+            (["crates/aq-supervisor-host/tests/supervisor_session/deliver.rs"], ("rust", [])),
+            (["crates/aq-stall-ladder/src/followthrough.rs", "Dockerfile"], ("full", [])),
+            (["crates/aq-supervisor-host/src/session.rs"], ("full", [])),
+            ([docs], ("docs", [])),
+            ([schema, playbook, docs], ("domains", ["it_playbook", "it_schema"])),
+            ([delivery, schema], ("rust", [])),
+            ([delivery, "Cargo.lock"], ("full", [])),
+            ([schema, "crates/aq-server/tests/common/native_offer.rs"], ("full", [])),
+            (["crates/aq-server/migrations/1234.sql"], ("full", [])),
+            ([".github/workflows/ci.yml"], ("full", [])),
+            ([], ("full", [])),
+        ]:
+            with self.subTest(paths=paths):
+                self.assertEqual(classify(paths), expected)
+
+    def test_queue_predecessor_and_deleted_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+            def selection(event, base):
+                output = root / ".git/ci-output"
+                output.write_text("")
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
+                           BASE_SHA=base, BASE_BRANCH="main")
+                subprocess.run([sys.executable, SCRIPT], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
+                return output.read_text().splitlines()[0]
+            git("init", "-q")
+            git("config", "user.name", "CI")
+            git("config", "user.email", "ci@example.invalid")
+            doc = root / "docs/operations/run.md"
+            doc.parent.mkdir(parents=True)
+            doc.write_text("original")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            doc.write_text("changed")
+            git("commit", "-qam", "docs")
+            self.assertEqual(selection("merge_group", base), "scope=docs")
+            self.assertEqual(selection("push", base), "scope=full")
+            self.assertEqual(selection("workflow_dispatch", base), "scope=full")
+            doc.unlink()
+            git("commit", "-qam", "remove")
+            self.assertEqual(selection("merge_group", base), "scope=full")
+            (root / "Dockerfile").write_text("FROM scratch")
+            git("add", ".")
+            git("commit", "-qm", "queue predecessor")
+            predecessor = git("rev-parse", "HEAD")
+            doc.parent.mkdir(parents=True, exist_ok=True)
+            doc.write_text("updated")
+            git("add", ".")
+            git("commit", "-qm", "later docs entry")
+            self.assertEqual(selection("merge_group", predecessor), "scope=full")
+
+
+if __name__ == "__main__":
+    unittest.main()

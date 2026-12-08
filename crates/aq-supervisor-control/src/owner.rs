@@ -45,6 +45,7 @@ pub async fn fence(
 mod activity;
 mod attempts;
 mod questions;
+mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
@@ -84,12 +85,22 @@ async fn project_body(
         .await
         .map_err(IntoResponse::into_response)?;
     let refusal = || {
-        aq_manual_sessions::Error(
+        crate::read::Refused(
             StatusCode::FORBIDDEN,
             "Project supervisor can act only on its own project",
         )
         .into_response()
     };
+    if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
+        return Err(aq_manual_sessions::Error(
+            StatusCode::FORBIDDEN,
+            "Project supervisors cannot operate hand-started sessions",
+        )
+        .into_response());
+    }
+    if sessions::authorize(pool, project, method, uri.path()).await? {
+        return Ok(body);
+    }
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
@@ -104,13 +115,16 @@ async fn project_body(
     }
     // Graph actions require an exclusive workspace. These routes bind their
     // data directly to the project.
-    if !reads_own_project(project, method, uri.path()) && !publication_recovery(method, uri.path())
+    if !reads_own_project(project, method, uri.path())
+        && !project_result_delivery(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
             .fetch_one(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
         if !owned {
             return Err(refusal());
         }
@@ -118,23 +132,34 @@ async fn project_body(
     Ok(body)
 }
 
-fn publication_recovery(method: &Method, path: &str) -> bool {
-    method == Method::POST
-        && matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            [
-                "",
-                "api",
-                "projects",
-                _,
-                "results",
-                _,
-                "revisions",
-                _,
-                "publication",
-                "reconcile" | "redispatch"
-            ]
-        )
+fn project_result_delivery(method: &Method, path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "publication",
+            "reconcile" | "redispatch",
+        ] => method == Method::POST,
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "delivery",
+            "overlap",
+        ] => matches!(*method, Method::GET | Method::POST),
+        _ => false,
+    }
 }
 
 /// These reads are scoped by a project key in AQ storage. `attempt.activity`
@@ -221,7 +246,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         async move {
             let permit = match auth(request.headers().clone()).await {
                 Ok(p) => p,
-                Err(e) => return e.into_response(),
+                Err(e) => return crate::read::Refused::from(e).into_response(),
             };
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);
