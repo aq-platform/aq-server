@@ -3,6 +3,7 @@ use super::{AuthorityFence, wire};
 use uuid::Uuid;
 
 mod checkpoint;
+pub mod recovery;
 pub use checkpoint::{Checkpoint, CommentIntent, Signoff, comment_intent};
 
 pub struct QuestionWait {
@@ -203,7 +204,7 @@ impl<'a> Submission<'a> {
             .to_owned())
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecisionRevision {
     pub id: Uuid,
     pub revision: u64,
