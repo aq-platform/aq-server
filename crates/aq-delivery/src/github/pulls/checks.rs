@@ -45,7 +45,7 @@ impl GitHubApp {
         // A PR fast gate may count skipped jobs as passing. This read needs
         // successful required runs on the published commit itself.
         let reports = session.read_checks(head, false).await?;
-        let (state, failed) = evaluate(&policy.required, &reports);
+        let (state, failed, _) = evaluate(&policy.required, &reports);
         Ok(match state {
             ChecksState::Passed => ProtectedChecks::Passed(policy.required.into_keys().collect()),
             ChecksState::Failed => ProtectedChecks::Failed(failed),
@@ -116,8 +116,8 @@ impl Session<'_> {
         apply_rules(&mut required, &rules);
         apply_branch_protection(&mut required, &branch);
         let reported = self.reported_checks(commit_sha(head)?).await?;
-        let (required_state, mut failing) = evaluate(&required, &reported);
-        let (reported_state, reported_failing) = evaluate(&BTreeMap::new(), &reported);
+        let (required_state, mut failing, _) = evaluate(&required, &reported);
+        let (reported_state, reported_failing, _) = evaluate(&BTreeMap::new(), &reported);
         failing.extend(reported_failing);
         failing.sort_unstable();
         failing.dedup();
@@ -266,7 +266,11 @@ fn worst_state(states: impl Iterator<Item = ChecksState>) -> ChecksState {
 pub(super) fn evaluate(
     required: &RequiredChecks,
     reported: &ReportedChecks,
-) -> (ChecksState, Vec<String>) {
+) -> (
+    ChecksState,
+    Vec<String>,
+    Option<crate::policy::CheckProgress>,
+) {
     let counted: Vec<(&str, ChecksState)> = if required.is_empty() {
         reported
             .iter()
@@ -302,7 +306,22 @@ pub(super) fn evaluate(
     } else {
         ChecksState::Passed
     };
-    (state, failed.into_iter().collect())
+    let progress = (!required.is_empty()).then(|| crate::policy::CheckProgress {
+        passed: counted
+            .iter()
+            .filter(|(_, state)| *state == ChecksState::Passed)
+            .count(),
+        total: counted.len(),
+        running: required.iter().any(|(name, apps)| {
+            reported.get(name).is_some_and(|states| {
+                states.iter().any(|(app, state)| {
+                    *state == ChecksState::Pending
+                        && (apps.is_empty() || app.is_some_and(|id| apps.contains(&id)))
+                })
+            })
+        }),
+    });
+    (state, failed.into_iter().collect(), progress)
 }
 
 /// With no required name known (no rule, no protection, no explicit list)
@@ -323,10 +342,15 @@ pub(super) fn unblocked(state: ChecksState, unnamed: bool, pr: &PullRequest) -> 
 impl Session<'_> {
     /// Whether the checks the base branch requires on `head` have not all
     /// concluded and none failed: a refused merge then waits for them.
-    pub(super) async fn checks_pending(&self, base: &str, head: &str) -> GitHubResult<bool> {
+    pub(super) async fn pending_checks(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> GitHubResult<(bool, Option<crate::policy::CheckProgress>)> {
         let required = self.required_checks(short_branch(base)?).await?;
         let reported = self.reported_checks(commit_sha(head)?).await?;
-        Ok(evaluate(&required, &reported).0 == ChecksState::Pending)
+        let (state, _, progress) = evaluate(&required, &reported);
+        Ok((state == ChecksState::Pending, progress))
     }
 }
 

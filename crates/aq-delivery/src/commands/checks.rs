@@ -199,6 +199,8 @@ impl PullRequestObserved {
             checks_state: "none",
             checks_failed: vec![],
             checks_head: None,
+            hold_head: None,
+            required_progress: None,
             checks_log: None,
         }
     }
@@ -210,6 +212,7 @@ impl PullRequestObserved {
             .map(|n| n.chars().take(NAME_BYTES).collect())
             .collect();
         self.checks_head = Some(checks.pull_request.head_sha.clone());
+        self.required_progress = checks.required_progress;
         self.checks_state = match checks.state {
             ChecksState::Passed => "passed",
             ChecksState::Failed => "failed",
@@ -450,6 +453,11 @@ impl Delivery {
         } else {
             None
         };
+        if let Some(head) = request.head()
+            && request.matches(initial, &target.default_branch, head)
+        {
+            seen.hold_head = Some(head.to_owned());
+        }
         if let Break(result) = request.initial(initial, &target.default_branch, seen) {
             return result;
         }

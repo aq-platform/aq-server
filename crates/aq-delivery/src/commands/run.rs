@@ -43,10 +43,11 @@ impl<'a> FrozenCommand<'a> {
     }
     /// A merge's place in a merge queue as its request froze it. A request
     /// frozen without a queue deadline has none to wait.
-    pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait {
+    pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait<'static> {
         QueueWait {
             since_ms: self.request["queued_since_ms"].as_i64().unwrap_or(0),
             give_up: now_ms >= self.request["queue_deadline_at_ms"].as_i64().unwrap_or(0),
+            ..QueueWait::default()
         }
     }
     fn required(&self) -> Option<Vec<String>> {

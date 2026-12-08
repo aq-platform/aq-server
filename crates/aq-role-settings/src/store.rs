@@ -1,6 +1,6 @@
 use crate::*;
 use aq_profiles::roles::{self, SourceDocument};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
@@ -168,6 +168,13 @@ fn stored_selection_defaults(value: Option<serde_json::Value>) -> Result<Selecti
 pub async fn settings(pool: &PgPool) -> Result<Settings> {
     read_settings(&mut *pool.acquire().await?, Lock::None).await
 }
+#[cfg(feature = "research_loops")]
+pub async fn profiled_project_limit(conn: &mut PgConnection) -> Result<usize> {
+    Ok(read_settings(conn, Lock::Share)
+        .await?
+        .limits
+        .profiled_projects as usize)
+}
 async fn read_snapshot(conn: &mut PgConnection, digest: &str) -> Result<Option<Snapshot>> {
     let bytes: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT snapshot FROM role_snapshots WHERE digest=$1")
@@ -270,6 +277,7 @@ async fn activate(
 }
 
 mod mutation;
+pub mod settings_backend;
 pub use mutation::{apply, apply_referenced};
 
 /// Create or replace one document. `expected_revision` is the document's
@@ -427,10 +435,10 @@ pub async fn graph_limits(pool: &PgPool) -> Result<crate::graph::GraphLimits> {
 }
 /// The playbook driver's limits, read on their own (the driver reads them at
 /// every quantum): the defaults until the store's limits are first saved.
-pub async fn driver_limits(pool: &PgPool) -> Result<driver::DriverLimits> {
+pub async fn driver_limits<'a>(db: impl PgExecutor<'a>) -> Result<driver::DriverLimits> {
     let stored: Option<Option<serde_json::Value>> =
         sqlx::query_scalar("SELECT limits FROM role_settings WHERE singleton")
-            .fetch_optional(pool)
+            .fetch_optional(db)
             .await?;
     let Some(Some(value)) = stored else {
         return Ok(Default::default());

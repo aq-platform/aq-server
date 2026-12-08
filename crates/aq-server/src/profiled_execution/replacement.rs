@@ -230,7 +230,8 @@ pub(super) async fn pending_publication_owner(
     sqlx::query_scalar(
         "SELECT (s.evidence->>'owner_operation_id')::uuid
          FROM profiled_result_heads h JOIN profiled_auto_settlements s USING(report_id,attempt_id)
-         WHERE h.attempt_id=$1 AND s.disposition='rework_required' AND s.reason='branch_publication_rejected'
+         WHERE h.attempt_id=$1 AND s.disposition='rework_required'
+         AND s.reason IN ('branch_publication_rejected','failed_checkpoint_retained')
          AND NOT EXISTS(SELECT 1 FROM owner_task_retry_intents i
            WHERE i.operation_id=(s.evidence->>'owner_operation_id')::uuid
              AND i.predecessor=h.attempt_id AND i.released_at IS NOT NULL)",
@@ -393,13 +394,9 @@ pub async fn fresh_base(
     };
     let request: aq_profiled_state::source_export::Request =
         serde_json::from_slice(&request).map_err(internal)?;
-    let projects = state.config.profiled_execution.as_deref();
-    let moving = projects
-        .and_then(|c| {
-            c.projects
-                .iter()
-                .find(|p| p.project_id == request.project_id)
-        })
+    let moving = super::config::effective::project(state, pool, request.project_id)
+        .await
+        .map_err(internal)?
         .is_some_and(|p| matches!(p.source, aq_admission::SourceSelection::NamedRef { .. }));
     if !moving || returned_or_unchanged {
         return Ok(moving);

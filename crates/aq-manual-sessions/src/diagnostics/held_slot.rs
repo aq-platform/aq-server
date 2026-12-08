@@ -84,12 +84,32 @@ impl Target {
         if observation.state != slot_availability::SlotAvailabilityState::Fresh {
             return Ok(Hold::Missing("fresh_slot_report_missing"));
         }
-        let slot = observation
-            .report
-            .filter(|report| report.boot_id == boot)
-            .and_then(|report| report.unavailable.into_iter().find(|s| s.slot == self.slot));
-        let Some(slot) = slot else {
-            return Ok(Hold::Missing("slot_not_reported_held"));
+        let Some(report) = observation.report.filter(|r| r.boot_id == boot) else {
+            return Ok(Hold::Missing("fresh_slot_report_missing"));
+        };
+        let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
+            if self.boot_id != boot {
+                return Ok(Hold::Missing("stale_boot"));
+            }
+            // Inspect only the immutable assignment's unreleased, cancelling claim.
+            // A fresh available-slot report by itself proves nothing about its process.
+            let cancelling: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM execution_attempts a
+                    JOIN profiled_authority_hot h USING(attempt_id)
+                    WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.holds_task
+                      AND h.state->>'status'='cancelling'
+                      AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c
+                                     WHERE c.attempt_id=a.attempt_id AND c.released))",
+            )
+            .bind(self.expected_attempt_id)
+            .bind(self.node_id)
+            .fetch_one(conn)
+            .await?;
+            return Ok(if cancelling {
+                Hold::Present { boot, since: None }
+            } else {
+                Hold::Missing("slot_not_reported_held")
+            });
         };
         let other_claim: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -111,7 +131,10 @@ impl Target {
             return Ok(Hold::Missing("slot_reassigned"));
         }
         Ok(i64::try_from(slot.since_ms)
-            .map(|since| Hold::Present { boot, since })
+            .map(|since| Hold::Present {
+                boot,
+                since: Some(since),
+            })
             .unwrap_or(Hold::Missing("fresh_slot_report_missing")))
     }
 }
@@ -143,7 +166,7 @@ pub struct Request {
 }
 
 enum Hold {
-    Present { boot: Uuid, since: i64 },
+    Present { boot: Uuid, since: Option<i64> },
     Missing(&'static str),
 }
 
@@ -203,7 +226,7 @@ impl Job {
                 .current_hold(conn, self.receiver_boot, at)
                 .await?
             {
-                Hold::Present { since, .. } if Some(since) == self.hold_since => None,
+                Hold::Present { since, .. } if since == self.hold_since => None,
                 Hold::Present { .. } => Some("hold_changed"),
                 Hold::Missing(reason) => Some(reason),
             },
@@ -223,9 +246,22 @@ impl Job {
             (None, None, Some(_)) => "running",
             _ => "queued",
         };
+        // An archived journal can name another project's current occupant.
+        // The scoped read exposes the fact of reuse while the original receipt
+        // remains available for replay verification.
+        let mut visible_result = json!(result);
+        if let Some(evidence) = visible_result
+            .pointer_mut("/diagnosis/available_slot")
+            .and_then(Value::as_object_mut)
+        {
+            let reused = evidence
+                .remove("reused_by_attempt_id")
+                .is_some_and(|id| !id.is_null());
+            evidence.insert("slot_reused".into(), json!(reused));
+        }
         Ok(json!({
             "operation_id":self.operation_id, "target":self.target, "project_id":self.project_id,
-            "status":status, "reason":reason, "result":result,
+            "status":status, "reason":reason, "result":visible_result,
             "requested_at_ms":self.requested_at, "expires_at_ms":self.expires_at,
             "received_at_ms":self.received_at,
         }))
@@ -299,7 +335,7 @@ pub async fn request(
     let (receiver_boot, hold_since, reason) = match hold {
         Hold::Present { boot, since } => (
             Some(boot),
-            Some(since),
+            since,
             receiver_unavailable(conn, node, boot, at).await?,
         ),
         Hold::Missing(reason) => (None, None, Some(reason)),
@@ -435,7 +471,7 @@ pub(super) async fn save(
             .bind(job.target.expected_attempt_id)
             .fetch_one(&mut *conn)
             .await?;
-    details.verify(report.ok, &job.target, task)?;
+    details.verify(report.ok, &job.target, task, job.hold_since.is_none())?;
     details.scope_marker();
     let at = now();
     let Some(dispatched_at) = job.dispatched_at else {
