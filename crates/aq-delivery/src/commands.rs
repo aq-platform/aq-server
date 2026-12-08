@@ -573,6 +573,11 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::QueueRemovedManually { actor }) => done(Completion {
+                diagnostic: Some("merge_queue_manual_removal"),
+                detail: actor,
+                ..Completion::new("not_mergeable", json!({}))
+            }),
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }

@@ -334,8 +334,8 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
     };
     assert_eq!((merged.fit, merged.pull_request), (Fit::Exact, 32));
 
-    // A dependent's first offer waits: the completed prerequisite pushed a
-    // result that no recorded merge delivered.
+    // Without a receipt, the dependent must prove the pushed head's ancestry
+    // against its selected base before admission.
     let dependent = Uuid::new_v4();
     let offer = || {
         aq_delivery::main_sync::OfferAncestry::of_completed(
@@ -346,8 +346,8 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
         )
     };
     assert!(matches!(
-        offer().await,
-        Err(aq_role_settings::refusals::DeliveryAncestryWait::PrerequisiteNotDelivered {
+        offer().await.unwrap().pending_delivery(),
+        Some(aq_role_settings::refusals::DeliveryAncestryWait::PrerequisiteNotDelivered {
             prerequisite
         }) if prerequisite == c.id.task_id
     ));
@@ -356,7 +356,7 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
     let receipt = c.record(first, &merged).await.unwrap();
     // The recorded merge is the delivery the dependent waited for; its base
     // is then checked for the merge commit like any delivered prerequisite.
-    assert!(offer().await.is_ok());
+    assert!(offer().await.unwrap().pending_delivery().is_none());
     assert_eq!(receipt["operation_id"], json!(first));
     assert_eq!(receipt["identity"], json!(c.id));
     assert_eq!(receipt["merged"]["merge_sha"], json!("42c80caf".repeat(5)));
