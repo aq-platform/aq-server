@@ -413,7 +413,8 @@ impl<'a> PollDiagnostics<'a> {
         };
         for &task in skipped {
             match reasons.get(&task).copied().unwrap_or("skipped_recently") {
-                "task_assembly_contention" => {}
+                // Refused handoffs must record each poll for the durable stuck-task threshold.
+                "task_assembly_contention" | "successor_selection_refused" => {}
                 reason => skip_memo::remember(node, task, reason, at),
             }
         }
