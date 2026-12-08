@@ -178,9 +178,7 @@ Before the split the single job took 17m51s. Measured locally on 24 cores
 (not CI): the workspace archive holds 2511 tests and is 1.0 GB, and the six
 hash shards list 405, 430, 453, 403, 419 and 401 tests (sum 2511, so the same
 set as the unsharded run). Measured in CI on 2026-11-19 (PR #192): `tests` takes 9m25s (build 5m39s plus the slowest shard, 3m46s), down from 17m51s. Wall time of `tests` is the build
-job plus the slowest shard (or the feature-on job, if it is longer). The shard
-count is `6` in two places in `ci.yml` (the matrix and `--partition hash:i/6`);
-change both together, and fill the table above from a CI run.
+job plus the slowest shard (or the feature-on job, if it is longer). The six named shard jobs share services and steps in `ci.yml`. Each starts only after the archive succeeds. Keep the names, partition denominator and aggregate coverage check in sync.
 
 `timeout-minutes` in `ci.yml` is a hang guard, not the budget. A job that goes
 over budget on main is a defect, not a fact of life. Open a task the same day
