@@ -875,12 +875,23 @@ pub enum QuestionState {
     Answered,
 }
 /// How a recorded answer reached the agent: the waiting attempt's H4 wait, or
-/// task-addressed mail for the continuation when the asking attempt had ended.
+/// task-addressed mail for an ended attempt, or a verified technical handoff.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuestionDelivery {
     Wait,
-    TaskMail { message_id: Uuid },
+    TaskMail {
+        message_id: Uuid,
+    },
+    TechnicalHandoff {
+        project_id: Uuid,
+        task_id: Uuid,
+        comment_id: Uuid,
+        revision: String,
+        source_comment_id: Uuid,
+        source_revision: String,
+        sha256: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

@@ -153,10 +153,26 @@ fell in that window (`samples_15m` is 0). Samples are stored at most once per
 5 s per node. `agent_max` is the sum of the node slot
 totals, and absent when any total is unknown.
 
+Live allocations: each node's optional `allocation` reports `schema_version: 1`,
+`compute_claims`, `manual_sessions` and `observed_at` (UTC). Missing allocation
+means unknown; an observed zero is authoritative. Compute claims count every
+attempt still holding compute, including legacy and unbound claims, and exclude
+released compute even while result settlement continues. Manual sessions count
+all sessions without a stop time, **including pending sessions**. Rollout callers
+must treat either nonzero count as busy; pending sessions do not yet consume a
+scheduler slot. The counts are node-wide even under a project scope.
+
+`slots.occupied` and `slots.idle` retain scheduling semantics: occupied slots
+are the union of server claims and fresh worker unavailable-slot reports.
+A compute claim may overlap a recovery hold on the same slot. Thus ten local
+holds can have zero allocations (recovery only), or one compute claim (busy),
+with the same occupied count. Unbound or legacy claims block the whole node.
+
 Slot-holding attempts (additive, 2026-11-17): a node's `agents` lists every
-attempt that holds a slot on it, not only the running ones, so the rows of a
-node equal its `slots.occupied` (both count `execution_attempts.holds_task`).
-They differ only when more than 128 attempts hold a slot (the 128 most recent
+attempt that holds a slot on it, not only the running ones. Agent rows and
+`slots.occupied` can differ due to local holds, manual sessions, released compute,
+and unbound claims.
+They also differ when more than 128 attempts hold a slot (the 128 most recent
 are listed and `coverage.reason` says so) or under a project scope, which lists
 that project's attempts while `slots` stay node-wide. Each row carries `phase`:
 `starting` (offered, preparing or granted; the agent has not started), `running`
@@ -239,8 +255,12 @@ current identity, state, project and limit for five minutes; any change returns
 graph `task_title` (null when the graph is unavailable to the read), the exact
 question, `asked_at_ms` and `expires_at_ms`. `answer`, `answered_at_ms` and
 `delivery` are null while pending and all set once answered; `delivery` is
-`{kind: wait}` when the answer woke the waiting attempt, or
-`{kind: task_mail, message_id}` when it was queued for the continuation.
+`{kind: wait}` when the answer woke the waiting attempt,
+`{kind: task_mail, message_id}` when it was queued for the continuation, or
+`{kind: technical_handoff, project_id, task_id, comment_id, revision,
+source_comment_id, source_revision, sha256}` when the supervisor reconciler
+delivered a verified evidence comment. The project, task, comment and revision
+identify the receiving thread and its receipt.
 `questions.answer@1` is enabled with `dashboard.actions` and names the
 dashboard-actions-1 kind `question.answer`. Fixtures:
 `question-inbox-{open,closed}.json` and `question-detail.json`.
