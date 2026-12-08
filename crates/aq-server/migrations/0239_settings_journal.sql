@@ -20,4 +20,4 @@ CREATE TABLE settings_journal (
     digest text
 );
 
-UPDATE meta SET value='238' WHERE key='state_format_version';
+UPDATE meta SET value='239' WHERE key='state_format_version';
