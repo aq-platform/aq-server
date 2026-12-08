@@ -53,10 +53,12 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
         .execute(&env.pool)
         .await
         .unwrap();
-    // The phase fixture issues through the SQL owner directly, outside the scheduler.
-    let slot = 1;
-    sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) SELECT $1,$2,$3 WHERE NOT EXISTS (SELECT 1 FROM execution_attempt_slots WHERE attempt_id=$1)")
-        .bind(binding.attempt_id).bind(node_id).bind(slot).execute(&env.pool).await.unwrap();
+    let slot: i32 =
+        sqlx::query_scalar("SELECT slot FROM execution_attempt_slots WHERE attempt_id=$1")
+            .bind(binding.attempt_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
     let start_digest = Digest::of(&serde_json::to_vec(&start).unwrap());
     let stop_digest = Digest::of(&serde_json::to_vec(&stop).unwrap());
     let report = ResultReport {
@@ -168,16 +170,21 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
         assert_eq!(refused["refusal"], reason);
         assert!(refused["started"].is_null());
     }
+    let (mut tx, free) = aq_server::test_support::slot_poll_open(&env.state, &auth, slot as u32)
+        .await
+        .unwrap();
+    assert!(free);
     let occupant = Uuid::new_v4();
     sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms) SELECT $1,id,$2,$3,'{}','running','Running',1,1 FROM users ORDER BY id LIMIT 1")
-        .bind(occupant).bind(node_id).bind(f.c.env.lineage.project_id).execute(&env.pool).await.unwrap();
+        .bind(occupant).bind(node_id).bind(f.c.env.lineage.project_id).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO manual_agent_slots(session_id,node_id,slot) VALUES($1,$2,$3)")
         .bind(occupant)
         .bind(node_id)
         .bind(slot)
-        .execute(&env.pool)
+        .execute(&mut *tx)
         .await
         .unwrap();
+    tx.commit().await.unwrap();
     let reused = inventory(&app, &env.credential, &req).await;
     assert_eq!(reused["refusal"], "slot_reassigned");
     assert!(reused["started"].is_null());
