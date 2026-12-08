@@ -5,4 +5,4 @@ ALTER TABLE delivery_pushed_results
     ADD COLUMN source_receipt_id UUID REFERENCES source_transfers(import_operation_id),
     ADD CONSTRAINT delivery_receipt_requires_head CHECK (source_receipt_id IS NULL OR head IS NOT NULL);
 
-UPDATE meta SET value='239' WHERE key='state_format_version';
+UPDATE meta SET value='240' WHERE key='state_format_version';

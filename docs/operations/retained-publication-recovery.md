@@ -23,7 +23,7 @@ table. The phase registry refresh path validated and stored the report and
 its stopped origin through the common report owner, leaving the central
 receipt unbound to delivery.
 
-Migration 0239 adds the receipt link to `delivery_pushed_results`. The
+Migration 0240 adds the receipt link to `delivery_pushed_results`. The
 common report writer binds the first confirmed checkpoint named in a
 successful delivery report when there is no recorded push or push conflict.
 The receipt must match the attempt, launch binding and admitted source.
