@@ -1083,6 +1083,18 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         return Ok(Settled::Stale);
     }
     if !reworked {
+        let head_held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM delivery_decisions
+             WHERE result_id=$1 AND decision='held' AND reason=$2)",
+        )
+        .bind(report_id)
+        .bind(aq_delivery::commands::PR_HEAD_HOLD)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if head_held {
+            return Ok(Settled::Stale);
+        }
         let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact});
         sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'rework_required',$4,$5,$6,$6) ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms")
             .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(reason).bind(evidence).bind(now(state)?)

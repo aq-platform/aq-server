@@ -13,6 +13,18 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "conversation_id")],
     ))),
 
+    // A project supervisor reaches it for its own conversation only
+    // (aq-supervisor-control `owner/activity.rs`).
+    read(
+        "supervisor.activity",
+        "dashboard.read",
+        TargetRule::Own,
+        "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/activity",
+        &[("id", "conversation_id")],
+    ))),
+
     owner_write(
         "supervisor.nudge",
         "supervisor.control",

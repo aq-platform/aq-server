@@ -52,6 +52,50 @@ pub struct BaseProtection {
     pub required_checks: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ComparedCommit {
+    pub sha: String,
+    pub parents: Vec<CommitOid>,
+    pub author: Option<CommitAuthor>,
+    pub committer: Option<CommitAuthor>,
+    pub commit: ComparedCommitMetadata,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitOid {
+    pub sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitAuthor {
+    pub id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ComparedCommitMetadata {
+    pub verification: Option<CommitVerification>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitVerification {
+    pub verified: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitComparison {
+    pub ahead_by: usize,
+    pub behind_by: usize,
+    pub merge_base_commit: CommitOid,
+    pub commits: Vec<ComparedCommit>,
+}
+
+impl CommitComparison {
+    pub fn descends_from(&self, head: &str) -> bool {
+        self.ahead_by > 0 && self.behind_by == 0 && self.merge_base_commit.sha == head
+    }
+}
+
 /// Check results for a PR's current head.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Checks {
@@ -296,6 +340,16 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _sha: &str,
     ) -> GitHubResult<Vec<String>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Compare immutable commits. When requested, include the complete ahead set.
+    async fn compare_commits(
+        &self,
+        _repo: &GitHubRepository,
+        _base: &str,
+        _head: &str,
+        _include_commits: bool,
+    ) -> GitHubResult<CommitComparison> {
         Err(GitHubApiError::Unconfigured)
     }
     /// Where git fetches and pushes the repository, with the HTTP header that

@@ -419,6 +419,19 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
         "/api/projects/{project}/source-transfers/{transfer}"
         | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // observations/activity.rs::read (`ActivityQuery`)
+        "/api/projects/{project}/attempt-activity" => {
+            const {
+                &[
+                    opt("attempt_id", UUID),
+                    opt("task_id", UUID),
+                    opt(
+                        "limit",
+                        r#"{"type":"integer","minimum":1,"maximum":50,"default":20}"#,
+                    ),
+                ]
+            }
+        }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
         | "/api/projects/{id}/admission-capacity"
@@ -433,6 +446,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read
         "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
+        // aq-supervisor-control activity.rs::read
+        "/api/supervisors/{id}/activity" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect

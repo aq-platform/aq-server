@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -39,6 +39,10 @@ struct Fixture {
     context_reads: Arc<AtomicUsize>,
     unavailable_on_old_base: Arc<AtomicBool>,
     blockers: [Uuid; 6],
+    retention_fault: Arc<AtomicU8>,
+    pause_retain: Arc<AtomicBool>,
+    retain_entered: Arc<tokio::sync::Notify>,
+    retain_resume: Arc<tokio::sync::Notify>,
     task_heads: Arc<Mutex<BTreeMap<String, String>>>,
     tasks: [JoinHandle<()>; 2],
 }
@@ -53,10 +57,15 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(named_source: bool, sibling_ready: bool) -> Self {
-        Self::with_case(setup().await, named_source, sibling_ready).await
+        Self::with_case(setup().await, named_source, sibling_ready, 0).await
     }
 
-    async fn with_case(mut case: Case, named_source: bool, sibling_ready: bool) -> Self {
+    async fn with_case(
+        mut case: Case,
+        named_source: bool,
+        sibling_ready: bool,
+        extra: usize,
+    ) -> Self {
         let lineage = &case.env.lineage;
         let (workspace, task, sibling) = (lineage.workspace_id, lineage.task_id, case.second_task);
         let repository = case.env.frozen.project.binding.repository_id;
@@ -106,6 +115,13 @@ impl Fixture {
             "pinned_revisions":[], "truncated":false,"omitted_relationships":{}});
         let initial_context = json!({"node":root, "nodes":[], "edges":[],
             "pinned_revisions":[], "truncated":false,"omitted_relationships":{}});
+        let extras: Vec<_> = (0..extra)
+            .map(|_| {
+                let mut node = root.clone();
+                node["id"] = json!(Uuid::new_v4());
+                node
+            })
+            .collect();
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
@@ -114,7 +130,11 @@ impl Fixture {
                 let reply = if uri.path().ends_with("/ready") {
                     let mut items = vec![&root];
                     items.extend(sibling_ready.then_some(&sibling_node));
-                    json!({"items":items,"next_cursor":null})
+                    items.extend(&extras);
+                    let further = uri.query().is_some_and(|query| query.contains("cursor="));
+                    let next = (!further && items.len() > 8).then_some("more-ready");
+                    let page = if further { &items[8..] } else { &items[..items.len().min(8)] };
+                    json!({"items":page,"next_cursor":next})
                 } else if uri.path().ends_with(&format!("/ready/{task}")) {
                     json!({"items":[root],"next_cursor":null})
                 } else if uri.path().ends_with(&format!("/ready/{sibling}")) {
@@ -128,6 +148,10 @@ impl Fixture {
                     }
                 } else if uri.path().ends_with(&format!("/nodes/{sibling}/context")) {
                     sibling_context.clone()
+                } else if let Some(node) = extras.iter().find(|node| {
+                    uri.path().ends_with(&format!("/nodes/{}/context", node["id"].as_str().unwrap()))
+                }) {
+                    json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":false,"omitted_relationships":{}})
                 } else if uri.path().ends_with("/nodes") {
                     json!({"items":[], "next_cursor":null})
                 } else {
@@ -180,6 +204,16 @@ impl Fixture {
         let task_heads = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
         let peer_heads = task_heads.clone();
         let unavailable_on_old_base = Arc::new(AtomicBool::new(false));
+        let retention_fault = Arc::new(AtomicU8::new(0));
+        let pause_retain = Arc::new(AtomicBool::new(false));
+        let retain_entered = Arc::new(tokio::sync::Notify::new());
+        let retain_resume = Arc::new(tokio::sync::Notify::new());
+        let (peer_fault, peer_pause, peer_entered, peer_resume) = (
+            retention_fault.clone(),
+            pause_retain.clone(),
+            retain_entered.clone(),
+            retain_resume.clone(),
+        );
         let (peer_remote, peer_requests, peer_unavailable) = (
             remote.clone(),
             requests.clone(),
@@ -228,6 +262,10 @@ impl Fixture {
                     "repo.retain_ref" => {
                         assert_eq!(params, &json!({"ref":"refs/heads/main"}));
                         let head = *peer_remote.lock().unwrap();
+                        if peer_pause.swap(false, Ordering::SeqCst) {
+                            peer_entered.notify_one();
+                            peer_resume.notified().await;
+                        }
                         json!({"ref":"refs/heads/main","head":oid(head),
                             "retention_handle":handle(repository, head),"synced_at_ms":clock().timestamp_millis()})
                     }
@@ -255,6 +293,9 @@ impl Fixture {
                     "repo.show" => json!({"repository_id":repository,"binding_generation":1,
                         "identity":"synthetic-native-repository","mode":"central","object_format":"sha1",
                         "allowed_targets":["refs/heads/main"]}),
+                    "inspect" if peer_fault.load(Ordering::SeqCst) == 3 => {
+                        json!({"oid":oid(UNRELATED), "tree":oid(NEW)})
+                    }
                     "inspect" => json!({"oid":params["oid"], "tree":oid(NEW)}),
                     "ref.show"
                         if let Some(head) = peer_heads
@@ -291,6 +332,19 @@ impl Fixture {
                             .find(|head| params["handle_id"] == json!(handle(repository, head)))
                             .unwrap();
                         let id = handle(repository, head);
+                        let fault = if head == NEW {
+                            peer_fault.load(Ordering::SeqCst)
+                        } else {
+                            0
+                        };
+                        if fault == 1 {
+                            reply["ok"] = json!(false);
+                            reply["error"] = json!({"code":"state_busy","message":"synthetic read contention",
+                                "details":{}, "retry":"safe_same_operation"});
+                            write_reply(stream, &reply).await;
+                            continue;
+                        }
+                        let head = if fault == 2 { OLD } else { head };
                         json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,
                             "generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/checkpoints/{id}"),"oid":head}],
                             "release_operation":null,"release_reason":null})
@@ -336,6 +390,10 @@ impl Fixture {
             context_reads,
             unavailable_on_old_base,
             blockers,
+            retention_fault,
+            pause_retain,
+            retain_entered,
+            retain_resume,
             task_heads,
             tasks: [graph_task, git_task],
         }
@@ -403,6 +461,28 @@ impl Fixture {
     async fn refusal(&self) -> Option<Value> {
         aq_role_settings::refusals::shown(&self.case.env.env.pool, self.case.env.lineage.task_id)
             .await
+    }
+
+    async fn check_source_refusal(&self, expected: &str) {
+        let readiness = super::holds::work(&self.case, self.case.env.lineage.task_id).await;
+        let refusal = readiness["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reason| reason["code"] == "source_observation");
+        assert_eq!(
+            refusal.map(|reason| &reason["reason"]),
+            Some(&json!(expected)),
+            "{readiness}"
+        );
+    }
+
+    async fn affected_attempts(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(self.case.env.lineage.task_id)
+            .fetch_one(&self.case.env.env.pool)
+            .await
+            .unwrap()
     }
 
     async fn granted_base(&self, offer: &NativeOffer) -> Option<String> {
@@ -477,7 +557,7 @@ async fn research_fixture(in_batch: bool) -> Fixture {
         r#"{"schema_version":1,"kind":"aq.default-completion.v1","delivery":"not_required"}"#,
     )
     .await;
-    let f = Fixture::with_case(case, true, false).await;
+    let f = Fixture::with_case(case, true, false, 0).await;
     if in_batch {
         let pool = &f.case.env.env.pool;
         let project = f.case.env.lineage.project_id;
@@ -639,6 +719,286 @@ async fn write_reply(mut stream: BufReader<UnixStream>, reply: &Value) {
     let mut bytes = serde_json::to_vec(reply).unwrap();
     bytes.push(b'\n');
     stream.get_mut().write_all(&bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn source_recovery_retries_busy_reads_then_starts_the_independent_task_first() {
+    let mut f = Fixture::new(true, true).await;
+    super::node_slots::register(&f.case, 2, None).await;
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    f.retention_fault.store(1, Ordering::SeqCst);
+
+    let sibling = super::node_slots::offered(&f.case, 1).await;
+    assert_eq!(
+        sibling.offered.lifecycle_binding.task_id,
+        f.case.second_task
+    );
+    f.check_source_refusal("git_read_busy").await;
+    assert_eq!(f.affected_attempts().await, 0);
+    assert_eq!(
+        f.operations("retention.inspect")
+            .iter()
+            .filter(|params| params["handle_id"]
+                == json!(handle(f.case.env.frozen.project.binding.repository_id, NEW)))
+            .count(),
+        2,
+        "one bounded retry for a busy read"
+    );
+    let (grant, _) = super::hibernation::granted(&mut f.case, &sibling).await;
+    let started = super::hibernation::start(&f.case, &grant).await;
+    assert_eq!(
+        started.binding.attempt_id,
+        sibling.offered.lifecycle_binding.attempt_id
+    );
+
+    f.retention_fault.store(0, Ordering::SeqCst);
+    let affected = super::node_slots::offered(&f.case, 2).await;
+    assert_eq!(
+        affected.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+    assert_eq!(f.granted_base(&affected).await.as_deref(), Some(NEW));
+    assert_eq!(f.affected_attempts().await, 1);
+    assert!(f.refusal().await.is_none());
+    let (grant, _) = super::hibernation::granted(&mut f.case, &affected).await;
+    let started = super::hibernation::start(&f.case, &grant).await;
+    assert_eq!(
+        started.binding.attempt_id,
+        affected.offered.lifecycle_binding.attempt_id
+    );
+}
+
+#[tokio::test]
+async fn source_recovery_refuses_mismatched_retention_without_redoing_the_read() {
+    let mut f = Fixture::new(true, false).await;
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    f.retention_fault.store(2, Ordering::SeqCst);
+
+    for examined in 1..=2 {
+        let (status, body) = poll(&f.case).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["body"]["offers"], json!([]));
+        assembled(&f.case).await;
+        f.check_source_refusal("retained_object_mismatch").await;
+        assert_eq!(f.operations("retention.inspect").len(), examined);
+        assert_eq!(f.affected_attempts().await, 0);
+        assert!(f.operations("artifact.export").is_empty());
+        f.case.request.operation_id = Uuid::new_v4();
+    }
+}
+
+#[tokio::test]
+async fn source_recovery_respects_the_task_skip_budget_on_the_worker_route() {
+    let f = Fixture::with_case(setup().await, true, false, 8).await;
+    f.retention_fault.store(3, Ordering::SeqCst);
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]));
+    assembled(&f.case).await;
+    let refusals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_offer_refusals WHERE refusal->>'reason'='commit_mismatch'",
+    )
+    .fetch_one(&f.case.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(refusals, 8, "poll stops at the existing skip budget");
+    assert_eq!(f.operations("inspect").len(), 8);
+    assert!(f.operations("artifact.export").is_empty());
+}
+
+#[tokio::test]
+async fn source_recovery_ends_the_poll_at_the_shared_source_read_limit() {
+    let f = Fixture::new(true, true).await;
+    let permits: Vec<_> =
+        std::iter::from_fn(|| aq_machine_control::limits::SOURCE_READS.enter()).collect();
+    assert!(!permits.is_empty());
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]));
+    assembled(&f.case).await;
+    // Supervisor readback also reads Graph context.
+    assert_eq!(f.context_reads.load(Ordering::SeqCst), 1);
+    assert!(
+        aq_role_settings::refusals::shown(&f.case.env.env.pool, f.case.second_task)
+            .await
+            .is_none()
+    );
+    f.check_source_refusal("read_contention").await;
+    assert!(f.operations("inspect").is_empty());
+    drop(permits);
+    let offer = f.offer().await;
+    assert_eq!(
+        offer.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+    assert_eq!(f.granted_base(&offer).await.as_deref(), Some(OLD));
+    assert!(f.refusal().await.is_none());
+}
+
+#[tokio::test]
+async fn source_recovery_stops_scanning_when_the_shared_git_socket_is_unavailable() {
+    let mut f = Fixture::new(true, true).await;
+    let state = &mut f.case.env.env.state;
+    let original = state.source_retention.as_ref().unwrap().clone();
+    let mut unavailable = original.config.clone();
+    unavailable.git_socket = f.case.env.env._dir.path().join("unavailable-git.sock");
+    state.source_retention = Some(Arc::new(Runtime::new(unavailable).unwrap()));
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]));
+    assembled(&f.case).await;
+    // Supervisor readback also reads Graph context.
+    assert_eq!(f.context_reads.load(Ordering::SeqCst), 1);
+    assert!(
+        aq_role_settings::refusals::shown(&f.case.env.env.pool, f.case.second_task)
+            .await
+            .is_none()
+    );
+    f.check_source_refusal("git_service_unavailable").await;
+    assert!(f.requests.lock().unwrap().is_empty());
+
+    f.case.env.env.state.source_retention = Some(original);
+    let offer = super::node_slots::offered(&f.case, 1).await;
+    assert_eq!(
+        offer.offered.lifecycle_binding.task_id,
+        f.case.env.lineage.task_id
+    );
+}
+
+enum RetainRace {
+    Unchanged,
+    BindingChanged,
+    PolicyChanged,
+}
+
+async fn delayed_main_retain(race: RetainRace) {
+    let mut f = Fixture::new(true, false).await;
+    // Local fast-forward normally retains again on final source recheck.
+    f.unenroll_tasks();
+    let pool = &f.case.env.env.pool;
+    sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
+        .bind(f.case.env.lineage.project_id)
+        .bind(json!({"mode":"fast_forward","target":"refs/heads/main"}))
+        .execute(pool).await.unwrap();
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    f.pause_retain.store(true, Ordering::SeqCst);
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        f.retain_entered.notified(),
+    )
+    .await
+    .expect("the offer must reach Git retention");
+    if matches!(race, RetainRace::BindingChanged) {
+        sqlx::query(
+            "UPDATE project_execution_bindings SET revision=revision+1, binding=jsonb_set(binding,'{repository_binding_generation}','2') WHERE project_id=$1",
+        )
+        .bind(f.case.env.lineage.project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    if matches!(race, RetainRace::PolicyChanged) {
+        let mut other_daemon = f.case.env.env.state.clone();
+        let config = Arc::make_mut(&mut other_daemon.config);
+        let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+        profiled.revision += 1;
+        profiled.projects[0].retention_handle = Uuid::new_v4();
+        aq_server::profiled_execution::policies::install(&other_daemon)
+            .await
+            .unwrap();
+    }
+    let now = f.case.env.env.time.fetch_add(30_001, Ordering::SeqCst) + 30_001;
+    let mut snapshot = f.case.env.input.node.clone();
+    snapshot.observed_at_ms = now as u64;
+    snapshot.expires_at_ms = now as u64 + 30_000;
+    for credential in &mut snapshot.credential_bindings {
+        credential.observed_at_ms = snapshot.observed_at_ms;
+        credential.expires_at_ms = snapshot.expires_at_ms;
+    }
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+        .bind(f.case.env.env.node)
+        .bind(json!(snapshot))
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut availability = f.case.env.manual.clone();
+    availability["operation_id"] = json!(Uuid::new_v4());
+    availability["sequence"] = json!(2);
+    let registry: i64 =
+        sqlx::query_scalar("SELECT revision FROM intelligence_registry WHERE singleton")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    availability["expected_revision"] = json!(registry);
+    let (status, body) = crate::common::selection::call(
+        &f.case.env.env.app,
+        "/api/intelligence/observations",
+        Some(availability),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    f.retain_resume.notify_one();
+    assembled(&f.case).await;
+    assert_eq!(
+        f.operations("repo.retain_ref").len(),
+        1,
+        "one remote retain"
+    );
+    let refusal = match race {
+        RetainRace::Unchanged => None,
+        RetainRace::BindingChanged => Some("binding_changed"),
+        RetainRace::PolicyChanged => Some("policy_changed"),
+    };
+    if let Some(reason) = refusal {
+        f.check_source_refusal(reason).await;
+        assert_eq!(f.affected_attempts().await, 0);
+        assert!(f.operations("artifact.export").is_empty());
+    } else {
+        assert_eq!(
+            f.affected_attempts().await,
+            1,
+            "refusal: {:?}",
+            f.refusal().await
+        );
+        let offer = f.offer().await;
+        assert_eq!(
+            offer.offered.lifecycle_binding.task_id,
+            f.case.env.lineage.task_id
+        );
+        assert_eq!(f.operations("artifact.export")[0]["base"], oid(NEW));
+        crate::common::native_offer::accept(
+            &f.case,
+            &crate::common::native_offer::acceptance(&f.case, &offer),
+        )
+        .await;
+        assert_eq!(
+            f.operations("repo.retain_ref").len(),
+            1,
+            "recheck and accept reuse the verified head"
+        );
+    }
+}
+
+#[tokio::test]
+async fn source_recovery_accepts_one_delayed_retain_with_a_renewed_unchanged_binding() {
+    delayed_main_retain(RetainRace::Unchanged).await;
+}
+
+#[tokio::test]
+async fn source_recovery_refuses_a_binding_changed_during_delayed_retention() {
+    delayed_main_retain(RetainRace::BindingChanged).await;
+}
+
+#[tokio::test]
+async fn source_recovery_refuses_a_policy_changed_during_delayed_retention() {
+    delayed_main_retain(RetainRace::PolicyChanged).await;
 }
 
 #[tokio::test]
