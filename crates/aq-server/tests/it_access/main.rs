@@ -19,6 +19,7 @@ mod intelligence;
 mod internal_work;
 mod machine_store;
 mod messaging;
+mod observation_activity;
 mod observation_owner_peer;
 mod observation_transport;
 mod observations;

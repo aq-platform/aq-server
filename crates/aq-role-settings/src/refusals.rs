@@ -30,9 +30,16 @@ pub enum OfferRefusal {
         sources: Vec<SourceBytes>,
     },
     /// The server ships no platform text for `environment`.
-    PlatformTextMissing { environment: String },
+    PlatformTextMissing {
+        environment: String,
+    },
     #[serde(rename = "delivery_ancestry_wait")]
-    DeliveryAncestry { wait: DeliveryAncestryWait },
+    DeliveryAncestry {
+        wait: DeliveryAncestryWait,
+    },
+    SourceObservation {
+        reason: SourceFailure,
+    },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
     #[cfg(feature = "project_environments")]
@@ -42,7 +49,9 @@ pub enum OfferRefusal {
     },
     /// Spec 0017 §5.4: no node's inventory lists `environment`.
     #[cfg(feature = "project_environments")]
-    NoNodeHasEnvironment { environment: String },
+    NoNodeHasEnvironment {
+        environment: String,
+    },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
@@ -169,6 +178,72 @@ impl DeliveryAncestryWait {
     }
 }
 
+/// Bounded source diagnostics. No adapter text or repository data is retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceFailure {
+    ReadContention,
+    GitServiceUnavailable,
+    GitReadBusy,
+    GitOperationFailed,
+    BindingExpired,
+    BindingChanged,
+    BindingUnverified,
+    PolicyChanged,
+    CommitMismatch,
+    RetainedObjectMismatch,
+    ObservationExpired,
+    InvalidObservation,
+    ExportUnavailable,
+    ExportMismatch,
+}
+
+impl SourceFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ReadContention => "source_read_contention",
+            Self::GitServiceUnavailable => "source_git_service_unavailable",
+            Self::GitReadBusy => "source_git_read_busy",
+            Self::GitOperationFailed => "source_git_operation_failed",
+            Self::BindingExpired => "source_binding_expired",
+            Self::BindingChanged => "source_binding_changed",
+            Self::BindingUnverified => "source_binding_unverified",
+            Self::PolicyChanged => "source_policy_changed",
+            Self::CommitMismatch => "source_commit_mismatch",
+            Self::RetainedObjectMismatch => "source_retained_object_mismatch",
+            Self::ObservationExpired => "source_observation_expired",
+            Self::InvalidObservation => "source_observation_invalid",
+            Self::ExportUnavailable => "source_export_unavailable",
+            Self::ExportMismatch => "source_export_mismatch",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ReadContention => "Source read capacity is temporarily full.",
+            Self::GitServiceUnavailable => "The source Git service is unreachable.",
+            Self::GitReadBusy => "Git could not complete the source read within its retry budget.",
+            Self::GitOperationFailed => "Git did not return a valid source operation result.",
+            Self::BindingExpired => "The verified project binding expired while checking source.",
+            Self::BindingChanged => "The project binding changed while checking source.",
+            Self::BindingUnverified => "The project binding could not be verified again.",
+            Self::PolicyChanged => "The configured or installed source policy changed.",
+            Self::CommitMismatch => "Git did not verify the exact selected source commit.",
+            Self::RetainedObjectMismatch => {
+                "The retention handle does not hold the exact selected source commit."
+            }
+            Self::ObservationExpired => "The source observation expired before it could be used.",
+            Self::InvalidObservation => "The source observation is inconsistent.",
+            Self::ExportUnavailable => "The source export could not be verified yet.",
+            Self::ExportMismatch => "The retained source export failed verification.",
+        }
+    }
+
+    pub fn node_wide(self) -> bool {
+        matches!(self, Self::ReadContention | Self::GitServiceUnavailable)
+    }
+}
+
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
@@ -176,6 +251,7 @@ impl OfferRefusal {
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
+            Self::SourceObservation { .. } => "source_observation",
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability { .. } => "environment_missing_capability",
             #[cfg(feature = "project_environments")]
@@ -224,6 +300,7 @@ impl OfferRefusal {
                 "AQ is waiting to offer this task because {}.",
                 wait.message()
             ),
+            Self::SourceObservation { reason } => reason.message().into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,
@@ -371,13 +448,13 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and a slot that is too small until an offer is published.
+/// and keep source and slot refusals until an offer is published.
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
