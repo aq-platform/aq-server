@@ -4,7 +4,7 @@
 
 Routes:
 
-- `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...`
+- `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...&label=...`
 - `GET /api/human/projects/{project}/tasks/{task}`
 - `GET /api/human/projects/{project}/tasks/{task}/graph?limit=200`
 - `GET /api/human/projects/{project}/tasks/{task}/work`
@@ -16,7 +16,7 @@ Routes:
 
 Every success has `{contract, project:{id,name,revision,workspace_id}, observed_at, data}`. Revision/version values are positive decimal strings. Page data is `{items,next_cursor}`; detail data is the explicit public node projection; graph data is `{root_id,parent,nodes,edges,truncated,omitted,expansion}`. Task pages also carry `executions`. There are no acceptance or settlement assertions, and there is no project-wide total count. Node content/provenance is deliberately readable by the project Owner; arbitrary node metadata is excluded. Unknown configured facts are not synthesized. Graph attributes every AQ write to AQ's one mutation identity; where `created_by` or `last_verified_by` is that identity and AQ's own operation journal names the owner whose dashboard operation created (operation ID = node ID) or last verified the record, the field carries that owner's email instead.
 
-Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursors <=4096 bytes. Authenticated encrypted cursors bind actor, project, project revision, workspace, kind, limit and search, expire after 30 seconds and become invalid after router restart. They do not grant access and never expose the upstream cursor. Knowledge history listing is deferred, while an exact content revision is supported.
+Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursors <=4096 bytes. The task list's optional `label` is described under "Label filters" below. Authenticated encrypted cursors bind actor, project, project revision, workspace, kind, limit and search, expire after 30 seconds and become invalid after router restart. They do not grant access and never expose the upstream cursor. Knowledge history listing is deferred, while an exact content revision is supported.
 
 Graph view is depth 1 with up to `limits.graph.context_relationship_limit` nodes (default and maximum 200, set through `settings.profiles.limits.set`), <=256 retained edges and a 262144-byte upstream budget. It filters cross-kind nodes/edges and reports truncation when the neighborhood cannot be represented. Nodes and edges retain exact graph-owned revisions. Full response <=1 MiB. Four running requests (twelve more wait up to 2 seconds, then 503) and a separate four-connection read pool bound this API; total handler timeout 5 seconds. Reads never hold database locks across Graph HTTP.
 
@@ -26,9 +26,71 @@ Integration requires mounting `agent_access::human::routes(&state)` inside AQ's 
 
 ## All-project Work list
 
-`GET /api/human/work/tasks` requires an Owner and the `human.work.tasks.read` capability. It accepts `limit` (default 50, maximum 64), `q`, `state`, and an opaque `cursor`. The `human-work-task-list-1` response has `items` (task ID, workspace ID, title, lifecycle state, update time), `projects` (project ID, workspace ID, name for the items' current bindings), `unavailable_projects`, and `next_cursor`.
+`GET /api/human/work/tasks` requires an Owner and the `human.work.tasks.read` capability. It accepts `limit` (default 50, maximum 64), `q`, `state`, an optional exact `label` (see "Label filters"), and an opaque `cursor`. The `human-work-task-list-1` response has `items` (task ID, workspace ID, title, lifecycle state, update time), `projects` (project ID, workspace ID, name for the items' current bindings), `unavailable_projects`, and `next_cursor`.
 
 AQ sends one bounded request to Graph's `POST /v1/task-list` for each page. Graph checks the credential in each requested workspace and orders authorized task summaries by most recent update and task ID. Search and state are applied before pagination. AQ checks the current Owner and project bindings again before returning the page. Cursors expire after 15 minutes and changing the filters, project bindings, or Graph authorization restarts the list. Refresh returns the latest ordering as tasks change. Roll out the Graph endpoint and its indexes before enabling this view through AQ.
+
+## Label filters
+
+Labels are opaque strings; the examples use `group:alpha` and `group:beta`. A label selector (an exact `label` or a `label_prefix`) is 1–128 UTF-8 bytes with no control characters, Graph's own rule. AQ never trims or case-folds it; anything else is 400 before Graph is asked. Label management, colors and saved views are unchanged.
+
+- `GET /api/human/work/tasks?label=group%3Aalpha` keeps only tasks carrying that exact label. It combines with `q`, `state`, `limit` and `cursor`, and AQ sends it in the same `POST /v1/task-list` request. The response envelope is unchanged.
+- `GET /api/human/projects/{project}/tasks?label=group%3Aalpha` keeps only tasks carrying that label, with every returned row's `labels` containing it. Without `q`, AQ passes `label` to Graph's node list, so pages are full and `next_cursor` pages the filtered list. With `q`, Graph search has no label filter: AQ keeps the labelled rows of each search page, so a page can hold fewer than `limit` rows (even none) while `next_cursor` continues. The response envelope is unchanged. The knowledge list takes no `label` (400).
+- Cursors are bound to the label: a cursor used with another label, or without one, is 409. Cursors of unlabelled reads keep their earlier binding.
+- An unlabelled read behaves exactly as before, also on a Graph without label reads.
+
+A filtered read first requires the Graph capability (`GET /v1/capabilities`: `task-list.label` for the all-project list, `nodes.label` for the project list). A Graph that predates label reads answers that probe with 404, and could otherwise reject or ignore the label. AQ then returns its normal unavailable read problem (503, `{"error":"identity_unavailable","message":"Graph read unavailable"}`) rather than an unfiltered page, also when the page would be empty or every row happens to carry the label. A project list row without the requested label is also unavailable.
+
+## Label progress
+
+`GET /api/human/work/label-progress` (command `task.label_progress`, CLI `aq task label-progress`) requires an Owner. It returns `human-work-label-progress-1`: per-label task counts, story points and percent complete, with the label's live documents, across every project the Owner can see. AQ supplies the Graph workspaces itself, as the all-project Work list does: the configured projects' workspaces. The caller cannot name workspaces.
+
+| Parameter | Meaning |
+| --- | --- |
+| `label` or `label_prefix` | Exactly one is required. `label` selects one exact label; `label_prefix` selects every label starting with it, compared literally (byte prefix, `%`, `_` and `\` have no pattern meaning). |
+| `open_only` | `true` or `false` (default). When `true`, only groups with at least one draft or active task. |
+| `limit` | Groups per read, 1–100, default 50. `has_more` is true when more groups matched. |
+
+Unknown parameters are 400. AQ sends one `POST /v1/label-progress` to Graph, for example for `?label_prefix=group%3A&open_only=true&limit=100`:
+
+```json
+{"workspace_ids":["00000000-0000-0000-0000-000000000002"],"label_prefix":"group:","open_only":true,"limit":100}
+```
+
+The response for `?label=group%3Aalpha` over the shared fixture ([examples/work-label-progress/label-alpha.json](examples/work-label-progress/label-alpha.json)):
+
+```json
+{
+  "contract": "human-work-label-progress-1",
+  "groups": [
+    {
+      "label": "group:alpha",
+      "task_counts": {"draft": 2, "active": 1, "completed": 2, "canceled": 1},
+      "story_points": {"draft": 2, "active": 3, "completed": 8, "canceled": 8},
+      "unestimated_tasks": 1,
+      "document_count": 2,
+      "documents": [
+        {"id": "00000000-0000-0000-0000-0000000a0101", "workspace_id": "00000000-0000-0000-0000-000000000002", "title": "Alpha design notes", "content_type": "note"},
+        {"id": "00000000-0000-0000-0000-0000000a0102", "workspace_id": "00000000-0000-0000-0000-000000000002", "title": "Alpha rollout checklist", "content_type": "note"}
+      ],
+      "documents_truncated": false,
+      "percent_complete": {"by_count": 40.0, "by_points": 61.53846153846154}
+    }
+  ],
+  "has_more": false,
+  "unavailable_projects": 0
+}
+```
+
+- **Groups** are Graph's, unchanged: one per distinct matching label, ordered by label in byte order. `task_counts` and `story_points` always have all four states. Tasks are every non-deleted task carrying the label in the authorized workspaces (retired tasks included, as in Graph). A group may hold only documents or only canceled tasks; `open_only` excludes both. No match is `"groups":[]`.
+- **Story points** follow the AQ precedence, computed by Graph: the task's distinct labels matching `^sp:[1-9][0-9]*$`; exactly one, with a number 1–1000, is the estimate; otherwise the native `aq:story_points` (an integer 1–1000); otherwise the task is unestimated and counted in `unestimated_tasks`. `story_points` sums the estimates per state. Two distinct `sp:` labels conflict even when one is out of range.
+- **Documents** are live (not deleted, not retired) knowledge records carrying the label, `{id, workspace_id, title, content_type}`, at most 20, ordered by title in byte order then ID. `document_count` is exact; `documents_truncated` is true when it exceeds the list.
+- **`percent_complete`** is computed by AQ, once: `by_count` is `100 * completed / (draft + active + completed)` of `task_counts`, and `by_points` the same of `story_points`. Canceled tasks are excluded. Each value is a JSON number from 0 through 100, a percentage, unrounded (an IEEE double, so 8/13 is `61.53846153846154`), or `null` when its denominator is zero (for example a group of canceled or unestimated tasks only). Clients round for presentation only.
+- **`unavailable_projects`** counts projects without a configured Graph and projects whose workspace Graph did not authorize; their records are never counted.
+
+AQ checks the response against the request before returning it: each label matches the selector, groups are ordered and within `limit`, counts are consistent, and documents come only from authorized workspaces. Anything else, a Graph without the read (404), or any Graph failure is the normal unavailable read problem (503). AQ rechecks the Owner and the project bindings after the Graph read (409 when they changed). Viewers are 403.
+
+The examples in [examples/work-label-progress](examples/work-label-progress) are the fixture shared with aq-graph and aq-dashboard (copied from aq-dashboard `contracts/proposed/work-label-progress` at `9f54a24754bd2d6359799df198098d597a1d3f95`): `tasks.json` holds the Graph rows and the story-point precedence cases, and `label-alpha.json`, `prefix-group.json` (`label_prefix=group:`) and `prefix-group-open.json` (with `open_only=true`) the responses. Graph's numbers serialize as integers there; AQ's percentages are floats (`40.0`), equal as JSON numbers.
 
 ## Work view projections (G11 X8-X13)
 

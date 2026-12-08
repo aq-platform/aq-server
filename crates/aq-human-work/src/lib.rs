@@ -8,6 +8,7 @@ pub mod delivery;
 pub mod epic_retirement;
 pub mod history;
 pub mod knowledge_actions;
+pub mod label_progress;
 pub mod overview;
 pub mod projection;
 pub mod subtree_activation;
@@ -21,6 +22,13 @@ use uuid::Uuid;
 pub const STATES: [&str; 5] = ["draft", "active", "completed", "canceled", "unknown"];
 /// Longest history change summary, in characters.
 pub const MAX_SUMMARY: usize = 512;
+
+/// Whether a label read selector (an exact label or a label prefix) is valid:
+/// 1–128 UTF-8 bytes and no control characters, Graph's own selector rule.
+/// Labels are opaque: the selector is never trimmed or case folded.
+pub fn valid_label(label: &str) -> bool {
+    (1..=128).contains(&label.len()) && !label.chars().any(char::is_control)
+}
 
 /// The bucket for a task state.
 pub fn bucket(state: &Value) -> &'static str {

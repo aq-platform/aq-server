@@ -10,6 +10,8 @@ pub(super) struct Binding {
     pub kind: String,
     pub limit: u16,
     pub q: Option<String>,
+    /// An exact label filter; bound only when set, so other cursors keep their binding.
+    pub label: Option<String>,
 }
 pub(super) struct Codec {
     pub(super) shared: CursorCodec,
@@ -21,11 +23,15 @@ impl Codec {
         }
     }
     fn binding(b: &Binding) -> SharedBinding {
+        let mut filters = serde_json::json!({"q": b.q});
+        if let Some(label) = &b.label {
+            filters["label"] = serde_json::json!(label);
+        }
         SharedBinding {
             principal: b.actor,
             authorization_partition: b.revision.to_string(),
             scope: serde_json::json!({"project": b.project, "workspace": b.workspace}),
-            filters: serde_json::json!({"q": b.q}),
+            filters,
             sort: "graph_owner_order,id".into(),
             page_size: b.limit,
             resource: b.kind.clone(),
@@ -80,6 +86,7 @@ mod tests {
             kind: "task".into(),
             limit: 1,
             q: None,
+            label: None,
         };
         let token = c.encode(&b, "private-upstream-cursor", 1000).unwrap();
         assert_eq!(
@@ -110,6 +117,10 @@ mod tests {
             },
             Binding {
                 q: Some("different".into()),
+                ..b.clone()
+            },
+            Binding {
+                label: Some("group:alpha".into()),
                 ..b.clone()
             },
         ] {

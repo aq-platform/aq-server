@@ -92,6 +92,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/api/human/overview/tasks", get(overview::read))
         .route("/api/human/work/tasks", get(all_tasks))
+        .route("/api/human/work/label-progress", get(label_progress))
         .route(
             "/api/human/projects/{project}/tasks",
             get(tasks).post(commands::create),
@@ -161,6 +162,8 @@ struct Page {
     limit: Option<u16>,
     cursor: Option<String>,
     q: Option<String>,
+    /// Task lists only: an exact label.
+    label: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -345,6 +348,21 @@ impl Runtime {
             .query(query);
         self.human_response(request, max).await
     }
+    /// Requires an optional Graph read feature (`GET /v1/capabilities`). A
+    /// Graph that predates it answers 404 and may ignore an unknown label, so
+    /// a filtered read is unavailable there rather than silently unfiltered.
+    pub(super) async fn require_capability(&self, name: &str) -> Result<()> {
+        let raw = self
+            .human_get("/v1/capabilities", &[], 4096)
+            .await
+            .map_err(|_| unavailable())?;
+        let listed = raw["capabilities"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == name));
+        (raw["api_version"] == "1" && listed)
+            .then_some(())
+            .ok_or_else(unavailable)
+    }
     async fn human_response(&self, request: reqwest::RequestBuilder, max: usize) -> Result<Value> {
         let bytes = aq_human_http::graph::read(request.bearer_auth(&self.token), max)
             .await
@@ -368,7 +386,11 @@ async fn all_tasks(
     >,
 ) -> Result<Json<aq_human_work::task_list::Reply>> {
     let Query(q) = q.map_err(|_| invalid())?;
+    q.check().map_err(work_error)?;
     let graph = runtime(&s)?;
+    if q.label().is_some() {
+        graph.require_capability("task-list.label").await?;
+    }
     let url = graph.url.join("/v1/task-list").map_err(|_| unavailable())?;
     task_list::read(
         task_list::ReadAt {
@@ -385,6 +407,34 @@ async fn all_tasks(
                 .map_err(|_| task_list::Error::Unavailable)
         },
     )
+    .await
+    .map(Json)
+    .map_err(work_error)
+}
+/// Task progress by label across the owner's Graph-bound projects.
+async fn label_progress(
+    State(s): State<AppState>,
+    Extension(r): Extension<Arc<ReadRuntime>>,
+    RequireOwner(u): RequireOwner,
+    q: std::result::Result<
+        Query<aq_human_work::label_progress::Query>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<aq_human_work::label_progress::Reply>> {
+    let Query(q) = q.map_err(|_| invalid())?;
+    q.check().map_err(work_error)?;
+    let graph = runtime(&s)?;
+    let url = graph
+        .url
+        .join("/v1/label-progress")
+        .map_err(|_| unavailable())?;
+    aq_human_work::label_progress::read(&r.pool, work_owner(&u), q, async |body| {
+        // A Graph without the read answers 404: unavailable, as any failure.
+        graph
+            .human_response(graph.client.post(url).json(&body), 1_048_576)
+            .await
+            .map_err(|_| task_list::Error::Unavailable)
+    })
     .await
     .map(Json)
     .map_err(work_error)
@@ -411,10 +461,12 @@ async fn list(
     kind: &str,
 ) -> Result<Json<Envelope>> {
     let limit = page.limit.unwrap_or(25);
+    let label = page.label.as_deref();
     if !(1..=64).contains(&limit)
         || page.q.as_ref().is_some_and(|q| {
             q.trim().is_empty() || q.len() > 256 || q.chars().any(char::is_control)
         })
+        || label.is_some_and(|l| kind != "task" || !aq_human_work::valid_label(l))
     {
         return Err(invalid());
     }
@@ -427,6 +479,7 @@ async fn list(
         kind: kind.into(),
         limit,
         q: page.q.clone(),
+        label: page.label.clone(),
     };
     let mut query = vec![
         ("kind".into(), kind.into()),
@@ -442,8 +495,13 @@ async fn list(
         query.push(("q".into(), q))
     }
     let endpoint = if binding.q.is_some() {
+        // Graph search has no label filter: AQ keeps only labelled results below.
         "search"
     } else {
+        if let Some(label) = label {
+            runtime(state)?.require_capability("nodes.label").await?;
+            query.push(("label".into(), label.into()));
+        }
         "nodes"
     };
     let raw = runtime(state)?
@@ -464,6 +522,17 @@ async fn list(
     let mut items = Vec::new();
     for value in rows {
         let raw = value;
+        let labelled = |l: &str| {
+            raw["labels"]
+                .as_array()
+                .is_some_and(|labels| labels.iter().any(|v| v == l))
+        };
+        match label {
+            Some(l) if !labelled(l) && binding.q.is_some() => continue,
+            // Graph's /nodes returned a row without the label it was asked for.
+            Some(l) if !labelled(l) => return Err(unavailable()),
+            _ => {}
+        }
         let mut value = node(raw, binding.workspace, kind)?;
         if !seen.insert(value["id"].as_str().ok_or_else(unavailable)?.to_owned()) {
             return Err(unavailable());
@@ -513,6 +582,7 @@ pub(crate) async fn search_display(
             limit: Some(32),
             cursor: None,
             q: Some(q.into()),
+            label: None,
         },
         kind,
     )

@@ -555,6 +555,61 @@ fn forward_refuses_an_undeclared_query_param() {
         )
         .unwrap();
     assert_eq!(f.uri, format!("/api/human/projects/{p}/tasks?limit=5"));
+    let labelled = list
+        .forward(
+            list.owner.as_ref().unwrap(),
+            &req(json!({"project_id":p,"label":"group:alpha"})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        labelled.uri,
+        format!("/api/human/projects/{p}/tasks?label=group%3Aalpha")
+    );
+    // Knowledge lists take no label.
+    let knowledge = r.get("knowledge.list").unwrap();
+    let refused = knowledge.forward(
+        knowledge.owner.as_ref().unwrap(),
+        &req(json!({"project_id":p,"label":"group:alpha"})),
+        None,
+    );
+    assert_eq!(refused, Err(BuildError("unknown param")));
+}
+
+#[test]
+fn label_progress_is_an_owner_only_read_of_the_owner_route() {
+    let r = Registry::new(&actions()).unwrap();
+    let c = r.get("task.label_progress").unwrap();
+    assert!(c.owner_only());
+    assert_eq!(c.kind, Kind::Read);
+    // Like other owner reads: no agent route; supervisors only through the owner bridge.
+    assert!(c.agent.is_none());
+    #[cfg(not(feature = "supervisor_full_access"))]
+    assert!(c.supervisor.is_none());
+    assert_eq!(c.cli(), ["task", "label-progress"]);
+    let route = c.owner.as_ref().unwrap();
+    let req = |params: Value| CommandRequest {
+        params: params.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let f = c
+        .forward(
+            route,
+            &req(json!({"label_prefix":"group:","open_only":true,"limit":100})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        f.uri,
+        "/api/human/work/label-progress?label_prefix=group%3A&limit=100&open_only=true"
+    );
+    let schema = params_schema(route, &BTreeMap::new(), c.name);
+    let properties = schema["properties"].as_object().unwrap();
+    let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    assert_eq!(names, ["label", "label_prefix", "limit", "open_only"]);
+    assert_eq!(schema["required"], json!([]));
+    let refused = c.forward(route, &req(json!({"workspace_ids":[]})), None);
+    assert_eq!(refused, Err(BuildError("unknown param")));
 }
 
 fn action_registry() -> Registry {
