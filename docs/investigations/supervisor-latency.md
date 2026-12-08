@@ -257,3 +257,81 @@ changed, so runtime test suites and feature-variant Clippy runs were not run.
 Real-session measurement, deployment verification and dashboard rendering were
 not exercised; their absence is documented above, not counted as a passing
 runtime check. Build artifacts and dependency downloads are under `/tmp`.
+
+## Measurement follow-up: 2026-12-08
+
+Assigned task: `87730f89-2a0b-4ef7-814b-909813d65b32`, content revision 6.
+This section records the follow-up attempt, not a repeat of the parent task.
+The verification table above belongs to the earlier investigation; those
+commands and passes are not claimed as checks run by this follow-up.
+
+### Current evidence coverage
+
+At 02:04 UTC, `/opt/aq/bin/aq commands` returned the agent-scoped catalog;
+`/opt/aq/bin/aq whoami` confirmed task-subtree messaging and project knowledge,
+task and result reads. The catalog exposes neither `session.events`,
+`session.usage`, `platform.diagnostics`, supervisor inspection nor server/fleet
+deployment reads. This attempt's session ID is a worker identity, not a mapping
+to either persistent supervisor. No alternate principal or endpoint was used.
+
+The following scoped reads all exited 0, with no further result pages:
+
+| Exact command | Returned evidence |
+| --- | --- |
+| `/opt/aq/bin/aq task show 87730f89-2a0b-4ef7-814b-909813d65b32 --json` | Confirmed the assigned measurement task and criterion, revision 6 |
+| `/opt/aq/bin/aq knowledge search 'supervisor latency' --limit 20 --json` | Three task records: parent, this follow-up and an admission investigation; no message/reply samples |
+| `/opt/aq/bin/aq knowledge search '2d7f4b91' --limit 20 --json` | Parent and this follow-up only; no deployment attestation |
+| `/opt/aq/bin/aq knowledge search 'session.events' --limit 20 --json` | Parent, this follow-up and a worker-observation authorization task; no supervisor telemetry export |
+| `/opt/aq/bin/aq comment list --json` | Empty comment thread for this follow-up |
+
+The reads were observed at 02:04:20–02:04:30 UTC on 2026-12-08. A complete
+authorized search projection describes search coverage only; it does not mean
+the telemetry or fleet is observable. The other tasks are context, not evidence
+of supervisor latency and not additional work undertaken here.
+
+| Scope / metric | Result | Coverage limit |
+| --- | --- | --- |
+| Global owner-message / first-post pairs | n = 0; IDs and timestamps unavailable | No authorized conversation/session export |
+| Project owner-message / first-post pairs | n = 0; IDs and timestamps unavailable | Same gap; no project-supervisor session mapping |
+| End-to-end and component p50 / p95 | Undefined for both scopes | Empty sample sets, not zero latency |
+| Delivery, idle wait/throttle, startup/resume, model, tool and post intervals | Unmeasured for both scopes | No correlated event boundaries; no interval totals were added |
+| Input / cached / output tokens, cache-hit ratio, context tokens and notes bytes | Unknown for both scopes | No usage snapshots; defaults in the earlier source observations are not measurements |
+| Warm / adopted / resumed / fresh distribution | Unknown | No lifecycle observations |
+| Deployed server revision / fleet revision vs `2d7f4b91` | Unverified independently for both components | No deployment read or revision ancestry evidence |
+
+### Wake-fix verification boundary
+
+Source inspection reconfirms the intended mechanisms, but cannot establish
+absence of repeated wakes in a deployed session:
+
+* `crates/aq-supervisor-host/src/session/deliver.rs::Delivery::read` selects
+  the newest immutable journal by sequence. `Controller::deliver` merges SQL
+  cursors before checking idle, then journals both advanced cursors before
+  projecting them and pasting. These are the relevant crash/adoption boundaries.
+  `tests/supervisor_session/delivery_journal.rs` contains
+  `recovery_prefers_an_input_journal_over_a_stale_checkpoint`; it checks local
+  recovery without a paste, not fleet adoption or SQL recovery end to end.
+* `crates/aq-playbook-domain/src/supervisor_digest.rs::finding_set` excludes
+  changing counts/ages; `should_deliver` rejects the last delivered identity.
+  `supervisor_digest/store.rs::compose_one` loads that identity from rows with
+  `message_id IS NOT NULL` under a per-conversation transaction lock.
+  `supervisor_digest/tests.rs::an_unchanged_finding_set_gives_no_delivery`
+  covers age-only changes, quiet startup and an all-clear. Its source was read;
+  no Rust test pass or production suppression is claimed by this follow-up.
+
+To finish runtime verification, authorized evidence must correlate the same
+conversation, instance, owner/inbox cursor pair and message IDs before and after
+controller restart/adoption, including a journal-before-paste interruption.
+Retained unread mail at or below delivered cursors must generate no new pointer;
+a later message must still wake the session. For digests, retain composition
+times, finding identities and delivered message IDs over at least two due
+intervals with unchanged findings, plus a changed set and one all-clear.
+Check global and project scopes separately. A repeated pointer text alone,
+or a quiet interval without a due composition, is insufficient verification.
+
+No real samples or deployed attestations were obtained. The explicit sample
+coverage limit is established, but the criterion's measured breakdown,
+percentiles/usage and runtime wake verification remain unmet. Completing those
+requires scoped supervisor telemetry and independent server/fleet revision
+evidence. No production behavior, task state, follow-up drafts or deployment
+was changed in this attempt.
