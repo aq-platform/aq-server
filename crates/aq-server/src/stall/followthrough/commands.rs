@@ -457,9 +457,22 @@ fn refusal_reason(status: StatusCode, body: &Value) -> String {
     }
 }
 
+/// `reconciled` counts the operations recovery moved on (task 5d1e2f30); a
+/// receipt that moved none is refused with the first reason it gives.
 fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
     match body["reconciled"].as_u64() {
-        Some(0) => Ok(refused("the driver found no operations to reconcile")),
+        Some(0) => {
+            let first = &body["unresolved"][0];
+            Ok(refused(&match first["reason"].as_str() {
+                Some(reason) => format!(
+                    "the driver advanced no operation: {} {} is {}: {reason}",
+                    first["command"].as_str().unwrap_or("operation"),
+                    first["operation"].as_str().unwrap_or_default(),
+                    first["status"].as_str().unwrap_or("unresolved"),
+                ),
+                None => "the driver found no operations to reconcile".into(),
+            }))
+        }
         Some(_) => Ok(Outcome::Done),
         None => anyhow::bail!("driver recovery receipt omitted its count"),
     }
@@ -480,6 +493,13 @@ mod tests {
             Outcome::Done
         );
         assert!(driver_recovery_outcome(&json!({})).is_err());
+        let stuck = json!({"reconciled":0,"attempted":1,"unresolved":[{
+            "operation":"intent-1","command":"branch.publish","status":"unknown",
+            "reason":"operation expired"}]});
+        let Outcome::Refused { reason } = driver_recovery_outcome(&stuck).unwrap() else {
+            panic!("an attempt that moved nothing is refused");
+        };
+        assert!(reason.contains("branch.publish intent-1 is unknown: operation expired"));
     }
 
     #[test]

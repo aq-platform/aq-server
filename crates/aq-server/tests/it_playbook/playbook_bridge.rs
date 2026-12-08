@@ -2576,6 +2576,46 @@ async fn finished_playbook_rows_are_deleted_down_to_keep_finished() {
     assert_eq!(kept, [4, 5]);
 }
 
+/// Task 5d1e2f30: a pruned row that another table references without
+/// `ON DELETE CASCADE` fails the whole statement (foreign key violation, read
+/// as playbook_storage_unknown), so that table is never pruned again. Every
+/// such reference must be excluded by the table's statement.
+#[tokio::test]
+async fn retention_never_deletes_a_referenced_row() {
+    let e = setup().await;
+    let references: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT c.confrelid::regclass::text,c.conrelid::regclass::text,a.attname::text \
+         FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey) \
+         WHERE c.contype='f' AND c.confdeltype<>'c' AND c.confrelid::regclass::text=ANY($1) \
+         AND c.conrelid::regclass::text<>ALL($1)",
+    )
+    .bind(TABLES.as_slice())
+    .fetch_all(&e.f.db.pool().await)
+    .await
+    .unwrap();
+    assert!(
+        references
+            .iter()
+            .any(|(_, from, _)| from == "retained_publication_dispatches"),
+        "{references:?}"
+    );
+    for (table, from, column) in references {
+        let (_, sql) = aq_playbook_host::retention::TABLES
+            .iter()
+            .find(|(name, _)| *name == table)
+            .unwrap();
+        let guard = format!("FROM {from} r WHERE ");
+        let at = sql
+            .find(&guard)
+            .unwrap_or_else(|| panic!("{table} is pruned past {from}.{column}"));
+        let clause = &sql[at..at + sql[at..].find(')').unwrap()];
+        assert!(
+            clause.contains(&format!("r.{column}=")),
+            "{table} is pruned past {from}.{column}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn rows_in_progress_or_held_survive_deletion() {
     let e = setup().await;
