@@ -2,7 +2,7 @@
 //! ordered projects, failed-attempt replacement within budget, and an exact
 //! commit frozen at offer time. It never calls a model provider.
 use super::{
-    artifacts::{ArtifactBody, RetainedSet, canonical},
+    artifacts::{ArtifactBody, canonical, retain_request},
     build, compose, fairness, now, on_heap, publication, refused,
 };
 use crate::{
@@ -224,20 +224,15 @@ async fn reservation(
     }
     // Original proposal remains Context. Final Source owner publication is a
     // separate receipt of the actual admission observation, not the Git bundle.
-    let mut proposals = RetainedSet::new(
-        project,
-        now(state)?
-            .checked_add(7 * 86_400_000)
-            .ok_or_else(|| refused("source reservation retention deadline overflow"))?,
-    );
-    let artifact_body = ArtifactBody::new(
+    let until = now(state)?
+        .checked_add(7 * 86_400_000)
+        .ok_or_else(|| refused("source reservation retention deadline overflow"))?;
+    let body = ArtifactBody::new(
         ArtifactKind::Context,
         observed.artifact.clone(),
         &observed.bytes,
     );
-    proposals
-        .retain(state, OwnerKind::SourceRetention, artifact_body)
-        .await?;
+    let proposal = retain_request(project, until, OwnerKind::SourceRetention, body)?;
     let binding = &compiled.frozen.project.binding;
     let identity = source::repository_identity(
         state,
@@ -245,7 +240,7 @@ async fn reservation(
         binding.repository_binding_generation,
     )
     .await?;
-    source_exports::reserve(
+    source_exports::reserve_with_observation(
         state,
         source_exports::Request {
             schema_version: 1,
@@ -262,6 +257,7 @@ async fn reservation(
             source_retention_handle: observed.retention_handle,
             source_observation: observed.artifact,
         },
+        Some(proposal),
     )
     .await
     .map_err(export_error)

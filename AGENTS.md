@@ -162,7 +162,7 @@ crate's lib lines may not be higher than on main.
 | Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
-**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery implementation changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the four image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Pushes to main and manual CI runs always exercise the full suite. Run affected tests locally before handing off.
+**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the four image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Pushes to main and manual CI runs always exercise the full suite. Run affected tests locally before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):

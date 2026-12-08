@@ -141,6 +141,23 @@ impl Composition<'_> {
         }
         self.validate_placement(context)?;
         let (credential, delivery) = self.delivery(input)?;
+        if harness.harness == "antigravity" {
+            use crate::harness_catalog::{AntigravityRoute, validate_antigravity_model};
+            let refuse = |e| {
+                (
+                    CandidateState::Unsupported,
+                    crate::placement::antigravity_reason(e),
+                )
+            };
+            validate_antigravity_model(candidate.model).map_err(refuse)?;
+            AntigravityRoute::resolve(candidate.provider, credential.kind).map_err(refuse)?;
+            if delivery.is_none() {
+                return Err((
+                    CandidateState::MissingCredentials,
+                    "antigravity_api_key_lease_required",
+                ));
+            }
+        }
         let native_reasoning = self.reasoning(policy)?;
         let resources = self.resources(input, policy)?;
         let estimate = input.estimates.iter().find(|e| {

@@ -23,6 +23,7 @@ fn material_config(
             kind,
             allowed_backends,
             credential: aq_selection::AuthorizedCredential {
+                kind: Default::default(),
                 profile: choice.credential_profile.clone(),
                 provider: choice.provider.clone(),
                 account_reference: choice.account_reference.clone(),

@@ -25,6 +25,26 @@ class Selection(unittest.TestCase):
         with self.assertRaises(ValueError):
             select(command, "domains", [])
 
+    def test_supervisor_inbox_keeps_rust_coverage_and_defers_image_exercises(self):
+        changes = [
+            "crates/aq-supervisor-control/src/read/inbox.rs",
+            "crates/aq-supervisor-host/src/session/deliver.rs",
+            "crates/aq-supervisor-host/src/session/goal.rs",
+            "crates/aq-supervisor-host/src/session/global_role.txt",
+            "crates/aq-supervisor-host/src/session/project_role.txt",
+            "crates/aq-supervisor-host/tests/fixtures/fake-cli.sh",
+            "crates/aq-supervisor-host/tests/supervisor_session/deliver.rs",
+            "docs/implementation/supervisor-inline-inbox.md",
+        ]
+        self.assertEqual(classify(changes), ("rust", []))
+        for path in changes:
+            with self.subTest(path=path):
+                self.assertEqual(classify([path]), ("rust", []))
+        for path in ["crates/aq-supervisor-host/src/session.rs",
+                     "crates/aq-supervisor-host/tests/fixtures/install.sh",
+                     "docs/implementation/supervisor-data.json", "Dockerfile"]:
+            self.assertEqual(classify([*changes, path]), ("full", []))
+
     def test_mixed_changes_take_broader_scope(self):
         docs = "docs/operations/install.md"
         schema = "crates/aq-server/tests/it_schema/example.rs"
