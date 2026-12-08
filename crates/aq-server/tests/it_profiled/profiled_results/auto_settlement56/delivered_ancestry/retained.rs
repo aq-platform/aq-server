@@ -175,7 +175,29 @@ async fn no_grant_ancestry_refreshes_the_exact_main_and_keeps_the_fences() {
     let old = case.latest().await;
     let edited = case.remote.write("f", "edited again\n").commit();
     held.env.f.time.fetch_add(1, Ordering::SeqCst);
-    assert_eq!(case.latest().await, old, "remote advanced without an offer");
+    // A supervisor repo.sync can advance central Git without recording a main sync.
+    {
+        let central = held.git.repo.lock().unwrap();
+        let central = central.as_ref().unwrap();
+        central.git(&[
+            "fetch",
+            "-q",
+            "--no-tags",
+            case.remote.0.path().to_str().unwrap(),
+            &case.scope.reference,
+        ]);
+        central.git(&["update-ref", &case.scope.reference, "FETCH_HEAD"]);
+        assert_eq!(central.oid(&case.scope.reference), edited);
+    }
+    let pool = held.env.f.db.pool().await;
+    assert_eq!(
+        main_sync::latest(&pool, &case.scope)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&old),
+        "central Git advanced while the recorded sync stayed stale"
+    );
     held.refused(
         case.receipt(&old.head, 0),
         "published_head is not the latest synced main",
