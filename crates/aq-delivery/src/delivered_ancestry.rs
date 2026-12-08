@@ -540,6 +540,57 @@ pub fn survival(original: &[u8], later: &[u8]) -> Survival {
     }
 }
 
+/// An exact path whose later text edit needs an explicit review.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Overlap {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// List every ambiguous path that can be reviewed. A malformed patch, a
+/// reverted change or a removed path cannot be cleared by this review.
+pub(crate) fn reviewable_overlaps(
+    original: &[u8],
+    later: &[u8],
+) -> Result<Vec<Overlap>, &'static str> {
+    let parse_error = |(why, _): Refusal| why;
+    let original = transitions(original, Intermediate::After).map_err(parse_error)?;
+    let later = transitions(later, Intermediate::Before).map_err(parse_error)?;
+    let mut paths = Vec::new();
+    for (path, then) in &original {
+        let Some(next) = later.get(path) else {
+            continue;
+        };
+        match judge(then, next)? {
+            Judged::Intact => {}
+            Judged::Reverted => return Err("an original change was reverted"),
+            Judged::Ambiguous(_)
+                if then
+                    .edits
+                    .as_ref()
+                    .zip(next.edits.as_ref())
+                    .is_some_and(|(first, later)| first.undone_by(later)) =>
+            {
+                return Err("an original change was reverted");
+            }
+            Judged::Ambiguous(reason) if next.edits.is_some() => {
+                let path = std::str::from_utf8(path).map_err(|_| "path is not valid UTF-8")?;
+                paths.push(Overlap {
+                    path: path.into(),
+                    reason,
+                });
+            }
+            Judged::Ambiguous(_) => {
+                return Err("an original path was removed or is not reviewable as text");
+            }
+        }
+    }
+    if !(1..=32).contains(&paths.len()) {
+        return Err("expected between one and 32 overlapping paths");
+    }
+    Ok(paths)
+}
+
 /// Every later change of a path the original changed, judged against the
 /// original as [`survival`] judges it, but naming each ambiguous path rather
 /// than only the first. An exact revert or an unreadable patch still decides

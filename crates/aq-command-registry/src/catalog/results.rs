@@ -53,6 +53,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     read(
+        "result.delivery.overlap.show",
+        op::RESULT_READ,
+        TargetRule::Own,
+        "Read the original retained patch, later patch, exact overlapping paths, pinned criteria and current main CI for a fast-forward review, or its recorded settlement",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap",
+        &[],
+    ))),
+    owner_write(
+        "result.delivery.overlap.accept",
+        "result.delivery.overlap.accept",
+        "Record fulfillment evidence for every pinned criterion and overlapping path on exact fast-forward main with passing behavior tests and trusted main CI",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","review_digest","acceptance","commands","reviewed_paths"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"review_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}}},"reviewed_paths":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}}}}"#,
+        ),
+    ),
+    read(
         "result.publication.show",
         op::RESULT_READ,
         TargetRule::Own,

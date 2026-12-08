@@ -949,6 +949,8 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.delivery.merged",
         "result.delivery.correction.show",
         "result.delivery.correction.accept",
+        "result.delivery.overlap.show",
+        "result.delivery.overlap.accept",
     ] {
         let c = r.get(name).unwrap();
         assert!(c.agent.is_none(), "no agent mutation capability is added");
@@ -998,6 +1000,30 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
             "revision"
         ]
     );
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn published_overlap_commands_match_the_scoped_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    for name in [
+        "result.delivery.overlap.show",
+        "result.delivery.overlap.accept",
+    ] {
+        let entry = |doc: &Value| {
+            doc["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(entry(&generated), entry(&published));
+    }
 }
 
 #[test]
