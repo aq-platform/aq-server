@@ -236,7 +236,7 @@ slot and node allocation unchanged.
 
 ### Recover sealed receipts for a held attempt
 
-A supervisor with the enqueue scope can use `worker.receipt_recovery.request` with the diagnosed target, an operation UUID and a reason. The server checks project ownership against the historical launch, matches the current worker hold, and dispatches only to an enrolled receiver advertising `receipt_recovery_v1`. The reason is kept in the server audit. The worker resolves its own local profile and handles the exact attempt through its sealed journal.
+A supervisor with the enqueue scope can use `worker.receipt_recovery.request` with the diagnosed target, an operation UUID and a reason. The server checks project ownership against the historical launch, checks for a current worker hold or a recorded stop with released compute and a retained task claim, and dispatches only to an enrolled receiver advertising `receipt_recovery_v1`. The reason is kept in the server audit. The worker resolves its own local profile and handles the exact attempt through its sealed journal.
 
 Read `worker.receipt_recovery.show` with the same operation UUID to see the replayed items, release, delivery handoff or refusal. Repeat the same request after a lost response. A reported handoff is checked against the current central report and its delivery facts. A successful recovery also requires positive compute release. Task completion and decisions continue through their ordinary settlement paths.
 

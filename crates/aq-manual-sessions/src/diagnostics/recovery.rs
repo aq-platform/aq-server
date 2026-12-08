@@ -66,7 +66,11 @@ pub async fn request(
     held_slot::require_project(scope, project)?;
     let project = project.ok_or_else(missing)?;
     let at = now();
-    let (boot, since, blocker) = match req.target.current_hold(conn, None, at).await? {
+    let (boot, since, blocker) = match req
+        .target
+        .current_hold(conn, None, at, held_slot::Purpose::ReceiptRecovery)
+        .await?
+    {
         Hold::Missing(why) => (None, None, Some(why)),
         Hold::Present { boot, since } => (
             Some(boot),
@@ -103,7 +107,10 @@ pub(super) async fn dispatch(
     let why = if target.project(conn).await? != Some(job.try_get("project_id")?) {
         Some("assignment_changed")
     } else {
-        match target.current_hold(conn, boot, at).await? {
+        match target
+            .current_hold(conn, boot, at, held_slot::Purpose::ReceiptRecovery)
+            .await?
+        {
             Hold::Missing(why) => Some(why),
             Hold::Present { since, .. } if since != job.try_get("hold_since_ms")? => {
                 Some("hold_changed")

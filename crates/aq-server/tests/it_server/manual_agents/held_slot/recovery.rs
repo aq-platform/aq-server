@@ -134,3 +134,46 @@ pub(super) async fn after_release(
     expected["kind"] = json!("receipt_recovery_cached_v1");
     assert_eq!(cached, expected);
 }
+
+pub(super) async fn archived(
+    app: &Router,
+    token: &str,
+    supervisor: &str,
+    target: &Value,
+    pool: &sqlx::PgPool,
+) {
+    let attempt: Uuid = serde_json::from_value(target["expected_attempt_id"].clone()).unwrap();
+    let node: Uuid = serde_json::from_value(target["node_id"].clone()).unwrap();
+    // Seed only the stopped and released boundary left by the prior assignment.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_stopped_receipts(attempt_id,node_id,operation_id,request_bytes,request_digest,proof_bytes,proof_digest,receipt_bytes,before_record_revision,before_grant_revision) VALUES($1,$2,gen_random_uuid(),'{}',encode(sha256('{}'::bytea),'hex'),'{}',encode(sha256('{}'::bytea),'hex'),'{}',1,1)")
+        .bind(attempt).bind(node).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE execution_attempt_compute SET released=true WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE worker_receipt_recoveries SET expires_at_ms=requested_at_ms+1 WHERE result IS NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let features = "receipt_recovery_v1,receipt_recovery_cached_v1";
+    poll(app, token, features, &json!({})).await;
+    let id = Uuid::new_v4();
+    let request = json!({"operation_id":id,"target":target,"reason":"Recover the stopped attempt from its archive"});
+    let (status, queued) =
+        supervised(app, supervisor, "worker.receipt_recovery.request", request).await;
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let (_, job) = poll(app, token, features, &json!({})).await;
+    assert_eq!(job["kind"], "receipt_recovery_v1");
+    assert_eq!(job["expected_attempt_id"], target["expected_attempt_id"]);
+    assert_eq!(job["boot_id"], target["boot_id"]);
+}

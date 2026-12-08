@@ -429,6 +429,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
             .await
             .unwrap();
     assert!(held);
+    recovery::archived(&worker, &f.credential, &supervisor, &target, &pool).await;
 }
 
 #[test]
