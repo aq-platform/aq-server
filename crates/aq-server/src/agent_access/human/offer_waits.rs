@@ -121,8 +121,52 @@ pub(super) async fn refresh(
         };
         // Delivery can change without changing Graph's task revision. Retry the
         // offer when the prerequisite gate passes; its source fence remains mandatory.
-        match aq_delivery::main_sync::OfferAncestry::load(pool, repository, task, raw).await {
-            Ok(_) => resolved = true,
+        let checked = async {
+            let required =
+                aq_delivery::main_sync::OfferAncestry::load(pool, repository, task, raw).await?;
+            if let Some(wait) = required.pending_delivery() {
+                let source = state
+                    .config
+                    .profiled_execution
+                    .as_ref()
+                    .and_then(|config| {
+                        config
+                            .projects
+                            .iter()
+                            .find(|p| p.project_id == binding.project_id)
+                    })
+                    .map(|p| &p.source);
+                let Some(runtime) = state.source_retention.as_ref() else {
+                    return Err(wait);
+                };
+                let follower = aq_delivery::main_sync::MainFollower::new(
+                    pool,
+                    &runtime.config.git_socket,
+                    || (state.clock)().timestamp_millis() as u64,
+                );
+                match source {
+                    Some(aq_admission::SourceSelection::NamedRef { reference }) => {
+                        let scope = aq_delivery::main_sync::Scope::new(
+                            binding.project_id,
+                            binding.repository_id,
+                            binding.repository_binding_generation,
+                            reference.as_str(),
+                        );
+                        follower.dependent_on(&scope, &required).await?;
+                    }
+                    Some(aq_admission::SourceSelection::Immutable { object }) => {
+                        required
+                            .verify_or_refresh(&follower, &object.hex, None)
+                            .await?;
+                    }
+                    None => return Err(wait),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match checked {
+            Ok(()) => resolved = true,
             Err(current) => {
                 // A different remaining prerequisite may still prevent an offer.
                 // Replace the old observation rather than reporting it as ready.

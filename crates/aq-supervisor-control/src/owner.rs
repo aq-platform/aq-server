@@ -42,6 +42,7 @@ pub async fn fence(
     crate::read::owner(tx, current.actor_id).await.map(Some)
 }
 
+mod activity;
 mod attempts;
 mod questions;
 
@@ -94,6 +95,7 @@ async fn project_body(
     }
     if attempts::authorize(pool, project, method, uri.path()).await?
         || attempts::authorize_routes(pool, project, method, uri.path()).await?
+        || activity::authorize(pool, project, method, uri.path()).await?
     {
         return Ok(body);
     }
@@ -135,9 +137,13 @@ fn publication_recovery(method: &Method, path: &str) -> bool {
         )
 }
 
-/// These reads are scoped by a project key in AQ storage.
+/// These reads are scoped by a project key in AQ storage. `attempt.activity`
+/// selects attempts by their launch's project, as `attempt.cancel` does.
 fn reads_own_project(project: uuid::Uuid, method: &Method, path: &str) -> bool {
-    if let Some(binding) = path.strip_suffix("/admission-capacity") {
+    if let Some(binding) = path
+        .strip_suffix("/admission-capacity")
+        .or_else(|| path.strip_suffix("/attempt-activity"))
+    {
         return reads_own_binding(project, method, binding);
     }
     reads_own_binding(project, method, path)
@@ -302,6 +308,15 @@ mod tests {
             &Method::GET,
             &format!("{own}/admission-capacity")
         ));
+        for suffix in ["admission-capacity", "attempt-activity"] {
+            let read = format!("{own}/{suffix}");
+            assert!(names_only(P, &Method::GET, &read, None), "{read}");
+            assert!(reads_own_project(P, &Method::GET, &read), "{read}");
+            let other = format!("/api/projects/{Q}/{suffix}");
+            assert!(!names_only(P, &Method::GET, &other, None), "{other}");
+            assert!(!reads_own_project(P, &Method::GET, &other), "{other}");
+            assert!(!reads_own_project(P, &Method::POST, &read), "{read}");
+        }
         assert!(!reads_own_project(P, &Method::POST, &own));
         assert!(!reads_own_project(
             P,

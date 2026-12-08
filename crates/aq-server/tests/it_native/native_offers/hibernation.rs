@@ -109,7 +109,10 @@ async fn command(c: &Case, name: &str, body: Value) -> (StatusCode, Value) {
 
 /// Accept through the route (in `prepare_request`), then prepare and receive
 /// the initial grant through `/v1/worker/profiled/prepare`.
-async fn granted(c: &mut Case, offer: &NativeOffer) -> (InitialGrantDelivery, Arc<AtomicI64>) {
+pub(super) async fn granted(
+    c: &mut Case,
+    offer: &NativeOffer,
+) -> (InitialGrantDelivery, Arc<AtomicI64>) {
     let (_, plan, request, clock) = native_offer::prepare_request(c, offer).await;
     let nonce = Uuid::new_v4();
     let response = aq_server::build_worker_router(c.env.env.state.clone())
@@ -136,7 +139,10 @@ async fn granted(c: &mut Case, offer: &NativeOffer) -> (InitialGrantDelivery, Ar
 }
 
 /// The actual Started owner for the granted predecessor.
-async fn start(c: &Case, grant: &InitialGrantDelivery) -> aq_admission::started::Request {
+pub(super) async fn start(
+    c: &Case,
+    grant: &InitialGrantDelivery,
+) -> aq_admission::started::Request {
     let state = &c.env.env.state;
     let g = &grant.original;
     let mut start: aq_admission::started::Request = serde_json::from_str(include_str!(

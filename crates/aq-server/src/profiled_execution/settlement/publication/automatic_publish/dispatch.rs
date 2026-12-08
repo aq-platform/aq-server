@@ -9,6 +9,8 @@ enum Sent {
     Recorded(Recorded),
     /// Refused because the target moved to this head; nothing was pushed.
     Moved(ObjectId, Recorded),
+    /// Another operation holds the destination; nothing was frozen or sent.
+    Blocked,
 }
 impl<'a> Prepared<'a> {
     pub(super) async fn publish(
@@ -44,6 +46,7 @@ impl<'a> Prepared<'a> {
                 Candidate::Ready(candidate) => {
                     match prepared.dispatch(delivery, candidate).await? {
                         None => return prepared.hold(state).await,
+                        Some(Sent::Blocked) => return prepared.wait(state, delivery).await,
                         Some(Sent::Recorded(recorded)) => recorded,
                         // The target moved outside this publication (for example a push to
                         // main outside AQ): re-apply the retained result on the observed
@@ -77,6 +80,20 @@ impl<'a> Prepared<'a> {
         let attempt = publication.result.report.binding.attempt_id;
         release_fence(state, attempt, publication.source_op).await?;
         Ok(Step::Held)
+    }
+    /// Held because another publication owns the destination: remembered as a
+    /// waiter, which the server resumes through this same path once the
+    /// destination is released (see `waiters`).
+    async fn wait(&self, state: &AppState, delivery: &DeliveryService) -> Result<Step> {
+        let step = self.hold(state).await?;
+        let publication = self.publication;
+        let report_id = self.target.report_id;
+        let waiter = (report_id, publication.result.report.binding.attempt_id);
+        let repository = publication.result.spec.source.repository_id;
+        let destination = (repository, self.target.policy.target.as_str());
+        let owner = waiters::wait(state, delivery, waiter, destination).await?;
+        tracing::info!(%report_id, owner = ?owner, target = %self.target.policy.target, "publication destination is held by another operation; waiting for its release");
+        Ok(step)
     }
     async fn dispatch(
         &self,
@@ -125,9 +142,7 @@ impl<'a> Prepared<'a> {
                     None => Sent::Recorded(recorded),
                 }));
             }
-            PublicationStatus::DestinationBlocked => {
-                tracing::info!(%report_id, "publication destination is held by another operation; held");
-            }
+            PublicationStatus::DestinationBlocked => return Ok(Some(Sent::Blocked)),
             PublicationStatus::RecoveryBlocked(message) => {
                 tracing::warn!(%report_id, message = %message, "aq-git recovery_blocked; held");
             }

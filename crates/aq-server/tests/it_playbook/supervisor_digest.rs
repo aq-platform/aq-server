@@ -212,6 +212,12 @@ async fn a_hold_a_repeated_failure_and_a_stuck_operation_make_one_digest_in_thre
         );
         assert_eq!(inbox(&pool, conversation).await.len(), 1);
     }
+    // The reminder follows the last delivery, even when intervening compositions were silent.
+    assert_eq!(tick(&pool, NOW + 60 * MINUTE).await.delivered, 1);
+    let mail = inbox(&pool, conversation).await;
+    assert_eq!(mail.len(), 2);
+    assert!(mail[1].1.contains(&t.held.to_string()));
+    assert_eq!(tick(&pool, NOW + 60 * MINUTE + INTERVAL).await.delivered, 0);
 }
 
 #[tokio::test]
