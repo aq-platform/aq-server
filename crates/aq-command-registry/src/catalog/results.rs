@@ -65,7 +65,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.publication.reconcile",
         "result.publication.reconcile",
-        "Recover a receipt for an exact retained result by observation only; never publishes, forces, releases or accepts",
+        "Recover a receipt for an exact retained result by observation, or by resuming the current dispatch's own pre-dispatch aq-git intent; never sends a new publication, forces, releases or accepts",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication/reconcile",
             &[],

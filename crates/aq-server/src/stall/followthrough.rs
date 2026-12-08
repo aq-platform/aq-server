@@ -3,6 +3,7 @@
 mod admission;
 mod ancestry;
 mod commands;
+mod handoffs;
 mod observe;
 
 use super::xact_lock::{self, GuardError};
@@ -130,6 +131,13 @@ async fn reconcile(
     let now = u64::try_from((state.clock)().timestamp_millis())?;
     let mut ledger = load(pool).await?;
     let actors = commands::authorities(pool).await?;
+    let handoff_backlog = match handoffs::sweep(state, graph, &actors, now.try_into()?).await {
+        Ok(backlog) => backlog,
+        Err(error) => {
+            tracing::warn!(%error, "technical handoff scan deferred");
+            false
+        }
+    };
     // An installation with no enabled supervisors starts no recovery. An
     // existing finding can still be verified while its supervisor is stopped.
     if actors.is_empty() && ledger.findings.is_empty() && ledger.outbox.is_empty() {
@@ -199,7 +207,7 @@ async fn reconcile(
     let wake = ledger.next_wake_ms(&obs);
     let next = wake.map_or(SCAN, |at| Duration::from_millis(at.saturating_sub(now)));
     Ok(if ledger.outbox.is_empty() {
-        if capacity_changed {
+        if capacity_changed || handoff_backlog {
             Duration::from_secs(1)
         } else {
             next.clamp(Duration::from_secs(1), SCAN)

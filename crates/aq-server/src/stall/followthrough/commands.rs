@@ -29,8 +29,8 @@ const PLAYBOOK_COMMANDS: &[&str] = &["playbook.event.retry", "playbook.driver.re
 /// The same owner approval and scope as the supervisor owner bridge. Shared
 /// Graph workspaces and installation-wide playbook control require global scope.
 pub(super) struct Authority {
-    actor_id: Uuid,
-    can_write: bool,
+    pub(super) actor_id: Uuid,
+    pub(super) can_write: bool,
 }
 
 pub(super) async fn authorities(pool: &PgPool) -> Result<BTreeMap<Actor, Authority>> {

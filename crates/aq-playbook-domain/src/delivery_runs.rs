@@ -213,6 +213,7 @@ impl DeliveryRuns<'_> {
             text,
             longest_check_wait_ms: waits("pull_request.await_checks")
                 .map(|l| l.longest_check_wait_ms),
+            pr_head_owner_id: limits.and_then(|l| l.pr_head_owner_id),
             check_log_bytes: limits.map(|l| l.check_log_bytes),
             longest_merge_queue_wait_ms: waits("pull_request.merge")
                 .map(|l| l.longest_merge_queue_wait_ms),
@@ -221,6 +222,7 @@ impl DeliveryRuns<'_> {
                 "branch.publish"
                     | "pull_request.merge"
                     | "pull_request.await_checks"
+                    | "pull_request.close"
                     | aq_playbook_host::RENUMBER_MIGRATIONS
             ) {
                 self.operations.target(subject.project).await?
@@ -376,7 +378,7 @@ impl DeliveryRuns<'_> {
             }
         }
 
-        delivery::run_step(
+        let completion = delivery::run_step(
             self.pool,
             db,
             delivery::DeliveryRuntime {
@@ -387,7 +389,42 @@ impl DeliveryRuns<'_> {
             now,
         )
         .await
-        .map_err(delivery_error)
+        .map_err(delivery_error)?;
+        if completion
+            .as_ref()
+            .is_some_and(|c| c.diagnostic == Some(delivery::PR_HEAD_HOLD))
+            && let Ok(origin) =
+                serde_json::from_value::<ResultReady>(request["result_ready"].clone())
+        {
+            let held = delivery_decisions::record(
+                db,
+                &delivery_decisions::Decision {
+                    task: origin.task_id,
+                    result: origin.result_id,
+                    decision: "held",
+                    reason: Some(delivery::PR_HEAD_HOLD),
+                    detail: None,
+                    update_from_main: None,
+                },
+                now,
+            )
+            .await?;
+            if !held {
+                // A replay can encounter another head change while recovering
+                // an earlier delivery hold. Preserve unrelated owner holds.
+                sqlx::query(
+                    "UPDATE delivery_decisions SET reason=$2,decided_at_ms=$3
+                     WHERE result_id=$1 AND decision='held'
+                     AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out')",
+                )
+                .bind(origin.result_id)
+                .bind(delivery::PR_HEAD_HOLD)
+                .bind(now)
+                .execute(&mut **db)
+                .await?;
+            }
+        }
+        Ok(completion)
     }
 }
 
