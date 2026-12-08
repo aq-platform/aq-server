@@ -484,6 +484,9 @@ fn a_finding_cleared_while_down_is_verified_on_the_next_reconciliation() {
     let restored = Ledger::from_bytes(&l.to_bytes()).expect("readable");
     assert_eq!(restored, l);
     let mut l = restored;
+    for t in [B, C, D] {
+        set(&mut obs, t, TaskState::Ready);
+    }
     obs.transitions.clear();
     obs.now_ms += 3 * MIN;
     assert!(runs(&step(&mut l, &obs, &policy)).is_empty());
@@ -494,9 +497,6 @@ fn a_finding_cleared_while_down_is_verified_on_the_next_reconciliation() {
     );
     // Ready but not picked up in time: the waiting tasks' supervisor is
     // told, not the owner.
-    for t in [B, C, D] {
-        set(&mut obs, t, TaskState::Ready);
-    }
     obs.now_ms += policy.pickup_ms;
     let effects = step(&mut l, &obs, &policy);
     assert_eq!(escalations(&effects), 0);
@@ -1008,8 +1008,13 @@ fn a_downstream_stall_is_grouped_under_the_upstream_cause() {
         )]
     );
     // When A1's cause clears, B's grouped finding resolves with it.
+    set(&mut obs, B, TaskState::Ready);
+    set(&mut obs, C, TaskState::Ready);
     obs.transitions.clear();
     obs.now_ms += MIN;
+    step(&mut l, &obs, &policy);
+    assert!(matches!(l.findings[&b].status, Status::Resolved { .. }));
+    obs.now_ms += policy.pickup_ms;
     step(&mut l, &obs, &policy);
     assert!(matches!(l.findings[&b].status, Status::Resolved { .. }));
 }
@@ -1111,6 +1116,7 @@ fn result_ready_with_waiter_requires_clearance_and_pickup() {
     let a2 = finding_of(&l, A2).id;
     assert!(l.findings[&a2].affected.contains_key(&D));
     // Delivered: the finding verifies, and resolves on D's pickup as before.
+    set(&mut obs, D, TaskState::Ready);
     obs.transitions.clear();
     obs.now_ms += MIN;
     step(&mut l, &obs, &policy);
@@ -1135,6 +1141,7 @@ fn verifying_result_ready_cannot_resolve_while_same_result_still_blocks() {
     let a2 = finding_of(&l, A2).id;
     let mut held = obs.transitions[0].clone();
     // One sweep misses the transition: the finding verifies.
+    set(&mut obs, D, TaskState::Ready);
     obs.transitions.clear();
     obs.now_ms += MIN;
     step(&mut l, &obs, &policy);
