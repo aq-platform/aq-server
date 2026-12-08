@@ -18,6 +18,7 @@ use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 mod deliverable;
+pub(super) mod failed_checkpoint;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 mod reviewed_revision;
@@ -250,7 +251,8 @@ pub async fn record_replacement_facts(
     state: &AppState,
     report_id: Uuid,
 ) -> Result<ReplacementFacts> {
-    replacement_facts(state, report_id, false, None).await
+    let (facts, _) = Box::pin(replacement_facts(state, report_id, false, None)).await?;
+    Ok(facts)
 }
 
 /// Task b5e1c7a3: once a verified delivery completed the task (the result's
@@ -330,14 +332,18 @@ pub(crate) async fn record_delivered_facts(
 /// Reconcile the current delivery hold supported by its recorded worker and PR outcomes.
 /// Resolve the current report from the task so an earlier result cannot authorize a retry.
 pub async fn recover_held_for_retry(state: &AppState, task: Uuid) -> Result<()> {
-    recover_held_for_retry_exact(state, task, None, None).await
+    recover_held_for_retry_exact(state, task, None, None)
+        .await
+        .map(drop)
 }
+/// The owner's retry also recovers a stopped failed result with a confirmed partial checkpoint
+/// and no delivery decision; the returned code names the proof that retry still misses.
 pub(crate) async fn recover_held_for_retry_exact(
     state: &AppState,
     task: Uuid,
     predecessor: Option<Uuid>,
     owner_operation: Option<Uuid>,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     let report = aq_delivery::git_grant::held_report(&state.store.pool, task)
         .await
         .map_err(db)?;
@@ -376,9 +382,10 @@ pub(crate) async fn recover_held_for_retry_exact(
             .await
             .map_err(db)?
     {
-        Box::pin(replacement_facts(state, report, true, owner_operation)).await?;
+        let (_, gap) = Box::pin(replacement_facts(state, report, true, owner_operation)).await?;
+        return Ok(gap.map(aq_machine_control::failed_checkpoint::Gap::code));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn replacement_facts(
@@ -386,11 +393,16 @@ async fn replacement_facts(
     report_id: Uuid,
     owner_retry: bool,
     _owner_operation: Option<Uuid>,
-) -> Result<ReplacementFacts> {
+) -> Result<(
+    ReplacementFacts,
+    Option<aq_machine_control::failed_checkpoint::Gap>,
+)> {
     use crate::execution::{
         authority::{self, hot::HotState},
         profiled::{Effects, Retention},
     };
+    use aq_machine_control::failed_checkpoint::Gap;
+    let shown = failed_checkpoint::shown_head(state, report_id, _owner_operation).await?;
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
     aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
@@ -447,6 +459,20 @@ async fn replacement_facts(
         }
         _ => None,
     };
+    // An owner's retry of a stopped failed result that no delivery decision reached: its
+    // partial checkpoint must be the confirmed task ref head before any fact is recorded.
+    let checkpoint_retry = match _owner_operation {
+        Some(operation)
+            if !reworked
+                && !platform_retry
+                && settlement.is_none()
+                && publication_retry.is_none()
+                && !view.revoked =>
+        {
+            failed_checkpoint::evidence(&mut tx, &r, operation, shown).await?
+        }
+        _ => None,
+    };
     let attempt = r.report.binding.attempt_id;
     let owner_settled = aq_profiled_state::result_reads::owner_settled(&mut tx, attempt)
         .await
@@ -459,7 +485,12 @@ async fn replacement_facts(
         effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
         changed: false,
     };
-    if !(reworked || platform_retry || publication_retry.is_some())
+    let (checkpoint_retry, gap) = match checkpoint_retry {
+        Some(Ok(evidence)) => (Some(evidence), None),
+        Some(Err(gap)) => (None, Some(gap)),
+        None => (None, None),
+    };
+    if !(reworked || platform_retry || publication_retry.is_some() || checkpoint_retry.is_some())
         || !r.is_current_report_head
         || !view.holds_task
         || !view.stopped
@@ -469,7 +500,7 @@ async fn replacement_facts(
     {
         let facts = current(&hot);
         tx.commit().await.map_err(db)?;
-        return Ok(facts);
+        return Ok((facts, gap));
     }
     let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
     changed |= settle_replacement_effects_locked(state, &mut tx, &r, &mut hot).await?;
@@ -500,6 +531,27 @@ async fn replacement_facts(
         .map_err(db)?
         .ok_or(AppError::Internal)?;
     }
+    // Recorded only with the source retained and the complete effect ledger final, so the
+    // successor receives exactly the confirmed checkpoint; nothing is published or completed.
+    let gap = match checkpoint_retry {
+        Some(evidence) if facts.source_retained && facts.effects_quiescent => {
+            graph_completion::record_noncompletion(
+                &mut tx,
+                report_id,
+                attempt,
+                (ACTOR, "rework_required", failed_checkpoint::REASON),
+                &evidence,
+                now(state)?,
+            )
+            .await
+            .map_err(db)?
+            .ok_or(AppError::Internal)?;
+            None
+        }
+        Some(_) if !facts.source_retained => Some(Gap::SourceMissing),
+        Some(_) => Some(Gap::EffectsOutstanding),
+        None => gap,
+    };
     if platform_retry && facts.source_retained && facts.effects_quiescent {
         let reason = aq_machine_control::platform_retry::REASON;
         let evidence =
@@ -527,7 +579,7 @@ async fn replacement_facts(
         }
     }
     tx.commit().await.map_err(db)?;
-    Ok(facts)
+    Ok((facts, gap))
 }
 
 async fn retain_replacement_source_locked(
