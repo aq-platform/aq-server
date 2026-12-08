@@ -87,3 +87,50 @@ pub(super) async fn exercise(
         ack["report"]
     );
 }
+
+pub(super) async fn after_release(
+    app: &Router,
+    token: &str,
+    owner: &str,
+    target: &Value,
+    pool: &sqlx::PgPool,
+    report: &mut aq_swarm::machine::MachineReport,
+) {
+    let features = "receipt_recovery_v1,receipt_recovery_cached_v1";
+    let node = serde_json::from_value(target["node_id"].clone()).unwrap();
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let slot = target["slot"].as_u64().unwrap() as u32;
+    report.observed_at_ms = now;
+    let inventory = report.slot_availability.as_mut().unwrap();
+    inventory.observed_at_ms = now;
+    inventory
+        .unavailable
+        .push(aq_dashboard_contract::UnavailableSlot {
+            slot,
+            code: "local_recovery".into(),
+            since_ms: now - 100,
+        });
+    aq_swarm::machine::record(pool, node, report, now)
+        .await
+        .unwrap();
+    poll(app, token, features, &json!({})).await;
+    let id = Uuid::new_v4();
+    let request = json!({"operation_id":id,"reason":"Finish the held attempt","target":target});
+    let (status, body) = supervised(app, owner, "worker.receipt_recovery.request", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, job) = poll(app, token, features, &json!({})).await;
+    assert_eq!(job["operation_id"], json!(id));
+    assert_eq!(job["kind"], "receipt_recovery_v1");
+    let fresh = now + 1;
+    report.observed_at_ms = fresh;
+    let inventory = report.slot_availability.as_mut().unwrap();
+    inventory.observed_at_ms = fresh;
+    inventory.unavailable.clear();
+    aq_swarm::machine::record(pool, node, report, fresh)
+        .await
+        .unwrap();
+    let (_, cached) = poll(app, token, features, &json!({})).await;
+    let mut expected = job;
+    expected["kind"] = json!("receipt_recovery_cached_v1");
+    assert_eq!(cached, expected);
+}

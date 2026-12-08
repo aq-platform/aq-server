@@ -8,7 +8,10 @@ use sqlx::{PgConnection, types::Json as DbJson};
 mod report;
 use report::Report;
 pub(super) const KIND: &str = "receipt_recovery_v1";
+pub(super) const CACHED: &str = "receipt_recovery_cached_v1";
 pub(super) const PHASE: &str = "receipt_recovery";
+// A claimed receiver command can run for 100 seconds before reporting.
+const CLAIMED_WINDOW_MS: i64 = 300_000;
 const WINDOW_MS: i64 = 60_000;
 
 #[derive(Deserialize)]
@@ -87,9 +90,10 @@ pub(super) async fn dispatch(
     conn: &mut PgConnection,
     node: Uuid,
     receiver: &str,
+    reads_cache: bool,
 ) -> Result<Option<Value>> {
     let at = now();
-    let job=sqlx::query("SELECT operation_id,target,project_id,receiver_boot_id,hold_since_ms FROM worker_receipt_recoveries
+    let job=sqlx::query("SELECT operation_id,target,project_id,receiver_boot_id,hold_since_ms,dispatched_at_ms FROM worker_receipt_recoveries
         WHERE node_id=$1 AND expires_at_ms>$2 AND result IS NULL AND unavailable_reason IS NULL AND (receiver_id IS NULL OR receiver_id=$3) FOR UPDATE")
         .bind(node).bind(at).bind(receiver).fetch_optional(&mut *conn).await?;
     let Some(job) = job else { return Ok(None) };
@@ -107,7 +111,15 @@ pub(super) async fn dispatch(
             Hold::Present { .. } => None,
         }
     };
-    if let Some(why) = why {
+    // Once the worker clears a hold, only its saved report can be requested.
+    let claimed = job.try_get::<Option<i64>, _>("dispatched_at_ms")?.is_some();
+    let cached = claimed
+        && reads_cache
+        && matches!(
+            why,
+            Some("slot_not_reported_held" | "hold_changed" | "stale_boot")
+        );
+    if let Some(why) = why.filter(|_| !cached) {
         sqlx::query(
             "UPDATE worker_receipt_recoveries SET unavailable_reason=$2 WHERE operation_id=$1",
         )
@@ -117,10 +129,10 @@ pub(super) async fn dispatch(
         .await?;
         return Ok(None);
     }
-    sqlx::query("UPDATE worker_receipt_recoveries SET receiver_id=$2,dispatched_at_ms=COALESCE(dispatched_at_ms,$3) WHERE operation_id=$1")
-        .bind(id).bind(receiver).bind(at).execute(conn).await?;
+    sqlx::query("UPDATE worker_receipt_recoveries SET receiver_id=$2,expires_at_ms=CASE WHEN dispatched_at_ms IS NULL THEN $4 ELSE expires_at_ms END,dispatched_at_ms=COALESCE(dispatched_at_ms,$3) WHERE operation_id=$1")
+        .bind(id).bind(receiver).bind(at).bind(at + CLAIMED_WINDOW_MS).execute(conn).await?;
     Ok(Some(
-        json!({"operation_id":id,"kind":KIND,"node_id":node,"boot_id":target.boot_id,"slot":target.slot,
+        json!({"operation_id":id,"kind":if cached { CACHED } else { KIND },"node_id":node,"boot_id":target.boot_id,"slot":target.slot,
         "expected_attempt_id":target.expected_attempt_id,"expected_generation":target.expected_generation}),
     ))
 }

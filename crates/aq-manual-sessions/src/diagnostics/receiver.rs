@@ -21,13 +21,15 @@ impl Receiver {
             for kind in [
                 held_slot::KIND,
                 recovery::KIND,
+                recovery::CACHED,
                 "sandbox_startup_v1",
                 "receiver_update_v1",
                 "service_restart_v1",
             ] {
                 if (id == "hosted"
                     || (id != "unknown" && kind == held_slot::KIND)
-                    || (id == "local_diagnosis" && kind == recovery::KIND))
+                    || (id == "local_diagnosis"
+                        && matches!(kind, recovery::KIND | recovery::CACHED)))
                     && advertised.split(',').any(|item| item.trim() == kind)
                 {
                     features.push(kind);

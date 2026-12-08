@@ -212,7 +212,15 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(job));
     }
-    if supports_recovery && let Some(job) = recovery::dispatch(&mut tx, node, receiver.id).await? {
+    if supports_recovery
+        && let Some(job) = recovery::dispatch(
+            &mut tx,
+            node,
+            receiver.id,
+            receiver.features.contains(&recovery::CACHED),
+        )
+        .await?
+    {
         tx.commit().await?;
         return Ok(Json(job));
     }
