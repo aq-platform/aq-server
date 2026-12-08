@@ -261,7 +261,6 @@ impl Delivery {
         old: Option<&str>,
         source: &str,
     ) -> Value {
-<<<<<<< HEAD
         self.inspect_publication_from(
             TaskOperation::new(operation, target, task),
             old,
@@ -302,7 +301,16 @@ impl Delivery {
                     .await
             }
         };
-        result.unwrap_or_else(|e| json!({"state":"unavailable","failure":failure_diagnostic(&e),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+        match result {
+            Ok(journal) => journal,
+            Err(failure) if failure.code == "operation_not_found" => {
+                json!({"state":"absent","operation_id":operation,
+                "required_action":"aq-git holds no journal of this operation. It does not prove any other operation of the result never pushed."})
+            }
+            Err(failure) => {
+                json!({"state":"unavailable","failure":failure_diagnostic(&failure),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
+            }
+        }
     }
 
     pub(crate) async fn prepare_checkpoint(
@@ -314,22 +322,6 @@ impl Delivery {
         self.git
             .prepare_checkpoint(candidate.id, &target.git, candidate.head, handle)
             .await
-=======
-        match self
-            .git
-            .inspect_publication(operation, &target.git, &task_branch(task), old, source)
-            .await
-        {
-            Ok(journal) => journal,
-            Err(failure) if failure.code == "operation_not_found" => {
-                json!({"state":"absent","operation_id":operation,
-                "required_action":"aq-git holds no journal of this operation. It does not prove any other operation of the result never pushed."})
-            }
-            Err(failure) => {
-                json!({"state":"unavailable","failure":failure_diagnostic(&failure),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
-            }
-        }
->>>>>>> refs/remotes/central/main
     }
     /// Reconcile only pending dispatched/indeterminate records of the bound original journal.
     pub async fn reconcile_publication(

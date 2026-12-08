@@ -552,7 +552,7 @@ impl SocketGit {
             });
         let receipt = if published {
             if outcome == Some("applied") {
-                json!({"outcome":"applied","target":reference,"old":params["expected_old"],"new":params["expected_source"],
+                json!({"outcome":"applied","target":reference,"old":params["expected_old"],"new":source_oid,
                     "acknowledged_at":reply["acknowledged_at"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t|t.to_rfc3339())})
             } else {
                 json!({"outcome":"already_present","observed_target":{"algorithm":"sha1","hex":sha1_hex(&reply["observed_target"])?},"caused_by_this_operation":false,

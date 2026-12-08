@@ -23,11 +23,12 @@ table. The phase registry refresh path validated and stored the report and
 its stopped origin through the common report owner, leaving the central
 receipt unbound to delivery.
 
-Successful delivery reports now bind the first confirmed checkpoint named
-in the report when there is no recorded push or push conflict. The receipt
-must match the attempt, launch binding and admitted source. The delivery
-host publishes a candidate at that exact checkpoint under the existing
-forge lease.
+Migration 0239 adds the receipt link to `delivery_pushed_results`. The
+common report writer binds the first confirmed checkpoint named in a
+successful delivery report when there is no recorded push or push conflict.
+The receipt must match the attempt, launch binding and admitted source.
+The delivery host publishes a candidate at that exact checkpoint under
+the existing forge lease.
 
 For an older, still-held result where `result.publication.show` replies
 `exact retained result not found`, an authorized owner or project supervisor

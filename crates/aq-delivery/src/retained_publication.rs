@@ -104,23 +104,6 @@ pub async fn identity(
     revision: &str,
     repository: Uuid,
 ) -> Result<Identity> {
-    identity_on(
-        &mut *pool.acquire().await?,
-        project,
-        report,
-        revision,
-        repository,
-    )
-    .await
-}
-
-async fn identity_on(
-    db: &mut PgConnection,
-    project: Uuid,
-    report: Uuid,
-    revision: &str,
-    repository: Uuid,
-) -> Result<Identity> {
     let row = sqlx::query(
         "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,p.source_receipt_id,s.artifact_id,
          (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
@@ -486,8 +469,8 @@ async fn observe(
     original: Uuid,
     actor: Uuid,
 ) -> Result<Observation> {
-    let recorded = identity_on(
-        db,
+    let recorded = self::identity(
+        &mut *db,
         identity.project_id,
         identity.report_id,
         &identity.revision,
@@ -553,12 +536,7 @@ async fn observe(
         if row.get::<Value,_>("request") != request { return Err(DeliveryError::IdempotencyConflict); }
         row.get("publisher")
     } else {
-<<<<<<< HEAD
         let journal = identity.inspect_publisher(delivery, target, original, &frozen).await;
-        sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
-            .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal).execute(pool).await?;
-=======
-        let journal = delivery.inspect_publication(target,original,identity.task_id,frozen["expected_old"].as_str(),&identity.head).await;
         let insert = sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal);
         match writer {
@@ -570,7 +548,6 @@ async fn observe(
                 insert.execute(pool).await?;
             }
         }
->>>>>>> refs/remotes/central/main
         journal
     };
     // A selected journal that proves nothing defers to the current dispatch:

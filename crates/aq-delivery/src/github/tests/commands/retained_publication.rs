@@ -61,6 +61,9 @@ async fn a_retained_checkpoint_publishes_its_exact_candidate_under_the_forge_lea
                 "acknowledged_at":"2026-12-07T00:00:00Z"})
         }
         "operation.show" => {
+            if r["params"]["target_operation_id"] != json!(operation) {
+                return json!({"error":{"code":"operation_not_found","message":"unknown operation"}});
+            }
             let mut params = expected.clone();
             if *changed.lock().unwrap() {
                 params["candidate_id"] = json!(Uuid::new_v4());
@@ -90,7 +93,20 @@ async fn a_retained_checkpoint_publishes_its_exact_candidate_under_the_forge_lea
     );
     let read =
         || delivery.inspect_publication_from(branch(), Some(&lease), &id.head, Some(candidate));
-    assert_eq!(read().await["published"], true);
+    let journal = read().await;
+    assert_eq!(journal["published"], true);
+    assert_eq!(journal["receipt"]["new"]["hex"], id.head);
+    let missing = Uuid::new_v4();
+    let absent = delivery
+        .inspect_publication_from(
+            TaskOperation::new(missing, &target, TASK),
+            Some(&lease),
+            &id.head,
+            Some(candidate),
+        )
+        .await;
+    assert_eq!(absent["state"], "absent");
+    assert_eq!(absent["operation_id"], json!(missing));
     *bad.lock().unwrap() = true;
     assert_eq!(read().await["state"], "unavailable");
     assert!(id.prepare_source(&delivery, &target).await.is_err());
@@ -101,6 +117,7 @@ async fn a_retained_checkpoint_publishes_its_exact_candidate_under_the_forge_lea
             "publish",
             "operation.show",
             "capabilities",
+            "operation.show",
             "operation.show",
             "candidate.create"
         ]
