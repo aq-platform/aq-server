@@ -154,6 +154,10 @@ services:
     environment:
       AQ_DEPLOYMENT: production
       AQ_VAULT_DIR: /vault
+      # Temporary: 8 MiB runtime thread stacks after the 2026-12-07 worker-thread
+      # stack overflows (task 53ef2c08). Remove only once a qualified production
+      # revision has run stable at the default 2 MiB.
+      RUST_MIN_STACK: "8388608"
     entrypoint: [/bin/sh, -ec]
     command:
       - 'export PGPASSWORD="$$(cat /run/secrets/server_database_password)" DATABASE_URL="postgres://aq_server@postgres:5432/aq_server"; exec aq-server serve --vault /vault'
