@@ -107,7 +107,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         write()
     }
@@ -151,6 +151,7 @@ impl GitHubAdapter for Forge {
 
 fn identity(task: u128, head: &str) -> Identity {
     Identity {
+        checkpoint: None,
         project_id: Uuid::from_u128(1),
         repository_id: Uuid::from_u128(2),
         binding_generation: 3,
