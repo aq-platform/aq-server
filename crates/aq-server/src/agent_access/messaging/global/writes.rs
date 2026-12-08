@@ -425,7 +425,7 @@ pub async fn digest_in(
     }
     let sender = json!({"kind":"system","component":"digest"});
     let sender_key = sender_key(&sender).map_err(|_| unavailable())?;
-    let message = Uuid::new_v4();
+    let (operation, message) = (Uuid::new_v4(), Uuid::new_v4());
     let (thread, recipient, mailbox_key) = super::inbox_of(tx, conversation).await?;
     let payload = digest(&json!({"kind":"supervisor_digest","conversation_id":conversation,"operation_id":operation,"body":body}))
         .map_err(|_| unavailable())?;
