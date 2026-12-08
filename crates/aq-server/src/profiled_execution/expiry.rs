@@ -163,6 +163,7 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     let mut sweep = Sweep::default();
     let mut rework = ReworkSweep::default();
     let mut closures = ClosureSweep::default();
+    let mut offer_waits = crate::agent_access::human::offer_waits::Sweep::default();
     let mut graph_completion = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
     let retry_reads = crate::agent_access::human::ReadRuntime::new(&state);
@@ -178,6 +179,9 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = ticks.tick() => {}
         }
         tick_count = tick_count.wrapping_add(1);
+        if let Err(error) = offer_waits.tick(&state).await {
+            tracing::debug!(?error, "offer prerequisite wait sweep deferred");
+        }
         // Independent of admission, staging capacity and worker availability.
         if let Err(error) = super::source_exports::orphans::reconcile(&state, false, "reaper").await
         {

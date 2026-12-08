@@ -1192,6 +1192,38 @@ fn global_supervisor_tools_are_owner_and_supervisor_only() {
     }
 }
 
+/// `supervisor.activity` is a read of one conversation: the owner and, by
+/// the bridge, the global supervisor and a project supervisor for its own.
+#[test]
+fn supervisor_activity_is_a_conversation_read() {
+    let r = Registry::new(&actions()).unwrap();
+    let command = r.get("supervisor.activity").unwrap();
+    assert_eq!(command.kind, Kind::Read);
+    assert_eq!(command.grant, Some("dashboard.read"));
+    assert!(command.agent.is_none());
+    let owner = command.owner.unwrap();
+    assert_eq!(owner.method, "GET");
+    assert_eq!(owner.path, "/api/supervisors/{id}/activity");
+    let conversation = Uuid::new_v4();
+    let forwarded = command
+        .forward(
+            &owner,
+            &request(json!({"conversation_id":conversation})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        forwarded.uri,
+        format!("/api/supervisors/{conversation}/activity")
+    );
+    assert!(forwarded.body.is_none());
+    #[cfg(feature = "supervisor_full_access")]
+    assert_eq!(
+        command.supervisor.unwrap().path,
+        format!("{OWNER_PREFIX}{}", owner.path)
+    );
+}
+
 #[test]
 fn orphan_source_exports_command_reaches_owner_and_global_supervisor_only() {
     let registry = Registry::new(&actions()).unwrap();
