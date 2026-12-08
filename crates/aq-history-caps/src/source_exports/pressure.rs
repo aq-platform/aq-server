@@ -36,12 +36,12 @@ pub async fn in_flight(
         "SELECT e.operation_id FROM profiled_source_exports e WHERE e.state='pending' AND e.project_id=$1 \
          AND e.operation_id<>$2 AND {REQUEST}->>'repository_id'=$3::TEXT \
          AND ({REQUEST}->>'binding_generation')::BIGINT=$4 AND {REQUEST}->'base'->>'hex'=$5 \
-         AND {LIVE_OWNER} ORDER BY e.created_at_ms,e.operation_id LIMIT 1"
+         AND {LIVE_OWNER} ORDER BY e.operation_id LIMIT 1"
     );
     sqlx::query_scalar(&sql)
         .bind(source.project)
         .bind(operation)
-        .bind(source.repository)
+        .bind(source.repository.to_string())
         .bind(i64::try_from(source.binding_generation).unwrap_or(i64::MAX))
         .bind(source.base)
         .fetch_optional(conn)
