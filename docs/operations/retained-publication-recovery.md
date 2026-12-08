@@ -436,3 +436,28 @@ This read does not inspect either original publisher journal or establish
 publication acceptance.
 
 The [source validation record](../implementation/retained-publication-recovery-validation.md) lists the exact code fingerprint, commands, outcomes and unrun checks.
+
+## Owner commits on a delivery branch (2026-12-08)
+
+Check waits with a frozen delivery target verify descendant PR heads and read
+checks on the verified head. Older waits without that target now report
+`pull_request_head_changed` immediately when the head differs, with instructions
+to retry delivery with a frozen target or reconcile the branch. They do not
+keep silently waiting for checks on the retained commit.
+
+A `publish_conflict` hold can also rejoin delivery using an external merge
+already recorded by `result.delivery.merged`. The recovery sweep checks the
+receipt against the current project, task, attempt, result, retained head and
+delivery target. It then announces the result again; the playbook replays the
+recorded merge and retains its normal completion and review gates. No new push
+or publication lease is needed, even if the merged branch was deleted.
+
+After deploying this fix, inspect task `9a960ace` and its result `3909cded`:
+the existing external merge receipt should wake its publication hold on the
+next delivery recovery sweep. Confirm the new delivery run completes and the
+attempt releases its task. For `ea547fd5` / result `449124eb`, inspect the current
+task and attempt first: the task thread reports manual completion and abandonment.
+An already released attempt needs no replay. If a live check wait remains, expect
+current-head check observation or the explicit head-change hold described above.
+Deployment and these live release checks require operator verification; this
+source change does not perform them.
