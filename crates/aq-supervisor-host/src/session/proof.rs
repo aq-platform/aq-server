@@ -17,11 +17,16 @@ impl Process {
     }
 }
 
+// A PID can exit between opening a procfs file and reading from it.
+fn process_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 /// The process, or none once it is gone (reaped or never existed).
 pub(super) fn process(pid: i32) -> Result<Option<Process>> {
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if process_gone(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     // The command name may itself contain ") ", so split after the last one.
@@ -66,7 +71,7 @@ fn uids(pid: i32) -> Result<Option<Vec<u32>>> {
             ensure!(uids.len() == 4, "process UID fields unavailable");
             Ok(Some(uids))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if process_gone(&e) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
