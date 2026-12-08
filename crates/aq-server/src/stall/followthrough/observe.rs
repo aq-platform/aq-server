@@ -445,10 +445,15 @@ pub(super) async fn read(
     for finding in ledger
         .findings
         .values()
-        .filter(|f| !matches!(f.status, Status::Resolved { .. } | Status::Grouped { .. }))
+        .filter(|f| !matches!(f.status, Status::Grouped { .. }))
     {
-        for (&task, a) in &finding.affected {
-            if let Some(workspace) = a.project.and_then(|p| workspaces.get(&p)) {
+        for (task, project) in finding
+            .tracked_waiters
+            .iter()
+            .map(|(&task, &project)| (task, project))
+            .chain(finding.affected.iter().map(|(&task, a)| (task, a.project)))
+        {
+            if let Some(workspace) = project.and_then(|p| workspaces.get(&p)) {
                 affected
                     .entry((*workspace, task))
                     .and_modify(|since| *since = (*since).max(finding.cause.since_ms))
@@ -456,12 +461,12 @@ pub(super) async fn read(
             }
         }
     }
-    // The causes in verification: their waiting tasks are only expected to
-    // be picked up once the cause task itself is settled.
+    // Verify settlement for open pickup findings and retained resolved ones:
+    // renewed waiter readiness only reopens pickup once its cause is settled.
     let causes: BTreeSet<(Uuid, Uuid)> = ledger
         .findings
         .values()
-        .filter(|f| matches!(f.status, Status::Verifying { .. }))
+        .filter(|f| matches!(f.status, Status::Verifying { .. } | Status::Resolved { .. }))
         .filter_map(|f| Some((*workspaces.get(&f.cause.project)?, f.cause.task)))
         .collect();
     let mut ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
@@ -478,7 +483,8 @@ pub(super) async fn read(
     .collect();
     let attempts = sqlx::query(
         "SELECT a.task_id, bool_or(a.holds_task) AS held,
-                max(performance_started_at(s.receipt_bytes)) AS started
+                max(performance_started_at(s.receipt_bytes))
+                    FILTER (WHERE a.holds_task) AS started
          FROM execution_attempts a LEFT JOIN profiled_started_receipts s USING(attempt_id)
          WHERE a.task_id=ANY($1) GROUP BY a.task_id",
     )
@@ -520,6 +526,9 @@ pub(super) async fn read(
         let (held, started) = execution.get(&task).copied().unwrap_or_default();
         let mut facts = WaiterFacts {
             completed: raw["task_state"] == "completed",
+            canceled: raw["task_state"] == "canceled"
+                || raw["retired"] == true
+                || raw["deleted"] == true,
             started: started.is_some_and(|at| at > since as i64),
             held,
             open: raw["task_state"] == "active"

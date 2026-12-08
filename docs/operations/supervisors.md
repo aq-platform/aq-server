@@ -596,8 +596,12 @@ row.
   changes to results, delivery, and worker starts wake the supervisor sweep.
   The periodic sweep also reads Graph changes and covers missed wakeups.
 - **Follow-through.** When the cause clears, the finding verifies that every
-  waiting task becomes ready and is picked up. Late tasks are reported to
-  their own project's supervisor; the finding resolves at pickup.
+  waiting task is currently ready and unplaced. Completed, canceled, and
+  running or granted tasks leave the waiter list on each sweep. Late tasks
+  are reported to their own project's supervisor. Once the cause is settled
+  and no ready, unplaced waiter remains, the finding resolves. Remembered
+  waiter identities are still checked; only renewed readiness can reopen
+  pickup verification.
 
 The incident replay is
 `followthrough::tests::incident_replay_detects_recovers_and_verifies_pickup_without_prompting`
