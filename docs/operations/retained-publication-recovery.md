@@ -310,6 +310,45 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Resume a dispatch that stopped at its pre-dispatch intent
+
+Task 118ca164 (live 2026-12, worker task cd1a4561, result 666b3b3d): the
+result's first dispatch reached aq-git, which journaled the publish intent
+(`status: pending`, `phase: intent`) and stopped before the push. Six later
+publications were refused `reconciliation_required`, and the result was held
+as `publication_stuck`. The supervisor reconciled the latest operation, which
+had no journal. Only an operator's replay of the original aq-git request
+(the same operation UUID, source and target ref, commit and absent-branch lease)
+completed it. Even then no pull request was opened until the operator opened one.
+
+Journal reads now report `phase: "intent"`, and an aq-git `operation_not_found`
+reads as `state: "absent"` instead of `unavailable`. When the selected journal
+proves nothing (a pre-dispatch intent, absent or unreadable), the host's
+duplicate `branch.publish` and `result.publication.reconcile` read the journal of
+the result's **current dispatch** instead:
+
+- An applied receipt there (for example after an operator's own replay) is
+  consumed as the receipt. Nothing is pushed.
+- A pre-dispatch intent there is resumed by sending that dispatch's original
+  aq-git request again: its own operation UUID, the target's repository and
+  binding generation, the task branch, the exact commit and the dispatch's
+  recorded lease. The journal must name exactly these. Every other
+  `branch.publish` of the result (at most 25) must have no aq-git journal or a
+  definitive rejection. A second intent, a dispatched, indeterminate, unreadable
+  or published peer, or more operations than the bound, leaves the result
+  refused as before. aq-git's idempotency key and its own durable `dispatched`
+  phase still apply, so a dispatched intent is never sent again. Nothing is
+  forced. Only the journal's applied receipt, read back afterwards, proves the
+  publication.
+
+Each observation names this evidence under `dispatch` (`operation_id`, `resumed`,
+the `intent` journal and the resulting `journal`). An observation that proves the
+exact commit is published lifts the result's `publication_stuck` hold
+(`hold_cleared: true`). The ordinary timer then announces the result again, and
+its run reuses the receipt and opens or finds the task's pull request.
+Concurrent reconciliations of the result serialize on its attempt lock, and
+only the first resumes the intent.
+
 ## A published result whose pull request was never opened
 
 Task 2c3d4e5f (live 2026-12-06, canary result 1ae25abf): a publication

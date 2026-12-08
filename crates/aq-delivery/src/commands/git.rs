@@ -479,10 +479,17 @@ impl SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
+        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
-                "queued" | "prepared" | "dispatched" | "indeterminate" | "terminal" | "complete"
+                "intent"
+                    | "queued"
+                    | "prepared"
+                    | "dispatched"
+                    | "indeterminate"
+                    | "terminal"
+                    | "complete"
             )
         });
         let reply = &result["result"];
