@@ -33,9 +33,15 @@ use uuid::Uuid;
 struct Graph {
     nodes: BTreeMap<Uuid, Value>,
     edges: Vec<Value>,
-    posts: Vec<usize>,
+    posts: Vec<Vec<Value>>,
     reads: BTreeSet<Uuid>,
-    lose_reply: bool,
+    lose_reply_on: Option<usize>,
+}
+
+impl Graph {
+    fn post_sizes(&self) -> Vec<usize> {
+        self.posts.iter().map(Vec::len).collect()
+    }
 }
 
 const VERSION: [(&str, &str); 1] = [("x-aq-graph-api-version", "1")];
@@ -61,7 +67,7 @@ async fn mutate(
 ) -> Response {
     let mut graph = graph.lock().unwrap();
     let operations = body["operations"].as_array().unwrap();
-    graph.posts.push(operations.len());
+    graph.posts.push(operations.clone());
     let results: Vec<_> = operations
         .iter()
         .map(|op| {
@@ -92,7 +98,7 @@ async fn mutate(
             row
         })
         .collect();
-    if std::mem::take(&mut graph.lose_reply) {
+    if graph.lose_reply_on == Some(graph.posts.len()) {
         // Graph applied the atomic mutation, but the gateway can't read its receipt.
         return StatusCode::BAD_GATEWAY.into_response();
     }
@@ -284,7 +290,7 @@ async fn a_repeated_start_creates_nothing_more() {
     let id = start_batch(&f.state, request).await.unwrap();
     assert_eq!(start_batch(&f.state, repeated).await.unwrap(), id);
     let graph = f.graph.lock().unwrap();
-    assert_eq!(graph.posts, [15]);
+    assert_eq!(graph.post_sizes(), [15]);
     assert_eq!(graph.nodes.len(), 10);
 }
 
@@ -312,20 +318,20 @@ async fn a_second_open_batch_is_refused() {
         (left, right),
         (Ok(_), Err(StartRefusal::BatchOpen)) | (Err(StartRefusal::BatchOpen), Ok(_))
     ));
-    assert_eq!(f.graph.lock().unwrap().posts, [15]);
+    assert_eq!(f.graph.lock().unwrap().post_sizes(), [15]);
 }
 
 #[tokio::test]
 async fn an_unknown_chunk_outcome_is_reconciled_without_duplicates() {
     let f = Fixture::start().await;
-    f.graph.lock().unwrap().lose_reply = true;
+    f.graph.lock().unwrap().lose_reply_on = Some(2);
     let request = f.batch(70);
     let expected = plan(request.batch_id, &request.spec, 100, 1 << 20).unwrap();
     let id = start_batch(&f.state, request.clone()).await.unwrap();
-    assert_eq!(f.progress(id).await, ("creating".into(), 0, 3));
-    assert_eq!(f.graph.lock().unwrap().posts, [99]);
+    assert_eq!(f.progress(id).await, ("creating".into(), 1, 3));
+    assert_eq!(f.graph.lock().unwrap().post_sizes(), [99, 99]);
     assert_eq!(start_batch(&f.state, request).await.unwrap(), id);
-    assert_eq!(f.graph.lock().unwrap().posts, [99]);
+    assert_eq!(f.graph.lock().unwrap().post_sizes(), [99, 99]);
     f.graph.lock().unwrap().reads.clear();
 
     // A Settings edit must not change the boundaries of a retained plan.
@@ -339,9 +345,14 @@ async fn an_unknown_chunk_outcome_is_reconciled_without_duplicates() {
     drive_batch(&f.state, id).await.unwrap();
     assert_eq!(f.progress(id).await, ("running".into(), 3, 3));
     let graph = f.graph.lock().unwrap();
-    assert_eq!(graph.posts, [99, 99, 12]);
+    assert_eq!(graph.post_sizes(), [99, 99, 12]);
     assert!(
         expected[0]
+            .iter()
+            .all(|task| !graph.reads.contains(&task.id))
+    );
+    assert!(
+        expected[1]
             .iter()
             .all(|task| graph.reads.contains(&task.id))
     );
@@ -355,10 +366,21 @@ async fn an_unknown_chunk_outcome_is_reconciled_without_duplicates() {
 #[tokio::test]
 async fn a_batch_of_70_pairs_posts_in_three_chunks() {
     let f = Fixture::start().await;
-    let id = start_batch(&f.state, f.batch(70)).await.unwrap();
+    let request = f.batch(70);
+    let expected = plan(request.batch_id, &request.spec, 100, 1 << 20).unwrap();
+    let id = start_batch(&f.state, request).await.unwrap();
     assert_eq!(f.progress(id).await, ("running".into(), 3, 3));
     let graph = f.graph.lock().unwrap();
-    assert_eq!(graph.posts, [99, 99, 12]);
+    assert_eq!(graph.post_sizes(), [99, 99, 12]);
+    for (operations, chunk) in graph.posts.iter().zip(expected) {
+        let posted: Vec<_> = operations
+            .iter()
+            .filter(|op| op["op"] == "create_node")
+            .map(|op| op["id"].clone())
+            .collect();
+        let planned: Vec<_> = chunk.iter().map(|task| json!(task.id)).collect();
+        assert_eq!(posted, planned);
+    }
     assert_eq!(graph.nodes.len(), 140);
     assert_eq!(graph.edges.len(), 70);
 }
