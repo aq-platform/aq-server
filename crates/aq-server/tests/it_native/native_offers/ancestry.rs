@@ -999,12 +999,26 @@ async fn delayed_main_retain(race: RetainRace) {
     assert_eq!(status, 200, "{body}");
     f.retain_resume.notify_one();
     assembled(&f.case).await;
-    let retains = f.operations("repo.retain_ref");
+    let retains: Vec<_> = f
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["operation"] == "repo.retain_ref")
+        .cloned()
+        .collect();
     let expected = if expired { 2 } else { 1 };
     assert_eq!(retains.len(), expected);
     if expired {
-        assert_ne!(retains[0]["operation_id"], retains[1]["operation_id"]);
-        assert!(retains[1]["deadline_ms"].as_u64() < retains[0]["deadline_ms"].as_u64());
+        let ids: Vec<Uuid> = retains
+            .iter()
+            .map(|r| serde_json::from_value(r["operation_id"].clone()).unwrap())
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+        assert!(
+            retains[1]["deadline_ms"].as_u64().unwrap()
+                < retains[0]["deadline_ms"].as_u64().unwrap()
+        );
         let requests = f.requests.lock().unwrap();
         let relevant: Vec<_> = requests
             .iter()
