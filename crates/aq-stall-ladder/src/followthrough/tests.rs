@@ -228,11 +228,15 @@ fn old_pending_notice_is_repaired_when_the_ledger_is_loaded() {
     let mut ledger = Ledger::default();
     step(&mut ledger, &obs, &Policy::v1());
     let f = ledger.findings.values_mut().next().unwrap();
-    let path = &catalog::paths(Stage::Attempt)[1];
+    let action = f.actions.last().expect("planned recovery action");
+    let path = catalog::paths(f.cause.stage)
+        .iter()
+        .find(|p| p.command == action.command && p.mechanism == action.mechanism)
+        .expect("catalog entry for the recorded action");
     let old = format!(
         "{} ran {}: {}; check again",
-        path_actor(f.actions[0].actor),
-        path.command,
+        path_actor(action.actor),
+        action.command,
         path.does
     );
     let suggested = f.next_action.clone();
