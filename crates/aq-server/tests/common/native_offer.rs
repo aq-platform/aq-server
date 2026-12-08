@@ -485,13 +485,12 @@ async fn setup_with(
     assert_eq!(response.status(), 200);
     let git = env.env._dir.path().join("native-git");
     let socket = env.env._dir.path().join("native-git.sock");
-    std::fs::create_dir_all(&git).unwrap();
+    create_git_directory(&git);
     let producer = Uuid::new_v4();
-    std::fs::write(
+    write_git_file(
         git.join("format.json"),
         json!({"format_version":1,"installation_id":producer}).to_string(),
-    )
-    .unwrap();
+    );
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let root = git.clone();
     // Retained handles the peer created: export transfers and handoff
@@ -542,7 +541,7 @@ async fn setup_with(
             "inspect"=>{let hex=if r["params"]["oid"]["hex"]==HANDOFF_CANDIDATE{HANDOFF_CANDIDATE.to_owned()}else{"a".repeat(40)};json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})},
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
             "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if id==handle.to_string(){json!({"version":1,"id":handle,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":"a".repeat(40)}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
-            "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);std::fs::create_dir_all(&dir).unwrap();let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});std::fs::write(dir.join("objects.bundle"),bundle).unwrap();std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
+            "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);create_git_directory(&dir);let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});write_git_file(dir.join("objects.bundle"),bundle);write_git_file(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap());json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
             // The journal of an export this peer performed; any other operation is not journaled.
             "operation.show"=>{let op=r["params"]["target_operation_id"].as_str().unwrap().to_owned();match retained.lock().unwrap().get(&op){Some((false,_))=>json!({"version":1,"id":op,"status":"complete","phase":"complete","error":null,"payload":{"operation":"artifact.export"}}),_=>json!({"refused":{"code":"operation_not_found"}})}},
             // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
@@ -733,6 +732,28 @@ pub async fn post_retrying(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
+// The source reader checks every member of the simulated Git installation.
+fn create_git_directory(path: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn write_git_file(path: std::path::PathBuf, bytes: impl AsRef<[u8]>) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes.as_ref()).unwrap();
+}
+
 pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
     let r = post(
         &c.env.env.state,
