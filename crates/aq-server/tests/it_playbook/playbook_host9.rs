@@ -3598,6 +3598,66 @@ mod delivery {
         }
 
         #[tokio::test]
+        async fn a_recorded_external_merge_recovers_a_conflicted_publication_lease() {
+            use aq_delivery::{external_merge as merge, retained_publication::Identity};
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "publish_conflict").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE playbook_host_operations SET status='conflict',output='{}' WHERE command_name='branch.publish'")
+                .execute(&pool).await.unwrap();
+            let identity = Identity {
+                project_id: h.scope.project_id,
+                repository_id: Uuid::from_u128(1),
+                binding_generation: 1,
+                task_id: task,
+                attempt_id: attempt,
+                report_id: result,
+                revision: oid('f'),
+                head: oid('a'),
+            };
+            let merged = merge::Merged {
+                pull_request: 7,
+                url: "https://example.test/pr/7".into(),
+                pull_request_head: oid('e'),
+                merge_sha: oid('d'),
+                base_branch: "main".into(),
+                required_checks: vec!["lint".into()],
+                fit: merge::Fit::Updated,
+                patches: None,
+            };
+            let mut tx = pool.begin().await.unwrap();
+            merge::record(
+                &mut tx,
+                (&default_target(), &identity),
+                (Uuid::new_v4(), h.f.actor),
+                &merged,
+                h.clock(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            // The branch still differs from the result, and the old lease is
+            // still conflicted. Only the recorded merge can wake delivery.
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty());
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM playbook_host_operations WHERE command_name='branch.publish'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "conflict");
+        }
+
+        #[tokio::test]
         async fn a_publication_hold_rejoins_delivery_when_the_forge_contains_the_result() {
             let (h, forge) = harness().await;
             let (attempt, task, result, branch) =

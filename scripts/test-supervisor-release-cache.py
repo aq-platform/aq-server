@@ -27,6 +27,7 @@ def load(name, path):
 
 policy = load("supervisor_release_cache", POLICY_SCRIPT)
 DOCKERFILE = (ROOT / "Dockerfile.supervisor-host").read_text()
+LITERAL_CACHE_ID = policy.MOUNT.search(" ".join(policy.instructions(DOCKERFILE))).group(1)
 # The release step before content-mtimes (0618832b2): touch every input, then cargo.
 LEGACY = DOCKERFILE.replace(
     "python3 -I /usr/local/libexec/aq-content-mtimes target/.aq-content-mtimes.json \\\n"
@@ -74,7 +75,7 @@ class PolicyTests(unittest.TestCase):
         result, rewritten = self.tree().plan()
         self.assertEqual(result["mode"], "protected-content", result.get("reason"))
         self.assertTrue(result["cache_id"].startswith("aq-supervisor-host-protected-content-"))
-        self.assertEqual(rewritten.replace(result["cache_id"], "aq-supervisor-host-release-content-v2"), DOCKERFILE)
+        self.assertEqual(rewritten.replace(result["cache_id"], LITERAL_CACHE_ID), DOCKERFILE)
         self.assertIn(f"id={result['cache_id']},sharing=locked,target=/build/target", rewritten)
 
     def test_source_and_test_changes_share_the_cache_across_revisions(self):
@@ -103,7 +104,7 @@ class PolicyTests(unittest.TestCase):
             "base image": self.content_id(self.tree(DOCKERFILE.replace(image, "0" * 64))),
             "cargo flags": self.content_id(self.tree(DOCKERFILE.replace("ARG CARGO_PROFILE=release", "ARG CARGO_PROFILE=ci-image"))),
             "build jobs": self.content_id(self.tree(DOCKERFILE.replace("CARGO_BUILD_JOBS=2", "CARGO_BUILD_JOBS=4"))),
-            "dockerfile scheme": self.content_id(self.tree(DOCKERFILE.replace("release-content-v2", "release-content-next"))),
+            "dockerfile scheme": self.content_id(self.tree(DOCKERFILE.replace(LITERAL_CACHE_ID, LITERAL_CACHE_ID + "-next"))),
             "content-mtimes": self.content_id(self.tree().write("scripts/content-mtimes.py", "FORMAT = 'x'\n")),
         }
         for name, cache_id in variants.items():
@@ -143,7 +144,7 @@ class PolicyTests(unittest.TestCase):
             "state outside the cache": (DOCKERFILE.replace("target/.aq-content-mtimes.json", "/tmp/state.json"), "state"),
             "second cache mount": (DOCKERFILE.replace("RUN --mount=type=cache,target=/usr/local/cargo/registry", "RUN --mount=type=cache,id=x,sharing=locked,target=/build/target true\nRUN --mount=type=cache,target=/usr/local/cargo/registry"), "exactly one"),
             "no cache mount": (DOCKERFILE.replace(",sharing=locked,target=/build/target", ",target=/build/target"), "exactly one"),
-            "release prefix in the dockerfile": (DOCKERFILE.replace("aq-supervisor-host-release-content-v2", "aq-supervisor-host-protected-content-0"), "release prefix"),
+            "release prefix in the dockerfile": (DOCKERFILE.replace(LITERAL_CACHE_ID, "aq-supervisor-host-protected-content-0"), "release prefix"),
             "ADD": (DOCKERFILE.replace("COPY protocol ./protocol", "ADD protocol ./protocol"), "ADD"),
         }
         for name, (dockerfile, reason) in cases.items():
@@ -160,8 +161,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_development_builds_never_use_a_release_cache_id(self):
         # The development interface builds the Dockerfile as is.
-        literal = policy.MOUNT.search(" ".join(policy.instructions(DOCKERFILE))).group(1)
-        self.assertFalse(literal.startswith(policy.PROTECTED_PREFIX))
+        self.assertFalse(LITERAL_CACHE_ID.startswith(policy.PROTECTED_PREFIX))
         offenders = []
         for path in ROOT.rglob("*"):
             if not path.is_file() or ".git" in path.parts or "target" in path.parts:

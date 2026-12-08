@@ -43,6 +43,10 @@ in-flight step that the next run finishes or rolls back, and a hard stop
 1. Pull `[deploy] image`, pin its registry digest, read its revision and
    state-format labels. Refuse a state-format downgrade, and refuse when the
    rendered Compose config would change anything but image fields.
+   Read `/api/v1/swarm/allocations` before pausing admission and again just
+   before recreating the server. Missing or expired evidence for an online
+   worker defers the rollout with exit 75. Install a server version with this
+   endpoint before switching to a helper that requires it.
 2. Turn the owner's availability off (only if it is on): no new launches.
    Running agents keep running on their workers.
 3. Wait up to `quiet_timeout_secs` until no supervisor is mid-turn. Otherwise

@@ -540,5 +540,119 @@ pub fn survival(original: &[u8], later: &[u8]) -> Survival {
     }
 }
 
+/// An exact path whose later text edit needs an explicit review.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Overlap {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// List every ambiguous path that can be reviewed. A malformed patch, a
+/// reverted change or a removed path cannot be cleared by this review.
+pub(crate) fn reviewable_overlaps(
+    original: &[u8],
+    later: &[u8],
+) -> Result<Vec<Overlap>, &'static str> {
+    let parse_error = |(why, _): Refusal| why;
+    let original = transitions(original, Intermediate::After).map_err(parse_error)?;
+    let later = transitions(later, Intermediate::Before).map_err(parse_error)?;
+    let mut paths = Vec::new();
+    for (path, then) in &original {
+        let Some(next) = later.get(path) else {
+            continue;
+        };
+        match judge(then, next)? {
+            Judged::Intact => {}
+            Judged::Reverted => return Err("an original change was reverted"),
+            Judged::Ambiguous(_)
+                if then
+                    .edits
+                    .as_ref()
+                    .zip(next.edits.as_ref())
+                    .is_some_and(|(first, later)| first.undone_by(later)) =>
+            {
+                return Err("an original change was reverted");
+            }
+            Judged::Ambiguous(reason) if next.edits.is_some() => {
+                let path = std::str::from_utf8(path).map_err(|_| "path is not valid UTF-8")?;
+                paths.push(Overlap {
+                    path: path.into(),
+                    reason,
+                });
+            }
+            Judged::Ambiguous(_) => {
+                return Err("an original path was removed or is not reviewable as text");
+            }
+        }
+    }
+    if !(1..=32).contains(&paths.len()) {
+        return Err("expected between one and 32 overlapping paths");
+    }
+    Ok(paths)
+}
+
+/// Every later change of a path the original changed, judged against the
+/// original as [`survival`] judges it, but naming each ambiguous path rather
+/// than only the first. An exact revert or an unreadable patch still decides
+/// alone: neither can be reviewed into a delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaterEdits {
+    /// No later change touched what the original changed.
+    Intact,
+    /// A changed path (or its mode) is back at its exact pre-change state.
+    Reverted { path: String },
+    /// Later different changes of these paths (with why): a reviewer must
+    /// judge each against the original criteria.
+    Ambiguous { paths: Vec<(String, &'static str)> },
+    /// The patches are not exact evidence.
+    Unreadable {
+        path: Option<String>,
+        why: &'static str,
+    },
+}
+
+/// [`LaterEdits`] of `original` (source base to original head) under `later`
+/// (original head to the integrated head).
+pub fn later_edits(original: &[u8], later: &[u8]) -> LaterEdits {
+    let lossy = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
+    let (original, later) = match (
+        transitions(original, Intermediate::After),
+        transitions(later, Intermediate::Before),
+    ) {
+        (Ok(o), Ok(l)) => (o, l),
+        (Err((why, path)), _) | (_, Err((why, path))) => {
+            return LaterEdits::Unreadable {
+                path: path.as_deref().map(lossy),
+                why,
+            };
+        }
+    };
+    let mut reverted = None;
+    let mut ambiguous = Vec::new();
+    for (path, then) in &original {
+        let Some(after) = later.get(path) else {
+            continue;
+        };
+        match judge(then, after) {
+            Err(why) => {
+                return LaterEdits::Unreadable {
+                    path: Some(lossy(path)),
+                    why,
+                };
+            }
+            Ok(Judged::Reverted) => {
+                reverted.get_or_insert_with(|| lossy(path));
+            }
+            Ok(Judged::Ambiguous(why)) => ambiguous.push((lossy(path), why)),
+            Ok(Judged::Intact) => {}
+        }
+    }
+    match (reverted, ambiguous.is_empty()) {
+        (Some(path), _) => LaterEdits::Reverted { path },
+        (None, true) => LaterEdits::Intact,
+        (None, false) => LaterEdits::Ambiguous { paths: ambiguous },
+    }
+}
+
 #[cfg(test)]
 mod git_tests;

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import socket
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -56,6 +57,7 @@ class FakeHost:
         # What `aq playbook status` answers on each read (the last repeats); a string is a 503 refusal.
         self.playbook_answers = [ACTIVE]
         self.playbook_reads = 0
+        self.allocation_fault = None
 
     def pull(self, ref):
         self.calls.append(("pull", ref))
@@ -141,6 +143,27 @@ class FakeHost:
         return {"server": {"owner_availability": {"state": self.availability[0], "generation": str(self.availability[1])}},
                 "machines": [{"nodes": nodes}]}
 
+    def allocations(self):
+        if self.allocation_fault == "unavailable":
+            raise deploy.Failure("/api/v1/swarm/allocations: HTTP 503")
+        if self.allocation_fault == "missing":
+            return None
+        nodes = [{"node_id": n, "boot_id": f"boot-{n}", "health": "online", "last_seen_at": t,
+                  "allocation": {"schema_version": 1, "compute_claims": 4, "manual_sessions": 1,
+                                 "observed_at": stamp(0)},
+                  "slot_availability": {"state": "fresh", "report": {"node_id": n, "boot_id": f"boot-{n}"}},
+                  "fresh_until": stamp(5)} for n, t in self.seen.items()]
+        if self.allocation_fault == "stale":
+            nodes[0]["slot_availability"]["state"] = "stale"
+            nodes[0]["allocation"] = None
+        if self.allocation_fault == "boot":
+            nodes[0]["slot_availability"]["report"]["boot_id"] = "old-boot"
+        return {"server_time": stamp(0), "coverage": {"state": "complete"},
+                "observation": {"observed_at": stamp(0),
+                                "fresh_until": stamp(-1 if self.allocation_fault == "expired" else 5)},
+                "data": {"owner_availability": {"state": self.availability[0], "generation": str(self.availability[1])},
+                         "machines": [{"nodes": nodes}]}}
+
     def supervisors(self):
         if self.busy_polls:
             self.busy_polls -= 1
@@ -157,6 +180,9 @@ class FakeHost:
 
     def clock(self):
         return self.now
+
+    def utc_now(self):
+        return deploy.timestamp(stamp(0))
 
 
 @pytest.fixture
@@ -201,6 +227,31 @@ def test_deploys_the_main_digest_and_restores_availability(cfg):
     assert host.availability[0] == "on"
     assert [c for c in host.calls if c[0] == "availability"] == [("availability", False), ("availability", True)]
     assert host.calls[-1] == ("rm", f"{REPO}@sha256:{'0' * 64}")  # only images no release uses
+
+
+@pytest.mark.parametrize("fault", ["unavailable", "missing", "stale", "boot", "expired"])
+def test_invalid_allocation_defers_before_touching_admission_or_server(cfg, fault):
+    d, host = deployer(cfg)
+    host.allocation_fault = fault
+    with pytest.raises(deploy.Deferred):
+        d.apply()
+    assert host.calls == [("pull", f"{REPO}:main")]
+
+
+def test_evidence_that_expires_during_backup_defers_and_restores_admission(cfg, monkeypatch):
+    d, host = deployer(cfg)
+    backup = host.backup
+
+    def stale_backup(path):
+        backup(path)
+        host.allocation_fault = "stale"
+
+    monkeypatch.setattr(host, "backup", stale_backup)
+    with pytest.raises(deploy.Deferred):
+        d.apply()
+    assert not any(call[0] == "start" for call in host.calls)
+    assert host.availability[0] == "on"
+    assert list(cfg.backups.glob("*.dump")) == []
 
 
 def test_second_run_is_a_no_op(cfg):
@@ -502,6 +553,22 @@ def health_service():
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_preflight_uses_exact_allocation_http_read(cfg, health_service, status, monkeypatch):
+    fake = FakeHost(cfg)
+    health_service.status = status
+    health_service.health = fake.allocations()
+    host = deploy.Host(replace(cfg, origin=f"http://127.0.0.1:{health_service.server_port}"))
+    monkeypatch.setattr(host, "utc_now", fake.utc_now)
+    d = deploy.Deployer(host.cfg, host)
+    if status == 200:
+        assert d.rollout_workers() == fake.seen
+    else:
+        with pytest.raises(deploy.Deferred, match="HTTP 503"):
+            d.rollout_workers()
+    assert health_service.paths == ["/api/v1/swarm/allocations"]
 
 
 def published_config(port, host_ip="127.0.0.1"):
