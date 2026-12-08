@@ -72,15 +72,7 @@ fn history(head: &str, renamed: Option<&str>, extra: &[(&str, &str)]) -> Scratch
 
 impl Case {
     async fn verify_synced(&self, synced: &str, lineage: &dyn Lineage) -> Verdict {
-        let claim = Claim {
-            identity: &self.id,
-            source_base: Some("base"),
-            synced_main: Some(synced),
-            pull_request: Some(32),
-        };
-        merge::verify(&self.forge(&reviewed()), &self.target, &claim, lineage)
-            .await
-            .unwrap()
+        self.verify_at(&reviewed(), synced, lineage).await
     }
 }
 

@@ -278,10 +278,13 @@ impl Case {
         }
     }
     async fn verify(&self, head: &str, lineage: &dyn Lineage) -> Verdict {
+        self.verify_at(head, &"42c80caf".repeat(5), lineage).await
+    }
+    async fn verify_at(&self, head: &str, synced: &str, lineage: &dyn Lineage) -> Verdict {
         let claim = Claim {
             identity: &self.id,
             source_base: Some("base"),
-            synced_main: Some(&"42c80caf".repeat(5)),
+            synced_main: Some(synced),
             pull_request: Some(32),
         };
         let forge = Forge {
