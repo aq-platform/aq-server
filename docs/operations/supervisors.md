@@ -200,14 +200,20 @@ project; the global supervisor has access to every AQ command. Tools check
 the current owner identity, enabled control, session credential and scope.
 The owner bridge admits a project supervisor's request only when it names that
 project (a `/projects/{id}/` path segment, `payload.project_id` or a project
-subject), or a resource the bridge maps to it (for example `attempt.cancel` and
-`attempt.abandon` on an attempt launched in it). A read whose path names only
-a task does neither, so it is refused with `403 manual_session_refused`
-("Project supervisor can act only on its own project").
-`task.route.history` (`GET /api/tasks/{id}/routes`) is such a read: project
-supervisors cannot use it, while the owner and the global supervisor can. A
-project supervisor sees a task's current route in the `routing` object of
-`task.work` (with `prefer_harnesses` and `prefer_providers`) instead.
+subject), or a resource the bridge maps to it. For example, a project
+supervisor can use `attempt.cancel` or `attempt.abandon` on an attempt its
+project launched.
+
+For `task.route.history` (`GET /api/tasks/{id}/routes`), the bridge checks
+the task's recorded launches. A project supervisor can read the history if
+there is at least one launch and all recorded launches belong to its project.
+Retained and stopped attempts count. With no recorded launch, the bridge
+returns 403 and explains that route history requires a task the project
+launched. A launch from another project also causes a 403. To inspect the
+current route, including `prefer_harnesses` and `prefer_providers`, read the
+`routing` object in `task.work`. The owner and global supervisor can read
+route history across projects.
+
 Discover schemas with
 `aq-supervisor-host tool commands [NAME]`; invoke NAME with one CommandRequest
 JSON on stdin. Files attached to an owner message are read with

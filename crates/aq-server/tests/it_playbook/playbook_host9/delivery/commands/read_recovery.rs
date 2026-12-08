@@ -68,7 +68,8 @@ async fn recovery() -> Recovery {
 async fn start(h: &D) -> Driver {
     let source = builtin::delivery(false);
     let driver = open_driver(h).await;
-    install_draft(h, &driver, source, serde_json::from_str(DRAFT).unwrap()).await;
+    let draft = scheduling::with_scope_branch(serde_json::from_str(DRAFT).unwrap());
+    install_draft(h, &driver, source, draft).await;
     driver
 }
 
@@ -98,6 +99,10 @@ async fn install_draft(
 
 async fn open_driver(h: &D) -> Driver {
     h.service.retire_runtime(&h.runtime).await.unwrap();
+    reopen_driver(h).await
+}
+
+async fn reopen_driver(h: &D) -> Driver {
     let url = engine_database(h);
     Driver::start(h.service.clone(), Default::default(), move || {
         engine_storage(&url)
@@ -200,6 +205,20 @@ impl Recovery {
         let query = query.bind(namespace.generation).bind(intent);
         query.fetch_all(&self.h.pool().await).await.unwrap()
     }
+    async fn refused_read(&self, run: &str, intent: &str) -> (Uuid, Value) {
+        let namespace = &self.h.service.namespace;
+        sqlx::query_as(
+            "SELECT operation_id,receipt FROM playbook_effects WHERE namespace_id=$1 AND generation=$2
+             AND run_id=$3 AND intent_id=$4 AND command_name='work.read' AND status='refused'",
+        )
+        .bind(namespace.namespace_id)
+        .bind(namespace.generation)
+        .bind(run)
+        .bind(intent)
+        .fetch_one(&self.h.pool().await)
+        .await
+        .unwrap()
+    }
     /// The protected publication fence: dispatches retained for `result`.
     async fn dispatched(&self, result: Uuid) -> Vec<Uuid> {
         let sql = "SELECT operation_id FROM retained_publication_dispatches WHERE report_id=$1";
@@ -257,7 +276,13 @@ impl std::io::Write for LogWriter {
 impl LogWriter {
     /// Captures this thread's log, and the playbook owner thread's once a
     /// driver is started under the returned guard.
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    ///
+    /// The guard also keeps a second, silent dispatcher registered. With only
+    /// one registered dispatcher, tracing-core computes a new callsite's
+    /// cached interest from the registering thread's default alone, so
+    /// another test thread of the same `cargo test` process that reaches the
+    /// refusal warning first would disable it for this capture too.
+    fn capture() -> (Self, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -265,7 +290,8 @@ impl LogWriter {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        (log, tracing::subscriber::set_default(subscriber))
+        let silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (log, (tracing::subscriber::set_default(subscriber), silent))
     }
     fn lines(&self, containing: &str) -> Vec<String> {
         let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
@@ -484,24 +510,47 @@ async fn a_result_superseded_during_recovery_never_publishes_on_its_replacements
     r.driver.stop().await.unwrap();
 }
 
-/// Task f2779dda: a delivery `work.read` the host refuses before its effect
-/// row exists leaves no row, and the engine keeps no reason (its receipt is
-/// `operation_rejected`). On the ordinary driver path (timer, fan-out, the
-/// registered `work.read` adapter) the host logs one classified warning for
-/// it, with its run and intent and nothing of the task. The read that later
-/// succeeds keeps its usual receipt and logs nothing.
+/// Before this fix, a transient refusal could finish the run with only the
+/// engine's redacted receipt. Keep the host's reason through that terminal
+/// transition, in addition to the warning.
 #[tokio::test]
-async fn a_read_refused_before_its_effect_row_logs_one_classified_diagnostic() {
+async fn a_rejected_delivery_read_keeps_a_classified_host_receipt() {
     const REFUSED: &str = "playbook host refused a dispatched command";
     let (log, _trace) = LogWriter::capture();
     let r = recovery().await;
     let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
     let first = r.rejected_first_read().await;
-    let effects = r.effects(&first.id).await;
-    let read = effects.iter().find(|e| e.command == "work.read").unwrap();
+    let detail = r
+        .driver
+        .inspect_run_timeline(r.h.f.actor, first.id.clone(), Default::default())
+        .await
+        .unwrap();
+    let read = detail
+        .effects
+        .items
+        .iter()
+        .find(|e| e.command == "work.read")
+        .unwrap();
     assert_eq!(read.status, "rejected");
-    // Refused before the host's ledger: no effect row for the intent.
-    assert_eq!(r.effect_rows(&read.id).await, Vec::<String>::new());
+    assert_eq!(read.rejection.as_ref().unwrap().code, "capacity_exhausted");
+    let receipt = |kind| {
+        detail
+            .receipts
+            .items
+            .iter()
+            .find(|item| item.kind == kind && item.operation.as_deref() == Some(read.id.as_str()))
+            .unwrap()
+    };
+    let dispatched = receipt("dispatch");
+    let rejected = receipt("operation_rejected");
+    assert_eq!(dispatched.at_ms, rejected.at_ms);
+    let (operation, host) = r.refused_read(&first.id, &read.id).await;
+    assert_eq!(host["cause"]["code"], "capacity_exhausted");
+    assert!(host["received_ms"].as_i64().unwrap() < read.deadline_at_ms.unwrap());
+    println!(
+        "refusal run={} intent={} effect={operation}",
+        first.id, read.id
+    );
 
     let refused = log.lines(REFUSED);
     assert_eq!(refused.len(), 1, "{refused:?}");
@@ -556,5 +605,145 @@ async fn a_read_refused_before_its_effect_row_logs_one_classified_diagnostic() {
     assert_eq!(log.lines(REFUSED).len(), 1);
     assert!(log.lines("playbook host could not settle").is_empty());
     assert!(log.lines(&second.id).iter().all(|l| !l.contains(REFUSED)));
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dispatch_committed_after_the_read_deadline_keeps_the_host_refusal() {
+    let r = recovery().await;
+    let pool = r.h.pool().await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION pause_read_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.kind='receipts' AND NEW.public_value->>'kind'='dispatch'
+              AND NEW.public_value->>'step'='read' THEN
+              PERFORM pg_advisory_xact_lock(734, 1);
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_read_dispatch BEFORE INSERT ON aq_playbooks.inspection_rows
+         FOR EACH ROW EXECUTE FUNCTION pause_read_dispatch();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut fence = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(734, 1)")
+        .execute(&mut *fence)
+        .await
+        .unwrap();
+    let wait_for_dispatch_commit = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+             AND classid=734 AND objid=1 AND objsubid=2 AND NOT granted)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {}
+    };
+    let drive = r.until("the expired read ends its run", |runs| {
+        runs.iter()
+            .any(|run| run.outcome.as_deref() == Some("failed"))
+    });
+    tokio::pin!(drive);
+    tokio::select! {
+        runs = &mut drive => panic!("the read did not reach the dispatch commit fence: {runs:?}"),
+        () = wait_for_dispatch_commit => r.h.later(10_001),
+    }
+    fence.commit().await.unwrap();
+    let runs = drive.await;
+    let run = &runs[0].id;
+    let detail = r
+        .driver
+        .inspect_run_timeline(r.h.f.actor, run.clone(), Default::default())
+        .await
+        .unwrap();
+    let read = &detail.effects.items[0];
+    assert_eq!((&*read.command, &*read.status), ("work.read", "rejected"));
+    assert_eq!(
+        read.rejection.as_ref().unwrap().code,
+        "deadline_expired_at_host"
+    );
+    let (effect, host) = r.refused_read(run, &read.id).await;
+    let dispatches: Vec<_> = detail
+        .receipts
+        .items
+        .iter()
+        .filter(|item| item.kind == "dispatch" || item.kind == "operation_rejected")
+        .collect();
+    assert_eq!(dispatches.len(), 2);
+    assert!(
+        dispatches
+            .iter()
+            .all(|item| item.operation.as_deref() == Some(read.id.as_str()))
+    );
+    let deadline = read.deadline_at_ms.unwrap();
+    assert_eq!(dispatches[0].at_ms, dispatches[1].at_ms);
+    assert!(dispatches[0].at_ms < deadline);
+    assert!(host["received_ms"].as_i64().unwrap() >= deadline);
+    assert!(r.publications().await.is_empty());
+    println!("late handoff run={run} intent={} effect={effect}", read.id);
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn delivery_recovery_retires_a_read_whose_retained_refusal_reply_was_lost() {
+    let r = recovery().await;
+    *r.h.routing.unavailable.lock().unwrap() = true;
+    r.driver.test_lose_next_host_reply("work.read");
+    let runs = r
+        .until("the refused read is retired by recovery", |runs| {
+            runs.len() == 1 && runs[0].status == "cancelled"
+        })
+        .await;
+    let run = &runs[0].id;
+    let effects = r.effects(run).await;
+    assert_eq!(effects.len(), 1);
+    let read = &effects[0];
+    assert_eq!(read.command, "work.read");
+    assert_eq!(read.status, "rejected");
+    assert_eq!(read.rejection.as_ref().unwrap().code, "capacity_exhausted");
+    assert_eq!(r.effect_rows(&read.id).await, ["refused"]);
+    assert!(r.h.clock() < read.deadline_at_ms.unwrap());
+    assert!(r.publications().await.is_empty());
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn delivery_recovery_keeps_the_refusal_cause_when_the_bridge_cannot_write_it() {
+    let r = recovery().await;
+    *r.h.routing.unavailable.lock().unwrap() = true;
+    sqlx::query(
+        "ALTER TABLE playbook_effects ADD CONSTRAINT refuse_read_receipt
+         CHECK (command_name <> 'work.read' OR status <> 'refused') NOT VALID",
+    )
+    .execute(&r.h.pool().await)
+    .await
+    .unwrap();
+    let blocked = r
+        .until("the unrecorded refusal awaits recovery", |runs| {
+            runs.len() == 1 && runs[0].status == "blocked"
+        })
+        .await;
+    let run = &blocked[0].id;
+    let read = &r.effects(run).await[0];
+    assert_eq!(read.status, "unknown");
+    assert!(r.effect_rows(&read.id).await.is_empty());
+
+    r.h.later(10_001);
+    r.until("recovery closes the expired read", |runs| {
+        runs.len() == 1 && runs[0].status == "cancelled"
+    })
+    .await;
+    let effects = r.effects(run).await;
+    assert_eq!(effects[0].id, read.id);
+    assert_eq!(effects[0].status, "rejected");
+    assert_eq!(
+        effects[0].rejection.as_ref().unwrap().code,
+        "capacity_exhausted"
+    );
+    assert_eq!(r.effect_rows(&read.id).await, ["expired"]);
+    assert!(r.publications().await.is_empty());
     r.driver.stop().await.unwrap();
 }
