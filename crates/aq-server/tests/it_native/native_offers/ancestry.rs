@@ -933,10 +933,15 @@ async fn delayed_main_retain(race: RetainRace) {
         );
         assert_eq!(assembly["stage"], "initial source read");
         assert_eq!(assembly["waiting_for"], "repo.retain_ref");
-        assert_eq!(
-            assembly["git_operation_id"],
-            f.operations("repo.retain_ref")[0]["operation_id"]
-        );
+        let retain_operation: Uuid = {
+            let requests = f.requests.lock().unwrap();
+            let request = requests
+                .iter()
+                .find(|r| r["operation"] == "repo.retain_ref")
+                .unwrap();
+            serde_json::from_value(request["operation_id"].clone()).unwrap()
+        };
+        assert_eq!(assembly["git_operation_id"], json!(retain_operation));
         assert!(assembly["wait_ms"].as_u64().unwrap() > 0);
         assert!(assembly["stage_ms"].as_u64() >= assembly["wait_ms"].as_u64());
         assert_eq!(f.affected_attempts().await, 0);
