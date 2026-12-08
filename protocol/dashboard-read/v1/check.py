@@ -204,7 +204,6 @@ for path, value in ((("machines", 0, "state"), "sleeping"),
         target = target[key]
     target[path[-1]] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
-<<<<<<< HEAD
 print("swarm fixture and 2 invalid cases checked")
 
 # Supervisor activity: closed activity/freshness/source enums, bounded names-only actions.
@@ -226,7 +225,6 @@ for path, value in ((("activity",), "typing"),
     target[path[-1]] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
 print("supervisor activity fixture and 8 invalid cases checked")
-=======
 # Allocation is additive: old nodes omit it, while known zero and busy counts
 # remain distinguishable even with identical worker-reported scheduling holds.
 for compute, manual in ((0, 0), (1, 0), (0, 1), (2, 3)):
@@ -240,4 +238,3 @@ for field, value in (("compute_claims", -1), ("manual_sessions", -1), ("extra", 
     invalid["data"]["machines"][0]["nodes"][0]["allocation"][field] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
 print("swarm fixture, allocation counts and invalid cases checked")
->>>>>>> refs/remotes/central/main
