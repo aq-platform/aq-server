@@ -6,11 +6,8 @@ use super::merge::MergeTarget;
 use super::*;
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt beforeCommit{oid}}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
-const DEQUEUE: &str =
-    "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{state}}}";
-
 #[derive(Deserialize)]
 struct Look {
     repository: Option<Repository>,
@@ -44,10 +41,15 @@ struct QueueEvent {
     kind: String,
     #[serde(default)]
     reason: Option<String>,
+    actor: Option<Actor>,
     created_at: DateTime<Utc>,
     /// On a removal for failed checks, the merge group commit the queue tested.
     #[serde(default)]
     before_commit: Option<Commit>,
+}
+#[derive(Deserialize)]
+struct Actor {
+    login: String,
 }
 #[derive(Deserialize)]
 struct Commit {
@@ -183,7 +185,7 @@ impl MergeTarget<'_> {
             queued.merge_queue_entry.is_some(),
             queued.since(self.queue.since_ms),
         ) {
-            (true, _) if self.queue.give_up => self.dequeue(s, &queued.id).await?,
+            // A live entry may belong to a newer enqueue than this operation.
             (true, _) | (false, Since::Added) => MergeOutcome::Queued,
             (false, Since::Removed(event)) => self.removed(s, event).await?,
             (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
@@ -247,6 +249,9 @@ impl MergeTarget<'_> {
         Ok(match event.reason.as_deref().unwrap_or("") {
             // The queue records the merge before the pull request reads merged.
             "merged" => MergeOutcome::Queued,
+            "manual" => MergeOutcome::QueueRemovedManually {
+                actor: event.actor.as_ref().map(|actor| actor.login.clone()),
+            },
             "merge_conflict" => MergeOutcome::Conflict,
             // GitHub could not build the merge group commit; the head itself is fine.
             "invalid_merge_commit" => MergeOutcome::InvalidMergeCommit(QueueRemoval {

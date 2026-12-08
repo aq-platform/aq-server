@@ -416,7 +416,8 @@ pub async fn fresh_base(
     let checked = required.verify_or_refresh(&follower, &request.base.hex, None);
     Ok(matches!(
         checked.await,
-        Err(DeliveryAncestryWait::MergeMissingFromBase { .. })
+        Err(DeliveryAncestryWait::MergeMissingFromBase { .. }
+            | DeliveryAncestryWait::PrerequisiteNotDelivered { .. })
     ))
 }
 
