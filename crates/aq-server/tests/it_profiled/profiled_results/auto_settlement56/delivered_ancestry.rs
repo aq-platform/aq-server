@@ -15,6 +15,8 @@ use aq_server::profiled_execution::{
 use std::collections::HashMap;
 use tower::ServiceExt;
 
+#[path = "delivered_ancestry/managed_overlap.rs"]
+mod managed_overlap;
 #[path = "delivered_ancestry/retained.rs"]
 mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
@@ -212,6 +214,7 @@ struct Git {
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
+    retained_heads: Arc<Mutex<HashMap<Uuid, String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
 }
@@ -238,6 +241,7 @@ impl Git {
             ancestry: Arc::default(),
             patches: Arc::default(),
             path_reads: Arc::default(),
+            retained_heads: Arc::default(),
             requests: Arc::default(),
             pause_contains: Arc::default(),
         };
@@ -247,6 +251,7 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
         let followed = git.followed.clone();
         let ancestry = git.ancestry.clone();
@@ -351,6 +356,16 @@ impl Git {
                             },
                         );
                         json!({"contains":contains,"semantics":"strict_commit_ancestry_v1"})
+                    }
+                    "retention.inspect" => {
+                        let handle: Uuid = serde_json::from_value(p["handle_id"].clone()).unwrap();
+                        let heads = retained_heads.lock().unwrap();
+                        let refs = heads.get(&handle).map(|head| {
+                            json!([{"name":format!("refs/aq-git/retained/{handle}"),"oid":head}])
+                        });
+                        json!({"version":1,"id":handle,"repository_id":req["repository_id"],
+                            "binding_generation":req["expected_binding_generation"],"generation":1,
+                            "state":"active","refs":refs,"release_operation":null,"release_reason":null})
                     }
                     "inspect" => {
                         let repo = repo.lock().unwrap();

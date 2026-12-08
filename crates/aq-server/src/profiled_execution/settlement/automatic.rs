@@ -5,6 +5,7 @@
 use super::facts;
 use super::{completion, owner::*};
 use crate::execution::authority::{self, Policy};
+use crate::profiled_execution::managed_review;
 use crate::{AppState, error::AppError, profiled_execution::results};
 use aq_playbook_domain::delivery_decisions::Settled;
 use aq_profiled_state::default_policy::{self as policy, Acceptance, Delivery, Verdict};
@@ -106,12 +107,26 @@ async fn settle_after_record_at(
     if super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
         return Ok(None);
     }
-    let Some(delivery) = applicable(state, &r) else {
-        return Ok(None);
-    };
     aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
         .await
         .map_err(db)?;
+    if let Some(receipt) = reviewed_revision::receipt(&mut tx, report_id).await?
+        && managed_review::is_managed(&receipt)
+    {
+        let review =
+            serde_json::from_value(receipt["operation_id"].clone()).map_err(|_| unavailable())?;
+        tx.rollback().await.map_err(db)?;
+        Box::pin(complete_reviewed_revision(state, report_id, review)).await?;
+        let row = sqlx::query("SELECT * FROM profiled_auto_settlements WHERE report_id=$1")
+            .bind(report_id)
+            .fetch_optional(&state.store.pool)
+            .await
+            .map_err(db)?;
+        return row.as_ref().map(status).transpose();
+    }
+    let Some(delivery) = applicable(state, &r) else {
+        return Ok(None);
+    };
     let existing = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?;
@@ -914,6 +929,7 @@ async fn confirm_dispatch_locked(
 async fn playbook_locked<'a>(
     state: &'a AppState,
     report_id: Uuid,
+    require_grant: bool,
 ) -> Result<(
     Transaction<'a, Postgres>,
     results::RecordedResult,
@@ -922,7 +938,9 @@ async fn playbook_locked<'a>(
 )> {
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
-    if !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+    if require_grant
+        && !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await?
+    {
         return Err(conflict());
     }
     aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
@@ -1023,7 +1041,7 @@ pub(super) async fn complete_at(
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id).await?;
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, review.is_none()).await?;
     let fenced = fenced
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
@@ -1040,6 +1058,20 @@ pub(super) async fn complete_at(
         (Some(receipt), Some(op)) if receipt["operation_id"] == json!(op) => {}
         (None, None) => {}
         _ => return Ok(Settled::Stale),
+    }
+    let managed = correction.as_ref().is_some_and(managed_review::is_managed);
+    if let Some(receipt) = &correction {
+        if managed {
+            managed_review::receipt_identity(&mut tx, &r, receipt).await?;
+            if prior.as_ref().is_some_and(|s| {
+                s.operation_id.is_some()
+                    && s.evidence["reviewed_revision"] != receipt["operation_id"]
+            }) {
+                return Err(conflict());
+            }
+        } else if !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+            return Err(conflict());
+        }
     }
     if verified_squash && deliverable::guards(prior.as_ref(), fenced) {
         require_squash_eligible(&mut tx, &r).await?;
@@ -1058,7 +1090,7 @@ pub(super) async fn complete_at(
             if s.disposition == AutoDisposition::Prepared
                 && let Some(receipt) = &correction
             {
-                reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
+                reviewed_revision::check_basis(state, &mut tx, &r, receipt).await?;
             }
             return Ok(settled(
                 &dispatch(state, tx, existing.as_ref().ok_or_else(unavailable)?, &r).await?,
@@ -1081,7 +1113,7 @@ pub(super) async fn complete_at(
         return Ok(Settled::Pending);
     }
     if let Some(receipt) = &correction {
-        reviewed_revision::check_basis(&mut tx, &r, receipt).await?;
+        reviewed_revision::check_basis(state, &mut tx, &r, receipt).await?;
     }
     let overlap = correction
         .as_ref()
@@ -1107,7 +1139,13 @@ pub(super) async fn complete_at(
         .await;
     };
     let task = rebase::expected_for(&r, &observed).clone();
-    let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.complete", "report": r.receipt_artifact});
+    let (decided_by, decision) = if managed {
+        ("default_policy", "reviewed_overlap")
+    } else {
+        ("playbook", "work.complete")
+    };
+    let mut evidence = json!({"policy_actor": ACTOR, "decided_by": decided_by,
+        "decision": decision, "report": r.receipt_artifact});
     if task != r.spec.task {
         evidence["expected_task"] = json!(task);
     }
@@ -1149,7 +1187,7 @@ pub async fn return_by_playbook(
 }
 
 async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<Settled> {
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id).await?;
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true).await?;
     if reviewed_revision::receipt(&mut tx, report_id)
         .await?
         .is_some()

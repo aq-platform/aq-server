@@ -173,6 +173,13 @@ pub(super) async fn eligible(
             "the attempt has no delivery grant; use result.delivery.ancestry",
         ));
     }
+    eligible_attempt(tx, id).await.map(|reason| (reason, r))
+}
+
+pub(super) async fn eligible_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    id: &Identity,
+) -> Result<Option<String>> {
     let refusal: Option<String> = sqlx::query_scalar(
         "SELECT CASE
            WHEN a.holds_task IS NOT TRUE THEN 'the attempt no longer holds its task'
@@ -202,8 +209,8 @@ pub(super) async fn eligible(
             .await
             .map_err(db)?;
     match decision {
-        None => Ok((None, r)),
-        Some((decision, reason)) if decision == "held" => Ok((reason, r)),
+        None => Ok(None),
+        Some((decision, reason)) if decision == "held" => Ok(reason),
         Some(_) => Err(refused("the result already has a delivery decision")),
     }
 }
