@@ -830,18 +830,6 @@ async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
     Box::pin(granted_profiled(f, outcome, None)).await
 }
 
-/// The read-only Graph profile of the delivery fixture, whose launch binding
-/// [`super::replacement::seed_agent_binding`] records for an effect ledger.
-fn read_only_profile() -> Value {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
-    ))
-    .unwrap();
-    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
-    profile["capabilities"] = json!(["read.get", "read.context"]);
-    profile
-}
-
 async fn granted_profiled(
     f: Fixture,
     outcome: transport::ProcessOutcome,

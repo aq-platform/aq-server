@@ -614,7 +614,11 @@ async fn publication_proof(
 }
 /// Whether AQ already holds proof that the exact result commit is published: a
 /// recovered receipt, a recorded outside merge or the host's own completed publication.
-async fn exact_published(db: &mut PgConnection, report: Uuid, head: &str) -> sqlx::Result<bool> {
+pub async fn exact_published(
+    db: &mut PgConnection,
+    report: Uuid,
+    head: &str,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
            AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)

@@ -274,19 +274,25 @@ pub async fn inspect(
     } else {
         Vec::new()
     };
-    let facts = prior.as_ref().map(|p| {
+    let facts = prior.map(|mut p| {
+        if !p.holds_task && settlements.iter().any(|s| s["disposition"] == "confirmed") {
+            // The completion owner released the claim, so there is no
+            // replacement release row. This projection never authorizes B4.
+            p.released = true;
+            p.completion = Some("confirmed".into());
+        }
         serde_json::json!({"released": p.released, "accepted": p.accepted, "rejected": p.rejected,
             "needs_reconciliation": p.needs_reconciliation, "cancelled_settled": p.cancelled_settled,
             "completion": p.completion, "exempt": p.exempt, "forgiven": p.forgiven,
             "proven_nonstart": p.proven_nonstart(),
-            "blockers": crate::replacement::blockers(p, now)})
+            "blockers": crate::replacement::blockers(&p, now)})
     });
     Ok(Some(serde_json::json!({
         "kind": "profiled_v1", "attempt_id": attempt, "task_id": task,
         "holds_task": row.get::<bool, _>("holds_task"), "status": hot["status"],
         "assignment_generation": row.get::<Option<i64>, _>("assignment_generation"),
         "execution_deadline_ms": hot["execution_deadline_ms"], "stop": hot["stop"],
-        "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
+        "retention": hot["retention"], "effects": hot["effects"], "in_history": facts.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,
     })))
 }

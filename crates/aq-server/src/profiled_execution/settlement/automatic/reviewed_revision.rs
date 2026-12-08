@@ -4,7 +4,10 @@ use super::*;
 use aq_admission::TaskRevision;
 use aq_delivery::main_sync::{self, Scope};
 
-pub(super) async fn receipt(tx: &mut PgConnection, report: Uuid) -> Result<Option<Value>> {
+pub(in super::super) async fn receipt(
+    tx: &mut PgConnection,
+    report: Uuid,
+) -> Result<Option<Value>> {
     aq_delivery::reviewed_revision::receipt(tx, report)
         .await
         .map_err(|_| unavailable())

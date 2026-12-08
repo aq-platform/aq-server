@@ -17,10 +17,10 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-mod deliverable;
+pub(super) mod deliverable;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
-mod reviewed_revision;
+pub(super) mod reviewed_revision;
 pub(crate) use reviewed_revision::{
     observe_reviewed_overlap_task, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
 };
@@ -136,12 +136,32 @@ async fn settle_after_record_at(
                 Box::pin(replacement_facts_after_rework(state, report_id)).await;
                 return Ok(Some(s));
             }
-            AutoDisposition::Prepared if !s.evidence["delivery"]["landing"].is_null() => {
+            AutoDisposition::Prepared => {
                 // The Graph service may have been unavailable at preparation.
                 // Re-evaluate before sending the frozen CAS for the first time.
                 let (verdict, mut evidence) = evaluate_locked(state, &mut tx, &r, delivery).await?;
+                if let Verdict::Hold(reason @ ("source_not_retained" | "effects_unknown")) = verdict
+                {
+                    graph_completion::hold(&mut tx, report_id, now(state)?, reason)
+                        .await
+                        .map_err(db)?;
+                    let held = graph_completion::record_noncompletion(
+                        &mut tx,
+                        report_id,
+                        r.report.binding.attempt_id,
+                        (ACTOR, "held", reason),
+                        &evidence,
+                        now(state)?,
+                    )
+                    .await
+                    .map_err(db)?
+                    .ok_or_else(unavailable)?;
+                    tx.commit().await.map_err(db)?;
+                    return Ok(Some(held));
+                }
+                let has_landing = !s.evidence["delivery"]["landing"].is_null();
                 if verdict != Verdict::Complete
-                    || evidence["delivery"]["landing"].is_null()
+                    || (has_landing && evidence["delivery"]["landing"].is_null())
                     || !crate::task_workspace_delivery::gate(state, &mut tx, &r, true).await?
                 {
                     return Err(AppError::Conflict(
@@ -158,7 +178,7 @@ async fn settle_after_record_at(
                 return dispatch(state, tx, &refreshed, &r).await.map(Some);
             }
             // Once possibly dispatched, only the SAME payload is replayed.
-            AutoDisposition::Prepared | AutoDisposition::Possible => {
+            AutoDisposition::Possible => {
                 return dispatch(state, tx, row, &r).await.map(Some);
             }
             AutoDisposition::Held => conflict = s.reason.filter(|reason| terminal_conflict(reason)),
@@ -262,10 +282,7 @@ pub(crate) async fn record_delivered_facts(
     state: &AppState,
     report_id: Uuid,
 ) -> Result<ReplacementFacts> {
-    use crate::execution::{
-        authority::hot::HotState,
-        profiled::{Effects, Retention},
-    };
+    use crate::execution::profiled::{Effects, Retention};
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
     aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
@@ -286,45 +303,99 @@ pub(crate) async fn record_delivered_facts(
     .await
     .map_err(db)?;
     let attempt = r.report.binding.attempt_id;
-    let mut hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
+    let hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
         .await
         .map_err(db)?;
-    let current = |hot: &HotState, changed| ReplacementFacts {
-        source_retained: matches!(hot.retention, Retention::Retained { .. }),
-        effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
-        changed,
+    let facts = if confirmed && r.is_current_report_head && hot.stop.known_stopped() {
+        let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+        if !facts.source_retained
+            && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
+        {
+            let mut hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
+                .await
+                .map_err(db)?;
+            hot.retention = Retention::Retained {
+                receipt: reference(format!("aq.delivery-merge/{report_id}"), &merge)?,
+            };
+            hot.validate_against(&r.report.binding)
+                .map_err(|_| AppError::Internal)?;
+            aq_profiled_state::result_reads::save_hot_state(&mut tx, attempt, &hot)
+                .await
+                .map_err(db)?;
+            facts.source_retained = true;
+            facts.changed = true;
+        }
+        facts
+    } else {
+        ReplacementFacts {
+            source_retained: matches!(hot.retention, Retention::Retained { .. }),
+            effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
+            changed: false,
+        }
     };
-    if !confirmed || !r.is_current_report_head || !hot.stop.known_stopped() {
-        let facts = current(&hot, false);
-        tx.commit().await.map_err(db)?;
-        return Ok(facts);
-    }
-    let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(facts)
+}
+
+pub(crate) async fn delivered_without_facts(
+    state: &AppState,
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT s.report_id FROM profiled_auto_settlements s
+         JOIN profiled_result_heads h USING(attempt_id,report_id)
+         JOIN profiled_authority_hot a USING(attempt_id)
+         WHERE s.disposition='confirmed' AND a.state#>>'{stop,kind}'='stopped'
+           AND (a.state#>>'{retention,kind}' IS DISTINCT FROM 'retained'
+             OR a.state#>>'{effects,kind}' IS DISTINCT FROM 'quiescent')
+           AND ($1::uuid IS NULL OR s.report_id>$1)
+         ORDER BY s.report_id LIMIT $2",
+    )
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(db)
+}
+
+pub(super) async fn refresh_stopped_facts_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<ReplacementFacts> {
+    use crate::execution::profiled::{Effects, Retention};
+    let attempt = r.report.binding.attempt_id;
+    let mut hot = aq_profiled_state::result_reads::lock_hot_state(tx, attempt)
+        .await
+        .map_err(db)?;
+    let mut changed = retain_replacement_source_locked(tx, r, &mut hot).await?;
     // An unreadable effect ledger leaves the effects unknown without undoing
     // the retained source: its reads run under their own savepoint.
-    let mut ledger = sqlx::Connection::begin(&mut *tx).await.map_err(db)?;
-    let before = hot.effects.clone();
-    match settle_replacement_effects_locked(state, &mut ledger, &r, &mut hot).await {
-        Ok(quiescent) => {
-            ledger.commit().await.map_err(db)?;
-            changed |= quiescent;
-        }
-        Err(error) => {
-            ledger.rollback().await.map_err(db)?;
-            hot.effects = before;
-            tracing::warn!(%report_id, ?error, "delivered attempt effects stay unknown");
+    if !matches!(hot.effects, Effects::Quiescent { .. }) {
+        let mut ledger = sqlx::Connection::begin(&mut **tx).await.map_err(db)?;
+        match settle_replacement_effects_locked(&mut ledger, r, &mut hot).await {
+            Ok(quiescent) => {
+                ledger.commit().await.map_err(db)?;
+                changed |= quiescent;
+            }
+            Err(error) => {
+                ledger.rollback().await.map_err(db)?;
+                tracing::debug!(report_id = %r.report.report_id, %attempt, ?error, "stopped attempt effects stay unknown");
+            }
         }
     }
     if changed {
         hot.validate_against(&r.report.binding)
             .map_err(|_| AppError::Internal)?;
-        aq_profiled_state::result_reads::save_hot_state(&mut tx, attempt, &hot)
+        aq_profiled_state::result_reads::save_hot_state(tx, attempt, &hot)
             .await
             .map_err(db)?;
     }
-    let facts = current(&hot, changed);
-    tx.commit().await.map_err(db)?;
-    Ok(facts)
+    Ok(ReplacementFacts {
+        source_retained: matches!(hot.retention, Retention::Retained { .. }),
+        effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
+        changed,
+    })
 }
 
 /// Reconcile the current delivery hold supported by its recorded worker and PR outcomes.
@@ -472,7 +543,7 @@ async fn replacement_facts(
         return Ok(facts);
     }
     let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
-    changed |= settle_replacement_effects_locked(state, &mut tx, &r, &mut hot).await?;
+    changed |= settle_replacement_effects_locked(&mut tx, &r, &mut hot).await?;
     if changed {
         hot.validate_against(&r.report.binding)
             .map_err(|_| crate::error::AppError::Internal)?;
@@ -551,27 +622,20 @@ async fn retain_replacement_source_locked(
         hot.retention = Retention::Retained { receipt: reference };
         return Ok(true);
     }
-    if !enrolled {
-        for op in &r.report.source_receipt_ids {
-            match crate::source_retention::load_confirmed_locked(tx, *op, r).await {
-                Ok(confirmed) => {
-                    hot.retention = Retention::Retained {
-                        receipt: reference(
-                            format!("aq.git-import-receipt/{}", confirmed.receipt.receipt_id),
-                            &confirmed.acknowledgement,
-                        )?,
-                    };
-                    return Ok(true);
-                }
-                Err(crate::error::AppError::Conflict(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
+    if let Some((operation, confirmed)) =
+        crate::source_retention::first_confirmed_locked(tx, r).await?
+    {
+        hot.retention = Retention::Retained {
+            receipt: reference(
+                format!("aq.git-import-receipt/{operation}"),
+                &confirmed.acknowledgement,
+            )?,
+        };
+        return Ok(true);
     }
     Ok(false)
 }
 async fn settle_replacement_effects_locked(
-    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     hot: &mut crate::execution::authority::hot::HotState,
@@ -581,7 +645,7 @@ async fn settle_replacement_effects_locked(
     if matches!(hot.effects, Effects::Quiescent { .. }) {
         return Ok(false);
     }
-    let ledger = super::effects::inspect_aq_effects_locked(state, tx, r).await?;
+    let ledger = super::effects::inspect_current_aq_effects_locked(tx, r).await?;
     // Quiescence (every operation final), not the read-only acceptance verdict: a
     // messaging or write profile's finished, returned attempt is replaceable too.
     if !ledger.quiescent() {
@@ -631,7 +695,7 @@ async fn evaluate_locked(
     );
     let attributable = r.is_current_report_head && v.cancellation_id.is_none() && !v.revoked;
     let agent_blocked = failed && attributable && aq_profiled_state::claim::blocked(conclusion);
-    let verdict = policy::evaluate(&policy::Gate {
+    let mut verdict = policy::evaluate(&policy::Gate {
         acceptance,
         source_retained: source.is_some(),
         claimed_changes_missing: unchanged && claimed,
@@ -652,6 +716,10 @@ async fn evaluate_locked(
     });
     if let Some(landing) = g.landing {
         evidence["delivery"]["landing"] = landing;
+    }
+    if verdict == Verdict::Complete && !refresh_stopped_facts_locked(tx, r).await?.effects_quiescent
+    {
+        verdict = Verdict::Hold("effects_unknown");
     }
     Ok((verdict, evidence))
 }
@@ -685,6 +753,23 @@ async fn prepare_locked(
     time: i64,
     accepted_by: &str,
 ) -> Result<sqlx::postgres::PgRow> {
+    // An earlier completion guard may have held a frozen Graph intent. Once
+    // the evidence is ready again, resume that same CAS and receipt lookup.
+    if let Some(row) = sqlx::query(
+        "UPDATE profiled_auto_settlements SET
+         disposition=CASE WHEN dispatch_count=0 THEN 'prepared' ELSE 'possible' END,
+         reason=NULL,evidence=$2,updated_at_ms=$3
+         WHERE report_id=$1 AND disposition='held' AND operation_id IS NOT NULL RETURNING *",
+    )
+    .bind(r.report.report_id)
+    .bind(&evidence)
+    .bind(time)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    {
+        return Ok(row);
+    }
     let rt = state.agent_access.as_deref().ok_or_else(unavailable)?;
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
@@ -760,6 +845,45 @@ async fn dispatch(
     if !first_send && matches!(&outcome, Ok(Ok((code, raw))) if code.is_success() && raw.is_null())
     {
         let mut tx = begin(state).await?;
+        // Older default-policy intents may have crossed the Graph boundary
+        // before the effect check existed. Look for their receipt first.
+        // Authoritative absence allows a resend only with current owner facts.
+        if row.get::<Value, _>("evidence")["decided_by"] != "playbook" {
+            let r = results::load_locked(state, &mut tx, report_id).await?;
+            let current = graph_completion::lock_row(&mut tx, report_id)
+                .await
+                .map_err(db)?
+                .ok_or_else(unavailable)?;
+            if current.get::<String, _>("disposition") != "possible"
+                || current.get::<Option<i64>, _>("next_graph_check_at_ms") != Some(next)
+            {
+                return status(&current);
+            }
+            let reason = if crate::source_retention::first_confirmed_locked(&mut tx, &r)
+                .await?
+                .is_none()
+            {
+                Some("source_not_retained")
+            } else if !refresh_stopped_facts_locked(&mut tx, &r)
+                .await?
+                .effects_quiescent
+            {
+                Some("effects_unknown")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                graph_completion::hold(&mut tx, report_id, now(state)?, reason)
+                    .await
+                    .map_err(db)?;
+                let current = graph_completion::lock_row(&mut tx, report_id)
+                    .await
+                    .map_err(db)?
+                    .ok_or_else(unavailable)?;
+                tx.commit().await.map_err(db)?;
+                return status(&current);
+            }
+        }
         let permitted = graph_completion::authorize_resend(&mut tx, report_id, next)
             .await
             .map_err(db)?;
@@ -912,6 +1036,7 @@ pub(crate) async fn require_squash_eligible(
 ) -> Result<()> {
     use aq_admission::outcome::ReviewRequirement;
     use aq_delivery::retained_publication::PUBLICATION_HOLD;
+    use aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE;
     let refused = |reason| {
         crate::error::AppError::Conflict(format!("verified squash settlement refused: {reason}"))
     };
@@ -933,7 +1058,7 @@ pub(crate) async fn require_squash_eligible(
         .as_ref()
         .map(|(state, reason)| (state.as_str(), reason.as_deref()))
     {
-        None | Some(("held", Some(PUBLICATION_HOLD))) => Ok(()),
+        None | Some(("held", Some(PUBLICATION_HOLD | NOT_DELIVERABLE))) => Ok(()),
         _ => Err(refused("delivery_decision_requires_owner")),
     }
 }
@@ -983,9 +1108,8 @@ pub(super) async fn complete_at(
     if verified_squash && deliverable::guards(prior.as_ref(), fenced) {
         require_squash_eligible(&mut tx, &r).await?;
     }
-    if correction.is_none()
-        && deliverable::guards(prior.as_ref(), fenced)
-        && let Some(cause) = deliverable::refusal(&mut tx, &r).await?
+    if deliverable::guards(prior.as_ref(), fenced)
+        && let Some(cause) = deliverable::refusal(&mut tx, &r, correction.is_some()).await?
     {
         return deliverable::hold(state, tx, &r, prior.as_ref(), cause).await;
     }

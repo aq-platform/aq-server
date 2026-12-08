@@ -62,7 +62,12 @@ async fn graph_conflict_reconciles_and_the_original_owner_retry_can_replace_it()
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    let h = RetryHistory::new().await;
+    let env = Box::pin(held_env(
+        aq_admission::transport::ProcessOutcome::Success,
+        ReportSource::Pushed { changed: false },
+    ))
+    .await;
+    let h = RetryHistory::of(env).await;
     let env = &h.env;
     let before: Value =
         sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")

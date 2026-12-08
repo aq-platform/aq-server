@@ -9023,7 +9023,7 @@
           }
         }
       },
-      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "summary": "Recover a dispatched source import by transfer ID or import receipt ID",
       "target": {
         "rule": "own"
       }
@@ -9069,7 +9069,7 @@
           }
         }
       },
-      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
+      "summary": "Show source retention and the attempt's task hold by transfer ID or import receipt ID",
       "target": {
         "rule": "own"
       }
@@ -10913,7 +10913,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0928200865fb7da324c3e55a524a2f81a2f39241ee6f13aeed28e80c6894dabb",
+          "params_digest": "sha256:3305ac4637be2cdabc7efcd09d5af486744d8f175336730850d87abb33fa09d3",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.reopen"
           },
@@ -10933,7 +10933,7 @@
           }
         }
       },
-      "summary": "Make a completed or canceled task schedulable again, if it never had an attempt",
+      "summary": "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason",
       "target": {
         "rule": "subject"
       }
