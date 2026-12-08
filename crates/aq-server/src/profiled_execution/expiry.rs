@@ -203,6 +203,14 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
         if !profiled {
             continue;
         }
+        // Results waiting on a publication destination another operation held:
+        // resumed (detached) once it is released, and after a restart.
+        if let Some(delivery) = state.delivery() {
+            let resume = super::settlement::publication::resume_waiters(&state, &delivery);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), resume).await {
+                tracing::debug!(?error, "publication destination waiter sweep deferred");
+            }
+        }
         if tick_count.is_multiple_of(3) {
             let _ = tokio::time::timeout(Duration::from_secs(4), terminations.tick(&state)).await;
         }
