@@ -281,6 +281,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "attempt_id")],
     ))),
     read(
+        "source.transfer.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "Show one source transfer's Server receipt and its attempt's current task hold",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project}/source-transfers/{transfer}",
+        &[("project", "project_id"), ("transfer", "transfer_id")],
+    ))),
+    owner_write(
+        "source.transfer.reconcile",
+        "attempt.control",
+        "Recover one dispatched source import from its completed central Git operation and active retention",
+        Route {
+            method: "POST",
+            ..Route::get(
+                "/api/projects/{project}/source-transfers/{transfer}/reconcile",
+                &[("project", "project_id"), ("transfer", "transfer_id")],
+            )
+        },
+    ),
+    read(
         "supervisor.operation.show",
         "dashboard.read",
         TargetRule::Own,

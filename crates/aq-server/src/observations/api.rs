@@ -68,6 +68,10 @@ pub fn admin_routes(mut state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/observations/sessions/{attempt}/events", get(events))
         .route("/api/observations/sessions/{attempt}/usage", get(usage))
+        .route(
+            "/api/projects/{project}/attempt-activity",
+            get(super::activity::read),
+        )
         .with_state(state)
 }
 async fn events(

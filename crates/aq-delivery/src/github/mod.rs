@@ -7,6 +7,7 @@ mod client;
 mod log_excerpt;
 mod log_tail;
 mod pulls;
+pub use pulls::ProtectedChecks;
 pub mod release_checks;
 
 pub use auth::{AppCredentials, AppJwtClaims, InstallationToken};

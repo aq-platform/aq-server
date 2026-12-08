@@ -1,7 +1,8 @@
-use super::{Result, ancestry, app_error};
+use super::{Result, admission, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
-    Edge, Ledger, Observation, Stage, Status, TaskState, TaskView, Transition, catalog,
+    Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
+    catalog,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -16,9 +17,12 @@ pub(super) struct Pending {
     pub repository: Uuid,
     pub report: Uuid,
     pub revision: String,
+    pub git_granted: bool,
+    pub ancestry_dispatched: bool,
     result_at: i64,
     delivery_hold: Option<String>,
-    pub settlement_hold: Option<String>,
+    settlement_hold: Option<String>,
+    pub can_integrate: bool,
     settlement_at: Option<i64>,
     pub publication: Option<Uuid>,
     pub dispatch: Option<Uuid>,
@@ -26,6 +30,27 @@ pub(super) struct Pending {
     publication_at: Option<i64>,
     publication_note: Option<String>,
     pub held_event: Option<Uuid>,
+    /// A result waiting for a publication destination another operation holds.
+    destination: Option<Waiting>,
+}
+
+/// The owning operation, or else the next reconciliation of a waiting result.
+struct Waiting {
+    owner: Option<Uuid>,
+    next_check_ms: i64,
+}
+impl Waiting {
+    fn evidence(&self) -> String {
+        match self.owner {
+            Some(owner) => format!(
+                "publication destination is held by operation {owner}; the result resumes when it is released"
+            ),
+            None => format!(
+                "publication destination is free; the waiting result resumes at the reconciliation due at {} ms",
+                self.next_check_ms
+            ),
+        }
+    }
 }
 
 impl Pending {
@@ -54,6 +79,19 @@ impl Pending {
                 "delivery_indeterminate",
                 "forge_publication",
                 self.settlement_at,
+                limits.digest_operation_running_ms,
+            ),
+            (
+                _,
+                _,
+                Some(reason @ ("delivery_evidence_missing" | "required_check_evidence_missing")),
+            ) => (
+                Stage::Publication,
+                reason,
+                "forge_publication",
+                // Replaying an unchanged policy hold can advance its update
+                // time. Measure the recovery window from the stopped result.
+                None,
                 limits.digest_operation_running_ms,
             ),
             (_, _, Some("delivery_unpublished")) => (
@@ -90,7 +128,7 @@ impl Pending {
         let mut facts = BTreeSet::new();
         // The owner retry route performs the final applicability, retention and
         // exact-predecessor checks. An indeterminate push alone proves neither.
-        if self.settlement_hold.as_deref() == Some("delivery_unpublished") {
+        if self.can_integrate {
             facts.insert(catalog::RETAINED_PATCH.into());
         }
         Transition {
@@ -102,10 +140,12 @@ impl Pending {
             mechanism: mechanism.into(),
             since_ms,
             expected_by_ms: since_ms.saturating_add(window),
-            evidence: vec![format!(
+            evidence: std::iter::once(format!(
                 "stopped attempt {} retained result {}; {state}",
                 self.attempt, self.report
-            )],
+            ))
+            .chain(self.destination.as_ref().map(Waiting::evidence))
+            .collect(),
             facts,
         }
     }
@@ -138,9 +178,12 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 repository: row.try_get("repository")?,
                 report: row.try_get("report")?,
                 revision: row.try_get("revision")?,
+                git_granted: row.try_get("git_granted")?,
+                ancestry_dispatched: row.try_get("ancestry_dispatched")?,
                 result_at: row.try_get("result_at")?,
                 delivery_hold: row.try_get("delivery_hold")?,
                 settlement_hold: row.try_get("settlement_hold")?,
+                can_integrate: row.try_get("can_integrate")?,
                 settlement_at: row.try_get("settlement_at")?,
                 publication: row.try_get("publication")?,
                 dispatch: row.try_get("dispatch")?,
@@ -148,6 +191,15 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 publication_at: row.try_get("publication_at")?,
                 publication_note: row.try_get("publication_note")?,
                 held_event: row.try_get("held_event")?,
+                destination: row
+                    .try_get::<bool, _>("destination_waiting")?
+                    .then(|| -> std::result::Result<_, sqlx::Error> {
+                        Ok(Waiting {
+                            owner: row.try_get("destination_owner")?,
+                            next_check_ms: row.try_get("destination_next_check")?,
+                        })
+                    })
+                    .transpose()?,
             })
         })
         .fetch_all(pool)
@@ -182,10 +234,10 @@ pub(super) async fn read(
     graph: &agent_access::Runtime,
     ledger: &Ledger,
     obs: &mut Observation,
-) -> Result<()> {
+) -> Result<BTreeMap<Uuid, Value>> {
     let pool = &state.store.pool;
     let (limits, _) = aq_role_settings::supervisor_limits(pool).await?;
-    let pending = pending(pool, None).await?;
+    let mut pending = pending(pool, None).await?;
     let bindings: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT project_id,(binding->>'graph_workspace_id')::uuid FROM project_execution_bindings",
     )
@@ -194,12 +246,63 @@ pub(super) async fn read(
     let workspaces: BTreeMap<_, _> = bindings.into_iter().collect();
     let mut nodes = BTreeMap::new();
     let mut queue = VecDeque::new();
+    let mut ancestry_params = BTreeMap::new();
+    let mut capacity = if pending.is_empty() {
+        Vec::new()
+    } else {
+        admission::candidates(state, ledger, obs)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "admission capacity observation deferred");
+                Vec::new()
+            })
+    };
+    // Rotate the bounded early evidence budget across the returned candidates.
+    let start = (obs.now_ms / 60_000) as usize % capacity.len().max(1);
+    capacity.rotate_left(start);
+    let capacity: BTreeMap<_, _> = capacity
+        .iter()
+        .enumerate()
+        .map(|(rank, candidate)| (candidate.attempt_id, (rank, candidate)))
+        .collect();
+    pending.sort_by_key(|row| {
+        capacity
+            .get(&row.attempt)
+            .map_or(usize::MAX, |(rank, _)| *rank)
+    });
+    let mut early_checks = 4;
+    let mut admission_selected = false;
     for row in pending {
         if workspaces.get(&row.project) != Some(&row.workspace) {
             continue;
         }
         let mut t = row.transition(&limits);
-        if t.expected_by_ms <= obs.now_ms {
+        let overdue = t.expected_by_ms <= obs.now_ms;
+        let early = capacity.get(&row.attempt).filter(|(_, candidate)| {
+            !overdue
+                && !admission_selected
+                && early_checks > 0
+                && candidate.report_id == Some(row.report)
+                && candidate.report_revision.as_deref() == Some(row.revision.as_str())
+                && row.git_granted
+                && ledger
+                    .findings
+                    .get(&aq_stall_ladder::followthrough::finding_id(&t))
+                    .is_none_or(|finding| {
+                        finding.next_check_ms <= obs.now_ms
+                            && finding
+                                .actions
+                                .last()
+                                .is_none_or(|action| action.outcome != Outcome::Pending)
+                            && !finding
+                                .failed_mechanisms
+                                .contains(catalog::ANCESTRY_MECHANISM)
+                    })
+        });
+        if early.is_some() {
+            early_checks -= 1;
+        }
+        if overdue || early.is_some() {
             let raw = node(graph, row.workspace, row.task).await?;
             let Some(raw) = raw.filter(|raw| {
                 raw["task_state"] == "active"
@@ -209,18 +312,56 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-            if row.settlement_hold.as_deref() == Some("delivery_indeterminate") {
+            let authorized = obs.grants.iter().any(|g| {
+                g.command == "result.delivery.ancestry"
+                    && (g.actor == Actor::GlobalSupervisor
+                        || g.actor == Actor::ProjectSupervisor(row.project))
+            });
+            if authorized {
                 match ancestry::evidence(state, &row).await {
-                    Ok(Some(_)) => {
+                    Ok(Ok(params)) => {
                         t.facts.insert(catalog::HEAD_IN_MAIN.into());
+                        if row.git_granted {
+                            t.facts.insert(catalog::GRANTED_HEAD_IN_MAIN.into());
+                        }
+                        ancestry_params.insert(row.report, params);
                     }
-                    Ok(None) => {}
+                    Ok(Err(reason)) => t.evidence.push(reason),
                     Err(error) => {
-                        tracing::warn!(report = %row.report, %error, "ancestry evidence deferred")
+                        tracing::warn!(report = %row.report, %error, "ancestry evidence deferred");
+                        t.evidence
+                            .push("protected delivery evidence could not be read".into());
                     }
                 }
+            } else {
+                t.evidence
+                    .push("supervisor ancestry authority unavailable".into());
             }
-            if t.state == "branch_publication_refused"
+            if let Some((_, candidate)) = early {
+                let project_matches = project_of(&raw).map_or_else(
+                    || {
+                        workspaces
+                            .values()
+                            .filter(|&&id| id == row.workspace)
+                            .count()
+                            == 1
+                    },
+                    |project| project == row.project,
+                );
+                if !project_matches || !t.facts.contains(catalog::HEAD_IN_MAIN) {
+                    obs.transitions.push(t);
+                    continue;
+                }
+                admission_selected = true;
+                t.expected_by_ms = obs.now_ms;
+                t.facts.insert(catalog::ADMISSION_CAPACITY.into());
+                t.evidence.push(format!(
+                    "settling this exact delivered report can release {} live admission artifacts ({} bytes)",
+                    candidate.releasable_artifacts, candidate.releasable_bytes
+                ));
+            }
+            if overdue
+                && t.state == "branch_publication_refused"
                 && terminal_publication_refusal(state, row.report).await?
             {
                 t.facts.insert(catalog::TERMINAL_PUBLICATION_REFUSAL.into());
@@ -342,5 +483,5 @@ pub(super) async fn read(
             state,
         });
     }
-    Ok(())
+    Ok(ancestry_params)
 }

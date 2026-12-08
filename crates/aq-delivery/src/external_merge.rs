@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod record;
-pub use record::{Recorded, record, recorded, replay};
+pub use record::{Exact, Recorded, exact, record, recorded, replay};
 
 type Result<T> = std::result::Result<T, DeliveryError>;
 
@@ -284,7 +284,7 @@ async fn survived(
 /// `pull_request.merge` is answered by the caller's merge readiness.
 pub fn replay_completion(command: &str, recorded: &Recorded) -> Option<Completion> {
     Some(match command {
-        "branch.publish" => Completion::new("published", json!({"head":recorded.result_head})),
+        "branch.publish" => recorded.publication_replay(),
         "pull_request.open" => Completion::new(
             "opened",
             json!({"number":recorded.pull_request,"url":recorded.url}),
@@ -293,6 +293,17 @@ pub fn replay_completion(command: &str, recorded: &Recorded) -> Option<Completio
         "pull_request.await_checks" => Completion::new("passed", json!({})),
         _ => return None,
     })
+}
+
+pub(crate) const PUBLICATION_REPLAY: &str = "publication_replayed_external_merge";
+
+impl Recorded {
+    pub(crate) fn publication_replay(&self) -> Completion {
+        Completion {
+            diagnostic: Some(PUBLICATION_REPLAY),
+            ..Completion::new("published", json!({"head":self.result_head}))
+        }
+    }
 }
 
 #[cfg(test)]

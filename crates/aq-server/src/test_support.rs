@@ -419,6 +419,27 @@ pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<St
     }
 }
 
+/// Like [`scheduling_reasons`], with the task each decision names.
+pub fn scheduling_decisions(
+    state: &mut crate::AppState,
+) -> impl FnMut() -> Vec<(Option<Uuid>, String)> + use<> {
+    use crate::scheduling_diagnostics::{Capture, Observation};
+    let (capture, mut receiver) = Capture::channel(256);
+    state.store.scheduling_diagnostics = Some(capture);
+    move || {
+        let mut decisions = Vec::new();
+        while let Ok(observation) = receiver.try_recv() {
+            if let Observation::Decision {
+                task_id, reason, ..
+            } = observation
+            {
+                decisions.push((task_id, reason.to_owned()));
+            }
+        }
+        decisions
+    }
+}
+
 #[cfg(feature = "test-support")]
 pub use crate::owner_gates::{
     discord_fixture_dispatch, discord_fixture_prompt, discord_fixture_publish,

@@ -94,6 +94,14 @@ impl authoring::Host for AppState {
 }
 
 impl authoring::Deployer for AppState {
+    #[cfg(feature = "playbook_calls")]
+    async fn active_artifacts(
+        &self,
+        bindings: &[String],
+    ) -> Result<BTreeMap<String, authoring::model::Artifact>> {
+        let driver = self.internal_work.authoring().driver()?;
+        driver.active_artifacts(bindings).await.map_err(engine)
+    }
     async fn install(&self, artifact: &authoring::model::Artifact) -> Result<()> {
         let driver = self.internal_work.authoring().driver()?;
         driver.install(artifact.clone()).await.map_err(engine)
