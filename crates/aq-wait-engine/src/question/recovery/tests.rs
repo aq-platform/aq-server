@@ -526,6 +526,20 @@ fn released_predecessor_requires_fresh_resolution_and_normal_admission() {
     }
 
     let claim = Claim::Released(released);
+    assert_eq!(
+        evaluate(
+            claim,
+            Decision {
+                verdict: Verdict::Pending,
+                ..decision
+            },
+            current,
+            Some(resolution),
+            NOW,
+        ),
+        Action::Wait(Wait::DecisionPending),
+        "a resolved attempt failure cannot answer the owner's pending checkpoint",
+    );
     let expected = Action::RequestContinuation {
         fence: fence(&result),
         release_id: RELEASE,

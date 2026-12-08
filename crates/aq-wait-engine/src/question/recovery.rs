@@ -180,7 +180,7 @@ pub fn evaluate(
         {
             Action::Wait(Wait::AttemptChanged)
         }
-        (Claim::Held { .. }, Verdict::Pending) => Action::Wait(Wait::DecisionPending),
+        (_, Verdict::Pending) => Action::Wait(Wait::DecisionPending),
         (Claim::Held { .. }, Verdict::Approved) => settlement(fence, current, now_ms),
         (Claim::Held { parked, .. }, Verdict::MoreWork) => match parked {
             Some(continuation)
