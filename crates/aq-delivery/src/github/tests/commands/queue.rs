@@ -329,21 +329,21 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
     );
 
     let refreshed = sha('e');
-    let enqueue = QueueAction::Enqueue(&second_removal);
+    let enqueue_action = QueueAction::Enqueue(&second_removal);
     look(&refreshed, std::slice::from_ref(&old));
     assert_eq!(
-        merge(&refreshed, enqueue).await.unwrap(),
+        merge(&refreshed, enqueue_action).await.unwrap(),
         MergeOutcome::EnqueueDeferred
     );
     look(&refreshed, &[repeated.clone(), removed]);
     assert!(matches!(
-        merge(&refreshed, enqueue).await.unwrap(),
-        MergeOutcome::NotMergeable { .. }
+        merge(&refreshed, enqueue_action).await.unwrap(),
+        MergeOutcome::QueueRemovedManually { actor: None }
     ));
     look(&refreshed, std::slice::from_ref(&repeated));
     enqueue(&mock);
     assert_eq!(
-        merge(&refreshed, enqueue).await.unwrap(),
+        merge(&refreshed, enqueue_action).await.unwrap(),
         MergeOutcome::Queued
     );
     let enqueues: Vec<_> = graphql_bodies(&mock)
