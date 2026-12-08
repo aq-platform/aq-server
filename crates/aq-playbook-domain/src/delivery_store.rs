@@ -599,7 +599,12 @@ async fn recover_held_delivery(
          ) check_run ON d.reason IN ('returns_exhausted','not_mergeable')
          WHERE d.decision='held' AND a.holds_task
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
-         AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
+         AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed'
+              AND COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
+                  FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+                  AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
+                  AND m.completed_at_ms<=d.decided_at_ms
+                  ORDER BY m.completed_at_ms DESC,m.operation_id DESC LIMIT 1),'') <> 'merge_queue_manual_removal')
               OR (d.reason='returns_exhausted' AND check_run.status='failed'
               AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.attempt_id=a.attempt_id)
               AND NOT EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
