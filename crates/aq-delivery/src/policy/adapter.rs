@@ -191,19 +191,45 @@ pub enum MergeOutcome {
         names: Vec<String>,
         merge_group: Option<String>,
     },
+    /// The merge queue took it out with `invalid_merge_commit`: GitHub could
+    /// not make a valid merge group commit for the open pull request at the
+    /// expected head, which does not conflict (incident 2026-12-07, #463).
+    /// Not a judgement of the pull request: the delivery commands refresh it
+    /// onto its current base once an unchanged retry also failed.
+    InvalidMergeCommit(QueueRemoval),
+    /// The queue is empty and the last event is the invalid commit removal
+    /// that this recovery is acting on.
+    QueueReady,
+    /// A newer or incomplete queue snapshot prevented sending the enqueue.
+    EnqueueDeferred,
     Refused {
         reason: MergeRefusal,
         message: String,
     },
 }
 
-/// What a merge into a branch that requires a merge queue needs besides the
-/// head: when the operation began, so that only a removal from the queue
-/// after it counts, and whether the deadline for a new enqueue has passed.
+/// The GitHub timeline event that anchors an invalid merge-commit recovery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueRemoval {
+    pub id: String,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QueueWait {
+pub enum QueueAction<'a> {
+    #[default]
+    Normal,
+    Observe(&'a QueueRemoval),
+    Enqueue(&'a QueueRemoval),
+}
+
+/// The start and deadline of a merge wait, plus any recovery action anchored
+/// to a known removal. Recovery observes ambiguous writes without resending.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueWait<'a> {
     pub since_ms: i64,
     pub give_up: bool,
+    pub action: QueueAction<'a>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,6 +255,20 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// [`Self::open_or_find`], skipping the pull requests `retired` names:
+    /// finished pull requests of earlier results of the same task branch
+    /// (task 5e6ef613). A new result of the branch gets a new pull request.
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        let _ = retired;
+        self.open_or_find(repo, head_branch, base_branch, title, body)
+            .await
+    }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// The one merged pull request from `head_branch` into `base_branch`,
@@ -299,7 +339,7 @@ pub trait GitHubAdapter: Send + Sync {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome>;
     async fn close(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     async fn branch_head(
@@ -321,6 +361,17 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _pr: u64,
         _expected_head_sha: &str,
+    ) -> GitHubResult<()> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Refresh an approved task branch after an invalid queue commit. The
+    /// adapter rechecks the source branch, base and removal before dispatch.
+    async fn refresh_queue_branch(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: &PullRequest,
+        _branch: &str,
+        _removal: &QueueRemoval,
     ) -> GitHubResult<()> {
         Err(GitHubApiError::Unconfigured)
     }
@@ -383,7 +434,7 @@ impl GitHubAdapter for UnconfiguredGitHub {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         Err(GitHubApiError::Unconfigured)
     }

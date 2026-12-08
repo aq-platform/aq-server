@@ -136,7 +136,7 @@ this task records them for later migration to Settings.
 | `playbooks` | `drive_interval_ms`, `request_bytes` |
 | `playbooks.engine_timeouts` | `statement_ms`, `lock_ms`, `open_ms` |
 | `playbooks.retention` | `keep_finished`, `delete_batch` |
-| `playbooks.engine_retention` | `event_replay_ms`, `admission_replay_ms`, `replay_keep`, `history_keep`, `audit_ms` |
+| `playbooks.engine_retention` | `event_replay_ms`, `admission_replay_ms`, `replay_keep`, `history_keep`, `audit_ms`, `artifact_keep` |
 | `internal_work` | `poll_ms` |
 | `delivery.github` | `request_timeout_secs` |
 | `intelligence.qualified_harnesses[].limits` | `context_bytes`, `max_output_tokens`, `wall_time_ms`, `memory_bytes`, `cpu_millis`, `process_limit` (qualified runtime capabilities) |

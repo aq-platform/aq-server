@@ -155,11 +155,16 @@ impl IntoResponse for ApiError {
         // Only fixed public diagnostics: never log bodies, serde errors or
         // internal error messages. The ID is the one returned to the caller.
         tracing::warn!(request_id=%self.body.request_id, status=self.status.as_u16(), code=%self.body.code, source_status=self.source.as_ref().map(|s|s.status), source_code=self.source.as_ref().map(|s|s.code.as_str()), "human API request refused");
-        let mut response = (self.status, Json(self.body)).into_response();
-        response.extensions_mut().insert(Normalized);
-        response
+        preserve_error_contract((self.status, Json(self.body)).into_response())
     }
 }
+
+/// Mark a response whose body already follows its route's error contract.
+pub(crate) fn preserve_error_contract(mut response: Response) -> Response {
+    response.extensions_mut().insert(Normalized);
+    response
+}
+
 /// Must wrap the *outer* human middleware so CSRF, admission and framework
 /// refusals obey the v1 contract too. Other API families retain their contract.
 pub async fn normalize_errors(mut req: Request, next: Next) -> Response {

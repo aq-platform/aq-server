@@ -119,7 +119,7 @@ pub async fn wait_on(
                 | "replacement_effects_unreconciled"
                 | "replacement_source_retention_unknown"
                 | "replacement_lineage_history_unknown"
-        )
+        ) || super::failed_checkpoint::Gap::from_code(code).is_some()
     }) else {
         return Ok(false);
     };

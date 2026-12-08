@@ -10,7 +10,7 @@ use super::{log_excerpt, log_tail};
 use crate::policy::{
     BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, GitHubAdapter,
     GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
-    PullRequestState, QueueWait, TaskPullRequest,
+    PullRequestState, QueueAction, QueueRemoval, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -175,19 +175,21 @@ impl<'a> Session<'a> {
         }
         Ok(pull)
     }
+    /// The task branch's unique pull request into `base`, apart from the
+    /// `retired` ones (finished pull requests of the branch's earlier results).
     async fn find_pull(
         &self,
-        head_filter: &str,
-        head: &str,
-        base: &str,
+        (head_filter, head, base): (&str, &str, &str),
+        retired: &[u64],
     ) -> GitHubResult<Option<PullRequest>> {
-        let found: Vec<WirePull> = self
+        let mut found: Vec<WirePull> = self
             .call(ApiRequest::new(Method::GET, "/pulls").query(&[
                 ("state", "all"),
                 ("head", head_filter),
                 ("base", base),
             ]))
             .await?;
+        found.retain(|pull| !retired.contains(&pull.number));
         match found.as_slice() {
             [] => Ok(None),
             [found] if found.head.name == head && found.base.name == base => {
@@ -267,6 +269,17 @@ impl GitHubAdapter for GitHubApp {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest> {
+        self.open_or_find_after(repo, (head_branch, base_branch), (title, body), &[])
+            .await
+    }
+
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
         let head = short_branch(head_branch)?;
         let base = short_branch(base_branch)?;
         if title.trim().is_empty() {
@@ -274,7 +287,7 @@ impl GitHubAdapter for GitHubApp {
         }
         let s = Session::new(self, repo).await?;
         let head_filter = format!("{}:{head}", repo.owner);
-        if let Some(found) = s.find_pull(&head_filter, head, base).await? {
+        if let Some(found) = s.find_pull((&head_filter, head, base), retired).await? {
             return Ok(found);
         }
         let body = json!({"title": title, "head": head, "base": base, "body": body});
@@ -284,9 +297,10 @@ impl GitHubAdapter for GitHubApp {
         {
             Ok(created) => created.pull(),
             // A PR created since the first read can also make GitHub answer 422.
-            Err(error @ GitHubApiError::Invalid { .. }) => {
-                s.find_pull(&head_filter, head, base).await?.ok_or(error)
-            }
+            Err(error @ GitHubApiError::Invalid { .. }) => s
+                .find_pull((&head_filter, head, base), retired)
+                .await?
+                .ok_or(error),
             Err(error) => Err(error),
         }
     }
@@ -461,7 +475,7 @@ impl GitHubAdapter for GitHubApp {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         let expected = commit_sha(expected_head_sha)?;
         let s = Session::new(self, repo).await?;
@@ -553,6 +567,56 @@ impl GitHubAdapter for GitHubApp {
         s.call::<serde::de::IgnoredAny>(ApiRequest::new(Method::PUT, &path).json(&body))
             .await
             .map(drop)
+    }
+
+    async fn refresh_queue_branch(
+        &self,
+        repo: &GitHubRepository,
+        pr: &PullRequest,
+        branch: &str,
+        removal: &QueueRemoval,
+    ) -> GitHubResult<()> {
+        let s = Session::new(self, repo).await?;
+        let pull = s.pull(pr.number).await?;
+        let repository = format!("{}/{}", repo.owner, repo.name);
+        if pull.state()? != PullRequestState::Open
+            || pull.head.sha != pr.head_sha
+            || pull.head.name != short_branch(branch)?
+            || !pull
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repository))
+            || pull.base.name != pr.base_branch
+            || pull.base.sha != pr.base_sha
+        {
+            return Err(GitHubApiError::Invalid {
+                message: "the approved pull request source or base changed before refresh".into(),
+            });
+        }
+        match pull.mergeability(PullRequestState::Open) {
+            Mergeability::Clean | Mergeability::Behind => {}
+            Mergeability::Conflict => {
+                return Err(GitHubApiError::Invalid {
+                    message: "merge conflict".into(),
+                });
+            }
+            _ => {
+                return Err(GitHubApiError::Invalid {
+                    message: "GitHub did not confirm a clean branch update".into(),
+                });
+            }
+        }
+        if !s
+            .queue_look(repo, pr.number)
+            .await?
+            .can_refresh(pr, removal)
+        {
+            return Err(GitHubApiError::Invalid {
+                message: "the queue changed before refresh".into(),
+            });
+        }
+        self.update_branch(repo, pr.number, &pr.head_sha).await
     }
 
     async fn commit_parents(

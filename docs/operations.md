@@ -975,6 +975,14 @@ within each reason; they describe the observed ready page, not an exhaustive
 inventory of all affected tasks. Reasons are bounded to five per finding, with
 `project_node_ineligible` retained first when present.
 
+Each worker poll starts a project's ready scan at the saved cursor, reads eight
+tasks per page, and considers at most two pages for that project. A successful
+offer also advances the cursor. On a stable set of seven pages, seven successive
+polls that scan the project therefore visit every page, even if the first page
+always supplies work. The cursor wraps at the end and resets on server restart.
+Priority orders candidates within the page; worker eligibility and task holds
+still determine whether a visited candidate receives an offer.
+
 `zero_available_slots` means the polling node advertised zero available slots.
 It blocks offers for that poll; free slots on another node or at another sample
 time do not clear that constraint. Check the node's advertised capacity and
@@ -1069,3 +1077,24 @@ uses the installed `/etc/agent-q/updater.toml` matching this project, a project
 set `managed_by` or a container label `com.agent-q.managed-by` /
 `com.docker.compose.systemd.unit`. A spool mount alone does not imply an active
 updater: the production layout includes it for manually operated stacks too.
+
+## Edit an intelligence level
+
+Use `aq settings list --prefix global.intelligence.profiles` to find a level.
+Read its Markdown and revision with `aq settings get`, then edit the Markdown
+file and send it with the revision you read.
+
+```sh
+key=global.intelligence.profiles.standard-high
+aq --json settings get "$key" > level.json
+jq -j '.data.value' level.json > level.md
+# Edit the candidate model in level.md.
+aq settings set "$key" --value-file level.md \
+  --expected-revision "$(jq -r '.data.revision' level.json)" \
+  --reason "Update the model for standard-high"
+```
+
+A successful set activates a new snapshot and returns its digest and the new
+revision. On `stale_revision`, read the current level and reapply your edit.
+To recover a receipt after an uncertain response, repeat the same request with
+its original `--operation-id` and unchanged value, revision and reason.

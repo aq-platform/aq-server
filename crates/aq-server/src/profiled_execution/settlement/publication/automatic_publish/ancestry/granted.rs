@@ -314,7 +314,7 @@ async fn freeze_pending(
     let base = aq_machine_control::lineage_base(tx, task, &r.spec.source.resolved_object.hex)
         .await?
         .ok_or_else(|| refused("lineage history unknown"))?;
-    let exact_merge = squash::exact_merge(state, tx, &scope, r, s, head).await?;
+    let exact_merge = squash::exact_merge(state, tx, &scope, s).await?;
     Ok(Granted {
         exact_merge,
         task,
@@ -428,7 +428,14 @@ pub(crate) async fn recovery_candidate(
     observation.published_head.clone_from(&frozen.sync.head);
     // The same ancestry and patch checks that the route runs before recording.
     // Here they determine whether it is worth collecting CI for this result.
-    let verdict = verify_change(state, &frozen.base, &frozen.git, &observation).await?;
+    let verdict = verify_history(
+        state,
+        &frozen.base,
+        &frozen.git,
+        &observation.original_head,
+        &observation.published_head,
+    )
+    .await?;
     match squash::when_needed(state, &frozen, &observation, verdict)
         .await?
         .0
@@ -470,9 +477,7 @@ async fn record(
     }
     let superseded = fences(state, &f.sync.scope(), &mut tx, &r, s, &o.original_head).await?;
     let kind = if integration.is_some() {
-        if squash::exact_merge(state, &mut tx, &f.sync.scope(), &r, s, &o.original_head).await?
-            != f.exact_merge
-        {
+        if squash::exact_merge(state, &mut tx, &f.sync.scope(), s).await? != f.exact_merge {
             return Err(refused("the exact external merge changed"));
         }
         crate::profiled_execution::settlement::require_squash_eligible(&mut tx, &r).await?;
