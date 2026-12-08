@@ -7,6 +7,17 @@ from pathlib import Path
 DOMAINS = {"it_access", "it_dashboard", "it_native", "it_phase", "it_playbook",
            "it_profiled", "it_schema", "it_server"}
 
+# Runtime prompts are embedded in Rust. The host integration tests exercise
+# their delivery using this fake CLI; image and updater inputs live elsewhere.
+SUPERVISOR_INBOX_PATHS = {
+    "crates/aq-supervisor-control/src/read/inbox.rs",
+    "crates/aq-supervisor-host/src/session/deliver.rs",
+    "crates/aq-supervisor-host/src/session/goal.rs",
+    "crates/aq-supervisor-host/src/session/global_role.txt",
+    "crates/aq-supervisor-host/src/session/project_role.txt",
+    "crates/aq-supervisor-host/tests/fixtures/fake-cli.sh",
+}
+
 
 def classify(paths):
     domains = set()
@@ -24,6 +35,9 @@ def classify(paths):
             rust_suite = True
             continue
         if re.fullmatch(r"crates/aq-stall-ladder/src/followthrough(?:/[^/]+)*\.rs", path):
+            rust_suite = True
+            continue
+        if path in SUPERVISOR_INBOX_PATHS or re.fullmatch(r"docs/implementation/supervisor-[^/]+\.md", path):
             rust_suite = True
             continue
         if path.startswith(("crates/aq-supervisor-host/tests/", "crates/aq-delivery/src/", "crates/aq-human-work/src/",
