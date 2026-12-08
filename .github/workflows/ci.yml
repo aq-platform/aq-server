@@ -425,13 +425,7 @@ jobs:
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
                   expected.update(["tests-build", "tests-extra"])
-                  partitions = jobs["tests-build"]["outputs"].get("partitions")
-                  if partitions == "2" and scope == "domains":
-                      expected.update(["tests-shard-1", "tests-shard-2"])
-                  elif partitions == "6":
-                      expected.update(shards)
-                  else:
-                      raise SystemExit("Invalid partition count for selected scope")
+                  expected.update(shards)
               if scope in {"full", "delivery"}:
                   expected.add("tests-doc")
               if scope == "full":
@@ -439,6 +433,12 @@ jobs:
           missing = (expected | shards) - jobs.keys()
           if missing:
               raise SystemExit(f"Missing CI results: {sorted(missing)}")
+          if "tests-build" in expected:
+              partitions = jobs["tests-build"]["outputs"].get("partitions")
+              if partitions == "2" and scope == "domains":
+                  expected.difference_update(f"tests-shard-{i}" for i in range(3, 7))
+              elif partitions != "6":
+                  raise SystemExit("Invalid partition count for selected scope")
           for job, state in jobs.items():
               wanted = "success" if job in expected else "skipped"
               if state["result"] != wanted:
