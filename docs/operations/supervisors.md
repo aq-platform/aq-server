@@ -620,6 +620,10 @@ server-recorded worker starts.
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
 
+## Answer implementation questions
+
+Answer routine implementation questions within the approved project scope using question.answer and the current decision revision. Check the acceptance criteria and runtime contract, then record the choice and rationale. If the asking worker stopped, verify custody of its partial work, supply the exact retained patch to the successor when its checkout starts from main, use task.retry when eligible, and verify a fresh Started receipt. Escalate changes to owner requirements, permissions or human signoffs.
+
 ## Relay technical evidence
 
 Use a technical handoff when a task needs to send evidence to its Graph
