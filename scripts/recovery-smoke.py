@@ -289,7 +289,14 @@ class RecoveryFixture(product.Fixture):
     def running(self, offer):
         def inspect():
             state = self.read_json("/state/runtime/journal.json", optional=True)
-            return state and state["attempts"].get(offer["attempt"]["attempt_id"], {}).get("phase") == "running"
+            if state and state["attempts"].get(offer["attempt"]["attempt_id"], {}).get("phase") == "running":
+                return True
+            exit_code = self.read(self.driver_prefix + ".exit", optional=True).strip()
+            if exit_code.isdecimal():
+                log = self.read(self.driver_prefix + ".log", optional=True).splitlines()
+                detail = log[-1][:512] if log else "no driver output"
+                raise AssertionError(f"{self.driver_prefix} exited {exit_code} before running: {detail}")
+            return False
         self.poll("running attempt", inspect)
         return self.record_for(offer, "running")
 
