@@ -595,7 +595,6 @@ pub async fn run_step(
     let Step::Done(mut completion) = step else {
         return Ok(None);
     };
-<<<<<<< HEAD
     if command == "pull_request.await_checks" {
         let evidence = match &completion.head_evidence {
             Some(evidence) => json!({"head_evidence":evidence}),
@@ -606,7 +605,7 @@ pub async fn run_step(
             .bind(evidence)
             .execute(&mut *db)
             .await?;
-=======
+    }
     if command == "pull_request.open"
         && completion.output["reason"] == "not_published"
         && let (Some(target), Some(report)) =
@@ -619,7 +618,6 @@ pub async fn run_step(
         // A missing forge ref can follow a completed publication. An unreceipted
         // dispatch can also still land. Neither is a reason to publish again.
         completion = Completion::pull_request_validation_failed();
->>>>>>> refs/remotes/central/main
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
         record_pull_request(pool, task, seen, now_ms).await?;

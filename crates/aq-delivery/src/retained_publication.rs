@@ -292,11 +292,7 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
         .collect();
     Ok(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"next_after":more.then_some(cursor).flatten(),
-<<<<<<< HEAD
-        "recovery":"result.publication.reconcile binds the original aq-git journal and can recover publication from the forge when the task branch already contains the exact retained result. It never pushes. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
-=======
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
->>>>>>> refs/remotes/central/main
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected and the forge branch does not already contain the exact retained result. Forge containment can recover publication without a push. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -517,18 +513,6 @@ async fn observe(
         }
         journal
     };
-<<<<<<< HEAD
-    let mut observation = delivery
-        .reconcile_publication(target, operation, original, &identity.head, &journal)
-        .await;
-    if observation["state"] != "published"
-        && let Some(contained) = delivery
-            .observe_publication(target, identity.task_id, &identity.head)
-            .await
-    {
-        observation = contained;
-    }
-=======
     // A selected journal that proves nothing defers to the current dispatch:
     // its applied receipt, or that receipt after resuming its exact pre-dispatch intent.
     let dispatch =
@@ -554,7 +538,6 @@ async fn observe(
     let hold_cleared = observation["state"] == "published"
         && observation["head"] == json!(identity.head)
         && clear_publication_hold(db, identity).await?;
->>>>>>> refs/remotes/central/main
     let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "identity":identity,"target_ref":task_branch(identity.task_id),
         "publisher":journal,"dispatch":dispatch,"hold_cleared":hold_cleared,
@@ -579,8 +562,7 @@ async fn clear_publication_hold(db: &mut PgConnection, identity: &Identity) -> R
 /// An observation the publisher journal could not prove (unavailable, refused, held)
 /// still settles as published when the exact result commit is already proven: by a
 /// receipt AQ holds (the evidence `result.publication.redispatch` refuses as
-/// "already published"), or by the forge's task branch being at exactly that commit
-/// (a push that landed while its client saw a transport failure). A read; never pushes.
+/// "already published"), or by the forge's task branch containing that commit.
 async fn settle(
     db: &mut PgConnection,
     delivery: &Delivery,
@@ -591,28 +573,31 @@ async fn settle(
     if observation["state"] == "published" {
         return Ok(observation);
     }
-    let Some(receipt) = publication_proof(db, delivery, target, identity).await? else {
+    let Some(mut proof) = publication_proof(db, delivery, target, identity).await? else {
         return Ok(observation);
     };
-    Ok(
-        json!({"state":"published","head":identity.head,"caused_by_this_operation":false,
-        "receipt":receipt,"journal_observation":observation}),
-    )
+    proof["journal_observation"] = observation;
+    Ok(proof)
 }
 async fn publication_proof(
     db: &mut PgConnection,
     delivery: &Delivery,
     target: &DeliveryTarget,
     identity: &Identity,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<Value>> {
     if exact_published(db, identity.report_id, &identity.head).await? {
-        return Ok(Some("aq_receipt"));
+        return Ok(Some(json!({"state":"published","head":identity.head,
+            "caused_by_this_operation":false,"receipt":"aq_receipt"})));
     }
     Ok(delivery
-        .observe_task_branch(target, identity.task_id)
+        .observe_publication(target, identity.task_id, &identity.head)
         .await
-        .is_ok_and(|head| head.as_deref() == Some(identity.head.as_str()))
-        .then_some("forge_branch"))
+        .map(|mut proof| {
+            if proof["ahead_by"] == 0 {
+                proof["receipt"] = json!("forge_branch");
+            }
+            proof
+        }))
 }
 /// Whether AQ already holds proof that the exact result commit is published: a
 /// recovered receipt, a recorded outside merge or the host's own completed publication.
