@@ -1,4 +1,5 @@
 use super::*;
+use crate::agents::titles;
 #[test]
 fn every_slot_holder_is_listed_under_its_own_node_with_phase_and_output_time() {
     let mut i = input(vec![
@@ -72,13 +73,16 @@ fn titles_are_read_once_per_task_and_then_served_from_the_cache() {
         // The third task's read runs out of time: no further reads this page.
         std::future::ready((task == fresh).then(|| Some("Fresh title".to_owned())))
     };
-    finish(held.titles(read));
-    let titles: Vec<&str> = (held.agents.iter())
+    finish(titles(
+        held.agents.iter_mut().map(|(_, agent)| agent).collect(),
+        read,
+    ));
+    let displayed_titles: Vec<&str> = (held.agents.iter())
         .map(|(_, a)| a.task.as_ref().unwrap().title.as_str())
         .collect();
     let id = slow.to_string();
     assert_eq!(
-        titles,
+        displayed_titles,
         ["Known title", "Fresh title", id.as_str(), "Fresh title"]
     );
     assert_eq!(*reads.borrow(), [fresh, slow]);
@@ -94,7 +98,10 @@ fn titles_are_read_once_per_task_and_then_served_from_the_cache() {
     // A second page reads nothing it already has.
     reads.borrow_mut().clear();
     held.agents.truncate(2);
-    finish(held.titles(read));
+    finish(titles(
+        held.agents.iter_mut().map(|(_, agent)| agent).collect(),
+        read,
+    ));
     assert!(reads.borrow().is_empty());
 }
 
