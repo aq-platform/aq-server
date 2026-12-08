@@ -2,8 +2,10 @@
 //! Graph, Git and host observations are synthetic; no physical worker is qualified.
 use super::*;
 use aq_admission::{startup::NativeOffer, transport::Register};
+use aq_manual_sessions::held_slot_diagnostics;
 use aq_server::profiled_execution::{lost, registration};
 use common::native_offer::Case;
+use serde_json::json;
 
 async fn auth(c: &Case) -> aq_server::worker_api::AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
@@ -65,6 +67,19 @@ async fn authority_state(c: &Case, attempt: Uuid) -> Value {
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
+}
+
+async fn assert_recorded_slot(c: &Case, offer: &NativeOffer, slot: i32) {
+    let binding = &offer.offered.offer.binding;
+    let stored: (Uuid, Uuid, i32) = sqlx::query_as(
+        "SELECT a.offer_id,s.node_id,s.slot FROM execution_attempts a
+         JOIN execution_attempt_slots s USING(attempt_id) WHERE a.attempt_id=$1",
+    )
+    .bind(binding.attempt_id)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (binding.offer_id, c.env.env.node, slot));
 }
 
 pub(super) async fn poll_slot(c: &Case, slot: u32) -> Vec<NativeOffer> {
@@ -290,10 +305,10 @@ async fn running_siblings_redeliver_to_their_slot_restart_and_release_independen
 
 #[tokio::test]
 async fn an_old_worker_is_one_slot_even_when_the_setting_is_two() {
-    let c = setup().await;
+    let (c, first) = common::native_offer::published().await;
     c.mode.store(7, Ordering::SeqCst);
     assert!(poll_slot(&c, 2).await.is_empty());
-    let first = offered(&c, 1).await;
+    assert_recorded_slot(&c, &first, 1).await;
     assert_eq!(
         offered(&c, 1).await.offered.offer.binding,
         first.offered.offer.binding
@@ -305,6 +320,98 @@ async fn an_old_worker_is_one_slot_even_when_the_setting_is_two() {
             .await
             .unwrap();
     assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
+async fn held_slot_diagnosis_matches_published_slots_and_detects_reuse() {
+    let c = setup().await;
+    let pool = &c.env.env.pool;
+    let node = c.env.env.node;
+    let boot = c.request.identity.boot_id;
+    let project = c.env.lineage.project_id;
+    set_max_agents(&c, 8).await;
+    register(&c, 8, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+
+    let laptop = offered(&c, 8).await;
+    let desktop = offered(&c, 4).await;
+    let previous = &laptop.offered.offer.binding;
+    assert_ne!(
+        desktop.offered.offer.binding.attempt_id,
+        previous.attempt_id
+    );
+    assert_eq!(offered(&c, 8).await.offered.offer.binding, *previous);
+    assert_eq!(
+        offered(&c, 4).await.offered.offer.binding,
+        desktop.offered.offer.binding
+    );
+
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        previous.attempt_id,
+        Uuid::new_v4(),
+        "Release unused offer for slot reuse",
+    )
+    .await
+    .unwrap();
+    let replacement = offered(&c, 8).await;
+    assert_ne!(
+        replacement.offered.offer.binding.attempt_id,
+        previous.attempt_id
+    );
+
+    sqlx::query("UPDATE nodes SET machine_key='slot-fixture',slot=1 WHERE id=$1")
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let mut report: aq_swarm::machine::MachineReport = serde_json::from_str(include_str!(
+        "../../../../../protocol/worker-machine/v1/fixtures/report-linux.json"
+    ))
+    .unwrap();
+    report.observed_at_ms = now;
+    report.sandbox_admission = None;
+    report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        node_id: node,
+        boot_id: boot,
+        observed_at_ms: now,
+        unavailable: [4, 8]
+            .into_iter()
+            .map(|slot| aq_dashboard_contract::UnavailableSlot {
+                slot,
+                code: "local_recovery".into(),
+                since_ms: now - 1_000,
+            })
+            .collect(),
+    });
+    aq_swarm::machine::record(pool, node, &report, now)
+        .await
+        .unwrap();
+
+    for (offer, slot, reason) in [
+        (&laptop, 8, "slot_reassigned"),
+        (&desktop, 4, "receiver_unavailable"),
+        (&replacement, 8, "receiver_unavailable"),
+    ] {
+        assert_recorded_slot(&c, offer, slot).await;
+        let binding = &offer.offered.offer.binding;
+        let request = serde_json::from_value(json!({
+            "operation_id": Uuid::new_v4(), "target": {
+                "machine_id": "slot-fixture", "node_id": node, "boot_id": boot, "slot": slot,
+                "expected_attempt_id": binding.attempt_id,
+                "expected_generation": binding.assignment_generation,
+            }
+        }))
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let result = held_slot_diagnostics::request(&mut tx, c.env.actor, Some(project), request)
+            .await
+            .unwrap_or_else(|error| panic!("held-slot request returned {} ({})", error.0, error.1));
+        assert_eq!(result["project_id"], json!(project));
+        assert_eq!(result["reason"], reason, "{result}");
+        tx.commit().await.unwrap();
+    }
 }
 
 #[tokio::test]
