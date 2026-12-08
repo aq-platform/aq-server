@@ -569,6 +569,11 @@ async fn recover_held_delivery(
     let row = sqlx::query(
         "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
+         COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
+                  FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+                  AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
+                  AND m.completed_at_ms<=d.decided_at_ms
+                  ORDER BY m.completed_at_ms DESC,m.operation_id DESC LIMIT 1),'') = 'merge_queue_manual_removal' AS manually_removed,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,
          (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
          l.execution_spec#>>'{source,repository_binding_generation}' AS repository_generation
@@ -676,6 +681,9 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
+                    if row.get::<bool, _>("manually_removed") {
+                        return Ok(false);
+                    }
                 }
                 _ => {}
             }
