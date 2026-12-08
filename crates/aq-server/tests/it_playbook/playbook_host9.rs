@@ -3335,6 +3335,12 @@ mod delivery {
                 _: &str,
                 _: aq_delivery::QueueWait,
             ) -> GitHubResult<MergeOutcome> {
+                if expected_head_sha != self.pr_head.lock().unwrap().as_str() {
+                    return Ok(MergeOutcome::Refused {
+                        reason: aq_delivery::MergeRefusal::HeadMoved,
+                        message: "the PR head changed".into(),
+                    });
+                }
                 self.log
                     .lock()
                     .unwrap()
@@ -3355,6 +3361,43 @@ mod delivery {
                 self.log.lock().unwrap().push(format!("observe {branch}"));
                 let head = self.branch_head.lock().unwrap();
                 Ok((!head.is_empty()).then(|| head.clone()))
+            }
+            async fn base_protection(
+                &self,
+                _: &GitHubRepository,
+                _: &str,
+            ) -> GitHubResult<aq_delivery::BaseProtection> {
+                Ok(aq_delivery::BaseProtection {
+                    protected: true,
+                    required_checks: vec!["lint".into()],
+                })
+            }
+            async fn compare_commits(
+                &self,
+                _: &GitHubRepository,
+                base: &str,
+                head: &str,
+                _: bool,
+            ) -> GitHubResult<aq_delivery::CommitComparison> {
+                use aq_delivery::{
+                    CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
+                    ComparedCommitMetadata,
+                };
+                if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
+                    return Err(aq_delivery::github::GitHubApiError::Unconfigured);
+                }
+                Ok(CommitComparison {
+                    ahead_by: 1,
+                    behind_by: 0,
+                    merge_base_commit: CommitOid { sha: base.into() },
+                    commits: vec![ComparedCommit {
+                        sha: head.into(),
+                        parents: vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }],
+                        author: Some(CommitAuthor { id: 42 }),
+                        committer: Some(CommitAuthor { id: 42 }),
+                        commit: ComparedCommitMetadata { verification: None },
+                    }],
+                })
             }
             async fn delete_branch(
                 &self,
@@ -3556,45 +3599,24 @@ mod delivery {
         }
 
         #[tokio::test]
-        async fn a_publication_hold_rejoins_delivery_only_after_scoped_recovery_receipt() {
+        async fn a_publication_hold_rejoins_delivery_when_the_forge_contains_the_result() {
             let (h, forge) = harness().await;
-            let (attempt, task, result, _branch) =
+            let (attempt, task, result, branch) =
                 seed_recoverable_hold(&h, "publish_conflict").await;
             let pool = h.pool().await;
 
             h.later(120_000);
             assert_eq!(h.asked().await, 0, "a divergent forge branch remains held");
-            *forge.branch_head.lock().unwrap() = oid('a');
+            let first_probe = forge.log.lock().unwrap().clone();
+            let observation = format!("observe {branch}");
+            assert_eq!(first_probe.as_slice(), std::slice::from_ref(&observation));
+            *forge.branch_head.lock().unwrap() = oid('e');
             assert_eq!(
                 h.asked().await,
                 0,
                 "forge probes are spaced by the delivery interval"
             );
-            h.later(120_000);
-            assert_eq!(
-                h.asked().await,
-                0,
-                "a matching forge head alone cannot authorize publication replay"
-            );
-            // This is the immutable observation receipt the separately authorized
-            // recovery route writes. No worker retry or hold override is involved.
-            let original = Uuid::new_v4();
-            let recovery = Uuid::new_v4();
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SET LOCAL session_replication_role=replica")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            let ns: Uuid = sqlx::query_scalar("SELECT namespace_id FROM playbook_namespaces WHERE project_id=$1 ORDER BY generation DESC LIMIT 1")
-                .bind(h.scope.project_id).fetch_one(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,0,'{}','refused','{\"reason\":\"unreachable\"}',$5,$5)")
-                .bind(original).bind(ns).bind(original.to_string()).bind(task.to_string()).bind(h.clock()).execute(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,'{}','{}')")
-                .bind(recovery).bind(original).bind(result).execute(&mut *tx).await.unwrap();
-            let evidence = json!({"identity":{"task_id":task,"head":oid('a')},"observation":{"state":"published","head":oid('a')}});
-            sqlx::query("INSERT INTO retained_publication_recoveries(operation_id,publication_operation_id,report_id,request,evidence) VALUES($1,$2,$3,'{}',$4)")
-                .bind(recovery).bind(original).bind(result).bind(evidence).execute(&mut *tx).await.unwrap();
-            tx.commit().await.unwrap();
+            assert_eq!(*forge.log.lock().unwrap(), first_probe);
             h.later(120_000);
             assert_eq!(h.asked().await, 1);
             assert_eq!(
@@ -3608,10 +3630,17 @@ mod delivery {
                 0,
                 "the queued event owns the resumed result"
             );
-            assert!(
-                forge.log.lock().unwrap().is_empty(),
-                "held probing does not substitute a forge read for a publisher receipt"
-            );
+            {
+                let calls = forge.log.lock().unwrap();
+                assert!(
+                    calls.len() > first_probe.len(),
+                    "the sweep rechecked the branch"
+                );
+                assert!(
+                    calls.iter().all(|call| call == &observation),
+                    "unexpected forge calls: {calls:?}"
+                );
+            }
             let hold: String =
                 sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
                     .bind(result)
@@ -3621,6 +3650,108 @@ mod delivery {
             assert_eq!(
                 hold, "held",
                 "the playbook still owns the delivery decision"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_train_bot_base_merge_rejoins_delivery_without_a_replacement_attempt() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "checks_timed_out").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE playbook_host_operations SET status='timeout' WHERE command_name='pull_request.await_checks'")
+                .execute(&pool).await.unwrap();
+            *forge.pr_head.lock().unwrap() = oid('e');
+            *forge.branch_head.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(
+                h.asked().await,
+                0,
+                "the bot merge is still waiting for checks"
+            );
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+
+            h.port.latest.lock().unwrap().insert(
+                task,
+                Latest {
+                    workspace_id: h.scope.workspace_id,
+                    project_id: h.scope.project_id,
+                    attempt_id: attempt,
+                    result_id: result,
+                    outcome: "success".into(),
+                    changed: true,
+                    head: oid('a'),
+                    base: oid('c'),
+                    conclusion: String::new(),
+                },
+            );
+            h.port.known.lock().unwrap().insert((task, result));
+            let wait = h
+                .accepted(
+                    "pull_request.await_checks",
+                    json!({"task":task,"deadline_ms":1000}),
+                )
+                .await;
+            assert_eq!(h.pass().await, 1);
+            assert!(
+                h.completions()
+                    .await
+                    .contains(&(wait, json!({"outcome":"passed","output":{}})))
+            );
+            let proof: Value = sqlx::query_scalar("SELECT request->'head_evidence' FROM playbook_host_operations WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'")
+                .bind(task.to_string()).fetch_one(&pool).await.unwrap();
+            assert_eq!(proof["published_head"], oid('a'));
+            assert_eq!(proof["head"], oid('e'));
+            assert_eq!(proof["base_merges"], 1);
+            let merge = h
+                .accepted(
+                    "pull_request.merge",
+                    json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+                )
+                .await;
+            assert_eq!(h.pass().await, 1);
+            assert!(
+                h.completions()
+                    .await
+                    .contains(&(merge, json!({"outcome":"merged","output":{}})))
+            );
+            assert_eq!(
+                h.run(
+                    "complete",
+                    "work.complete",
+                    json!({"task":task,"result_id":result})
+                )
+                .await
+                .outcome,
+                "completed"
+            );
+            let (attempts, replacements): (i64, i64) = sqlx::query_as(
+                "SELECT count(*),count(*) FILTER (WHERE s.disposition='rework_required')
+                 FROM execution_attempts a LEFT JOIN profiled_auto_settlements s USING(attempt_id)
+                 WHERE a.task_id=$1",
+            )
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!((attempts, replacements), (1, 0));
+            assert_eq!(
+                *h.settle.calls.lock().unwrap(),
+                [("complete".to_owned(), result)]
+            );
+            assert!(
+                forge
+                    .log
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("merge merge {}", oid('e')))
             );
         }
 
@@ -4048,8 +4179,9 @@ mod delivery {
             );
             // The first publication leases on an absent branch.
             assert_eq!(
-                fake.log.lock().unwrap()[..2],
+                *fake.log.lock().unwrap(),
                 [
+                    format!("observe {branch}"),
                     format!("publish {branch} lease absent"),
                     "open Task title".to_string()
                 ]
