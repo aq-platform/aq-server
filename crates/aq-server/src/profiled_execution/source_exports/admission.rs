@@ -58,7 +58,6 @@ impl Admission {
         Ok(())
     }
 }
-<<<<<<< HEAD
 async fn installed_policy(
     tx: &mut Tx<'_>,
     _state: &AppState,
@@ -89,8 +88,6 @@ async fn installed_policy(
     Ok(configured)
 }
 
-=======
-
 #[cfg(feature = "research_loops")]
 async fn research_base(
     tx: &mut Tx<'_>,
@@ -116,7 +113,6 @@ async fn research_base(
     .await
     .map_err(database)
 }
->>>>>>> refs/remotes/central/main
 async fn fence_project(
     tx: &mut Tx<'_>,
     config: &ProfiledConfig,

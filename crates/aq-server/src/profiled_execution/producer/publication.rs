@@ -111,21 +111,6 @@ pub(super) async fn publish(
     } else if task_held {
         return Err(refused("task already held"));
     }
-<<<<<<< HEAD
-    crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision).await?;
-    #[cfg(feature = "research_loops")]
-    {
-        let record = super::super::config::effective::record(
-            state,
-            &mut *tx,
-            built.source.admission.project_id,
-        )
-        .await?;
-        if record.artifact().map_err(|_| AppError::Internal)? != built.source.admission.policy {
-            return Err(refused("project source policy changed"));
-        }
-    }
-=======
     crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision)
         .await
         .map_err(|error| match error {
@@ -140,12 +125,12 @@ pub(super) async fn publish(
             other => other,
         })?;
     source::fence_policy(
-        &mut *tx,
+        state,
+        &mut tx,
         built.source.admission.project_id,
         &built.source.admission.policy,
     )
     .await?;
->>>>>>> refs/remotes/central/main
     // A project paused since the poll admits no new attempt.
 
     crate::project_bindings::pause::fence_not_paused(

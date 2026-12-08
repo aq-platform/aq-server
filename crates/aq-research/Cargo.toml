@@ -7,14 +7,9 @@ description = "Research loops: the pure batch planner, the task output file pars
 
 [features]
 # aq-server's `research_loops` (epic research-loops, Part B), off by default.
-<<<<<<< HEAD
-# The planner, the output parser and the summary are pure and always built.
-research_loops = ["dep:sqlx"]
-=======
 # The planner, the output parser and the summary are pure and always built;
 # the feature gates what the server adds on top of them.
 research_loops = ["dep:aq-delivery", "dep:sqlx", "aq-delivery/research_loops"]
->>>>>>> refs/remotes/central/main
 
 [dependencies]
 aq-delivery = { path = "../aq-delivery", optional = true }

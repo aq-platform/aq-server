@@ -129,12 +129,9 @@ pub fn catalog() -> Vec<CommandSpec> {
     ]
     .concat();
     commands.extend(settings::commands());
-<<<<<<< HEAD
+    commands.extend(operations::held_slot_diagnostics());
     #[cfg(feature = "research_loops")]
     commands.push(project_execution::COMMAND);
-=======
-    commands.extend(operations::held_slot_diagnostics());
->>>>>>> refs/remotes/central/main
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {

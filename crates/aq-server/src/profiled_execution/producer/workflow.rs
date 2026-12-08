@@ -727,13 +727,8 @@ async fn offers(
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),
-<<<<<<< HEAD
         &enabled_projects,
-        aq_history_caps::Snapshot::new(now(state)?, staging),
-=======
-        &config.enabled_projects(),
         aq_history_caps::Snapshot::new(observed_at, staging),
->>>>>>> refs/remotes/central/main
     )
     .await
     .map_err(|_| refused("history admission gate"))?;
@@ -747,18 +742,7 @@ async fn offers(
         tracing::info!(node_id = %auth.id(), "{}; no new offers", h.log_line());
         return Ok(page);
     }
-<<<<<<< HEAD
-    if projects
-        .iter()
-        .any(|p| p.enabled && gate.is_held(p.project_id))
-    {
-        diagnostics.record(None, "project_history_capacity_hold");
-    }
     let mut candidates = projects
-=======
-    let mut candidates = config
-        .projects
->>>>>>> refs/remotes/central/main
         .iter()
         .filter(|p| p.enabled && !gate.is_held(p.project_id))
         .map(|p| fairness::Candidate {
@@ -784,10 +768,7 @@ async fn offers(
     // A project skipped whole names its ready tasks with the reason, so no
     // ready task is skipped silently (2026-12-07: a held project's routed
     // task was never offered and no record named it).
-    let considered: Vec<Uuid> = (config.projects.iter())
-        .filter(|p| p.enabled)
-        .map(|p| p.project_id)
-        .collect();
+    let considered: Vec<Uuid> = enabled_projects;
     let whole: Vec<(Uuid, &'static str)> = (considered.iter())
         .filter_map(|&project| match () {
             _ if gate.is_held(project) => Some((project, "project_history_capacity_hold")),
