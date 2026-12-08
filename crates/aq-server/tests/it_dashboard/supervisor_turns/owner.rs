@@ -1353,6 +1353,7 @@ mod platform_diagnostics {
 
 mod settings;
 
+mod handoffs;
 mod questions;
 
 mod decisions;

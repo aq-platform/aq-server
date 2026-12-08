@@ -110,6 +110,7 @@ async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repai
 
     let behind = || pull(7, json!({"mergeable_state": "behind"}));
     mock.reply(200, vec![], behind());
+    mock.reply(503, vec![], json!({"message":"comparison unavailable"}));
     assert!(poll_result(&delivery, 7, &sha('b')).await.is_none());
     mock.reply(200, vec![], behind());
     assert!(poll_of(&delivery, 1_000, 5_000).await.completion.is_none());
