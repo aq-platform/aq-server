@@ -14,6 +14,13 @@ async fn accepted_locked(
         .execute(&mut **tx)
         .await
         .map_err(db)?;
+    if aq_delivery::reviewed_revision::receipt(tx, report_id)
+        .await
+        .map_err(|_| unavailable())?
+        .is_some()
+    {
+        return Ok(None);
+    }
     let settlement: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT disposition,reason FROM profiled_auto_settlements WHERE report_id=$1",
     )

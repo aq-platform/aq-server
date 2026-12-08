@@ -1,6 +1,7 @@
 //! The shared completion owner checks the accepted correction's basis before
 //! first dispatch. In-flight Graph work retains its frozen CAS and receipt.
 use super::*;
+use crate::profiled_execution::managed_review;
 use aq_admission::TaskRevision;
 use aq_delivery::main_sync::{self, Scope};
 
@@ -11,6 +12,7 @@ pub(super) async fn receipt(tx: &mut PgConnection, report: Uuid) -> Result<Optio
 }
 
 pub(super) async fn check_basis(
+    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     receipt: &Value,
@@ -21,6 +23,9 @@ pub(super) async fn check_basis(
         reviewed_overlap_owner_gates(tx, r).await?;
     } else {
         reviewed_revision_owner_gates(tx, r).await?;
+    }
+    if managed_review::is_managed(receipt) {
+        return check_managed_basis(state, tx, r, receipt).await;
     }
     let branch = basis["target"]["default_branch"]
         .as_str()
@@ -55,6 +60,57 @@ pub(super) async fn check_basis(
     {
         return Err(AppError::Conflict(
             "the reviewed delivery basis changed before settlement".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_managed_basis(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+    receipt: &Value,
+) -> Result<()> {
+    let basis = &receipt["basis"];
+    let id = managed_review::receipt_identity(tx, r, receipt).await?;
+    aq_delivery::retained_publication::lock_publication(tx, id.report_id)
+        .await
+        .map_err(db)?;
+    managed_review::unsettled_source(tx, &id).await?;
+    if crate::task_workspace_delivery::has_scope(
+        state,
+        tx,
+        id.attempt_id,
+        id.project_id,
+        id.task_id,
+    )
+    .await?
+    {
+        return Err(managed_review::refused(
+            "workspace delivery requires its own target acceptance",
+        ));
+    }
+    let project = crate::project_bindings::current_locked(tx, id.project_id).await?;
+    let scope = managed_review::scope(tx, &id, &project.binding, r.spec.task.workspace_id).await?;
+    main_sync::lock_scope(tx, &scope)
+        .await
+        .map_err(|_| unavailable())?;
+    let main = main_sync::latest(&mut **tx, &scope)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(conflict)?;
+    let base = aq_machine_control::lineage_base(tx, id.task_id, &r.spec.source.resolved_object.hex)
+        .await?;
+    if basis["project_revision"] != project.revision
+        || basis["target"]["default_branch"] != scope.reference["refs/heads/".len()..]
+        || basis["integration"]["source_base"].as_str() != base.as_deref()
+        || basis["integration"]["main_head"] != main.head
+        || basis["main_retention_handle"] != json!(main.retention_handle)
+        || basis["integration"]["host_ci_receipt"]
+            != json!(managed_review::checks(state, &id, &main).await?)
+    {
+        return Err(managed_review::refused(
+            "the reviewed delivery basis changed before settlement",
         ));
     }
     Ok(())

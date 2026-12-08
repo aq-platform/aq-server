@@ -38,6 +38,7 @@ pub mod journal;
 pub(crate) mod local_integration;
 pub mod login_refresh;
 pub mod lost;
+mod managed_review;
 pub mod material;
 pub mod material_api;
 pub mod no_grant;

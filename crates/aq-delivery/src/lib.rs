@@ -26,6 +26,7 @@ pub use policy::{
     CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
     ComparedCommitMetadata,
 };
+pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
 mod reconcile;

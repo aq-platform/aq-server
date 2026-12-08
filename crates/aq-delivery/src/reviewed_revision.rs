@@ -7,6 +7,7 @@ use crate::{
     diff_patch::{Patch, PatchError},
     external_merge::{self, Lineage, Verdict},
     github::{GitHubApp, ProtectedChecks},
+    host_ci::VerifiedReceipt,
     retained_publication::Identity,
 };
 use serde_json::{Value, json};
@@ -30,11 +31,16 @@ fn patch_error(error: PatchError) -> DeliveryError {
     }
 }
 
+/// Required checks from branch protection or a verified host watcher receipt.
+pub enum OverlapChecks<'a> {
+    Protected(&'a GitHubApp, &'a DeliveryTarget),
+    HostCi(&'a VerifiedReceipt),
+}
+
 /// Observe fast-forward delivery with later overlapping edits. The exact
 /// original and later patches are inputs to the review, not proof of delivery.
 pub async fn observe_overlap(
-    forge: &GitHubApp,
-    target: &DeliveryTarget,
+    checks: OverlapChecks<'_>,
     identity: &Identity,
     base: &str,
     main: &str,
@@ -51,29 +57,52 @@ pub async fn observe_overlap(
     let later = lineage.patch(head, main).await.map_err(patch_error)?;
     let paths =
         delivered_ancestry::reviewable_overlaps(&original.bytes, &later.bytes).map_err(invalid)?;
-    let checks = match forge
-        .protected_checks(&target.github, &target.default_branch, main)
-        .await
-        .map_err(|_| DeliveryError::Transport)?
-    {
-        ProtectedChecks::Passed(checks) => checks,
-        ProtectedChecks::HeadMoved => return Err(invalid("the protected branch head changed")),
-        ProtectedChecks::Failed(_) => return Err(invalid("required main CI failed")),
-        ProtectedChecks::Pending | ProtectedChecks::NoRequiredChecks => {
-            return Err(invalid("required main CI is missing or pending"));
+    let (required_checks, host_receipt) = match checks {
+        OverlapChecks::Protected(forge, target) => {
+            (protected_checks(forge, target, main).await?, None)
         }
-        ProtectedChecks::Unprotected => return Err(invalid("the default branch is unprotected")),
+        OverlapChecks::HostCi(receipt) => {
+            if !receipt.matches(identity, main) {
+                return Err(invalid(
+                    "host CI receipt does not match the reviewed revision",
+                ));
+            }
+            (vec![receipt.suite().to_owned()], Some(json!(receipt)))
+        }
     };
-    let evidence = json!({
+    let mut evidence = json!({
         "kind":"fast_forward_overlap","source_base":base,"original_head":head,"main_head":main,
         "merge_sha":main,"original_patch_sha256":original.sha256,"later_patch_sha256":later.sha256,
-        "overlaps":paths,"required_checks":checks,"main_ci":"passed"
+        "overlaps":paths,"required_checks":required_checks,"main_ci":"passed"
     });
+    if let Some(receipt) = host_receipt {
+        evidence["host_ci_receipt"] = receipt;
+    }
     Ok(Candidate {
         change: original,
         correction: later,
         evidence,
     })
+}
+
+async fn protected_checks(
+    forge: &GitHubApp,
+    target: &DeliveryTarget,
+    main: &str,
+) -> Result<Vec<String>> {
+    match forge
+        .protected_checks(&target.github, &target.default_branch, main)
+        .await
+        .map_err(|_| DeliveryError::Transport)?
+    {
+        ProtectedChecks::Passed(checks) => Ok(checks),
+        ProtectedChecks::HeadMoved => Err(invalid("the protected branch head changed")),
+        ProtectedChecks::Failed(_) => Err(invalid("required main CI failed")),
+        ProtectedChecks::Pending | ProtectedChecks::NoRequiredChecks => {
+            Err(invalid("required main CI is missing or pending"))
+        }
+        ProtectedChecks::Unprotected => Err(invalid("the default branch is unprotected")),
+    }
 }
 
 /// Verify protection, distinct commits from the task base, survival on the
