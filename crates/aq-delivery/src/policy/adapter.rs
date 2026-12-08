@@ -188,6 +188,10 @@ pub enum MergeOutcome {
     NotMergeable {
         message: String,
     },
+    /// GitHub recorded an explicit removal from the merge queue.
+    QueueRemovedManually {
+        actor: Option<String>,
+    },
     /// In the base branch's merge queue: enqueued now or earlier. Look again.
     Queued,
     /// GitHub refused the merge (or the enqueue) while the checks the base
@@ -210,7 +214,7 @@ pub enum MergeOutcome {
 
 /// What a merge into a branch that requires a merge queue needs besides the
 /// head: when the operation began, so that only a removal from the queue
-/// after it counts, and whether its wait is over (take it out, enqueue none).
+/// after it counts, and whether the deadline for a new enqueue has passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QueueWait {
     pub since_ms: i64,

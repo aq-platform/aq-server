@@ -207,12 +207,20 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 /// prove nothing was published.
 struct Git {
     repo: Arc<Mutex<Option<Repo>>>,
+    followed: Arc<Mutex<Option<Followed>>>,
     contains: Arc<AtomicBool>,
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
+}
+struct Followed {
+    scope: main_sync::Scope,
+    remote: std::path::PathBuf,
+    time: Arc<std::sync::atomic::AtomicI64>,
+    available: bool,
+    pause: Option<Arc<GitPause>>,
 }
 #[derive(Default)]
 struct GitPause {
@@ -225,6 +233,7 @@ impl Git {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let git = Self {
             repo: Arc::default(),
+            followed: Arc::default(),
             contains: Arc::new(AtomicBool::new(true)),
             ancestry: Arc::default(),
             patches: Arc::default(),
@@ -239,6 +248,7 @@ impl Git {
         );
         let path_reads = git.path_reads.clone();
         let repo = git.repo.clone();
+        let followed = git.followed.clone();
         let ancestry = git.ancestry.clone();
         let pause_contains = git.pause_contains.clone();
         tokio::spawn(async move {
@@ -255,6 +265,55 @@ impl Git {
                     "ok":false,"error":{"code":code,"details":{}}})
                 };
                 let result = match op {
+                    "repo.retain_ref" => {
+                        let (scope, remote, time, available, pause) = {
+                            let mut followed = followed.lock().unwrap();
+                            let followed = followed.as_mut().expect("configured followed ref");
+                            (
+                                followed.scope.clone(),
+                                followed.remote.clone(),
+                                followed.time.clone(),
+                                followed.available,
+                                followed.pause.take(),
+                            )
+                        };
+                        assert_eq!(req["repository_id"], json!(scope.repository_id));
+                        assert_eq!(req["expected_binding_generation"], scope.binding_generation);
+                        assert_eq!(p["ref"], scope.reference);
+                        if let Some(pause) = pause {
+                            pause.entered.notify_one();
+                            pause.resume.notified().await;
+                        }
+                        if !available {
+                            reader
+                                .get_mut()
+                                .write_all(
+                                    format!("{}\n", missing("remote_unavailable")).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            continue;
+                        }
+                        let repo = repo.lock().unwrap();
+                        let repo = repo.as_ref().unwrap();
+                        repo.git(&[
+                            "fetch",
+                            "-q",
+                            "--no-tags",
+                            remote.to_str().unwrap(),
+                            &scope.reference,
+                        ]);
+                        let head = repo.oid("FETCH_HEAD");
+                        repo.git(&["update-ref", &scope.reference, &head]);
+                        let handle = req["operation_id"].as_str().unwrap();
+                        repo.git(&[
+                            "update-ref",
+                            &format!("refs/aq-git/retained/{handle}"),
+                            &head,
+                        ]);
+                        json!({"ref":scope.reference,"head":{"algorithm":"sha1","hex":head},
+                            "retention_handle":handle,"synced_at_ms":time.load(Ordering::SeqCst)})
+                    }
                     "capabilities" => {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
@@ -340,7 +399,10 @@ impl Git {
                     }
                     other => panic!("unexpected aq-git operation {other}"),
                 };
-                let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
+                let mut reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
+                if op == "repo.retain_ref" {
+                    reply["operation_id"] = req["operation_id"].clone();
+                }
                 let stream = reader.get_mut();
                 stream
                     .write_all(format!("{reply}\n").as_bytes())

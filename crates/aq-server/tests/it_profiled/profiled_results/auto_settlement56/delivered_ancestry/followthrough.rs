@@ -72,6 +72,55 @@ async fn attest(held: &Held, pool: &sqlx::PgPool, head: &str, exit: i32) {
 }
 
 #[tokio::test]
+async fn supervisor_refreshes_no_grant_main_and_recovers_with_exact_ci() {
+    let case = Box::pin(retained::NamedMain::new()).await;
+    let held = &case.held;
+    let env = &held.env;
+    let pool = authorize(held).await;
+    env.assert_not_completed(
+        &env.settle().await,
+        AutoDisposition::Held,
+        "required_check_evidence_missing",
+    )
+    .await;
+    let old = case.latest().await;
+    attest(held, &pool, &old.head, 0).await;
+    let head = case.remote.write("unrelated", "second main\n").commit();
+
+    case.available(false);
+    held_for(held, &pool, "cannot refresh published main").await;
+    assert_eq!(case.latest().await, old);
+    case.available(true);
+    held_for(
+        held,
+        &pool,
+        "no onboarded protected default branch for synced main",
+    )
+    .await;
+    assert_eq!(case.latest().await.head, head);
+    assert!(retained::landings(held).await.is_empty());
+
+    attest(held, &pool, &head, 1).await;
+    held_for(held, &pool, &format!("{} at {head}", observed::CI_FAILED)).await;
+    env.f.time.fetch_add(1, Ordering::SeqCst);
+    attest(held, &pool, &head, 0).await;
+    sweep(held).await;
+
+    let landings = retained::landings(held).await;
+    assert_eq!(landings.len(), 1);
+    assert_eq!(landings[0]["main_sync"]["head"], head);
+    assert_eq!(landings[0]["published_head"], head);
+    assert_eq!(landings[0]["commands"][0]["exit_code"], 0);
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "confirmed"
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+    assert!(evidence_rows(env).await.is_empty());
+}
+
+#[tokio::test]
 async fn supervisor_keeps_publication_human_patch_and_ci_gates() {
     let held = Box::pin(granted()).await;
     held.history(intact());
