@@ -578,10 +578,11 @@ async fn compose_one<E: Debug>(
     if !free {
         return Ok(None);
     }
-    let (last, delivered): (Option<i64>, Option<String>) = sqlx::query_as(
+    let (last, delivered, sent_at): (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
         "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
          (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL \
-          ORDER BY composed_at_ms DESC LIMIT 1)",
+          ORDER BY composed_at_ms DESC LIMIT 1), \
+         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL)",
     )
     .bind(conversation)
     .fetch_one(&mut *tx)
@@ -591,7 +592,13 @@ async fn compose_one<E: Debug>(
         return Ok(None);
     }
     let mut message = None;
-    if should_deliver(&findings, &digest, delivered.as_deref()) {
+    let changed = should_deliver(&findings, &digest, delivered.as_deref());
+    let follow_up = !changed
+        && sent_at.is_some_and(|sent| reached(now, sent, settings.limits.digest_stale_finding_ms))
+        && findings
+            .iter()
+            .any(|f| matches!(f.signal, Signal::Hold | Signal::NeverStarted));
+    if changed || follow_up {
         let body = render(scope, now, &findings);
         let mut mail = tx.begin().await?;
         match send(&mut mail, conversation, &body, now as u64).await {

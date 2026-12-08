@@ -18,7 +18,10 @@ SELECT a.attempt_id AS attempt, a.task_id AS task,
        op.created_at_ms AS publication_at, op.note AS publication_note,
        CASE WHEN EXISTS(SELECT 1 FROM playbook_outbox e
            WHERE e.event_id=dt.emitted_event_id AND e.status='unknown')
-       THEN dt.emitted_event_id END AS held_event
+       THEN dt.emitted_event_id END AS held_event,
+       w.report_id IS NOT NULL AS destination_waiting, w.next_check_ms AS destination_next_check,
+       (SELECT dd.operation_id FROM delivery_destinations dd WHERE dd.repository_id=w.repository_id
+          AND lower(dd.target)=w.target ORDER BY dd.operation_id LIMIT 1) AS destination_owner
 FROM execution_attempts a
 JOIN profiled_launches l USING (attempt_id)
 JOIN profiled_authority_hot hot USING (attempt_id)
@@ -30,6 +33,7 @@ LEFT JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id
 LEFT JOIN delivery_ancestry_receipts ancestry ON ancestry.report_id=r.report_id AND ancestry.attempt_id=a.attempt_id
 LEFT JOIN delivery_decisions d ON d.result_id=r.report_id AND d.task_id=a.task_id
 LEFT JOIN delivery_tasks dt ON dt.task_id=a.task_id AND dt.emitted_result_id=r.report_id
+LEFT JOIN profiled_publication_waiters w ON w.report_id=r.report_id
 LEFT JOIN LATERAL (
     SELECT o.operation_id,o.status,o.created_at_ms,o.request->>'answer_note' AS note
     FROM playbook_host_operations o
