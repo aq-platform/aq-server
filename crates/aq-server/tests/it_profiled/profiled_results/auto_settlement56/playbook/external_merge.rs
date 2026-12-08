@@ -545,3 +545,6 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
     .unwrap();
     assert_eq!(count, 0);
 }
+
+#[path = "external_merge/renumbered.rs"]
+mod renumbered;

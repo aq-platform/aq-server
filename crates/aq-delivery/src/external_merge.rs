@@ -15,7 +15,10 @@
 //! main, that the retained head is an ancestor of the merged head and that
 //! every change of the retained result survived the update
 //! ([`crate::delivered_ancestry`]): a revert, an ambiguous later edit of the
-//! same file or a head without the retained commit is refused.
+//! same file or a head without the retained commit is refused. A migration
+//! the retained result created that the update only renumbered (renamed to
+//! follow main's newest, its `state_format_version` stamp the only change) is
+//! a surviving change; the receipt names each such renumbering.
 //!
 //! [`record`] stores the merge once per result in `delivery_merge_evidence`,
 //! the same evidence the playbook's own merge records, with an immutable
@@ -25,7 +28,7 @@
 use crate::{
     DeliveryError, PullRequestState,
     commands::{Completion, Delivery, DeliveryTarget, GitTarget, object_id, task_branch},
-    delivered_ancestry::{Survival, survival},
+    delivered_ancestry::{Survival, survival_renumbered},
     diff_patch::{self, CommitRange, MAX_PATCH_BYTES, Patch, PatchError},
     retained_publication::Identity,
 };
@@ -294,9 +297,16 @@ async fn survived(
             return Ok(Err((UNVERIFIABLE, json!({"why":e.to_string()}))));
         }
     };
-    Ok(match survival(&original.bytes, &later.bytes) {
-        Survival::Intact => Ok(json!({"original_sha256":original.sha256,
-            "later_sha256":later.sha256,"source_base":base})),
+    let (survival, renumbered) = survival_renumbered(&original.bytes, &later.bytes);
+    Ok(match survival {
+        Survival::Intact => {
+            let mut patches = json!({"original_sha256":original.sha256,
+                "later_sha256":later.sha256,"source_base":base});
+            if !renumbered.is_empty() {
+                patches["renumbered_migrations"] = json!(renumbered);
+            }
+            Ok(patches)
+        }
         Survival::Reverted { path } => Err((REVERTED, json!({"path":path}))),
         Survival::Unverifiable { path, why } => Err((UNVERIFIABLE, json!({"path":path,"why":why}))),
     })
