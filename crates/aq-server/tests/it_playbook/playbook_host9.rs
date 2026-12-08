@@ -2339,6 +2339,30 @@ mod delivery {
                 .await
                 .unwrap();
         }
+        /// A run requested the publication of `pending`'s result (`branch.publish`).
+        async fn publication_requested(&self, task: Uuid, pending: Pending) {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO playbook_host_operations
+                 (operation_id,namespace_id,generation,intent_id,command_name,subject_id,
+                  subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                 VALUES($1,$2,1,$3,'branch.publish',$4,0,$5,'refused',
+                        jsonb_build_object('reason','no_branch'),$6,$6)",
+            )
+            .bind(id)
+            .bind(self.service.namespace.namespace_id)
+            .bind(id.to_string())
+            .bind(task.to_string())
+            .bind(json!({"result_ready": {
+                "project_id": pending.project_id,
+                "attempt_id": pending.attempt_id,
+                "result_id": pending.result_id,
+            }}))
+            .bind(self.clock())
+            .execute(&self.pool().await)
+            .await
+            .unwrap();
+        }
         async fn decided(&self, task: Uuid, result: Uuid, decision: &str) {
             let sql = "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,$3,NULL,$4)";
             let query = sqlx::query(sql).bind(result).bind(task).bind(decision);
@@ -2667,7 +2691,7 @@ mod delivery {
     async fn queued_and_admitted_delivery_block_a_second_event_before_work_read() {
         let h = delivery(false).await;
         h.activated().await;
-        let (task, _) = h.stopped(h.scope.project_id, "success");
+        let (task, pending) = h.stopped(h.scope.project_id, "success");
         assert_eq!(h.asked().await, 1);
         h.later(120_000);
         h.main_moved(h.scope.project_id, &"c".repeat(40)).await;
@@ -2679,9 +2703,36 @@ mod delivery {
 
         let run = format!("event-sha256:{}", "a".repeat(64));
         h.acknowledge_ready(Some(&[run]), true).await;
+        h.publication_requested(task, pending).await;
         h.later(3_820_000);
         h.pull_request(task, "failed", json!(["unit"])).await;
         assert_eq!(h.asked().await, 0, "the exact run has no terminal receipt");
+    }
+
+    #[tokio::test]
+    async fn a_run_lost_before_publishing_stops_holding_back_the_result_after_the_bound() {
+        let h = delivery(false).await;
+        h.activated().await;
+        let (task, pending) = h.stopped(h.scope.project_id, "success");
+        assert_eq!(h.asked().await, 1);
+        let run = format!("event-sha256:{}", "b".repeat(64));
+        h.acknowledge_ready(Some(&[run]), true).await;
+        // Default limits: a 3_600_000 ms check wait and a 120_000 ms repeat.
+        h.later(3_719_999);
+        assert_eq!(h.asked().await, 0, "the run may still be on its way");
+        h.later(1);
+        assert_eq!(h.asked().await, 1, "announced again, so it is published");
+        let events = h.events().await;
+        assert_eq!(events.len(), 1, "the new announcement is queued");
+        assert_eq!(events[0]["result_id"], pending.result_id.to_string());
+        // The new announcement is held back again while its own run may run.
+        let run = format!("event-sha256:{}", "c".repeat(64));
+        h.acknowledge_ready(Some(&[run]), true).await;
+        assert_eq!(h.asked().await, 0);
+        // Once a run requested the publication, the result waits for that run.
+        h.publication_requested(task, pending).await;
+        h.later(10_000_000);
+        assert_eq!(h.asked().await, 0);
     }
 
     #[tokio::test]
@@ -3126,9 +3177,29 @@ mod delivery {
             /// The operation runner cannot step a running operation (its
             /// step fails and is retried next pass), as when the driver stalls.
             stalled: Mutex<bool>,
+            publication_transport_lost: Mutex<bool>,
+            publisher_receipt: Mutex<Option<Uuid>>,
+            open_validation_failed: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
+            async fn inspect_publication(
+                &self,
+                operation: Uuid,
+                _: &GitTarget,
+                _: &str,
+                _: Option<&str>,
+                _: &str,
+            ) -> std::result::Result<Value, GitFailure> {
+                Ok(
+                    if *self.publisher_receipt.lock().unwrap() == Some(operation) {
+                        json!({"status":"complete","outcome":"applied","published":true})
+                    } else {
+                        json!({"state":"unavailable"})
+                    },
+                )
+            }
+
             async fn retain_ref(
                 &self,
                 _: Uuid,
@@ -3154,6 +3225,14 @@ mod delivery {
                     .lock()
                     .unwrap()
                     .push(format!("publish {reference} lease {lease}"));
+                if *self.publication_transport_lost.lock().unwrap() {
+                    return Err(GitFailure {
+                        code: "transport".into(),
+                        message: "publication response lost".into(),
+                        transient: true,
+                        details: Value::Null,
+                    });
+                }
                 Ok(RefPublication::Published { head: oid('a') })
             }
             async fn delete_ref(
@@ -3210,6 +3289,11 @@ mod delivery {
                 title: &str,
                 _: &str,
             ) -> GitHubResult<PullRequest> {
+                if *self.open_validation_failed.lock().unwrap() {
+                    return Err(aq_delivery::github::GitHubApiError::Invalid {
+                        message: "Validation Failed".into(),
+                    });
+                }
                 self.log.lock().unwrap().push(format!("open {title}"));
                 Ok(pull(*self.pr_state.lock().unwrap()))
             }
@@ -3273,7 +3357,13 @@ mod delivery {
                 _: &GitHubRepository,
                 _: &str,
             ) -> GitHubResult<Option<String>> {
+<<<<<<< HEAD
                 Ok(Some(self.branch_head.lock().unwrap().clone()))
+=======
+                self.log.lock().unwrap().push(format!("observe {branch}"));
+                let head = self.branch_head.lock().unwrap();
+                Ok((!head.is_empty()).then(|| head.clone()))
+>>>>>>> refs/remotes/central/main
             }
             async fn base_protection(
                 &self,
@@ -3376,8 +3466,8 @@ mod delivery {
             }
         }
 
-        async fn harness() -> (D, Arc<Fake>) {
-            harness_for(DeliveryTarget {
+        fn default_target() -> DeliveryTarget {
+            DeliveryTarget {
                 git: GitTarget {
                     repository_id: Uuid::from_u128(1),
                     binding_generation: 1,
@@ -3387,8 +3477,11 @@ mod delivery {
                     name: "widgets".into(),
                 },
                 default_branch: "main".into(),
-            })
-            .await
+            }
+        }
+
+        async fn harness() -> (D, Arc<Fake>) {
+            harness_for(default_target()).await
         }
 
         async fn harness_for(target: DeliveryTarget) -> (D, Arc<Fake>) {
@@ -3409,6 +3502,9 @@ mod delivery {
                 remote: Mutex::new(None),
                 check_reads: Mutex::default(),
                 stalled: Mutex::default(),
+                publication_transport_lost: Mutex::default(),
+                publisher_receipt: Mutex::default(),
+                open_validation_failed: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

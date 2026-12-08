@@ -147,6 +147,12 @@ impl Completion {
     pub fn refused(reason: &'static str) -> Self {
         Self::new("refused", json!({"reason": reason}))
     }
+    fn pull_request_validation_failed() -> Self {
+        Self {
+            diagnostic: Some("pull_request_validation_failed"),
+            ..Self::refused("unreachable")
+        }
+    }
     /// The one completion of a wait or a close that has nothing to wait for or close.
     pub fn closed() -> Self {
         Self::new("closed", json!({}))
@@ -245,6 +251,8 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
 
 impl Delivery {
     /// Exact original aq-git journal, bounded to structured diagnostics. Never resends publish.
+    /// aq-git's own `operation_not_found` answer is `absent`: it holds no journal of that
+    /// operation. Any other failed read stays `unavailable`.
     pub async fn inspect_publication(
         &self,
         target: &DeliveryTarget,
@@ -253,8 +261,20 @@ impl Delivery {
         old: Option<&str>,
         source: &str,
     ) -> Value {
-        self.git.inspect_publication(operation,&target.git,&task_branch(task),old,source).await
-            .unwrap_or_else(|_| json!({"state":"unavailable","required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+        match self
+            .git
+            .inspect_publication(operation, &target.git, &task_branch(task), old, source)
+            .await
+        {
+            Ok(journal) => journal,
+            Err(failure) if failure.code == "operation_not_found" => {
+                json!({"state":"absent","operation_id":operation,
+                "required_action":"aq-git holds no journal of this operation. It does not prove any other operation of the result never pushed."})
+            }
+            Err(failure) => {
+                json!({"state":"unavailable","failure":failure_diagnostic(&failure),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
+            }
+        }
     }
     /// Reconcile only pending dispatched/indeterminate records of the bound original journal.
     pub async fn reconcile_publication(
@@ -457,8 +477,16 @@ impl Delivery {
                 checks_head: None,
                 checks_log: None,
             }),
-            // GitHub answers 422 when the head branch is not there.
-            Err(GitHubApiError::Invalid { .. }) => Completion::refused("not_published"),
+            Err(GitHubApiError::Invalid { .. }) => {
+                // GitHub also uses 422 for other validation failures.
+                if known_pr.is_none()
+                    && matches!(self.observe_task_branch(target, task).await, Ok(None))
+                {
+                    Completion::refused("not_published")
+                } else {
+                    Completion::pull_request_validation_failed()
+                }
+            }
             Err(_) => Completion::refused("unreachable"),
         })
     }

@@ -13,8 +13,8 @@ use crate::{
     delivery_runs::DeliveryOps,
     host9::WorkFacts,
     host10::{
-        self, DELIVERY_BINDING, PullRequestFacts, ResultEmission, ResultFacts, ResultReady,
-        branch_of, facts_digest, result_ready_due,
+        self, DELIVERY_BINDING, PullRequestFacts, ResultEmission, ResultFacts, ResultReady, Wake,
+        branch_of, facts_digest, result_ready_wake,
     },
     stable_id,
 };
@@ -448,8 +448,41 @@ pub struct Planned {
     pub due: Vec<Due>,
     /// Results looked at and not due now (marked as looked at).
     pub waiting: usize,
+    /// What each waiting result waits for, by task: one per `waiting`.
+    pub wakes: Vec<(Uuid, Wake)>,
     /// Results whose check failed, each in its own savepoint.
     pub failed: Vec<Failed>,
+}
+
+impl Planned {
+    /// The earliest clock wake of the waiting results; `None` when none
+    /// waits for the clock (each waits for its run to finish).
+    pub fn next_wake_ms(&self) -> Option<i64> {
+        self.wakes.iter().filter_map(|(_, wake)| wake.at_ms()).min()
+    }
+    /// How many waiting results wait for each reason, as `reason=count`
+    /// pairs in a fixed order (`run_unfinished=2 repeat_interval=14`).
+    pub fn wake_summary(&self) -> String {
+        let reasons = [
+            Wake::RunFinishes.reason(),
+            Wake::Repeat { at_ms: 0 }.reason(),
+            Wake::RejectionBackoff { at_ms: 0 }.reason(),
+        ];
+        let counts = reasons.map(|reason| {
+            let n = self
+                .wakes
+                .iter()
+                .filter(|(_, w)| w.reason() == reason)
+                .count();
+            (reason, n)
+        });
+        let parts: Vec<String> = counts
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(reason, n)| format!("{reason}={n}"))
+            .collect();
+        parts.join(" ")
+    }
 }
 
 /// The results to announce now: none unless an artifact is active on the
@@ -881,7 +914,7 @@ pub async fn checking_pr(db: &mut PgConnection, result: Uuid) -> Result<Option<S
 /// pull request is open or being opened for the task (task 2c3d4e5f).
 pub const PUBLISHED_WITHOUT_PULL_REQUEST: &str = "published_without_pull_request";
 
-/// The held result's own completed publication when delivery has not gone on
+/// The held result's own publication when delivery has not gone on
 /// to its pull request: no pull request is recorded for the task and no
 /// `pull_request.open` of this result is running or opened. Names only the
 /// operation and the commit.
@@ -889,24 +922,8 @@ pub async fn published_without_pull_request(
     db: &mut PgConnection,
     result: Uuid,
 ) -> Result<Option<String>> {
-    let published: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT o.operation_id,p.head FROM delivery_pushed_results p
-         JOIN profiled_result_heads h ON h.report_id=p.report_id AND h.attempt_id=p.attempt_id
-         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
-         JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
-         WHERE p.report_id=$1 AND a.holds_task AND o.command_name='branch.publish' AND o.status='published'
-           AND o.request#>>'{result_ready,result_id}'=p.report_id::text
-           AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
-           AND o.request->>'result_head'=p.head AND o.output->>'head'=p.head
-           AND NOT EXISTS(SELECT 1 FROM delivery_pull_requests r WHERE r.task_id=a.task_id)
-           AND NOT EXISTS(SELECT 1 FROM playbook_host_operations x WHERE x.subject_id=o.subject_id
-             AND x.command_name='pull_request.open' AND x.status IN ('running','opened')
-             AND x.request#>>'{result_ready,result_id}'=p.report_id::text)
-         ORDER BY o.completed_at_ms,o.operation_id LIMIT 1",
-    )
-    .bind(result)
-    .fetch_optional(db)
-    .await?;
+    use aq_delivery::retained_publication::{PublicationRead, published_result};
+    let published = published_result(db, result, PublicationRead::AwaitingPullRequest).await?;
     Ok(published.map(|(operation, head)| {
         format!(
             "Delivery published commit {head} for this result (operation {operation}) and has not opened its pull request ({PUBLISHED_WITHOUT_PULL_REQUEST}). The next delivery run reuses this publication without pushing again and opens or finds the task's pull request."
@@ -1179,15 +1196,15 @@ async fn event_outstanding(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
     event: Uuid,
-) -> Result<Option<bool>> {
-    let status = sqlx::query_scalar::<_, Option<bool>>(
+) -> Result<Option<(bool, bool)>> {
+    let status = sqlx::query_as::<_, (Option<bool>, bool)>(
         "SELECT CASE
            WHEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) THEN TRUE
            WHEN status='engine_accepted' AND jsonb_typeof(engine_receipt->'runs')='array' THEN
              EXISTS (SELECT 1 FROM jsonb_array_elements_text(engine_receipt->'runs') AS r(id)
                      WHERE NOT playbook_run_finished($1,$2,r.id))
            WHEN status='unknown' THEN FALSE
-         END
+         END, fanout_complete
          FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1' AND event_id=$3",
     )
@@ -1196,7 +1213,7 @@ async fn event_outstanding(
     .bind(event)
     .fetch_optional(db)
     .await?;
-    Ok(status.flatten())
+    Ok(status.and_then(|(outstanding, fanned_out)| Some((outstanding?, fanned_out))))
 }
 
 #[derive(Clone, Copy)]
@@ -1206,7 +1223,7 @@ struct Timing {
     rejection_repeat_ms: i64,
 }
 
-/// The pending results to send now ([`result_ready_due`]) go to
+/// The pending results to send now ([`host10::result_ready_due`]) go to
 /// `planned.due`; the others are marked as looked at, so that they go behind
 /// those not looked at yet. A result whose check fails is rolled back to its
 /// savepoint, marked as looked at and reported in `planned.failed`.
@@ -1239,7 +1256,7 @@ async fn due(
         let mut savepoint = db.begin().await?;
         let looked = due_one(&mut savepoint, (namespace, port), &p, now_ms, timing).await;
         match looked {
-            Ok(Some((facts, redispatch))) => {
+            Ok(Looked::Due(facts, redispatch)) => {
                 savepoint.commit().await?;
                 planned.due.push(Due {
                     pending: p,
@@ -1247,10 +1264,11 @@ async fn due(
                     redispatch,
                 });
             }
-            Ok(None) => {
+            Ok(Looked::Waits(wake)) => {
                 savepoint.commit().await?;
                 checked(db, p.task_id, now_ms).await?;
                 planned.waiting += 1;
+                planned.wakes.push((p.task_id, wake));
             }
             Err(error) => {
                 savepoint.rollback().await?;
@@ -1265,22 +1283,38 @@ async fn due(
     Ok(())
 }
 
-/// The facts digest `p` is due to be announced under now and the queued
-/// first-publication request it carries, or `None`.
+/// What looking at one pending result found.
+enum Looked {
+    /// The facts digest it is due under now, and the queued first-publication
+    /// request it carries.
+    Due(String, Option<Uuid>),
+    /// Not due now: what makes it due.
+    Waits(Wake),
+}
+
+/// Whether `p` is due to be announced now ([`Looked::Due`]) or what it waits
+/// for ([`Looked::Waits`]).
 async fn due_one(
     db: &mut PgConnection,
     (namespace, port): ((Uuid, i64), &dyn DeliveryPort),
     p: &Pending,
     now_ms: i64,
     timing: Timing,
-) -> Result<Option<(String, Option<Uuid>)>> {
-    let first_request: Option<Uuid> = sqlx::query_scalar(
+) -> Result<Looked> {
+    let mut first_request: Option<Uuid> = sqlx::query_scalar(
         "SELECT operation_id FROM retained_publication_redispatch_requests
          WHERE report_id=$1 AND publication_operation_id IS NULL",
     )
     .bind(p.result_id)
     .fetch_optional(&mut *db)
     .await?;
+    if first_request.is_some()
+        && aq_delivery::retained_publication::superseded_first(db, p.result_id)
+            .await?
+            .is_some()
+    {
+        first_request = None;
+    }
     let bound = (now_ms, timing.run_bound_ms);
     let emission = emission(db, namespace, p, bound, first_request.is_some()).await?;
     let moving = result_facts(db, p.task_id, p.project_id, None).await?;
@@ -1296,19 +1330,23 @@ async fn due_one(
             .is_some_and(|f| f.ends_with(&suffix));
         facts.push_str(&suffix);
     }
-    let due =
-        requeued || result_ready_due(&emission, p.result_id, &facts, now_ms, timing.repeat_ms);
+    if !requeued
+        && let Some(wake) =
+            result_ready_wake(&emission, p.result_id, &facts, now_ms, timing.repeat_ms)
+    {
+        return Ok(Looked::Waits(wake));
+    }
     let timer_repeat = emission.emitted_result == Some(p.result_id)
         && emission.emitted_facts.as_deref() == Some(facts.as_str());
-    let send = due
-        && (!timer_repeat
-            || publication_rejected_at(db, namespace, port, p)
-                .await?
-                .is_none_or(|at| {
-                    now_ms.saturating_sub(at.max(emission.emitted_at_ms))
-                        >= timing.rejection_repeat_ms
-                }));
-    Ok(send.then_some((facts, first_request)))
+    if timer_repeat && let Some(at) = publication_rejected_at(db, namespace, port, p).await? {
+        let at_ms = at
+            .max(emission.emitted_at_ms)
+            .saturating_add(timing.rejection_repeat_ms);
+        if now_ms < at_ms {
+            return Ok(Looked::Waits(Wake::RejectionBackoff { at_ms }));
+        }
+    }
+    Ok(Looked::Due(facts, first_request))
 }
 
 /// Records that the emitter looked at `task` at `now_ms` without sending, so
@@ -1396,12 +1434,14 @@ async fn emission(
             None => None,
         };
         emission.run_unfinished = match exact {
-            Some(outstanding) => {
-                // An operator queued its first publication (`queued`): an
-                // outstanding run that never requested it holds it only
-                // within the run bound ([`host10::announcement_held`]).
-                let bounded =
-                    queued && outstanding && !publication_requested(db, namespace, pending).await?;
+            Some((outstanding, fanned_out)) => {
+                // A completed fanout can lose its run before the first publish.
+                // Pending fanout still owns ordinary delivery. Explicit recovery
+                // retains its existing timeout even before fanout completes.
+                let bounded = outstanding
+                    && (queued || fanned_out)
+                    && now_ms.saturating_sub(emission.emitted_at_ms) >= run_bound_ms
+                    && !publication_requested(db, namespace, pending).await?;
                 host10::announcement_held(
                     outstanding,
                     emission.emitted_at_ms,
@@ -1463,6 +1503,34 @@ pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64, event: Uuid) ->
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
+
+    #[test]
+    fn a_pass_with_results_waiting_names_what_they_wait_for() {
+        let task = |n| Uuid::from_u128(n);
+        let planned = Planned {
+            waiting: 3,
+            wakes: vec![
+                (task(1), Wake::RunFinishes),
+                (task(2), Wake::Repeat { at_ms: 9_000 }),
+                (task(3), Wake::RejectionBackoff { at_ms: 7_000 }),
+            ],
+            ..Default::default()
+        };
+        assert!(planned.due.is_empty());
+        assert_eq!(planned.wakes.len(), planned.waiting);
+        assert_eq!(planned.next_wake_ms(), Some(7_000));
+        assert_eq!(
+            planned.wake_summary(),
+            "run_unfinished=1 repeat_interval=1 publication_rejected=1"
+        );
+        let running = Planned {
+            waiting: 1,
+            wakes: vec![(task(1), Wake::RunFinishes)],
+            ..Default::default()
+        };
+        assert_eq!(running.next_wake_ms(), None);
+        assert_eq!(running.wake_summary(), "run_unfinished=1");
+    }
 
     fn text(note: Option<&str>, lease: Option<&str>) -> String {
         publication_refusal_text(&Refusal {

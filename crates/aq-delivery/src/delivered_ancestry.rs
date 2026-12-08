@@ -16,6 +16,7 @@
 //! - a later change that puts a changed attribute back to its exact pre-change
 //!   value is a revert;
 //! - disjoint text edits in the same regular file retain the original change;
+//!   the extents and shared lines are compared on the intermediate blob;
 //! - any other later change of a changed attribute (a different edit of the
 //!   same file, a deletion or move, a value Git did not print) is ambiguous,
 //!   and so is a patch this reader cannot parse exactly: unverifiable, never
@@ -23,7 +24,7 @@
 
 mod text_edits;
 use std::collections::BTreeMap;
-use text_edits::TextEdits;
+use text_edits::{Intermediate, TextEdits};
 
 /// The evidence kind recorded when delivery is proven by observed ancestry.
 pub const KIND: &str = "aq.delivered-by-ancestry.v1";
@@ -52,16 +53,16 @@ struct Side {
     mode: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Transition {
+struct Transition<'a> {
     pre: Side,
     post: Side,
     /// The path is a rename source or a rename/copy destination.
     moved: bool,
-    edits: Option<TextEdits>,
+    edits: Option<TextEdits<'a>>,
 }
 /// One path as two sections, `away` (a deletion or rename away) then `into`
 /// (a creation there): a type change, or a new file at a moved path.
-fn compose(away: Transition, into: Transition) -> Option<Transition> {
+fn compose<'a>(away: Transition<'a>, into: Transition<'a>) -> Option<Transition<'a>> {
     let fits = away.pre.present && !away.post.present && !into.pre.present && into.post.present;
     fits.then_some(Transition {
         pre: away.pre,
@@ -70,7 +71,7 @@ fn compose(away: Transition, into: Transition) -> Option<Transition> {
         edits: None,
     })
 }
-type Paths = BTreeMap<Vec<u8>, Transition>;
+type Paths<'a> = BTreeMap<Vec<u8>, Transition<'a>>;
 
 /// Why a patch was not taken as exact evidence.
 type Refusal = (&'static str, Option<Vec<u8>>);
@@ -127,6 +128,37 @@ fn path_value(text: &[u8]) -> Option<Vec<u8>> {
         (!text.is_empty()).then(|| text.to_vec())
     }
 }
+/// A text patch's path marker. Git appends a tab to bare paths with spaces.
+fn text_path(line: &[u8], marker: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    let text = line.strip_prefix(marker)?;
+    let path = path_value(text.strip_suffix(b"\t").unwrap_or(text))?;
+    Some(path.strip_prefix(prefix)?.to_vec())
+}
+
+fn regular_text_edits<'a>(
+    path: &[u8],
+    body: &[&'a [u8]],
+    content_changed: bool,
+    intermediate: Intermediate,
+) -> Result<Option<TextEdits<'a>>, Refusal> {
+    let malformed = || ("malformed regular file patch", Some(path.to_vec()));
+    match body {
+        [first, ..] if *first == b"GIT binary patch" || first.starts_with(b"Binary files ") => {
+            Ok(None)
+        }
+        [] if !content_changed => Ok(None),
+        [old, new, hunks @ ..]
+            if content_changed
+                && text_path(old, b"--- ", b"a/").as_deref() == Some(path)
+                && text_path(new, b"+++ ", b"b/").as_deref() == Some(path) =>
+        {
+            TextEdits::parse(hunks, intermediate)
+                .map(Some)
+                .ok_or_else(malformed)
+        }
+        _ => Err(malformed()),
+    }
+}
 /// `a/<old> b/<new>` of a `diff --git` line, for a section without a rename or
 /// copy (its two paths are then the same).
 fn header_paths(text: &[u8]) -> Option<Vec<u8>> {
@@ -163,7 +195,7 @@ struct Section<'a> {
     deleted: bool,
     index: Option<(String, String, Option<String>)>,
 }
-impl Section<'_> {
+impl<'a> Section<'a> {
     fn start(rest: &[u8]) -> Self {
         Self {
             path: header_paths(rest),
@@ -210,8 +242,11 @@ impl Section<'_> {
                 Some(m) => Some(mode(m).ok_or(bad)?),
                 None => None,
             };
-            if !oid(pre) || !oid(post) || parts.next().is_some() {
+            if !oid(pre) || !oid(post) || pre.len() != post.len() || parts.next().is_some() {
                 return Err("index line without full object names");
+            }
+            if self.index.is_some() {
+                return Err("multiple index lines in one file section");
             }
             let (pre, post) = (pre.to_ascii_lowercase(), post.to_ascii_lowercase());
             self.index = Some((pre, post, suffix));
@@ -221,7 +256,7 @@ impl Section<'_> {
         Ok(true)
     }
     /// The section as per-path transitions.
-    fn finish(self, paths: &mut Paths, complete: bool) -> Result<(), Refusal> {
+    fn finish(self, paths: &mut Paths<'a>, intermediate: Intermediate) -> Result<(), Refusal> {
         let (pre_blob, post_blob, same_mode) = match self.index {
             Some((pre, post, mode)) => (Some(pre), Some(post), mode),
             None => (None, None, None),
@@ -233,7 +268,7 @@ impl Section<'_> {
             blob,
             mode,
         };
-        let mut put = |path: Vec<u8>, t: Transition| {
+        let mut put = |path: Vec<u8>, t: Transition<'a>| {
             let t = match paths.remove(&path) {
                 None => Some(t),
                 Some(first) if first.post.present => compose(t, first),
@@ -289,19 +324,29 @@ impl Section<'_> {
                         moved: false,
                         edits: None,
                     },
-                    (false, false) if old_mode.is_some() && new_mode.is_some() => Transition {
-                        edits: if complete
-                            && old_mode == new_mode
+                    (false, false) if old_mode.is_some() && new_mode.is_some() => {
+                        let edits = if old_mode == new_mode
                             && matches!(old_mode.as_deref(), Some("100644" | "100755"))
                         {
-                            TextEdits::parse(&path, &self.body)
+                            if absent(&pre_blob) || absent(&post_blob) {
+                                return Err(("inconsistent file section", Some(path)));
+                            }
+                            regular_text_edits(
+                                &path,
+                                &self.body,
+                                changed(&pre_blob, &post_blob),
+                                intermediate,
+                            )?
                         } else {
                             None
-                        },
-                        pre: side(pre_blob, old_mode),
-                        post: side(post_blob, new_mode),
-                        moved: false,
-                    },
+                        };
+                        Transition {
+                            edits,
+                            pre: side(pre_blob, old_mode),
+                            post: side(post_blob, new_mode),
+                            moved: false,
+                        }
+                    }
                     _ => return Err(("inconsistent file section", Some(path))),
                 };
                 put(path, t)
@@ -312,16 +357,20 @@ impl Section<'_> {
 }
 
 /// A full-index patch as per-path transitions.
-fn transitions(patch: &[u8]) -> Result<Paths, Refusal> {
+fn transitions(patch: &[u8], intermediate: Intermediate) -> Result<Paths<'_>, Refusal> {
     let mut paths = Paths::new();
+    if patch.is_empty() {
+        return Ok(paths);
+    }
+    let patch = patch
+        .strip_suffix(b"\n")
+        .ok_or(("patch ends mid-line", None))?;
     let mut section: Option<Section> = None;
     let mut in_header = false;
-    let complete = patch.ends_with(b"\n");
-    let patch = patch.strip_suffix(b"\n").unwrap_or(patch);
     for line in patch.split(|b| *b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             if let Some(done) = section.replace(Section::start(rest)) {
-                done.finish(&mut paths, complete)?;
+                done.finish(&mut paths, intermediate)?;
             }
             in_header = true;
             continue;
@@ -343,14 +392,17 @@ fn transitions(patch: &[u8]) -> Result<Paths, Refusal> {
         }
     }
     if let Some(done) = section {
-        done.finish(&mut paths, complete)?;
+        done.finish(&mut paths, intermediate)?;
     }
     Ok(paths)
 }
 
 /// Require a shared changed path between the retained and amended task patches.
 pub(crate) fn related(original: &[u8], amended: &[u8]) -> bool {
-    match (transitions(original), transitions(amended)) {
+    match (
+        transitions(original, Intermediate::After),
+        transitions(amended, Intermediate::After),
+    ) {
         (Ok(original), Ok(amended)) => original.keys().any(|path| amended.contains_key(path)),
         _ => false,
     }
@@ -393,7 +445,7 @@ impl Judged {
 }
 
 /// One path the original changed, against the later patch's transition of it.
-fn judge(then: &Transition, later: &Transition) -> Result<Judged, &'static str> {
+fn judge(then: &Transition<'_>, later: &Transition<'_>) -> Result<Judged, &'static str> {
     let (at_head, now) = (&then.post, &later.post);
     let agree = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
     if at_head.present != later.pre.present
@@ -401,6 +453,11 @@ fn judge(then: &Transition, later: &Transition) -> Result<Judged, &'static str> 
         || !agree(&at_head.mode, &later.pre.mode)
     {
         return Err("the patches disagree on the original head");
+    }
+    if let (Some(first), Some(next)) = (&then.edits, &later.edits)
+        && !first.intermediate_agrees(next)
+    {
+        return Err("the hunks disagree on lines in the original head");
     }
     Ok(match (then.pre.present, at_head.present) {
         // A creation: undone only by deleting the path (not by moving it).
@@ -453,7 +510,10 @@ pub fn survival(original: &[u8], later: &[u8]) -> Survival {
         path: path.map(|p| String::from_utf8_lossy(&p).into_owned()),
         why,
     };
-    let (original, later) = match (transitions(original), transitions(later)) {
+    let (original, later) = match (
+        transitions(original, Intermediate::After),
+        transitions(later, Intermediate::Before),
+    ) {
         (Ok(o), Ok(l)) => (o, l),
         (Err(e), _) | (_, Err(e)) => return unverifiable(e),
     };
