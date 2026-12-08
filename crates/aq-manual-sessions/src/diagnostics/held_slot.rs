@@ -394,15 +394,18 @@ async fn receiver_unavailable(
     boot: Uuid,
     at: i64,
 ) -> Result<Option<&'static str>> {
-    let receiver: Option<(i64, i32, Option<Uuid>)> = sqlx::query_as(
-        "SELECT seen_at_ms,version,held_slot_boot_id FROM worker_diagnostic_receivers WHERE node_id=$1",
+    let receiver: Option<(i64, bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT seen_at_ms, $5=ANY(features), held_slot_boot_id FROM worker_diagnostic_receivers WHERE node_id=$1
+         ORDER BY (seen_at_ms > $2 AND seen_at_ms <= $3 AND $5=ANY(features) AND held_slot_boot_id IS NOT DISTINCT FROM $4) DESC, seen_at_ms DESC LIMIT 1",
     )
-    .bind(node)
+    .bind(node).bind(at - WINDOW_MS).bind(at).bind(boot).bind(KIND)
     .fetch_optional(conn)
     .await?;
     Ok(match receiver {
-        Some((seen, version, receiver_boot)) if (at - WINDOW_MS < seen) && (seen <= at) => {
-            if version < 2 {
+        Some((seen, supports_held_slot, receiver_boot))
+            if (at - WINDOW_MS < seen) && (seen <= at) =>
+        {
+            if !supports_held_slot {
                 Some("receiver_unsupported")
             } else if receiver_boot != Some(boot) {
                 Some("receiver_boot_unconfirmed")

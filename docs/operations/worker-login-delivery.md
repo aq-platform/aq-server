@@ -166,7 +166,17 @@ Owners can queue a fixed sandbox startup check from the selected worker's pane.
 `POST /api/worker-diagnostics/{node}` accepts an operation identity and one of
 `sandbox_startup_v1` or `receiver_update_v1`. The latter requires the checksum of
 a hosted installer. `GET /api/worker-diagnostics` returns the latest job and
-receiver observation for each worker. These routes require the owner role.
+all receiver observations for each worker. These routes require the owner role.
+
+Migration 253 records each receiver separately. Its job polls and receipt submissions
+carry the same enrollment and three headers. `X-AQ-Receiver-ID` identifies
+`hosted` or `local_diagnosis`, `X-AQ-Receiver-Version` is `2`, and
+`X-AQ-Receiver-Features` lists supported job kinds separated by commas. Each
+entry in `receivers` includes its own `receiver_id`, `features` and `seen_at_ms`.
+An installer job waits in the queue until a hosted receiver advertises
+`receiver_update_v1`. A local receiver may claim held-slot diagnostics only.
+A headerless legacy receiver can poll for a sandbox startup check and finish a
+previously dispatched legacy job. A receipt for another receiver's job gets 404.
 
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
