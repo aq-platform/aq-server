@@ -1,7 +1,10 @@
 //! Long-running supervisors P6: the digest tick reads its sources from the
 //! database and delivers one digest to the supervisor's inbox, grouped by
 //! cause. A tick with nothing changed delivers nothing.
-use aq_playbook_domain::supervisor_digest::store::{self, Tick};
+use aq_playbook_domain::supervisor_digest::{
+    WorkerScope,
+    store::{self, Tick},
+};
 use aq_server::{agent_access::supervisor_conversation::digest_in, test_support::TestDb};
 use serde_json::json;
 use sqlx::PgPool;
@@ -122,7 +125,18 @@ async fn conversation_mail(pool: &PgPool, conversation: Uuid) -> i64 {
 }
 
 async fn tick(pool: &PgPool, now: i64) -> Tick {
-    store::tick(pool, now, digest_in).await.unwrap()
+    store::tick(pool, now, worker_scope(), digest_in)
+        .await
+        .unwrap()
+}
+
+fn worker_scope() -> WorkerScope<'static> {
+    static PROJECTS: std::sync::LazyLock<aq_project_policy::ProjectConfig> =
+        std::sync::LazyLock::new(Default::default);
+    WorkerScope {
+        projects: &PROJECTS,
+        offline_after_secs: 60,
+    }
 }
 
 #[tokio::test]
@@ -410,7 +424,7 @@ async fn scheduling_observations_keep_poll_units_and_distinct_task_ids_in_one_mi
         sqlx::query("INSERT INTO performance_scheduling_decisions(operation_id,task_id,reason,observed_at_ms) VALUES($1,$2,'project_node_ineligible',$3)")
             .bind(Uuid::new_v4()).bind(task).bind(at).execute(&pool).await.unwrap();
     }
-    let sources = store::gather(&pool, NOW + 10, &Default::default())
+    let sources = store::gather(&pool, NOW + 10, &Default::default(), worker_scope())
         .await
         .unwrap();
     assert_eq!(

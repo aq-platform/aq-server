@@ -16,6 +16,30 @@ tokio::task_local! {
     /// The approving owner while a bridged request runs. Owner checks that
     /// see only headers (manual agents, supervisor controls) read it.
     pub static DELEGATED_OWNER: ReadOwner;
+    static OWNER_CREDENTIAL_DIGEST: String;
+}
+
+/// Recheck the precise supervisor lease inside a handler's final write
+/// transaction after the bridge dropped the admission locks for I/O.
+pub async fn fence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at_ms: u64,
+) -> Result<Option<ReadOwner>, aq_manual_sessions::Error> {
+    let Some(admitted) = crate::read::acting_supervisor() else {
+        return Ok(None);
+    };
+    let revoked =
+        || aq_manual_sessions::Error(StatusCode::UNAUTHORIZED, "Supervisor owner lease changed");
+    let digest = OWNER_CREDENTIAL_DIGEST
+        .try_with(Clone::clone)
+        .map_err(|_| revoked())?;
+    let current = crate::session::authenticate_digest(tx, &digest, "owner", at_ms)
+        .await?
+        .ok_or_else(revoked)?;
+    if current.actor_id != admitted.actor_id || current.project_id != admitted.project_id {
+        return Err(revoked());
+    }
+    crate::read::owner(tx, current.actor_id).await.map(Some)
 }
 
 mod attempts;
@@ -68,7 +92,9 @@ async fn project_body(
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
-    if attempts::authorize(pool, project, method, uri.path()).await? {
+    if attempts::authorize(pool, project, method, uri.path()).await?
+        || attempts::authorize_routes(pool, project, method, uri.path()).await?
+    {
         return Ok(body);
     }
     if !names_only(project, method, uri.path(), json.as_ref()) {
@@ -228,11 +254,14 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
             forwarded.extensions_mut().insert(permit.supervisor);
-            let response: Response = DELEGATED_OWNER
+            let response: Response = OWNER_CREDENTIAL_DIGEST
                 .scope(
-                    permit.owner,
-                    crate::read::DELEGATED_SUPERVISOR
-                        .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    permit.credential_digest,
+                    DELEGATED_OWNER.scope(
+                        permit.owner,
+                        crate::read::DELEGATED_SUPERVISOR
+                            .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    ),
                 )
                 .await
                 .unwrap_or_else(|never| match never {});

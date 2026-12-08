@@ -28,8 +28,8 @@ const PLAYBOOK_COMMANDS: &[&str] = &["playbook.event.retry", "playbook.driver.re
 /// The same owner approval and scope as the supervisor owner bridge. Shared
 /// Graph workspaces and installation-wide playbook control require global scope.
 pub(super) struct Authority {
-    actor_id: Uuid,
-    can_write: bool,
+    pub(super) actor_id: Uuid,
+    pub(super) can_write: bool,
 }
 
 pub(super) async fn authorities(pool: &PgPool) -> Result<BTreeMap<Actor, Authority>> {
@@ -433,17 +433,28 @@ pub(super) async fn run(
             Some("rejected" | "conflict" | "refused")
         )
     {
-        return Ok(refused(
-            body["reason"]
-                .as_str()
-                .or_else(|| body["message"].as_str())
-                .unwrap_or_else(|| status.canonical_reason().unwrap_or("command refused")),
-        ));
+        return Ok(refused(&refusal_reason(status, &body)));
     }
     if command == "playbook.driver.recover" {
         return driver_recovery_outcome(&body);
     }
     Ok(Outcome::Done)
+}
+
+/// The refusal a route answered: its reason or message, else its typed code
+/// (`{"code":"playbook_runtime_fenced",...}`), with the status.
+fn refusal_reason(status: StatusCode, body: &Value) -> String {
+    let typed = ["reason", "message", "code", "error"]
+        .iter()
+        .find_map(|key| body[*key].as_str());
+    match typed {
+        Some(reason) => reason.to_owned(),
+        None => format!(
+            "{} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("command refused")
+        ),
+    }
 }
 
 fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
@@ -469,5 +480,19 @@ mod tests {
             Outcome::Done
         );
         assert!(driver_recovery_outcome(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_typed_driver_refusal_keeps_its_code() {
+        let fenced =
+            json!({"code":"playbook_runtime_fenced","disposition":"refused","retryable":false});
+        assert_eq!(
+            refusal_reason(StatusCode::CONFLICT, &fenced),
+            "playbook_runtime_fenced"
+        );
+        assert_eq!(
+            refusal_reason(StatusCode::NOT_FOUND, &json!({})),
+            "404 Not Found"
+        );
     }
 }

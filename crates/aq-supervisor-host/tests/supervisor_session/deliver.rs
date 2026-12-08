@@ -437,12 +437,26 @@ async fn live_mail(recover: bool) {
             std::fs::read_to_string(f.config.workspace.join("notes.md")).unwrap(),
             "Retained recovery notes"
         );
-        let (receipt, cursor, command): (String, i64, bool) = sqlx::query_as(
-            "SELECT r.disposition,s.delivered_cursor,EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.inbox' AND a.decision='allow') FROM supervisor_sessions s CROSS JOIN supervisor_inbox_receipts r WHERE s.conversation_id=$1 AND r.message_id=$2",
+        let (receipt, cursor, inbox_command, body_command): (String, i64, bool, bool) = sqlx::query_as(
+            "SELECT r.disposition,s.delivered_cursor,EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.inbox' AND a.decision='allow'),EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.body' AND a.decision='allow') FROM supervisor_sessions s CROSS JOIN supervisor_inbox_receipts r WHERE s.conversation_id=$1 AND r.message_id=$2",
         ).bind(f.config.conversation_id).bind(id).fetch_one(&f.pool).await.unwrap();
         assert_eq!(receipt, "read");
         assert!(cursor > 0);
-        assert!(command);
+        assert!(inbox_command);
+        assert!(body_command);
+        let history: Value = client
+            .get(&path)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history["items"][0]["body"], "Please reply.", "{history}");
+        assert_eq!(
+            history["items"][1]["body"], "Fixture reply to the owner.",
+            "{history}"
+        );
         f.stop(&mut replacement, 1006).await;
         server.abort();
         let _ = server.await;
