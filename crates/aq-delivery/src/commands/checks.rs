@@ -121,7 +121,10 @@ impl<'a> CheckRequest<'a> {
         }
         let head = self.head().unwrap_or(&pr.head_sha);
         if !self.matches(pr, base, head) {
-            return Break(None);
+            return Break(Some(moved_head(
+                "conflict",
+                "The PR head differs from the retained result. Retry delivery with a frozen check target to verify the updated head, or reconcile the branch with the retained result.",
+            )));
         }
         if pr.state == PullRequestState::Open {
             return self.repair(pr.mergeability, seen);
