@@ -1,22 +1,18 @@
 use super::*;
 
-/// Spec 0011 §4: the fixture with a second installed harness for each candidate
-/// (`claude` beside `codex` for the primary, `gemini` beside `opencode` for the
-/// fallback), so a route can choose between harnesses.
+/// Spec 0011 §4: two installed harnesses (`claude` and `codex`) for the
+/// primary candidate, so a route can choose between them.
 fn two_harnesses() -> (Fx, SelectionInputs) {
     let (mut fx, mut input) = fixture();
-    for (index, (harness, credential)) in [("claude", "account-a"), ("gemini", "account-b")]
-        .into_iter()
-        .enumerate()
-    {
-        fx.intelligence.candidates[index]
-            .harnesses
-            .push(harness.into());
-        fx.execution.harnesses.push(harness.into());
-        (fx.execution.credentials).insert(harness.into(), credential.into());
-        input.node.harnesses.push(installed(harness));
-        input.launches.push(prepared(harness));
-    }
+    fx.intelligence.candidates[0]
+        .harnesses
+        .push("claude".into());
+    fx.execution.harnesses.push("claude".into());
+    fx.execution
+        .credentials
+        .insert("claude".into(), "account-a".into());
+    input.node.harnesses.push(installed("claude"));
+    input.launches.push(prepared("claude"));
     (fx, input)
 }
 fn route(edit: impl FnOnce(&mut RouteLimits)) -> Option<RouteLimits> {
@@ -30,7 +26,7 @@ fn legacy_preferences_do_not_prioritize_a_provider() {
     input.route = route(|r| {
         r.pinned = true;
         r.providers = vec!["fixture-b".into()];
-        r.harnesses = vec!["opencode".into()];
+        r.harnesses = vec!["gemini".into()];
     });
     assert_eq!(
         select(&catalog, &input)
