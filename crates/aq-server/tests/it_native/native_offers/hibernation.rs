@@ -354,6 +354,28 @@ async fn retain(c: &Case, attempt: Uuid, role: &str, bytes: &[u8]) -> lc::Retent
     serde_json::from_value(done["receipt"].clone()).unwrap()
 }
 
+#[tokio::test]
+async fn ordinary_native_admission_has_no_continuation() {
+    let (mut c, offer) = native_offer::published().await;
+    let _grant = granted(&mut c, &offer).await;
+    let digest = aq_session_protocol::canonical_digest(&offer.offered.offer).unwrap();
+    let (status, body) = worker(
+        &c,
+        Request::post("/v1/worker/lifecycle/continuation/lookup"),
+        serde_json::to_vec(&json!({
+            "successor": offer.offered.lifecycle_binding,
+            "fresh_offer_digest": digest,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"continuation_id": null})
+    );
+}
+
 async fn parked() -> Parked {
     let (mut c, first) = native_offer::published().await;
     let (grant, clock) = granted(&mut c, &first).await;
