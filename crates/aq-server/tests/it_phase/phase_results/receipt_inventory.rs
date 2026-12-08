@@ -57,13 +57,6 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
     let slot = 1;
     sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) SELECT $1,$2,$3 WHERE NOT EXISTS (SELECT 1 FROM execution_attempt_slots WHERE attempt_id=$1)")
         .bind(binding.attempt_id).bind(node_id).bind(slot).execute(&env.pool).await.unwrap();
-    let ack = post(
-        &app,
-        &env.credential,
-        "/v1/worker/profiled-v2/started",
-        &start,
-    )
-    .await;
     let start_digest = Digest::of(&serde_json::to_vec(&start).unwrap());
     let stop_digest = Digest::of(&serde_json::to_vec(&stop).unwrap());
     let report = ResultReport {
@@ -91,10 +84,24 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
         assert_eq!(v["contract"], "receipt-inventory-v2");
         v["items"][0].clone()
     }
+    let no_start = inventory(&app, &env.credential, &req).await;
+    assert_eq!(no_start["refusal"], "digest_mismatch");
+    assert_eq!(no_start["missing"]["outbox_local_seqs"], json!([]));
+    let ack = post(
+        &app,
+        &env.credential,
+        "/v1/worker/profiled-v2/started",
+        &start,
+    )
+    .await;
     let missing = inventory(&app, &env.credential, &req).await;
     assert_eq!(missing["status"], "missing");
     assert_eq!(missing["missing"]["outbox_local_seqs"], json!([509, 530]));
     assert_eq!(missing["started"]["request_digest"], json!(start_digest));
+    assert_eq!(
+        missing["started"]["request_digest"].as_str().unwrap().len(),
+        64
+    );
     assert_eq!(missing["started"]["ack_digest"], json!(Digest::of(&ack)));
     assert_eq!(missing["started"]["ack_body_b64"], STANDARD.encode(&ack));
     assert_eq!(missing["release"]["state"], "held");
@@ -125,6 +132,12 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
     assert_eq!(done["status"], "complete");
     assert_eq!(done["handoff"]["state"], "delivered");
     assert_eq!(done, inventory(&app, &env.credential, &req).await);
+    let mut wrong_head = req.clone();
+    wrong_head["items"][0]["result"]["report_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        inventory(&app, &env.credential, &wrong_head).await["refusal"],
+        "digest_mismatch"
+    );
     // Simulate a recorded result whose independent delivery-facts write was deferred.
     sqlx::query("DELETE FROM delivery_result_facts WHERE report_id=$1")
         .bind(report.report_id)

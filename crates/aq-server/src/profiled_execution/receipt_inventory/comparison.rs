@@ -144,6 +144,7 @@ pub(super) fn inspect(
         };
         match central {
             Some(digest) if *digest != e.digest => return Ok(Err("digest_mismatch")),
+            None if e.kind == Kind::Started => return Ok(Err("digest_mismatch")),
             None => missing_seq.push(e.local_seq),
             _ => {}
         }
