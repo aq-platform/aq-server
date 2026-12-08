@@ -10,4 +10,4 @@ ALTER TABLE owner_task_retry_intents ADD CONSTRAINT owner_task_retry_intents_wai
                        'failed_checkpoint_head_superseded','failed_checkpoint_delivery_recorded',
                        'failed_checkpoint_effects_outstanding'));
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='239' WHERE key='state_format_version';
+UPDATE meta SET value='241' WHERE key='state_format_version';
