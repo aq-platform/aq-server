@@ -3,6 +3,8 @@
 //! Readiness combines Graph dependencies, execution holds and current scheduler observations.
 use super::*;
 
+mod hold_observation;
+
 type OwnerRoute = (State<AppState>, Extension<Arc<ReadRuntime>>, RequireOwner);
 const HISTORY_LIMIT: u16 = 25;
 /// The public schema's longest blocker list.
@@ -332,6 +334,11 @@ pub(super) async fn work(
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;
     task.add_routing(&mut data, &raw["node"]).await;
+    if open
+        && let Some(observation) = hold_observation::read(&task, a.actor.id, &data, stamp(&s)).await
+    {
+        data["hold_observation"] = observation;
+    }
     finish(&s, &r, a, data).await
 }
 

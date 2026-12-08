@@ -3323,6 +3323,7 @@ mod delivery {
                     required: vec![],
                     pull_request: self.pull_request(repo, pr).await?,
                     merge_queue: false,
+                    required_progress: None,
                 })
             }
             async fn merge(

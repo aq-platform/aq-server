@@ -7,8 +7,8 @@ use super::merge::MergeTarget;
 use super::*;
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt beforeCommit{oid}}}}}}}";
-const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id headRefOid isMergeQueueEnabled mergeQueueEntry{state position} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt beforeCommit{oid}}}}}}}";
+const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state position}}}";
 const DEQUEUE: &str =
     "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{state}}}";
 
@@ -26,6 +26,7 @@ struct Repository {
 struct QueuedPull {
     id: String,
     is_merge_queue_enabled: bool,
+    head_ref_oid: Option<String>,
     merge_queue_entry: Option<Value>,
     timeline_items: Timeline,
 }
@@ -97,7 +98,7 @@ impl Session<'_> {
             .map_err(|_| GitHubApiError::Protocol("merge group head is not an object id".into()))?;
         let required = self.required_checks(base).await?;
         let reported = self.reported_checks(group).await?;
-        let (_, failed) = checks::evaluate(&required, &reported);
+        let (_, failed, _) = checks::evaluate(&required, &reported);
         Ok((failed, Some(group.to_owned())))
     }
 }
@@ -109,6 +110,7 @@ impl MergeTarget<'_> {
         &self,
         s: &Session<'_>,
         pull: &WirePull,
+        observation: &mut MergeObservation,
     ) -> GitHubResult<Option<MergeOutcome>> {
         let variables =
             json!({"owner": self.repo.owner, "name": self.repo.name, "number": pull.number});
@@ -133,14 +135,28 @@ impl MergeTarget<'_> {
             (false, Since::Nothing) => {
                 let enqueue = json!({"id": queued.id, "head": self.head});
                 match s.graphql::<Value>(ENQUEUE, enqueue).await {
-                    Ok(_) => MergeOutcome::Queued,
+                    Ok(response) => {
+                        observation.queue_entry = response
+                            .pointer("/enqueuePullRequest/mergeQueueEntry")
+                            .filter(|entry| entry.is_object())
+                            .map(queue_entry);
+                        MergeOutcome::Queued
+                    }
                     // For example a required check has not concluded on the
                     // head yet: that waits, any other refusal does not.
-                    Err(GitHubApiError::Invalid { message }) => self.refused(s, message).await,
+                    Err(GitHubApiError::Invalid { message }) => {
+                        self.refused(s, message, observation).await
+                    }
                     Err(e) => return Err(e),
                 }
             }
         };
+        if outcome == MergeOutcome::Queued
+            && queued.head_ref_oid.as_deref() == Some(self.head)
+            && let Some(entry) = queued.merge_queue_entry.as_ref()
+        {
+            observation.queue_entry = Some(queue_entry(entry));
+        }
         Ok(Some(outcome))
     }
     async fn dequeue(&self, s: &Session<'_>, id: &str) -> GitHubResult<MergeOutcome> {
@@ -171,5 +187,11 @@ impl MergeTarget<'_> {
                 message: format!("removed from the merge queue: {other}"),
             },
         })
+    }
+}
+
+fn queue_entry(entry: &Value) -> QueueEntry {
+    QueueEntry {
+        position: entry["position"].as_u64().filter(|position| *position > 0),
     }
 }

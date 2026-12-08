@@ -5,7 +5,7 @@
 //! keeps only its own operation bookkeeping (the effect row, the operation row
 //! and the completion event). Nothing here decides anything about a result.
 use super::{
-    Completion, Delivery, DeliveryTarget, FrozenCommand, GitTarget, MergeGuard,
+    Completion, Delivery, DeliveryTarget, FrozenCommand, GitTarget, MergeGuard, MergeObservation,
     PullRequestObserved, Refreshed, Run, SocketGit, Step, TaskOperation, bounded_text,
     bounded_wait_ms, merge_method, without_delivery, without_target,
 };
@@ -472,7 +472,7 @@ pub async fn run_step(
                 task,
                 now_ms,
             }
-            .run(pool, runtime)
+            .run(pool, db, runtime)
             .await?
         }
         (_, None, _) => Some(without_target(command)),
@@ -554,6 +554,20 @@ pub async fn run_step(
             }
             if let (Some(task), Some(seen)) = (task, &run.observed) {
                 record_pull_request(pool, task, seen, now_ms).await?;
+            }
+            if command == "pull_request.await_checks"
+                && request.get("check_target") == Some(&serde_json::to_value(target)?)
+                && let Some(task) = task
+            {
+                super::work_observation::checks(
+                    db,
+                    frozen,
+                    TaskOperation::new(operation, target, task),
+                    delivery,
+                    run.observed.as_ref(),
+                    now_ms,
+                )
+                .await;
             }
             run.step
         }
@@ -660,6 +674,7 @@ impl MergeStep<'_> {
     async fn run(
         &self,
         pool: &PgPool,
+        db: &mut PgConnection,
         runtime: DeliveryRuntime<'_>,
     ) -> Result<Option<Step>, DeliveryError> {
         let FrozenCommand {
@@ -689,7 +704,7 @@ impl MergeStep<'_> {
         }
         if retained.is_none()
             && let std::ops::ControlFlow::Break(step) = self
-                .confirm(pool, (delivery, target), (pr, &current))
+                .confirm(pool, db, (delivery, target), (pr, &current))
                 .await?
         {
             return Ok(step);
@@ -751,6 +766,7 @@ impl MergeStep<'_> {
     async fn confirm(
         &self,
         pool: &PgPool,
+        db: &mut PgConnection,
         (delivery, target): (&Delivery, &DeliveryTarget),
         (pr, current): (u64, &Value),
     ) -> Result<std::ops::ControlFlow<Option<Step>>, DeliveryError> {
@@ -759,7 +775,8 @@ impl MergeStep<'_> {
             .as_str()
             .ok_or(DeliveryError::InvalidInput("method"))?;
         let (head, pin) = self.heads()?;
-        let sha = match delivery
+        let mut observation = MergeObservation::default();
+        let outcome = delivery
             .merge_on_github(
                 target,
                 pr,
@@ -770,9 +787,20 @@ impl MergeStep<'_> {
                     queue: self.frozen.queue_wait(self.now_ms),
                     check_log_bytes: request["check_log_bytes"].as_u64().unwrap_or(0),
                 },
+                &mut observation,
             )
-            .await
-        {
+            .await;
+        super::work_observation::merge(
+            db,
+            self.frozen,
+            TaskOperation::new(self.frozen.operation, target, self.task),
+            delivery,
+            &observation,
+            &outcome,
+            self.now_ms,
+        )
+        .await;
+        let sha = match outcome {
             super::MergeAttempt::Confirmed(sha) => sha,
             super::MergeAttempt::Unconfirmed(step) => {
                 return Ok(std::ops::ControlFlow::Break(Some(step)));

@@ -115,6 +115,11 @@ async fn checks_report_pending_failed_and_passed_for_an_explicit_list() {
     .await;
     assert_eq!(c.state, ChecksState::Pending);
     assert_eq!(c.required, ["build", "deploy/preview"]);
+    let progress = c.required_progress.unwrap();
+    assert_eq!(
+        (progress.passed, progress.total, progress.running),
+        (1, 2, true)
+    );
     // A required check that has not reported yet.
     let c = check(
         runs(&[("build", "completed", Some("success"))]),
@@ -122,6 +127,11 @@ async fn checks_report_pending_failed_and_passed_for_an_explicit_list() {
     )
     .await;
     assert_eq!(c.state, ChecksState::Pending);
+    let progress = c.required_progress.unwrap();
+    assert_eq!(
+        (progress.passed, progress.total, progress.running),
+        (1, 2, false)
+    );
     // A required failure wins over a pending one, and names it.
     let c = check(
         runs(&[("build", "completed", Some("timed_out"))]),

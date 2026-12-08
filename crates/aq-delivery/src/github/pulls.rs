@@ -9,8 +9,8 @@ use super::{
 use super::{log_excerpt, log_tail};
 use crate::policy::{
     BaseProtection, BranchDeletion, Checks, ChecksState, GitHubAdapter, GitHubRepository,
-    MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState,
-    QueueWait, TaskPullRequest,
+    MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
+    PullRequestState, QueueEntry, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -243,7 +243,7 @@ impl GitHubAdapter for GitHubApp {
             .ok_or_else(|| GitHubApiError::Protocol("branch without a head".into()))?;
         commit_sha(head)?;
         let reported = s.reported_checks(head).await?;
-        let (state, failing) = checks::evaluate(&BTreeMap::new(), &reported);
+        let (state, failing, _) = checks::evaluate(&BTreeMap::new(), &reported);
         Ok(crate::default_branch_checks::HeadChecks {
             head: head.to_owned(),
             state,
@@ -389,7 +389,7 @@ impl GitHubAdapter for GitHubApp {
             requirements.entry(name.clone()).or_default();
         }
         let reported = s.reported_checks(head_sha).await?;
-        let (state, failed) = checks::evaluate(&requirements, &reported);
+        let (state, failed, required_progress) = checks::evaluate(&requirements, &reported);
         let state = checks::unblocked(state, requirements.is_empty(), &pull_request);
         Ok(Checks {
             state,
@@ -397,6 +397,7 @@ impl GitHubAdapter for GitHubApp {
             required: requirements.into_keys().collect(),
             pull_request,
             merge_queue,
+            required_progress,
         })
     }
 
@@ -463,6 +464,28 @@ impl GitHubAdapter for GitHubApp {
         expected_base: &str,
         queue: QueueWait,
     ) -> GitHubResult<MergeOutcome> {
+        self.merge_observed(
+            repo,
+            pr,
+            method,
+            expected_head_sha,
+            expected_base,
+            queue,
+            &mut MergeObservation::default(),
+        )
+        .await
+    }
+
+    async fn merge_observed(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        method: MergeMethod,
+        expected_head_sha: &str,
+        expected_base: &str,
+        queue: QueueWait,
+        observation: &mut MergeObservation,
+    ) -> GitHubResult<MergeOutcome> {
         let expected = commit_sha(expected_head_sha)?;
         let s = Session::new(self, repo).await?;
         merge::MergeTarget {
@@ -471,7 +494,7 @@ impl GitHubAdapter for GitHubApp {
             base: expected_base,
             queue,
         }
-        .merge(&s, pr, method)
+        .merge(&s, pr, method, observation)
         .await
     }
 
