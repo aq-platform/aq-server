@@ -420,6 +420,19 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // profiled_execution/source_exports/pressure.rs::show, ::reconcile
         "/api/projects/{project}/source-exports"
         | "/api/projects/{project}/source-exports/{operation}/reconcile" => NONE,
+        // observations/activity.rs::read (`ActivityQuery`)
+        "/api/projects/{project}/attempt-activity" => {
+            const {
+                &[
+                    opt("attempt_id", UUID),
+                    opt("task_id", UUID),
+                    opt(
+                        "limit",
+                        r#"{"type":"integer","minimum":1,"maximum":50,"default":20}"#,
+                    ),
+                ]
+            }
+        }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
         | "/api/projects/{id}/admission-capacity"
