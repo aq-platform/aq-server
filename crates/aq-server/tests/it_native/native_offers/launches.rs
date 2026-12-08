@@ -174,7 +174,7 @@ async fn assert_default_offer(c: &Case, native: &NativeOffer) {
         assert_eq!(reference.version.as_str(), digest);
     }
     assert_eq!(manifest.model.model.as_str(), "model-a");
-    assert_eq!(manifest.model.reasoning.as_str(), "high");
+    assert_eq!(manifest.model.reasoning.as_str(), "default");
     assert_eq!(manifest.harness.harness.as_str(), roles::HARNESS);
     // The role's operations within the project's ceilings.
     assert_eq!(
@@ -237,7 +237,7 @@ async fn an_unrouted_task_with_no_role_runs_as_the_project_default_on_the_defaul
     assert_eq!(
         serde_json::to_value(&summary).unwrap(),
         json!({"role":"developer","level":"standard-medium","provider":"fixture-a","model":"model-a",
-            "reasoning":"high","harness":roles::HARNESS,"execution_profile":"sandbox","snapshot_digest":digest})
+            "reasoning":"default","harness":roles::HARNESS,"execution_profile":"sandbox","snapshot_digest":digest})
     );
     assert_eq!(pins(&c, attempt).await, [digest.to_string()]);
     // The task's work read shows it on the attached execution (schema-checked).
@@ -261,7 +261,7 @@ async fn an_unrouted_task_with_no_role_runs_as_the_project_default_on_the_defaul
     );
     assert_eq!(decision["project"]["snapshot_digest"], digest);
     let choice = &decision["outcome"]["resolved"]["choice"];
-    assert_eq!(choice["profile_candidate_id"], "fixture-a:model-a:high");
+    assert_eq!(choice["profile_candidate_id"], "fixture-a:model-a:default");
     assert_eq!(choice["harness"], roles::HARNESS);
     assert_eq!(
         decision["inputs"]["project"]["role_snapshot_digest"],

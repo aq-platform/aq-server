@@ -391,3 +391,54 @@ fn insertion_boundaries_preserve_added_lines_but_do_not_prove_deleted_text_staye
         Survival::Unverifiable { .. }
     ));
 }
+
+/// Task 27bbf312: every ambiguous later edit is named for review; an exact
+/// revert anywhere still decides, and untouched or disjoint paths stay intact.
+#[test]
+fn later_edits_name_each_ambiguous_path_and_a_revert_decides() {
+    let repo = Repo::new();
+    let lines: String = (1..=30).map(|n| format!("{n}\n")).collect();
+    let lines = lines.as_str();
+    let base = repo
+        .write("a.rs", lines)
+        .write("b.rs", lines)
+        .write("c.rs", lines)
+        .commit();
+    let head = repo
+        .write("a.rs", &lines.replace("2\n", "two\n"))
+        .write("b.rs", &lines.replace("2\n", "two\n"))
+        .write("c.rs", &lines.replace("2\n", "two\n"))
+        .commit();
+    let edited = repo
+        .write("a.rs", &lines.replace("2\n", "TWO\n"))
+        .write("b.rs", &lines.replace("2\n", "Two\n"))
+        .write(
+            "c.rs",
+            &lines
+                .replace("2\n", "two\n")
+                .replace("28\n", "twenty-eight\n"),
+        )
+        .commit();
+    let original = repo.diff(&base, &head, true);
+    assert_eq!(
+        later_edits(&original, &repo.diff(&head, &edited, true)),
+        LaterEdits::Ambiguous {
+            paths: vec![
+                ("a.rs".into(), "the same file changed again later"),
+                ("b.rs".into(), "the same file changed again later"),
+            ]
+        }
+    );
+    assert_eq!(later_edits(&original, b""), LaterEdits::Intact);
+    let reverted = repo.write("c.rs", lines).commit();
+    assert_eq!(
+        later_edits(&original, &repo.diff(&head, &reverted, true)),
+        LaterEdits::Reverted {
+            path: "c.rs".into()
+        }
+    );
+    assert!(matches!(
+        later_edits(b"not a patch", b""),
+        LaterEdits::Unreadable { .. }
+    ));
+}

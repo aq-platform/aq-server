@@ -656,6 +656,21 @@ async fn recover_held_delivery(
         {
             return Ok(false);
         }
+        // A verified external merge delivers this result even when the original
+        // publication lease conflicted. Rejoin the playbook using its immutable
+        // receipt, including receipts recorded before this recovery path existed.
+        if reason == "publish_conflict"
+            && aq_delivery::external_merge::replay(
+                db,
+                (project, task, row.get("attempt_id"), row.get("report_id")),
+                &target,
+            )
+            .await
+            .map_err(|_| crate::Error::Unknown)?
+            .is_some_and(|merged| merged.result_head == head)
+        {
+            return Ok(true);
+        }
         let Some(commands) = operations.commands().await else {
             return Ok(false);
         };

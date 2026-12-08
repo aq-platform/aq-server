@@ -36,7 +36,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "result.delivery.correction.show",
         op::RESULT_READ,
         TargetRule::Own,
-        "Read the exact amended and correction patches, pinned criteria and review digest, or the recorded review and native settlement status",
+        "Read the exact amended and correction patches, pinned criteria and review digest, or the recorded review and native settlement status; without a merged task-branch pull request, the exact retained commit's integration through another merged pull request (route alternate_branch: original and later-edit patches, each later edit of a changed file listed for review)",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction",
@@ -45,11 +45,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.correction.accept",
         "result.delivery.correction.accept",
-        "Accept the exact reviewed correction on protected main with evidence for every pinned criterion and passing CI; settle through the normal guarded Graph path",
+        "Accept the exact reviewed correction on protected main, or the exact retained commit's verified integration through another pull request's branch, with evidence for every pinned criterion (and for each later edit the review lists) and passing CI; settle through the normal guarded Graph path",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","review_digest","acceptance","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"review_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}}}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","review_digest","acceptance","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"review_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}}},"later_edits":{"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence keyed by each path the review lists under later_edits; omit when it lists none"}}}"#,
         ),
     ),
     read(
