@@ -127,6 +127,8 @@ async fn publisher_inspection_preserves_the_original_request_and_bounds_rejectio
         .inspect_publication(&target(), original, TASK, None, &sha('b'))
         .await;
     assert_eq!(wrong["state"], "unavailable");
+    // Which read failed is bounded: a protocol mismatch is not a transport outage.
+    assert_eq!(wrong["failure"], "git_protocol");
     assert_eq!(
         git.operations(),
         ["operation.show", "capabilities", "operation.show"]
@@ -615,6 +617,64 @@ async fn reconciliation_requires_one_unambiguous_receipt_and_bounds_observation_
         git.operations()
             .iter()
             .all(|op| op == "operation.reconcile")
+    );
+    assert!(mock.seen().is_empty());
+}
+/// Task 118ca164: the server dropped aq-git's `intent` phase, and a journal aq-git
+/// does not hold read the same as an unreachable aq-git.
+#[tokio::test]
+async fn a_pre_dispatch_intent_and_an_absent_journal_are_inspected_as_such_without_any_push() {
+    let intent = Uuid::from_u128(9);
+    let absent = Uuid::from_u128(10);
+    let unreachable = Uuid::from_u128(11);
+    let git = FakeGit::start(move |r| {
+        if r["operation"] == "capabilities" {
+            return json!({});
+        }
+        let id = Uuid::parse_str(r["params"]["target_operation_id"].as_str().unwrap()).unwrap();
+        if id == absent {
+            return json!({"error":{"code":"operation_not_found","message":"unknown operation"}});
+        }
+        if id == unreachable {
+            return json!({"error":{"code":"remote_unreachable","message":"private text"}});
+        }
+        let mut reply = journal_reply(id, "pending", Value::Null);
+        reply["phase"] = json!("intent");
+        reply
+    });
+    let (delivery, mock) = delivery(&git).await;
+    let journal = delivery
+        .inspect_publication(&target(), intent, TASK, None, &sha('a'))
+        .await;
+    assert_eq!(journal["status"], "pending");
+    assert_eq!(journal["phase"], "intent");
+    assert_eq!(journal["published"], false);
+    assert_eq!(journal["expected_source"], sha('a'));
+    assert!(journal["expected_old"].is_null());
+    assert!(crate::retained_publication::resume::pre_dispatch_intent(
+        &journal
+    ));
+    // Observation alone never resolves an intent: it was never dispatched.
+    assert_eq!(
+        delivery
+            .reconcile_publication(&target(), Uuid::new_v4(), intent, &sha('a'), &journal)
+            .await["state"],
+        "held"
+    );
+    let missing = delivery
+        .inspect_publication(&target(), absent, TASK, None, &sha('a'))
+        .await;
+    assert_eq!(missing["state"], "absent");
+    assert_eq!(missing["operation_id"], absent.to_string());
+    let unread = delivery
+        .inspect_publication(&target(), unreachable, TASK, None, &sha('a'))
+        .await;
+    assert_eq!(unread["state"], "unavailable");
+    assert!(!unread.to_string().contains("private text"));
+    assert!(
+        git.operations()
+            .iter()
+            .all(|op| matches!(op.as_str(), "operation.show" | "capabilities"))
     );
     assert!(mock.seen().is_empty());
 }

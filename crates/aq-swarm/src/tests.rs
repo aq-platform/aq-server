@@ -46,6 +46,7 @@ fn node(
         last_seen_at: Some(crate::timestamp(NOW - 5_000 * n as u64).unwrap()),
         backend_kind: None,
         slots: NodeSlots {
+            availability: None,
             total,
             occupied,
             idle: total.map(|t| t.saturating_sub(occupied)),
@@ -139,3 +140,44 @@ mod holds;
 mod machines;
 mod reports;
 mod services;
+
+#[test]
+fn allocation_json_preserves_unknown_zero_and_busy_counts() {
+    let body: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../protocol/dashboard-read/v1/fixtures/swarm.json"
+    ))
+    .unwrap();
+    let mut swarm: Swarm = serde_json::from_value(body["data"].clone()).unwrap();
+    let node = &mut swarm.machines[0].nodes[0];
+    node.allocation = None;
+    let legacy = serde_json::to_value(&node).unwrap();
+    assert!(legacy.get("allocation").is_none());
+    assert!(
+        serde_json::from_value::<SwarmNode>(legacy)
+            .unwrap()
+            .allocation
+            .is_none()
+    );
+    for (compute, manual) in [(0, 0), (1, 0), (0, 1), (2, 3)] {
+        node.allocation = Some(SwarmAllocation {
+            schema_version: 1,
+            compute_claims: compute,
+            manual_sessions: manual,
+            observed_at: crate::timestamp(NOW).unwrap(),
+        });
+        let encoded = serde_json::to_value(&node).unwrap();
+        assert_eq!(
+            encoded["allocation"],
+            serde_json::json!({
+                "schema_version":1, "compute_claims":compute, "manual_sessions":manual,
+                "observed_at":crate::timestamp(NOW).unwrap(),
+            })
+        );
+        let decoded: SwarmNode = serde_json::from_value(encoded).unwrap();
+        let counts = decoded.allocation.unwrap();
+        assert_eq!(
+            (counts.compute_claims, counts.manual_sessions),
+            (compute, manual)
+        );
+    }
+}

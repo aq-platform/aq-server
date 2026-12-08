@@ -68,6 +68,20 @@ git_socket = "/run/aq-git/central.sock"
 [updates]
 spool_dir = "/updater"
 
+# Owner notifications to Discord (supervisor owner escalations and attention
+# episodes). The webhook URL is a credential: keep it only in the secret file,
+# an owner-only regular file (mode 0600, owned by the server UID 10001, one
+# link) in the vault directory. A missing file leaves the destination
+# unavailable, which escalations report. Raise `revision` when the file
+# changes. Each project then needs a route (POST /api/notifications/routes)
+# naming endpoint_key "discord-owner"; see docs/operations/supervisors.md.
+# [notifications]
+# revision = 1
+# [[notifications.endpoints]]
+# key = "discord-owner"
+# revision = 1
+# secret_file = "/vault/discord-owner-webhook"
+
 # Intelligence registry (optional; shown for the docker-local Claude and Codex
 # executors). Keep it commented until the values below are your installation's.
 #
@@ -148,6 +162,12 @@ spool_dir = "/updater"
 # parser reference the worker's observation engine stamps on its events, digest
 # included: the digests below are aq-worker feat/observation-rolling-and-resume
 # (crates/aq-observation-engine) and change when its parser sources change.
+# A worker release whose digest is not listed has every session's source
+# refused (reason `parser`). Check a release against this table before
+# deploying it, and add a new digest only after qualifying it against the
+# selected CLI: scripts/check-observation-parsers.py and
+# docs/operations/observation-parser-drift.md. The pinned worker 0.5.1 computes
+# Codex digest cc88934723d19e09..., which the entry below does not list yet.
 # The store's own control records (gap, source change, fence) need no entry:
 # they are admitted by kind.
 # No `complete_accounting_evidence`: usage from these parsers is recorded as

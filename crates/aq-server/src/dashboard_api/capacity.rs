@@ -37,8 +37,23 @@ pub(super) async fn capacity(
     let loads = node_loads(state, &mut tx, &ids, now).await?;
     let storage = node_storage::latest(&mut tx, &ids).await?;
     let deferrals = aq_swarm::machine::deferrals(&mut tx, &ids, now).await?;
+    let mut slot_views = BTreeMap::new();
+    if aq_machine_control::slots::available(&mut tx)
+        .await
+        .map_err(AppError::from)?
+    {
+        for id in &ids {
+            slot_views.insert(
+                *id,
+                aq_machine_control::slots::view_at(&mut tx, *id, now)
+                    .await
+                    .map_err(AppError::from)?,
+            );
+        }
+    }
     let occupied_all: i64 =
-        sqlx::query_scalar("SELECT (SELECT count(*) FROM execution_attempts a WHERE a.holds_task AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released))+(SELECT count(*) FROM manual_agent_sessions WHERE stopped_at_ms IS NULL AND status<>'pending')")
+        sqlx::query_scalar("SELECT (SELECT count(*) FROM execution_attempts a WHERE NOT (a.node_id=ANY($1)) AND a.holds_task AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released))+(SELECT count(*) FROM manual_agent_sessions WHERE NOT (node_id=ANY($1)) AND stopped_at_ms IS NULL AND status<>'pending')")
+            .bind(&ids)
             .fetch_one(&mut *tx)
             .await?;
     tx.commit().await?;
@@ -48,6 +63,7 @@ pub(super) async fn capacity(
         let storage = node_storage_view(node.id, &storage)?;
         out.push(swarm::node_capacity(
             NodeInput {
+                slot_view: slot_views.get(&node.id),
                 id: node.id,
                 name: &node.name,
                 health,
@@ -72,7 +88,10 @@ pub(super) async fn capacity(
     let providers = providers(state, &nodes, &snapshots, now)?;
     let (slots, reason) = swarm::slot_summary(
         &out,
-        u32::try_from(occupied_all).unwrap_or(u32::MAX),
+        out.iter()
+            .fold(u32::try_from(occupied_all).unwrap_or(u32::MAX), |sum, n| {
+                sum.saturating_add(n.slots.occupied)
+            }),
         truncated,
         now,
     )?;

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+pub mod activity;
 pub mod api;
 pub mod budget;
 pub mod catalog;

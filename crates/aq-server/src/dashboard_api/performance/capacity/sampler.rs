@@ -310,7 +310,10 @@ async fn inventory(
             now,
             Duration::from_secs(state.config.workers.offline_after_secs),
         );
-        machine.record(status, slots::view(&mut tx, node.id).await?);
+        machine.record(
+            status,
+            slots::view_at(&mut tx, node.id, now.timestamp_millis().max(0) as u64).await?,
+        );
     }
     for setting in settings.iter().filter(|s| s.kind == "machine") {
         if let (Some(max), Some(machine)) = (setting.max_agents, machines.get_mut(&setting.id)) {
@@ -439,6 +442,8 @@ mod tests {
         machine.record(
             "online",
             slots::SlotView {
+                allocation: None,
+                availability: None,
                 total: 2,
                 occupied: 3,
                 idle: 0,

@@ -83,6 +83,7 @@ fn a_task_without_progress_is_found_at_the_setting() {
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            observation_refusal: None,
         }],
         ..sources()
     };
@@ -913,6 +914,7 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: Some("observing".into()),
             observation_enrolled: false,
+            observation_refusal: None,
         }],
         ..Sources::default()
     };
@@ -922,6 +924,87 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
         assert_eq!(gap.cause, "no_observation_source");
         assert!(gap.detail.contains("progress is unknown"));
     }
+}
+
+/// The hosted Dashboard attempt of 2026-12-06: an enrolled Codex source, no
+/// accepted event, and a parser refusal at node sequence 51154. The digest
+/// names the refusal and its reason and does not call the job stalled.
+#[test]
+fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
+    let refused_at = NOW - 2 * HOUR_MS;
+    let build = |since| Sources {
+        active: vec![ActiveAttempt {
+            project: P,
+            task: id(1),
+            attempt: id(2),
+            active_at_ms: since,
+            stall_rung: Some("suspected".into()),
+            observation_enrolled: true,
+            observation_refusal: Some(ObservationRefusal {
+                reason: "parser".into(),
+                sequence: 51154,
+                refused_at_ms: refused_at,
+            }),
+        }],
+        ..sources()
+    };
+    let threshold = limits().digest_no_progress_ms;
+    // The same threshold as a task without progress; never a stall finding.
+    assert_eq!(
+        edges(Signal::ObservationGap, threshold, build),
+        [false, true, true]
+    );
+    let sources = build(NOW - threshold as i64);
+    // P's own digest, and the global digest when P has no supervisor.
+    let unsupervised = Sources {
+        supervisors: vec![],
+        ..sources.clone()
+    };
+    for findings in [project(&sources), global(&unsupervised)] {
+        assert!(of(&findings, Signal::NoProgress).is_empty());
+        let gaps = of(&findings, Signal::ObservationGap);
+        assert_eq!(gaps.len(), 1);
+        let gap = gaps[0];
+        assert_eq!(gap.cause, "observation_refused: parser");
+        assert_eq!(gap.since_ms, refused_at);
+        assert!(gap.detail.contains(&format!("attempt {}", id(2))));
+        assert!(
+            gap.detail
+                .contains("parser refusal at node sequence 51154, 2h 0m ago")
+        );
+        assert!(gap.detail.contains("not reported as stalled"));
+        assert!(gap.detail.contains("scripts/check-observation-parsers.py"));
+        assert!(!gap.detail.contains("no progress"));
+    }
+    let text = render(Scope::Project(P), NOW, &project(&sources));
+    assert!(text.contains("observation_refused: parser"), "{text}");
+    assert!(!text.contains("Tasks without progress"), "{text}");
+}
+
+/// Another refusal reason is named too, without the parser drift hint.
+#[test]
+fn a_binding_refusal_names_its_reason_without_the_parser_hint() {
+    let sources = Sources {
+        active: vec![ActiveAttempt {
+            project: P,
+            task: id(1),
+            attempt: id(2),
+            active_at_ms: NOW - limits().digest_no_progress_ms as i64,
+            stall_rung: None,
+            observation_enrolled: true,
+            observation_refusal: Some(ObservationRefusal {
+                reason: "binding".into(),
+                sequence: 7,
+                refused_at_ms: NOW - MINUTE_MS,
+            }),
+        }],
+        ..sources()
+    };
+    let findings = project(&sources);
+    let gap = of(&findings, Signal::ObservationGap)[0];
+    assert_eq!(gap.cause, "observation_refused: binding");
+    assert!(!gap.detail.contains("check-observation-parsers"));
+    assert!(of(&findings, Signal::NoProgress).is_empty());
 }
 
 #[test]
@@ -942,4 +1025,56 @@ fn a_provider_login_needing_reload_is_a_global_finding_without_secrets() {
     assert!(found[0].detail.contains("provider.credential.reload"));
     let text = render(Scope::Global, NOW, &global(&s));
     assert!(text.contains("Provider logins needing a reload"));
+}
+
+#[test]
+fn worker_journal_observations_refresh_without_owner_action() {
+    let (node, boot) = (Uuid::from_u128(12), Uuid::from_u128(13));
+    let journal = serde_json::json!({
+        "node_id": node, "boot_id": boot, "observed_at_ms": NOW,
+        "unavailable": (1..=7).map(|slot| serde_json::json!({"slot":slot,"code":"local_recovery","since_ms":NOW-9_000})).collect::<Vec<_>>()
+    });
+    let view = |journal, now| {
+        aq_machine_control::slots::assemble(
+            12,
+            vec![],
+            false,
+            aq_machine_control::slot_availability::observation(
+                node,
+                Some(boot),
+                Some(serde_json::from_value(journal).unwrap()),
+                NOW as u64,
+                now,
+            ),
+        )
+    };
+    let slots = view(journal.clone(), (NOW + 1_000) as u64);
+    let mut sources = Sources::default();
+    sources
+        .worker_slots
+        .push((node, slots.observation_key(), slots.observation_detail()));
+    let settings = settings();
+    let findings = compose(Scope::Global, NOW, &settings, &sources);
+    let finding = findings
+        .iter()
+        .find(|f| f.signal == Signal::WorkerAvailability)
+        .unwrap();
+    assert!(finding.detail.contains("7 occupied/unavailable, 5 idle"));
+    assert!(finding.detail.contains("local_recovery for 9000ms"));
+    let aged = view(journal.clone(), (NOW + 2_000) as u64);
+    assert_eq!(aged.observation_key(), slots.observation_key());
+    let mut journal = journal;
+    journal["unavailable"] = serde_json::json!([]);
+    let slots = view(journal, (NOW + 2_000) as u64);
+    sources.worker_slots[0] = (node, slots.observation_key(), slots.observation_detail());
+    let clear = compose(Scope::Global, NOW + 2_000, &settings, &sources);
+    let original = finding_set(&findings).unwrap();
+    let cleared = finding_set(&clear).unwrap();
+    assert_ne!(original, cleared);
+    assert!(should_deliver(&clear, &cleared, Some(&original)));
+    assert!(
+        clear
+            .iter()
+            .any(|f| f.signal == Signal::WorkerAvailability && f.detail.contains("12 idle slots"))
+    );
 }

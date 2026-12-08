@@ -4,13 +4,13 @@
   "routes": [
     {
       "method": "POST", "path": "/v1/agent/questions", "capability": "question.ask", "grant": "question.ask",
-      "request": {"api_version": 1, "operation_id": "uuid", "question": "string, 1..4096 bytes, not blank"},
-      "response": ["api_version", "decision_id", "decision_revision", "kind", "state", "subject_id", "subject_revision", "question_digest", "wait_id", "expires_at_ms"]
+      "request": {"api_version": 1, "operation_id": "uuid", "question": "string, 1..4096 bytes, not blank", "options?": "2..10 ordered {option_id: ^[a-z0-9][a-z0-9_-]{0,63}$, label: 1..200 bytes, not blank}; IDs unique, labels unique ignoring case and surrounding whitespace", "result?": "{result_id: uuid, revision: 64 lowercase hex}, a retained result revision of the caller's project", "checkpoint?": {"result_id": "uuid (result or report)", "revision": "64 lowercase hex", "signoff?": "comment (default) | explicit"}},
+      "response": ["api_version", "decision_id", "decision_revision", "kind", "state", "subject_id", "subject_revision", "question_digest", "wait_id", "expires_at_ms", "checkpoint?", "options?", "result?"]
     },
     {
       "method": "POST", "path": "/v1/agent/questions/show", "capability": "question.show", "grant": "question.read",
       "request": {"api_version": 1, "decision_id": "uuid"},
-      "response": ["api_version", "decision_id", "decision_revision", "kind", "state", "subject_id", "subject_revision", "question_digest", "wait_id", "expires_at_ms", "answer?", "receipt_digest?"]
+      "response": ["api_version", "decision_id", "decision_revision", "kind", "state", "subject_id", "subject_revision", "question_digest", "wait_id", "expires_at_ms", "checkpoint?", "options?", "result?", "answer?", "receipt_digest?", "selected_option_id?"]
     }
   ],
   "owner_action": {"kind": "question.answer", "subject": {"type": "decision", "revision": "decision_revision"}, "expected_versions": {"decision": "decision_revision"}, "payload_schema": "protocol/dashboard-actions/v1/schema.json"},

@@ -4,14 +4,16 @@ pub mod inventory;
 mod snapshot;
 mod usage;
 use aq_dashboard_contract::{
-    Completeness, Observation, ProviderScope, ProviderUsage, Quality, QuotaState, QuotaWindow,
-    ResetCreditState, ResetCredits, ResetGrant, Timestamp,
+    Completeness, CreditPreferenceReason, CreditPreferenceStatus, Observation, PrepaidCredits,
+    ProviderScope, ProviderUsage, Quality, QuotaState, QuotaWindow, ResetCreditState, ResetCredits,
+    ResetGrant, Timestamp,
 };
 use auth::auth;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+pub use snapshot::{credit_preference_status, prepaid_measurement};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -205,6 +207,7 @@ fn window(id: String, label: String, value: &Value, now: u64) -> Option<QuotaWin
 struct Collected {
     windows: Vec<QuotaWindow>,
     reset_credits: Option<ResetCredits>,
+    prepaid_credits: Option<PrepaidCredits>,
 }
 #[derive(Clone)]
 struct Cache {
@@ -275,6 +278,7 @@ impl Collector {
         Some(Collected {
             windows: parse(&bytes, &source.chatgpt_account_id, now)?,
             reset_credits: None,
+            prepaid_credits: None,
         })
     }
     fn cell(&self, account: &Account) -> Option<Cell> {
@@ -339,6 +343,7 @@ impl Collector {
             .unwrap_or_else(|| account.account_reference.clone());
         let (value, mut partial) = self.cached_value(self.cell(&account), source, now).await;
         let reset_credits = value.as_ref().and_then(|v| v.reset_credits.clone());
+        let prepaid_credits = value.as_ref().and_then(|v| v.prepaid_credits.clone());
         let windows = value.map(|v| v.windows).unwrap_or_else(|| {
             partial = true;
             unknown("unknown".into(), "Unavailable".into(), now)
@@ -368,6 +373,8 @@ impl Collector {
                 preferred_window_id,
                 availability_ref: None,
                 reset_credits,
+                prepaid_credits,
+                credit_preference: None,
             },
             partial,
         )

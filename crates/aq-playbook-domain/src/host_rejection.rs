@@ -213,6 +213,131 @@ pub fn view_of(rejection: &Rejection) -> RejectionView {
     }
 }
 
+/// The branch of the server's playbook host that answered a dispatched
+/// command (task f2779dda). The engine hands every command to the host
+/// through one call; these are the ways that call can end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchPath {
+    PluginArtifactLookup,
+    PluginRunLookup,
+    /// The registered host adapter of a catalog or plugin command
+    /// (`work.read`, delivery and routing commands among them).
+    HostAdapter,
+    /// A plugin command whose pinned contract is no longer installed: the
+    /// adapter runs without the plugin.
+    UnavailablePlugin,
+    /// The command's authority names no playbook grant; nothing was called.
+    GrantBinding,
+    /// `decision.request` of a profile without host adapters.
+    DecisionOwner,
+    /// `operation.get` of a profile without host adapters.
+    OperationLookup,
+    /// The mailbox (`message.send`) of a profile without host adapters.
+    Mailbox,
+}
+
+impl DispatchPath {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PluginArtifactLookup => "plugin_artifact_lookup",
+            Self::PluginRunLookup => "plugin_run_lookup",
+            Self::HostAdapter => "host_adapter",
+            Self::UnavailablePlugin => "unavailable_plugin",
+            Self::GrantBinding => "grant_binding",
+            Self::DecisionOwner => "decision_owner",
+            Self::OperationLookup => "operation_lookup",
+            Self::Mailbox => "mailbox",
+        }
+    }
+}
+
+/// The one operator-visible line for a dispatched command the host refused
+/// (`rejected`) or could not settle (`unknown`), written where the host
+/// answers the engine, whichever branch answered. The engine's own receipt
+/// (`operation_rejected`) keeps no reason and public inspection redacts the
+/// host's, and a refusal before the host's effect row exists leaves no row,
+/// so this line is how an operator finds the cause (task f2779dda).
+///
+/// It carries the command's name, its run and intent ids, fixed categories
+/// ([`DispatchPath`], the [`classify`] class and code) and clocks. The
+/// host's reason text is only classified, never copied, and no input,
+/// output, grant or session value is read, so none can reach the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchRefusal {
+    pub command: String,
+    pub intent: String,
+    pub run: String,
+    /// `rejected` or `unknown`.
+    pub answer: &'static str,
+    pub path: DispatchPath,
+    pub cause: Rejection,
+    pub deadline_at_ms: i64,
+    /// The host's clock when it took the command.
+    pub received_ms: i64,
+    /// The host's clock when it answered.
+    pub answered_ms: i64,
+}
+
+impl DispatchRefusal {
+    /// `None` when the host completed or admitted the command.
+    pub fn of(
+        intent: &aq_playbook_host::runner::Intent,
+        result: &aq_playbook_host::runner::DispatchResult,
+        path: DispatchPath,
+        (received_ms, answered_ms): (i64, i64),
+    ) -> Option<Self> {
+        use aq_playbook_host::runner::DispatchResult::{Rejected, Unknown};
+        let (answer, cause) = match result {
+            Rejected { reason } => ("rejected", classify(Some(reason))),
+            Unknown { reason } => {
+                // Whatever the reason's words, the outcome is not known.
+                let cause = Some(classify(Some(reason)))
+                    .filter(|cause| cause.code != "unclassified")
+                    .unwrap_or(Rejection::new(FailureClass::Unavailable, "outcome_unknown"));
+                ("unknown", cause)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            command: intent.command.name.clone(),
+            intent: intent.id.clone(),
+            run: intent.run.clone(),
+            answer,
+            path,
+            cause,
+            deadline_at_ms: intent.deadline_at_ms,
+            received_ms,
+            answered_ms,
+        })
+    }
+
+    /// Writes the line (a warning, so it is also kept for
+    /// `platform.diagnostics`).
+    pub fn emit(&self) {
+        tracing::warn!(
+            command = %self.command,
+            intent = %self.intent,
+            run = %self.run,
+            answer = self.answer,
+            path = self.path.as_str(),
+            class = self.cause.class.as_str(),
+            code = self.cause.code,
+            required_action = self.cause.required_action,
+            deadline_at_ms = self.deadline_at_ms,
+            received_ms = self.received_ms,
+            remaining_at_receipt_ms = self.deadline_at_ms.saturating_sub(self.received_ms),
+            answered_ms = self.answered_ms,
+            host_ms = self.answered_ms.saturating_sub(self.received_ms),
+            "playbook host {} a dispatched command",
+            if self.answer == "rejected" {
+                "refused"
+            } else {
+                "could not settle"
+            }
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +421,176 @@ mod tests {
         );
         let permanent = classify(Some("playbook_invalid_request"));
         assert!(!permanent.recoverable() && permanent.required_action.contains("contract"));
+    }
+
+    /// A subscriber that keeps each event as `LEVEL message field=value ...`.
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    let _ = write!(self.0, " {}={value:?}", field.name());
+                }
+            }
+            let mut fields = Fields(event.metadata().level().to_string());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A dispatched delivery `work.read` whose input, retained reply and
+    /// handle all carry `private`.
+    fn read_intent(private: &str) -> aq_playbook_host::runner::Intent {
+        use aq_playbook_host::{model::Registry, runner::*};
+        let catalog: Registry = serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.9.0/registry.json"
+        ))
+        .unwrap();
+        Intent {
+            id: "sha256:intent-under-test".into(),
+            run: "event-sha256:run-under-test".into(),
+            step: "read".into(),
+            invocation: 1,
+            deadline_at_ms: 1_000,
+            command: catalog.commands["work.read"].clone(),
+            input: json!({"subject": {"id": private, "revision": 1}, "note": private}),
+            input_digest: format!("sha256:{private}"),
+            authority: crate::authority(uuid::Uuid::from_u128(7), 1),
+            status: IntentStatus::Dispatched,
+            cancel_requested: false,
+            cancel_dispatched: false,
+            handle: Some(private.into()),
+            result: Some(("observed".into(), json!({"conclusion": private}))),
+            reason: Some(private.into()),
+            late_results: Vec::new(),
+            completion_event: None,
+            dispatch_sequence: Some(1),
+        }
+    }
+
+    /// Task f2779dda: a refusal the host answered before any effect row
+    /// gives one warning with the run, the intent, the branch and the
+    /// classified cause, and nothing of the input, the reason text, a
+    /// returned value or a credential.
+    #[test]
+    fn a_dispatch_refusal_logs_fixed_categories_and_ids_only() {
+        use aq_playbook_host::runner::DispatchResult;
+        // Built at run time: no credential-shaped literal in the source.
+        let credential = ["sk", "-ant-", "api03-", &"Q".repeat(24)].concat();
+        let private = format!("PRIVATE_TASK_BODY {credential}");
+        let intent = read_intent(&private);
+        let lines = std::sync::Arc::default();
+        let capture = Capture(std::sync::Arc::clone(&lines));
+        let answers = [
+            (
+                aq_playbook_host::PluginLookupFailure::ArtifactPins.outcome(),
+                DispatchPath::PluginArtifactLookup,
+                ("unknown", FailureClass::Unavailable, "outcome_unknown"),
+            ),
+            (
+                aq_playbook_host::PluginLookupFailure::Run.outcome(),
+                DispatchPath::PluginRunLookup,
+                ("unknown", FailureClass::Unavailable, "outcome_unknown"),
+            ),
+            (
+                DispatchResult::Rejected {
+                    reason: Error::Overloaded.to_string(),
+                },
+                DispatchPath::HostAdapter,
+                ("rejected", FailureClass::Unavailable, "capacity_exhausted"),
+            ),
+            (
+                DispatchResult::Rejected {
+                    reason: "grant binding refused".into(),
+                },
+                DispatchPath::GrantBinding,
+                (
+                    "rejected",
+                    FailureClass::StaleAuthority,
+                    "grant_binding_refused",
+                ),
+            ),
+            // A reason that is not one of the host's fixed texts is never echoed.
+            (
+                DispatchResult::Rejected {
+                    reason: private.clone(),
+                },
+                DispatchPath::Mailbox,
+                ("rejected", FailureClass::Permanent, "unclassified"),
+            ),
+            (
+                DispatchResult::Unknown {
+                    reason: private.clone(),
+                },
+                DispatchPath::DecisionOwner,
+                ("unknown", FailureClass::Unavailable, "outcome_unknown"),
+            ),
+        ];
+        tracing::subscriber::with_default(capture, || {
+            for (result, path, (answer, class, code)) in &answers {
+                let refusal = DispatchRefusal::of(&intent, result, *path, (400, 450)).unwrap();
+                assert_eq!(
+                    (refusal.answer, refusal.cause.class, refusal.cause.code),
+                    (*answer, *class, *code)
+                );
+                refusal.emit();
+            }
+        });
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), answers.len(), "{lines:?}");
+        for (line, (_, path, (answer, _, code))) in lines.iter().zip(&answers) {
+            assert!(line.starts_with("WARN"), "{line}");
+            for expected in [
+                "command=work.read",
+                "intent=sha256:intent-under-test",
+                "run=event-sha256:run-under-test",
+                &format!("answer=\"{answer}\""),
+                &format!("path=\"{}\"", path.as_str()),
+                &format!("code=\"{code}\""),
+                "deadline_at_ms=1000",
+                "received_ms=400",
+                "remaining_at_receipt_ms=600",
+                "answered_ms=450",
+                "host_ms=50",
+            ] {
+                assert!(line.contains(expected), "{expected} not in {line}");
+            }
+            for leaked in ["PRIVATE_TASK_BODY", &credential, "api03", "QQQQ"] {
+                assert!(!line.contains(leaked), "{leaked} in {line}");
+            }
+        }
+        // A completed or admitted command is not a refusal: no line.
+        let done = [
+            DispatchResult::Completed {
+                outcome: "observed".into(),
+                output: json!({"conclusion": private}),
+            },
+            DispatchResult::Accepted {
+                handle: private.clone(),
+            },
+        ];
+        for result in &done {
+            assert_eq!(
+                DispatchRefusal::of(&intent, result, DispatchPath::HostAdapter, (0, 0)),
+                None
+            );
+        }
     }
 
     /// The inspection view reads back exactly what the closure wrote and

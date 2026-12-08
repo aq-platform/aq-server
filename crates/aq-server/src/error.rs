@@ -24,12 +24,14 @@ pub(crate) struct RefusalContext {
 pub enum AppError {
     Unauthenticated(String),
     Forbidden(String),
+    TargetShareNotGranted(String),
     CsrfRejected(String),
     IdentityUnavailable(String),
     NotFound(String),
     BadRequest(String),
     InputDeadline,
     Conflict(String),
+    SourceObservation(aq_role_settings::refusals::SourceFailure),
     DefinitionIdentityConflict,
     RepositoryAdoptionUnavailable(&'static str),
     /// Fixed endpoint diagnostic; never includes database or terminal payloads.
@@ -55,7 +57,9 @@ impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {
             AppError::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
-            AppError::Forbidden(_) | AppError::CsrfRejected(_) => StatusCode::FORBIDDEN,
+            AppError::Forbidden(_)
+            | AppError::TargetShareNotGranted(_)
+            | AppError::CsrfRejected(_) => StatusCode::FORBIDDEN,
             AppError::IdentityUnavailable(_) | AppError::RepositoryAdoptionUnavailable(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -63,6 +67,7 @@ impl AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
+            | AppError::SourceObservation(_)
             | AppError::ExecutionCancelled
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -86,6 +91,7 @@ impl AppError {
         let (code, message) = match self {
             AppError::Unauthenticated(m) => (UNAUTHENTICATED, m.clone()),
             AppError::Forbidden(m) => (FORBIDDEN, m.clone()),
+            AppError::TargetShareNotGranted(m) => ("target_share_not_granted", m.clone()),
             AppError::CsrfRejected(m) => (CSRF_REJECTED, m.clone()),
             AppError::IdentityUnavailable(m) => (IDENTITY_UNAVAILABLE, m.clone()),
             AppError::NotFound(m) => (NOT_FOUND, m.clone()),
@@ -95,6 +101,7 @@ impl AppError {
                 aq_terminal_relay::Error::InputDeadline.to_string(),
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
+            AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),

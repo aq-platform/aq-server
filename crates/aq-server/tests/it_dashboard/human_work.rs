@@ -19,6 +19,8 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod offer_waits;
+
 #[derive(Clone, Default)]
 struct Graph {
     nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
@@ -430,7 +432,9 @@ async fn a_truncated_context_settles_blockers_from_graphs_aggregate() {
         task(many, w, "Many", "active"),
         task(waiting, w, "Waiting", "active"),
     );
-    let (context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    let (mut context, aggregate) = many_blockers(&many_node, 120, 62, None);
+    // The first prerequisite completed between Context and readiness reads.
+    context["nodes"][0]["task_state"] = json!("active");
     x.put_context(many, context);
     x.put_readiness(many, aggregate);
     let open = task(Uuid::new_v4(), w, "Last one", "active");
@@ -729,6 +733,13 @@ async fn work_execution_shows_node_and_last_event_time() {
             .unwrap();
     let silent = x.get(&format!("/tasks/{held}/work")).await;
     assert_eq!(silent["execution"]["node_id"], json!(node));
+    // Task b5e1c7a3: the generation `result.delivery.ancestry` and
+    // `result.delivery.merged` name for this attempt's result.
+    let generation = x.f.profiled.offer.binding.assignment_generation;
+    assert_eq!(
+        silent["execution"]["assignment_generation"],
+        json!(generation)
+    );
     assert_eq!(silent["execution"]["last_event_at_ms"], Value::Null);
     sqlx::query("INSERT INTO observation_nodes(node_id,event_count,retained_bytes) VALUES($1,2,0)")
         .bind(node)
@@ -766,6 +777,10 @@ async fn task_pages_carry_attached_executions() {
     let executions = page["executions"].as_array().unwrap();
     assert_eq!(executions.len(), 1);
     assert_eq!(executions[0]["task_id"], json!(held));
+    assert_eq!(
+        executions[0]["assignment_generation"],
+        json!(x.f.profiled.offer.binding.assignment_generation)
+    );
 }
 
 #[tokio::test]

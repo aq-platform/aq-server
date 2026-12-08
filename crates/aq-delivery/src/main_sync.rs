@@ -10,12 +10,12 @@ use aq_role_settings::delivery::DeliveryLimits;
 use aq_worker_protocol::ObjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgExecutor, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
 mod ancestry;
 mod follower;
-pub use ancestry::OfferAncestry;
+pub use ancestry::{OfferAncestry, commit_contains};
 pub use follower::{MainFollower, sync_bound};
 
 /// The named ref of one repository binding that a project follows.
@@ -147,12 +147,26 @@ pub async fn limits(pool: &PgPool) -> Result<DeliveryLimits> {
         .map_err(|_| DeliveryError::InvalidInput("delivery limits unavailable"))
 }
 
+/// Serialize a main sync with a decision based on the scope's latest head.
+pub async fn lock_scope(db: &mut PgConnection, scope: &Scope) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 234))")
+        .bind(format!(
+            "{}:{}:{}:{}",
+            scope.project_id, scope.repository_id, scope.binding_generation, scope.reference
+        ))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Record one retained head. A handle keeps the head it was first recorded
 /// with; aq-git reuses a handle only for an unchanged head.
 pub async fn record(pool: &PgPool, synced: &MainSync, now_ms: u64) -> Result<()> {
     if !synced.validate() || now_ms > i64::MAX as u64 {
         return Err(DeliveryError::InvalidInput("invalid main sync"));
     }
+    let mut tx = pool.begin().await?;
+    lock_scope(&mut tx, &synced.scope()).await?;
     let kept: Option<String> = sqlx::query_scalar(
         "INSERT INTO profiled_main_syncs(project_id,repository_id,binding_generation,reference,\
          retention_handle,head,synced_at_ms,recorded_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
@@ -169,11 +183,12 @@ pub async fn record(pool: &PgPool, synced: &MainSync, now_ms: u64) -> Result<()>
     .bind(&synced.head)
     .bind(synced.synced_at_ms as i64)
     .bind(now_ms as i64)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if kept.as_deref() != Some(synced.head.as_str()) {
         return Err(DeliveryError::IdempotencyConflict);
     }
+    tx.commit().await?;
     Ok(())
 }
 

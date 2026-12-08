@@ -37,6 +37,7 @@ uuid.workspace = true
 [features]
 # Gates the `source_checks::observation` readers (aq-server enables it).
 source_observation = []
+research_loops = []
 # Spec 0017 §6.2 (enabled by aq-environments' `project_environments`): an
 # attempt may also force-push its own `refs/heads/aq-try/<attempt>`, the
 # `aq environment try` checkpoint, which delivery never publishes.

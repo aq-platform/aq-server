@@ -990,6 +990,14 @@
             ],
             "description": "When the server last recorded an observation event of the attempt, in epoch milliseconds; null when none has arrived. A granted attempt with a null or old value is silent: a hung launch or a quiet run."
           },
+          "assignment_generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The assignment generation of the attempt's launch binding: the value `result.delivery.ancestry` and `result.delivery.merged` name for this attempt's result. Null only when the attempt's record carries none."
+          },
           "ran_with": {
             "$ref": "#/components/schemas/HumanRanWith"
           }
@@ -1000,7 +1008,8 @@
           "session_id",
           "status",
           "node_id",
-          "last_event_at_ms"
+          "last_event_at_ms",
+          "assignment_generation"
         ],
         "additionalProperties": false
       },
@@ -2266,6 +2275,48 @@
           {
             "type": "object",
             "properties": {
+              "code": { "const": "delivery_ancestry_wait" },
+              "wait": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["graph_context_incomplete", "merge_evidence_unavailable", "main_sync_unavailable", "source_base_changed"] }
+                    },
+                    "required": ["reason"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["prerequisite_incomplete", "prerequisite_not_delivered"] },
+                      "prerequisite": { "type": "string", "format": "uuid" }
+                    },
+                    "required": ["reason", "prerequisite"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "enum": ["ancestry_unavailable", "merge_missing_from_base"] },
+                      "prerequisite": { "type": "string", "format": "uuid" },
+                      "merge_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+                      "base": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" }
+                    },
+                    "required": ["reason", "prerequisite", "merge_sha", "base"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "wait", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "code": { "enum": ["platform_text_missing"] },
               "environment": { "type": "string", "minLength": 1, "maxLength": 512 },
               "message": { "type": "string", "maxLength": 512 },
@@ -2295,6 +2346,44 @@
               "recorded_at_ms": { "type": "integer" }
             },
             "required": ["code", "environment", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "source_observation" },
+              "reason": {
+                "enum": ["read_contention", "git_service_unavailable", "git_read_busy", "git_operation_failed", "binding_expired", "binding_changed", "binding_unverified", "policy_changed", "commit_mismatch", "retained_object_mismatch", "observation_expired", "invalid_observation", "export_unavailable", "export_mismatch"]
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "reason", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "enum": ["environment_workers_ineligible"] },
+              "environment": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "capacity": {
+                "type": "object",
+                "properties": {
+                  "reporting_nodes": { "type": "integer", "minimum": 1 },
+                  "draining_nodes": { "type": "integer", "minimum": 0 },
+                  "stopped_nodes": { "type": "integer", "minimum": 0 },
+                  "unauthorized_nodes": { "type": "integer", "minimum": 0 },
+                  "offer_held_nodes": { "type": "integer", "minimum": 0 },
+                  "eligible_nodes": { "const": 0 },
+                  "eligible_idle_slots": { "const": 0 }
+                },
+                "required": ["reporting_nodes", "draining_nodes", "stopped_nodes", "unauthorized_nodes", "offer_held_nodes", "eligible_nodes", "eligible_idle_slots"],
+                "additionalProperties": false
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "observed_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "environment", "capacity", "message", "observed_at_ms"],
             "additionalProperties": false
           },
           {

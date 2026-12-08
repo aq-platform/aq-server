@@ -19,10 +19,12 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
+mod activity;
 mod global_tools;
 mod inbox;
 mod login;
 mod owner;
+mod owner_gates;
 mod stream;
 struct Fixture {
     db: TestDb,

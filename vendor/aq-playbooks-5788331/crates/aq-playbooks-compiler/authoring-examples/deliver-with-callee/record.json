@@ -1,0 +1,92 @@
+{
+  "binding": "aq.deliver_with_callee",
+  "callables": {
+    "land": {
+      "artifact": "sha256:11e3b9b340bd399d10c842ab2476032197939e96b6c4d4d689b7503467542f9a",
+      "binding": "aq.land_pull_request",
+      "capabilities": [
+        "operation.get",
+        "pull_request.await_checks",
+        "pull_request.merge",
+        "pull_request.open"
+      ],
+      "dependencies": [],
+      "interfaces": {
+        "main": {
+          "input": {
+            "properties": {
+              "expected_head_sha": {
+                "max_length": 128,
+                "type": "string"
+              },
+              "task": {
+                "max_length": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "task",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "outcomes": {
+            "checks_failed": {
+              "type": "null"
+            },
+            "failed": {
+              "type": "null"
+            },
+            "held": {
+              "type": "null"
+            },
+            "merged": {
+              "type": "null"
+            }
+          },
+          "start": "open"
+        }
+      },
+      "scope": "project",
+      "selection": {
+        "allowed_artifacts": [],
+        "kind": "catalog"
+      }
+    }
+  },
+  "capabilities": [
+    "branch.publish",
+    "environment.admit",
+    "environment.build",
+    "operation.get",
+    "pull_request.await_checks",
+    "pull_request.merge",
+    "pull_request.open",
+    "supervisor.notify",
+    "work.complete",
+    "work.hold",
+    "work.read",
+    "work.return"
+  ],
+  "commands": [
+    "branch.publish",
+    "environment.admit",
+    "environment.build",
+    "pull_request.await_checks",
+    "pull_request.merge",
+    "pull_request.open",
+    "supervisor.notify",
+    "work.complete",
+    "work.hold",
+    "work.read",
+    "work.return"
+  ],
+  "events": [
+    "aq.environment.base_changed",
+    "aq.work.result_ready"
+  ],
+  "facts_version": "settings-1",
+  "id": "deliver-with-callee",
+  "purpose": "Deliver a task's result through a pull request, building and admitting the environments it changes, or send it back",
+  "scope": "project"
+}

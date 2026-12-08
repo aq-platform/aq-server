@@ -604,6 +604,37 @@ async fn project_supervisor_can_submit_the_retry_form_from_a_budget_notification
     );
 }
 
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn project_supervisor_sets_postgres_on_an_existing_task() {
+    let o = project_owner().await;
+    let (task, _) = o.draft();
+    let mut updated = o.graph.nodes.lock().unwrap()[&task].clone();
+    updated["version"] = json!(4);
+    updated["metadata"]["aq:needs"] = json!(["postgres"]);
+    *o.graph.reply.lock().unwrap() = Some((200, change_set(vec![updated])));
+    let request = json!({"operation_id":Uuid::new_v4(),"params":{
+        "project_id":o.project,"task_id":task,"expected_version":"3",
+        "needs":[{"service":"postgres"}]
+    }});
+    let mut other = request.clone();
+    other["params"]["project_id"] = json!(o.other);
+    let (status, out) = o.command("task.needs.set", other).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    let (status, out) = o.command("task.needs.set", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
+    let (status, replay) = o.command("task.needs.set", request).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["data"], out["data"]);
+    let posts = o.graph.posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0]["operations"][0]["patch"]["metadata"]["aq:needs"],
+        json!(["postgres"])
+    );
+}
+
 #[tokio::test]
 async fn project_supervisor_is_refused_outside_its_project() {
     let o = project_owner().await;
@@ -1152,6 +1183,40 @@ mod platform_diagnostics {
         assert_eq!((texts, warnings, errors), (vec!["line 4", "line 3"], 4, 1));
     }
 
+    /// Task b4c5d6e7: the delivery dispatcher's ticks, claims and failures
+    /// reach `delivery_dispatch`, whatever their level; ticks are kept apart
+    /// so passes do not push out claims; other targets keep the WARN floor.
+    #[test]
+    fn the_server_layer_keeps_the_dispatchers_ticks_claims_and_failures() {
+        use aq_server::platform_diagnostics::{DISPATCH_TARGET, DISPATCH_TICK_TARGET, ring_layer};
+        use tracing_subscriber::layer::SubscriberExt;
+        let id = Uuid::new_v4();
+        let subscriber = tracing_subscriber::registry().with(ring_layer());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: DISPATCH_TICK_TARGET, %id, "tick");
+            tracing::info!(target: DISPATCH_TARGET, %id, "claim");
+            tracing::warn!(target: DISPATCH_TARGET, %id, "failure");
+            tracing::info!(%id, "other info");
+            tracing::debug!(%id, "other debug");
+        });
+        let ring = LogRing::global();
+        let mine = |lines: Vec<LogLine>| -> Vec<(String, String)> {
+            let lines = lines
+                .into_iter()
+                .filter(|l| l.text.contains(&id.to_string()));
+            lines.map(|l| (l.level.to_owned(), l.text)).collect()
+        };
+        let (ticks, lines) = ring.dispatch_recent(10_000);
+        let text = |level: &str, message: &str| (level.to_owned(), format!("{message} id={id}"));
+        assert_eq!(mine(ticks), [text("DEBUG", "tick")]);
+        assert_eq!(
+            mine(lines),
+            [text("WARN", "failure"), text("INFO", "claim")]
+        );
+        // Only the failure is also a server warning.
+        assert_eq!(mine(ring.recent(10_000).0), [text("WARN", "failure")]);
+    }
+
     #[tokio::test]
     async fn global_supervisor_and_owner_read_diagnostics_and_a_project_supervisor_is_refused() {
         let path = owner_path("platform.diagnostics");
@@ -1172,7 +1237,13 @@ mod platform_diagnostics {
         let (status, out) = o.supervisor("GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{out}");
         assert_eq!(out["bounds"], json!({"rows": 200, "query_chars": 200}));
-        for part in ["server_log", "postgres", "owner_loop", "event_rate"] {
+        for part in [
+            "server_log",
+            "delivery_dispatch",
+            "postgres",
+            "owner_loop",
+            "event_rate",
+        ] {
             assert!(out[part].is_object(), "{part} in {out}");
         }
         let text = out.to_string();
@@ -1282,4 +1353,7 @@ mod platform_diagnostics {
 
 mod settings;
 
+mod handoffs;
 mod questions;
+
+mod decisions;

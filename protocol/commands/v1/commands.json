@@ -3732,6 +3732,70 @@
     {
       "cli": [
         "project",
+        "admission",
+        "capacity"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "project.admission.capacity",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:892f5f15d5b42a267eba3c7de07cb434e17eaf96e40028afc81b57d095fa7a70",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{id}/admission-capacity"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:892f5f15d5b42a267eba3c7de07cb434e17eaf96e40028afc81b57d095fa7a70",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{id}/admission-capacity"
+          }
+        }
+      },
+      "summary": "Live admission artifact pressure and settlement candidates for one project",
+      "target": {
+        "param": "project_id",
+        "rule": "project"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "create"
       ],
       "grant": "project.admin",
@@ -4712,7 +4776,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0cee3434385b154f032fca4c326f9510649a105045fe0a22ff1820f12b6a619e",
+          "params_digest": "sha256:9617c817c30fe2a40ef5ef84a01e8e3ba770804bdbd20345cb53352190a48ecb",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=question.answer"
           },
@@ -4749,18 +4813,89 @@
       "principals": {
         "agent": {
           "body": "params_with_api_version",
-          "params_digest": "sha256:fe33f0e16352747d509a595c2a09270aa344293a49f50d6664b683d8fd54ba9b",
+          "params_digest": "sha256:fcb25d3ab446e5c7193294091e74b689b7c5cfe325db3c3fd560268a81ae2e07",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
+              "checkpoint": {
+                "additionalProperties": false,
+                "description": "Bind the question to the result revision it asks the owner to review",
+                "properties": {
+                  "result_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "signoff": {
+                    "description": "comment (default): the supervisor may record approval from the owner's unambiguous Results comment; explicit: only the owner's answer approves",
+                    "enum": [
+                      "comment",
+                      "explicit"
+                    ]
+                  }
+                },
+                "required": [
+                  "result_id",
+                  "revision"
+                ],
+                "type": "object"
+              },
               "operation_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "options": {
+                "description": "Choices the owner picks from, in display order; omit for a free-text question. IDs are unique; labels are unique ignoring case and surrounding space",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "label": {
+                      "description": "Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen",
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "option_id": {
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "option_id",
+                    "label"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array"
               },
               "question": {
                 "maxLength": 4096,
                 "minLength": 1,
                 "type": "string"
+              },
+              "result": {
+                "additionalProperties": false,
+                "description": "Link the question to one exact result revision of your project",
+                "properties": {
+                  "result_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "result_id",
+                  "revision"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -4775,9 +4910,46 @@
           }
         }
       },
-      "summary": "Ask the owner a question; wait on it with question.show",
+      "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
       "target": {
         "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "question",
+        "comment-decide"
+      ],
+      "grant": "question.answer",
+      "kind": "mutation",
+      "name": "question.comment_decide",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:ae559547c416c2b09a977ab3467e6fde329db70d301455967b93868cd2d70721",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=question.comment_decide"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "decision_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_revision",
+            "type": "decision",
+            "version_key": "decision"
+          }
+        }
+      },
+      "summary": "Approve a checkpoint question, record requested changes or ask one clarifying question from the owner's exact Results comment revision",
+      "target": {
+        "rule": "subject"
       }
     },
     {
@@ -4792,7 +4964,7 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:afdc3e7812472caff992ae8d7794bb7b07d78c21d34b12ae94f6b2a7d9e9ee22",
+          "params_digest": "sha256:11021350bae97e74312becfa2991c5f414530c39055c491fb88da6a22a52df43",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -4810,6 +4982,16 @@
               },
               "project_id": {
                 "format": "uuid",
+                "type": "string"
+              },
+              "result_id": {
+                "description": "With result_revision: only questions linked to exactly this result revision",
+                "format": "uuid",
+                "type": "string"
+              },
+              "result_revision": {
+                "description": "With result_id",
+                "pattern": "^[0-9a-f]{64}$",
                 "type": "string"
               },
               "state": {
@@ -5479,7 +5661,7 @@
           }
         }
       },
-      "summary": "Recover a receipt for an exact retained result by observation only; never publishes, forces, releases or accepts",
+      "summary": "Recover a receipt for an exact retained result by observation, or by resuming the current dispatch's own pre-dispatch aq-git intent; never sends a new publication, forces, releases or accepts",
       "target": {
         "rule": "own"
       }
@@ -5578,7 +5760,7 @@
           }
         }
       },
-      "summary": "Authorize one more push of an exact retained result's commit under its recorded lease and lift its publication hold; never forces",
+      "summary": "Queue first publication of an exact retained result or authorize one more push under its recorded lease and lift its publication hold; never forces",
       "target": {
         "rule": "own"
       }
@@ -6131,6 +6313,45 @@
         }
       },
       "summary": "Release the protected disk of a suspended attempt",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "server",
+        "release-checks"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "server.release_checks",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:87010aad1603deb223bec3b37c8a42148fcf646636f73b4355d55670d2ba9734",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "commit": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "commit"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/server/release-checks/{commit}"
+          }
+        }
+      },
+      "summary": "Whether a commit of the configured AQ Server release may be deployed: the exact repository, push event, branch, commit, workflow, run id and conclusion of each required GitHub Actions workflow (ci.yml and server-image.yml on main by default), read through the server's GitHub App with no credential exposed. state is qualified only when every required run succeeded, pending until each has finished, and failed, cancelled or superseded otherwise; runs for a pull request, another branch or another commit are listed as ignored and never qualify. rollout cross-checks the deployed commit and any open or last server.deploy; ready_to_deploy is true only when nothing blocks (not_ready says what does). Read-only: deploying stays server.deploy",
       "target": {
         "rule": "own"
       }
@@ -8197,6 +8418,98 @@
     },
     {
       "cli": [
+        "source",
+        "transfer",
+        "reconcile"
+      ],
+      "grant": "attempt.control",
+      "kind": "mutation",
+      "name": "source.transfer.reconcile",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:1767fe8aa4219720c5a2ed1af3d3af7e61440d274076924397a105644f5ee6f5",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transfer_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "transfer_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project}/source-transfers/{transfer}/reconcile"
+          }
+        }
+      },
+      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "source",
+        "transfer",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "source.transfer.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:1767fe8aa4219720c5a2ed1af3d3af7e61440d274076924397a105644f5ee6f5",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transfer_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "transfer_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project}/source-transfers/{transfer}"
+          }
+        }
+      },
+      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "supervisor",
         "escalate"
       ],
@@ -8356,6 +8669,257 @@
         }
       },
       "summary": "The receipt of one supervisor.set",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "owner-escalate"
+      ],
+      "grant": "message.send",
+      "kind": "mutation",
+      "name": "supervisor.owner_escalate",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "decision": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rationale": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "resolved": {
+                "default": false,
+                "description": "true closes this decision revision once the owner answered",
+                "type": "boolean"
+              },
+              "revision": {
+                "description": "The decision's revision; raise it when the decision or choices change",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "decision_id",
+              "revision",
+              "decision",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/owner-escalations"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "decision": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "decision_id": {
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rationale": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "resolved": {
+                "default": false,
+                "description": "true closes this decision revision once the owner answered",
+                "type": "boolean"
+              },
+              "revision": {
+                "description": "The decision's revision; raise it when the decision or choices change",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "decision_id",
+              "revision",
+              "decision",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/owner-escalations"
+          }
+        }
+      },
+      "summary": "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "owner-escalation",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "supervisor.owner_escalation.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:3a69b5dac218f75a1d2d8268d3135a8288407e4342a17909ab240564ec34c4c1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "decision_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision_id",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/owner-escalations/{decision_id}/revisions/{revision}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:3a69b5dac218f75a1d2d8268d3135a8288407e4342a17909ab240564ec34c4c1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "decision_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision_id",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/owner-escalations/{decision_id}/revisions/{revision}"
+          }
+        }
+      },
+      "summary": "One owner escalation's notification and delivery state: whether a Discord route exists, each delivery's status (failed, unknown, retrying or accepted with the Discord message ID that a reply refers to). Acceptance is not an owner answer (global supervisor and owner)",
       "target": {
         "rule": "own"
       }
@@ -10692,7 +11256,7 @@
       },
       "summary": "Request a sibling project checkout or a private PostgreSQL service for this task; AQ retains its edits before relaunch",
       "target": {
-        "rule": "own_task"
+        "rule": "attempt_task"
       }
     },
     {
@@ -10769,7 +11333,7 @@
       },
       "summary": "List projects and access modes this task may request with task.workspace.request",
       "target": {
-        "rule": "own_task"
+        "rule": "attempt_task"
       }
     },
     {
@@ -11327,6 +11891,124 @@
         }
       },
       "summary": "Create a one-time enrollment code for a new worker (each call makes a new code)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "hold-diagnosis",
+        "request"
+      ],
+      "grant": "graph.read",
+      "kind": "mutation",
+      "name": "worker.hold_diagnosis.request",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:2418427eb3bcf95487e5dc93054b9d13aa4a20a1fcec2fd712a542793eb4b744",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "properties": {
+                  "boot_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_attempt_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_generation": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "machine_id": {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "slot": {
+                    "maximum": 1024,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "machine_id",
+                  "node_id",
+                  "boot_id",
+                  "slot",
+                  "expected_attempt_id",
+                  "expected_generation"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "operation_id",
+              "target"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/held-slot-diagnostics"
+          }
+        }
+      },
+      "summary": "Request a fresh journal diagnosis for an enrolled worker's held slot. The slot must match an attempt in the supervisor’s scope. Repeat the same operation ID to retry",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "hold-diagnosis",
+        "show"
+      ],
+      "grant": "graph.read",
+      "kind": "read",
+      "name": "worker.hold_diagnosis.show",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/held-slot-diagnostics/{operation_id}"
+          }
+        }
+      },
+      "summary": "Read a held-slot diagnosis by operation ID, including its verified evidence or the reason fresh evidence is unavailable",
       "target": {
         "rule": "own"
       }

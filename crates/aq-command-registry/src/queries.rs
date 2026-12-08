@@ -227,6 +227,14 @@ const QUESTIONS: &[QueryParam] = &[
     ),
     PROJECT,
     opt("cursor", CURSOR),
+    opt(
+        "result_id",
+        r#"{"type":"string","format":"uuid","description":"With result_revision: only questions linked to exactly this result revision"}"#,
+    ),
+    opt(
+        "result_revision",
+        r#"{"type":"string","pattern":"^[0-9a-f]{64}$","description":"With result_id"}"#,
+    ),
 ];
 
 const REVIEW_DECISIONS: &[QueryParam] = &[
@@ -328,6 +336,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/operations/{id}" | "/v1/agent/operations/{operation_id}" => NONE,
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
+        // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -338,6 +348,10 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
+            const { &[req("repository_id", UUID)] }
+        }
+        // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
             const {
                 &[
@@ -360,6 +374,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // notifications/api.rs::inbox (`Page`), ::inspect
         "/api/notifications" => NOTIFICATION_INBOX,
         "/api/notifications/{message}" => NONE,
+        // notifications/escalations.rs::show
+        "/api/owner-escalations/{decision_id}/revisions/{revision}" => NONE,
         // playbooks/inspection/catalog.rs::activations, ::definitions
         "/api/playbooks/inspection/catalog/activations"
         | "/api/playbooks/inspection/catalog/definitions" => PLAYBOOK_CATALOG,
@@ -400,17 +416,38 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
                 )]
             }
         }
+        // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
+        "/api/projects/{project}/source-transfers/{transfer}"
+        | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // observations/activity.rs::read (`ActivityQuery`)
+        "/api/projects/{project}/attempt-activity" => {
+            const {
+                &[
+                    opt("attempt_id", UUID),
+                    opt("task_id", UUID),
+                    opt(
+                        "limit",
+                        r#"{"type":"integer","minimum":1,"maximum":50,"default":20}"#,
+                    ),
+                ]
+            }
+        }
         // project_bindings.rs::inspect, ::history
         "/api/projects/{id}"
+        | "/api/projects/{id}/admission-capacity"
         | "/api/projects/{id}/revisions/{revision}"
         | "/api/projects/{home}/tasks/{task}/workspace"
         | "/api/projects/{target}/workspace-requests" => NONE,
         // admin_api.rs::workers, ::status; execution/api.rs::inspect
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
+        // server_control/release_checks.rs::read
+        "/api/server/release-checks/{commit}" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read
         "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
+        // aq-supervisor-control activity.rs::read
+        "/api/supervisors/{id}/activity" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect

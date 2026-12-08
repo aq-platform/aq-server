@@ -38,7 +38,21 @@ for field, value in (("state", "surprising"), ("available_count", -1), ("extra",
     invalid = deepcopy(valid)
     invalid["data"][0]["reset_credits"][field] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
-print("5 quota examples, reset metadata and invalid quota fields checked")
+# Prepaid credits and the owner's credit preference are additive and separate
+# from banked resets: a known zero balance is distinct from an unknown one.
+observation = valid["data"][0]["reset_credits"]["observation"]
+for credits, reason in (({"state": "known", "has_credits": True, "unlimited": False, "balance": "12.50"}, "active"),
+                        ({"state": "known", "has_credits": False, "unlimited": False, "balance": "0"}, "balance_exhausted"),
+                        ({"state": "unknown", "has_credits": None, "unlimited": None, "balance": None}, "balance_missing")):
+    example = deepcopy(valid)
+    example["data"][0]["prepaid_credits"] = dict(credits, observation=observation)
+    example["data"][0]["credit_preference"] = {"ends_at": "2026-12-31T00:00:00.000Z", "selection_reason": reason}
+    jsonschema.validate(example, schema)
+for field, value in (("selection_reason", "surprising"), ("extra", True)):
+    invalid = deepcopy(example)
+    invalid["data"][0]["credit_preference"][field] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
+print("5 quota examples, reset metadata, prepaid credits and invalid quota fields checked")
 
 # Owner-backed overview with a null decision transition time and exact digest pins.
 overview = json.loads((root / "fixtures" / "overview-nonempty.json").read_text())
@@ -118,6 +132,25 @@ for path, value in ((("nodes", 0, "eligibility", "reasons"), ["invented_reason"]
     target[path[-1]] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
 print("Capacity fixture and invalid eligibility/availability fields checked")
+for state in ("fresh", "stale", "superseded_boot", "unreported"):
+    reported = deepcopy(capacity)
+    slots = reported["data"]["nodes"][0]["slots"]
+    slots.update(total=12, occupied=7, idle=5)
+    slots["availability"] = {
+        "state": state, "age_ms": 1000,
+        "report": {
+            "node_id": reported["data"]["nodes"][0]["node"]["id"],
+            "boot_id": "00000000-0000-0000-0000-000000000001",
+            "observed_at_ms": 10000,
+            "unavailable": [{"slot": n, "code": "local_recovery", "since_ms": 1000} for n in range(1, 8)],
+        },
+    }
+    if state == "unreported":
+        slots["availability"].update(age_ms=None, report=None)
+    jsonschema.validate(reported, schema)
+reported["data"]["nodes"][0]["slots"]["availability"]["state"] = "invented"
+assert not jsonschema.Draft202012Validator(schema).is_valid(reported)
+print("Node slot journal coverage, recovery reasons and invalid coverage state checked")
 
 # F5 question inbox (question-inbox-1): pending items carry no answer fields;
 # answered items carry all of them and a closed delivery route.
@@ -171,4 +204,36 @@ for path, value in ((("machines", 0, "state"), "sleeping"),
         target = target[key]
     target[path[-1]] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
-print("swarm fixture and 2 invalid cases checked")
+# Allocation is additive: old nodes omit it, while known zero and busy counts
+# remain distinguishable even with identical worker-reported scheduling holds.
+for compute, manual in ((0, 0), (1, 0), (0, 1), (2, 3)):
+    example = deepcopy(swarm)
+    node = example["data"]["machines"][0]["nodes"][0]
+    node["allocation"] = {"schema_version": 1, "compute_claims": compute,
+                          "manual_sessions": manual, "observed_at": "2026-12-07T00:00:00.000Z"}
+    jsonschema.validate(example, schema)
+for field, value in (("compute_claims", -1), ("manual_sessions", -1), ("extra", True)):
+    invalid = deepcopy(example)
+    invalid["data"]["machines"][0]["nodes"][0]["allocation"][field] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
+print("swarm fixture, allocation counts and invalid cases checked")
+
+# Supervisor activity: closed activity/freshness/source enums, bounded names-only actions.
+activity = json.loads((root / "fixtures" / "supervisor-activity.json").read_text())
+jsonschema.validate(activity, schema)
+assert activity["api_version"] == "supervisor-activity-1"
+for path, value in ((("activity",), "typing"),
+                    (("freshness",), "warm"),
+                    (("source",), "terminal"),
+                    (("tool_name",), "gh pr comment --body x"),
+                    (("recent_actions", 0, "outcome"), "pending"),
+                    (("recent_actions", 0, "params"), {}),
+                    (("recent_actions",), [activity["recent_actions"][0]] * 11),
+                    (("terminal_tail",), "")):
+    invalid = deepcopy(activity)
+    target = invalid
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
+print("supervisor activity fixture and 8 invalid cases checked")

@@ -2,6 +2,9 @@
 use super::{AuthorityFence, wire};
 use uuid::Uuid;
 
+mod checkpoint;
+pub use checkpoint::{Checkpoint, CommentIntent, Signoff, comment_intent};
+
 pub struct QuestionWait {
     pub decision_id: Uuid,
     pub wait_id: Uuid,
@@ -62,6 +65,100 @@ pub const ROUTES: [(&str, &str); 2] = [
 pub const MAX_QUESTION_BYTES: usize = 4096;
 /// The mailbox preamble occupies the remainder of the 16 KiB body limit.
 pub const MAX_ANSWER_BYTES: usize = 16_000;
+/// A choice question offers 2..=10 ordered options.
+pub const MIN_OPTIONS: usize = 2;
+pub const MAX_OPTIONS: usize = 10;
+/// A choice label is the owner's button text and the recorded answer.
+pub const MAX_LABEL_BYTES: usize = 200;
+
+/// One creator-defined choice: a stable ID and its human-readable label.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceOption {
+    pub option_id: String,
+    pub label: String,
+}
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`
+pub fn valid_option_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    let first = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    first
+        && id.len() <= 64
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+/// 2..=10 options with valid, unique IDs and non-blank labels of at most 200
+/// bytes that are unique ignoring case and surrounding whitespace.
+pub fn valid_options(options: &[ChoiceOption]) -> bool {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut labels = std::collections::BTreeSet::new();
+    (MIN_OPTIONS..=MAX_OPTIONS).contains(&options.len())
+        && options.iter().all(|o| {
+            let label = o.label.trim();
+            valid_option_id(&o.option_id)
+                && !label.is_empty()
+                && o.label.len() <= MAX_LABEL_BYTES
+                && ids.insert(o.option_id.as_str())
+                && labels.insert(label.to_lowercase())
+        })
+}
+/// The link from a question to one exact result revision.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultLink {
+    pub result_id: Uuid,
+    pub revision: String,
+}
+impl ResultLink {
+    pub fn valid(&self) -> bool {
+        !self.result_id.is_nil() && valid_result_revision(&self.revision)
+    }
+}
+/// A result revision is the 64-hex report digest.
+pub fn valid_result_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// What a creator may add to a question's text: ordered choices and an exact
+/// result revision link. Both absent is a legacy free-text question.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionShape {
+    pub options: Option<Vec<ChoiceOption>>,
+    pub result: Option<ResultLink>,
+}
+impl QuestionShape {
+    pub fn valid(&self) -> bool {
+        self.options.as_deref().is_none_or(valid_options)
+            && self.result.as_ref().is_none_or(ResultLink::valid)
+    }
+}
+/// The owner's reply: free text for a legacy question, or one option ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply<'a> {
+    Text(&'a str),
+    Choice(&'a str),
+}
+impl Reply<'_> {
+    /// The recorded answer text: the reply itself, or the chosen option's
+    /// label. Errors name the refusal: a reply that does not fit the question.
+    pub fn resolve<'o>(
+        &self,
+        options: Option<&'o [ChoiceOption]>,
+    ) -> Result<(String, Option<&'o ChoiceOption>), &'static str> {
+        match (self, options) {
+            (Reply::Text(text), None) => Ok(((*text).to_owned(), None)),
+            (Reply::Choice(id), Some(options)) => options
+                .iter()
+                .find(|o| o.option_id == *id)
+                .map(|o| (o.label.clone(), Some(o)))
+                .ok_or("invalid_request"),
+            _ => Err("invalid_request"),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Submission<'a> {
@@ -82,11 +179,25 @@ impl<'a> Submission<'a> {
         decision_id: Uuid,
         revision: i64,
     ) -> Result<String, serde_json::Error> {
-        let receipt = serde_json::json!({
+        self.choice_receipt_digest(owner, decision_id, revision, None)
+    }
+    /// The receipt also names the chosen option of a choice question; a
+    /// free-text receipt keeps its original format.
+    pub fn choice_receipt_digest(
+        &self,
+        owner: Uuid,
+        decision_id: Uuid,
+        revision: i64,
+        option_id: Option<&str>,
+    ) -> Result<String, serde_json::Error> {
+        let mut receipt = serde_json::json!({
             "decision_id":decision_id, "decision_revision":revision,
             "answer_digest":wire::Digest::of(self.text.as_bytes()).as_str(),
             "answered_by":owner, "operation_id":self.operation_id,
         });
+        if let Some(option_id) = option_id {
+            receipt["option_id"] = serde_json::json!(option_id);
+        }
         Ok(wire::Digest::of(&serde_json::to_vec(&receipt)?)
             .as_str()
             .to_owned())
@@ -110,6 +221,9 @@ pub enum Command {
     Ask {
         operation_id: Uuid,
         question: String,
+        shape: QuestionShape,
+        /// The result revision a checkpoint question asks the owner to review.
+        checkpoint: Option<Checkpoint>,
     },
     Show {
         decision_id: Uuid,
@@ -126,9 +240,17 @@ impl Route {
         match self {
             Self::Ask => {
                 let body: AskBody = parse(bytes, |b: &AskBody| b.api_version)?;
+                if body.checkpoint.as_ref().is_some_and(|c| !c.valid()) {
+                    return Err("invalid_request");
+                }
                 Ok(Command::Ask {
                     operation_id: body.operation_id,
                     question: body.question,
+                    shape: QuestionShape {
+                        options: body.options,
+                        result: body.result,
+                    },
+                    checkpoint: body.checkpoint,
                 })
             }
             Self::Show => {
@@ -146,6 +268,12 @@ struct AskBody {
     api_version: u32,
     operation_id: Uuid,
     question: String,
+    #[serde(default)]
+    options: Option<Vec<ChoiceOption>>,
+    #[serde(default)]
+    result: Option<ResultLink>,
+    #[serde(default)]
+    checkpoint: Option<Checkpoint>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +311,137 @@ mod tests {
         );
     }
 
+    fn options(pairs: &[(&str, &str)]) -> Vec<ChoiceOption> {
+        pairs
+            .iter()
+            .map(|(id, label)| ChoiceOption {
+                option_id: (*id).into(),
+                label: (*label).into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn choice_options_follow_the_creation_rules() {
+        let three = [
+            ("restore_branch", "Restore branch"),
+            ("publish_new_branch", "Publish on a new branch"),
+            ("drop_change", "Drop change"),
+        ];
+        assert!(valid_options(&options(&three)));
+        assert!(valid_options(&options(&[("a", "A"), ("0-b_c", "B")])));
+        let long_id = "a".repeat(64);
+        let long_label = "é".repeat(100);
+        assert!(valid_options(&options(&[
+            (&long_id, &long_label),
+            ("b", "B")
+        ])));
+        let too_long_id = "a".repeat(65);
+        let too_long_label = format!("{long_label}x");
+        let eleven: Vec<(String, String)> = (0..11)
+            .map(|n| (format!("o{n}"), format!("L{n}")))
+            .collect();
+        let eleven: Vec<(&str, &str)> = eleven
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        for bad in [
+            vec![("a", "A")],
+            eleven,
+            vec![("a", "A"), ("a", "B")],
+            vec![("a", "Drop change"), ("b", "  drop CHANGE ")],
+            vec![("A", "A"), ("b", "B")],
+            vec![("_a", "A"), ("b", "B")],
+            vec![("-a", "A"), ("b", "B")],
+            vec![("a b", "A"), ("b", "B")],
+            vec![("", "A"), ("b", "B")],
+            vec![(too_long_id.as_str(), "A"), ("b", "B")],
+            vec![("a", too_long_label.as_str()), ("b", "B")],
+            vec![("a", "   "), ("b", "B")],
+            vec![("a", ""), ("b", "B")],
+        ] {
+            assert!(!valid_options(&options(&bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn replies_resolve_against_the_question_kind() {
+        let choices = options(&[("yes", "Yes"), ("no", "No")]);
+        let (label, chosen) = Reply::Choice("no").resolve(Some(&choices)).unwrap();
+        assert_eq!(
+            (label.as_str(), chosen.unwrap().option_id.as_str()),
+            ("No", "no")
+        );
+        assert_eq!(
+            Reply::Text("free").resolve(None).unwrap(),
+            ("free".to_owned(), None)
+        );
+        assert!(Reply::Choice("maybe").resolve(Some(&choices)).is_err());
+        assert!(Reply::Choice("yes").resolve(None).is_err());
+        assert!(Reply::Text("Yes").resolve(Some(&choices)).is_err());
+    }
+
+    #[test]
+    fn ask_decodes_choices_and_result_link_and_keeps_legacy_bodies() {
+        let op = Uuid::from_u128(1);
+        let legacy = serde_json::json!({"api_version":1,"operation_id":op,"question":"Q?"});
+        let Ok(Command::Ask { shape, .. }) =
+            Route::Ask.decode(&serde_json::to_vec(&legacy).unwrap())
+        else {
+            panic!("legacy ask")
+        };
+        assert_eq!(shape, QuestionShape::default());
+        let revision = "1e".repeat(32);
+        let choice = serde_json::json!({"api_version":1,"operation_id":op,"question":"Q?",
+            "options":[{"option_id":"a","label":"A"},{"option_id":"b","label":"B"}],
+            "result":{"result_id":Uuid::from_u128(9),"revision":revision}});
+        let Ok(Command::Ask { shape, .. }) =
+            Route::Ask.decode(&serde_json::to_vec(&choice).unwrap())
+        else {
+            panic!("choice ask")
+        };
+        assert!(shape.valid());
+        assert_eq!(shape.options.as_ref().unwrap()[1].label, "B");
+        assert_eq!(shape.result.as_ref().unwrap().revision, revision);
+        for bad in [
+            serde_json::json!({"api_version":1,"operation_id":op,"question":"Q?","options":[{"option_id":"a","label":"A","extra":1}]}),
+            serde_json::json!({"api_version":1,"operation_id":op,"question":"Q?","result":{"result_id":op}}),
+        ] {
+            assert!(
+                Route::Ask
+                    .decode(&serde_json::to_vec(&bad).unwrap())
+                    .is_err()
+            );
+        }
+        let uppercase = ResultLink {
+            result_id: op,
+            revision: "1E".repeat(32),
+        };
+        assert!(!uppercase.valid());
+        assert!(
+            !ResultLink {
+                result_id: Uuid::nil(),
+                revision
+            }
+            .valid()
+        );
+    }
+
+    #[test]
+    fn choice_receipts_name_the_option_and_text_receipts_are_unchanged() {
+        let s = Submission::new(Uuid::from_u128(1), "Postgres");
+        let (owner, decision) = (Uuid::from_u128(3), Uuid::from_u128(2));
+        assert_eq!(
+            s.choice_receipt_digest(owner, decision, 2, None).unwrap(),
+            s.receipt_digest(owner, decision, 2).unwrap()
+        );
+        assert_ne!(
+            s.choice_receipt_digest(owner, decision, 2, Some("pg"))
+                .unwrap(),
+            s.receipt_digest(owner, decision, 2).unwrap()
+        );
+    }
+
     #[test]
     fn question_routes_distinguish_unsupported_versions_from_invalid_payloads() {
         let id = Uuid::from_u128(1);
@@ -193,5 +452,46 @@ mod tests {
             Err("unsupported_api_version")
         ));
         assert!(matches!(Route::Ask.decode(&bytes), Err("invalid_request")));
+    }
+
+    #[test]
+    fn ask_decodes_an_optional_checkpoint_binding() {
+        let operation = Uuid::from_u128(1);
+        let result = Uuid::from_u128(2);
+        let plain =
+            serde_json::json!({"api_version":1,"operation_id":operation,"question":"Ready?"});
+        let Ok(Command::Ask { checkpoint, .. }) =
+            Route::Ask.decode(&serde_json::to_vec(&plain).unwrap())
+        else {
+            panic!("a plain question decodes");
+        };
+        assert_eq!(checkpoint, None);
+        let mut bound = plain.clone();
+        bound["checkpoint"] = serde_json::json!({"result_id":result,"revision":"a".repeat(64)});
+        let Ok(Command::Ask { checkpoint, .. }) =
+            Route::Ask.decode(&serde_json::to_vec(&bound).unwrap())
+        else {
+            panic!("a checkpoint question decodes");
+        };
+        let checkpoint = checkpoint.unwrap();
+        assert_eq!(checkpoint.result_id, result);
+        assert_eq!(checkpoint.signoff, Signoff::Comment);
+        for bad in [
+            serde_json::json!({"result_id":result,"revision":"A".repeat(64)}),
+            serde_json::json!({"result_id":result,"revision":"a".repeat(63)}),
+            serde_json::json!({"result_id":Uuid::nil(),"revision":"a".repeat(64)}),
+            serde_json::json!({"result_id":result,"revision":"a".repeat(64),"signoff":"maybe"}),
+            serde_json::json!({"result_id":result,"revision":"a".repeat(64),"extra":1}),
+        ] {
+            let mut body = plain.clone();
+            body["checkpoint"] = bad.clone();
+            assert!(
+                matches!(
+                    Route::Ask.decode(&serde_json::to_vec(&body).unwrap()),
+                    Err("invalid_request")
+                ),
+                "{bad}"
+            );
+        }
     }
 }

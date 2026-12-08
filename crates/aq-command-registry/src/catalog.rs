@@ -127,6 +127,7 @@ pub fn catalog() -> Vec<CommandSpec> {
     ]
     .concat();
     commands.extend(settings::commands());
+    commands.extend(operations::held_slot_diagnostics());
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {
@@ -150,6 +151,18 @@ pub fn catalog() -> Vec<CommandSpec> {
             path: "/v1/supervisor/owner/api/platform/diagnostics",
             ..owner
         });
+    }
+    // Global only, as platform.diagnostics: the bridge refuses a project
+    // supervisor because these paths name no project.
+    for c in commands.iter_mut() {
+        let path = match c.name {
+            "supervisor.owner_escalate" => "/v1/supervisor/owner/api/owner-escalations",
+            "supervisor.owner_escalation.show" => {
+                "/v1/supervisor/owner/api/owner-escalations/{decision_id}/revisions/{revision}"
+            }
+            _ => continue,
+        };
+        c.supervisor = c.owner.map(|owner| Route { path, ..owner });
     }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());

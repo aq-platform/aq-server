@@ -90,6 +90,11 @@ impl CatalogProfile {
         if self.is_delivery() {
             allowed.extend(HOST10_DELIVERY_CAPABILITIES.iter().map(|c| c.to_string()));
         }
+        // Every namespace that takes them: each host catalog has operation.get.
+        #[cfg(feature = "research_loops")]
+        if self.is_host() {
+            allowed.extend(RESEARCH_CAPABILITIES.iter().map(|c| c.to_string()));
+        }
         allowed
     }
     pub fn authority(
