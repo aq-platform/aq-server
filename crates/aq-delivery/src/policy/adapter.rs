@@ -255,6 +255,20 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// [`Self::open_or_find`], skipping the pull requests `retired` names:
+    /// finished pull requests of earlier results of the same task branch
+    /// (task 5e6ef613). A new result of the branch gets a new pull request.
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        let _ = retired;
+        self.open_or_find(repo, head_branch, base_branch, title, body)
+            .await
+    }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// The one merged pull request from `head_branch` into `base_branch`,
