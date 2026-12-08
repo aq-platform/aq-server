@@ -42,6 +42,7 @@ pub async fn fence(
     crate::read::owner(tx, current.actor_id).await.map(Some)
 }
 
+mod activity;
 mod attempts;
 mod questions;
 
@@ -94,6 +95,7 @@ async fn project_body(
     }
     if attempts::authorize(pool, project, method, uri.path()).await?
         || attempts::authorize_routes(pool, project, method, uri.path()).await?
+        || activity::authorize(pool, project, method, uri.path()).await?
     {
         return Ok(body);
     }
