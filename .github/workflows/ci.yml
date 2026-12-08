@@ -1,6 +1,7 @@
 name: ci
 
 on:
+  workflow_dispatch:
   pull_request:
   # The merge queue's group commits must report every required check.
   merge_group:
@@ -24,7 +25,8 @@ jobs:
   lint:
     name: fmt and clippy
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Allow cold runners to finish all four clippy feature configurations.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
