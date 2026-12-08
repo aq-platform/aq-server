@@ -23,12 +23,9 @@ mod git;
 mod host;
 mod renumber;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
-<<<<<<< HEAD
 mod requeue;
-=======
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
->>>>>>> refs/remotes/central/main
 
 pub use git::{
     GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
@@ -597,19 +594,16 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
-<<<<<<< HEAD
             Ok(MergeOutcome::NotMergeable { message })
                 if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
             {
                 done(Completion::invalid_merge_commit_unrecovered(message))
             }
-=======
             Ok(MergeOutcome::QueueRemovedManually { actor }) => done(Completion {
                 diagnostic: Some("merge_queue_manual_removal"),
                 detail: actor,
                 ..Completion::new("not_mergeable", json!({}))
             }),
->>>>>>> refs/remotes/central/main
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }

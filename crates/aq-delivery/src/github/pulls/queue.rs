@@ -6,11 +6,7 @@ use super::merge::MergeTarget;
 use super::*;
 use chrono::{DateTime, Utc};
 
-<<<<<<< HEAD
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt beforeCommit{oid}}}}}}}";
-=======
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt actor{login} beforeCommit{oid}}}}}}}";
->>>>>>> refs/remotes/central/main
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
 #[derive(Deserialize)]
 struct Look {
@@ -63,12 +59,7 @@ struct Commit {
 enum Since<'a> {
     Nothing,
     Added,
-    /// The removal's reason and the merge group commit it names.
-<<<<<<< HEAD
     Removed(&'a QueueEvent),
-=======
-    Removed(&'a str, Option<&'a str>, Option<&'a str>),
->>>>>>> refs/remotes/central/main
 }
 impl QueuedPull {
     // shortcut: compares GitHub's clock with the host's; a removal within the
@@ -77,18 +68,8 @@ impl QueuedPull {
     fn since(&self, since_ms: i64) -> Since<'_> {
         match self.timeline_items.nodes.last() {
             Some(event) if event.created_at.timestamp_millis() >= since_ms => {
-<<<<<<< HEAD
                 match event.kind.as_str() {
                     "RemovedFromMergeQueueEvent" => Since::Removed(event),
-=======
-                let group = event.before_commit.as_ref().map(|c| c.oid.as_str());
-                match (event.kind.as_str(), event.reason.as_deref()) {
-                    ("RemovedFromMergeQueueEvent", reason) => Since::Removed(
-                        reason.unwrap_or(""),
-                        group,
-                        event.actor.as_ref().map(|a| a.login.as_str()),
-                    ),
->>>>>>> refs/remotes/central/main
                     _ => Since::Added,
                 }
             }
@@ -205,14 +186,7 @@ impl MergeTarget<'_> {
         ) {
             // A live entry may belong to a newer enqueue than this operation.
             (true, _) | (false, Since::Added) => MergeOutcome::Queued,
-<<<<<<< HEAD
             (false, Since::Removed(event)) => self.removed(s, event).await?,
-=======
-            (false, Since::Removed("manual", _, actor)) => MergeOutcome::QueueRemovedManually {
-                actor: actor.map(str::to_owned),
-            },
-            (false, Since::Removed(reason, group, _)) => self.removed(s, reason, group).await?,
->>>>>>> refs/remotes/central/main
             (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
                 message: "the merge queue wait ended before it was enqueued".into(),
             },
@@ -220,7 +194,6 @@ impl MergeTarget<'_> {
         };
         Ok(Some(outcome))
     }
-<<<<<<< HEAD
 
     async fn recovery_queue(
         &self,
@@ -261,30 +234,14 @@ impl MergeTarget<'_> {
             Err(e) => Err(e),
         }
     }
-    async fn dequeue(&self, s: &Session<'_>, id: &str) -> GitHubResult<MergeOutcome> {
-        match s.graphql::<Value>(DEQUEUE, json!({"id": id})).await {
-            Ok(_) => Ok(MergeOutcome::NotMergeable {
-                message: "the merge queue did not merge it before the deadline".into(),
-            }),
-            // GitHub is merging it already: the next look sees the merge.
-            Err(GitHubApiError::Invalid { .. }) => Ok(MergeOutcome::Queued),
-            Err(e) => Err(e),
-        }
-    }
     async fn removed(&self, s: &Session<'_>, event: &QueueEvent) -> GitHubResult<MergeOutcome> {
         Ok(match event.reason.as_deref().unwrap_or("") {
-=======
-    async fn removed(
-        &self,
-        s: &Session<'_>,
-        reason: &str,
-        group: Option<&str>,
-    ) -> GitHubResult<MergeOutcome> {
-        Ok(match reason {
->>>>>>> refs/remotes/central/main
             // The queue records the merge before the pull request reads merged.
             "merged" => MergeOutcome::Queued,
             "merge_conflict" => MergeOutcome::Conflict,
+            "manual" => MergeOutcome::QueueRemovedManually {
+                actor: event.actor.as_ref().map(|actor| actor.login.clone()),
+            },
             // GitHub could not build the merge group commit; the head itself is fine.
             "invalid_merge_commit" => MergeOutcome::InvalidMergeCommit(QueueRemoval {
                 id: event

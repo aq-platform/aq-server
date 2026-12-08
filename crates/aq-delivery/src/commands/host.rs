@@ -825,6 +825,14 @@ impl MergeStep<'_> {
             };
             let sha = match recovery.advance(pool, guard, recorded.as_ref()).await? {
                 super::MergeAttempt::Confirmed(sha) => sha,
+                super::MergeAttempt::Unconfirmed(Step::Done(completion))
+                    if completion.output["reason"] == "head_changed" =>
+                {
+                    return Ok(Some(Step::Done(super::checks::moved_head(
+                        "not_mergeable",
+                        "The PR head changed after the merge was pinned.",
+                    ))));
+                }
                 super::MergeAttempt::Unconfirmed(step) => return Ok(Some(step)),
                 _ => return Err(DeliveryError::Protocol),
             };
@@ -891,64 +899,6 @@ impl MergeStep<'_> {
         };
         Continue((delivery, target))
     }
-<<<<<<< HEAD
-=======
-    // A failed confirmation either produces a final/retry step or waits for a concurrent evidence insert.
-    async fn confirm(
-        &self,
-        pool: &PgPool,
-        (delivery, target): (&Delivery, &DeliveryTarget),
-        (pr, current): (u64, &Value),
-    ) -> Result<std::ops::ControlFlow<Option<Step>>, DeliveryError> {
-        let request = self.frozen.request;
-        let method = request["method"]
-            .as_str()
-            .ok_or(DeliveryError::InvalidInput("method"))?;
-        let (head, pin) = self.heads()?;
-        let sha = match delivery
-            .merge_on_github(
-                target,
-                pr,
-                MergeGuard {
-                    method: merge_method(method),
-                    expected_head: pin,
-                    result_head: Some(head),
-                    queue: self.frozen.queue_wait(self.now_ms),
-                    check_log_bytes: request["check_log_bytes"].as_u64().unwrap_or(0),
-                },
-            )
-            .await
-        {
-            super::MergeAttempt::Confirmed(sha) => sha,
-            super::MergeAttempt::Unconfirmed(Step::Done(completion))
-                if completion.output["reason"] == "head_changed" =>
-            {
-                return Ok(std::ops::ControlFlow::Break(Some(Step::Done(
-                    super::checks::moved_head(
-                        "not_mergeable",
-                        "The PR head changed after the merge was pinned.",
-                    ),
-                ))));
-            }
-            super::MergeAttempt::Unconfirmed(step) => {
-                return Ok(std::ops::ControlFlow::Break(Some(step)));
-            }
-        };
-        let number = i64::try_from(pr).map_err(|_| DeliveryError::InvalidInput("number"))?;
-        let evidence = MergeEvidence {
-            number,
-            current,
-            head,
-            sha,
-        };
-        let inserted = self.record(pool, target, evidence).await?;
-        Ok(if inserted {
-            std::ops::ControlFlow::Continue(())
-        } else {
-            std::ops::ControlFlow::Break(None)
-        })
-    }
->>>>>>> refs/remotes/central/main
     async fn record(
         &self,
         pool: &PgPool,

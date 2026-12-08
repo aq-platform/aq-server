@@ -273,7 +273,8 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
     let first = event("first", AFTER, Some("invalid_merge_commit"));
     let added = event("retried", AFTER, None);
     let repeated = event("repeated", AFTER, Some("invalid_merge_commit"));
-    let removed = event("manual", AFTER, Some("manual"));
+    let mut removed = event("manual", AFTER, Some("manual"));
+    removed["actor"] = json!({"login": "maintainer"});
     let anchor = |id: &str| QueueRemoval {
         id: id.into(),
         created_at_ms: chrono::DateTime::parse_from_rfc3339(AFTER)
@@ -329,22 +330,24 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
     );
 
     let refreshed = sha('e');
-    let enqueue = QueueAction::Enqueue(&second_removal);
+    let enqueue_action = QueueAction::Enqueue(&second_removal);
     look(&refreshed, std::slice::from_ref(&old));
     assert_eq!(
-        merge(&refreshed, enqueue).await.unwrap(),
+        merge(&refreshed, enqueue_action).await.unwrap(),
         MergeOutcome::EnqueueDeferred
     );
-    look(&refreshed, &[repeated.clone(), removed]);
-    assert!(matches!(
-        merge(&refreshed, enqueue).await.unwrap(),
-        MergeOutcome::NotMergeable { .. }
-    ));
     look(&refreshed, std::slice::from_ref(&repeated));
-    mutation(&mock, "enqueue");
+    enqueue(&mock);
     assert_eq!(
-        merge(&refreshed, enqueue).await.unwrap(),
+        merge(&refreshed, enqueue_action).await.unwrap(),
         MergeOutcome::Queued
+    );
+    look(&refreshed, &[repeated.clone(), removed]);
+    assert_eq!(
+        merge(&refreshed, enqueue_action).await.unwrap(),
+        MergeOutcome::QueueRemovedManually {
+            actor: Some("maintainer".into()),
+        }
     );
     let enqueues: Vec<_> = graphql_bodies(&mock)
         .into_iter()

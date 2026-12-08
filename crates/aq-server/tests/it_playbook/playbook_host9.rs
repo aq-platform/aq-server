@@ -3336,7 +3336,6 @@ mod delivery {
                 _: &str,
                 wait: aq_delivery::QueueWait<'_>,
             ) -> GitHubResult<MergeOutcome> {
-<<<<<<< HEAD
                 if let Some(queue) = self.queue.lock().unwrap().as_mut() {
                     return Ok(queue.merge(
                         wait.action,
@@ -3345,13 +3344,12 @@ mod delivery {
                         *self.pr_state.lock().unwrap(),
                         &self.merge_sha.lock().unwrap(),
                     ));
-=======
+                }
                 if expected_head_sha != self.pr_head.lock().unwrap().as_str() {
                     return Ok(MergeOutcome::Refused {
                         reason: aq_delivery::MergeRefusal::HeadMoved,
                         message: "the PR head changed".into(),
                     });
->>>>>>> refs/remotes/central/main
                 }
                 self.log
                     .lock()

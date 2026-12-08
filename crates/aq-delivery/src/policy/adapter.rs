@@ -208,7 +208,6 @@ pub enum MergeOutcome {
     },
 }
 
-<<<<<<< HEAD
 /// The GitHub timeline event that anchors an invalid merge-commit recovery.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueRemoval {
@@ -216,11 +215,6 @@ pub struct QueueRemoval {
     pub created_at_ms: i64,
 }
 
-=======
-/// What a merge into a branch that requires a merge queue needs besides the
-/// head: when the operation began, so that only a removal from the queue
-/// after it counts, and whether the deadline for a new enqueue has passed.
->>>>>>> refs/remotes/central/main
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QueueAction<'a> {
     #[default]

@@ -8,15 +8,9 @@ use super::{
 };
 use super::{log_excerpt, log_tail};
 use crate::policy::{
-<<<<<<< HEAD
-    BaseProtection, BranchDeletion, Checks, ChecksState, GitHubAdapter, GitHubRepository,
-    MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState,
-    QueueAction, QueueRemoval, QueueWait, TaskPullRequest,
-=======
     BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, GitHubAdapter,
     GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
-    PullRequestState, QueueWait, TaskPullRequest,
->>>>>>> refs/remotes/central/main
+    PullRequestState, QueueAction, QueueRemoval, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
