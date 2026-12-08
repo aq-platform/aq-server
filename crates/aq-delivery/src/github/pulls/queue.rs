@@ -7,7 +7,7 @@ use super::merge::MergeTarget;
 use super::*;
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt beforeCommit{oid}}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt actor{login} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
 #[derive(Deserialize)]
 struct Look {
@@ -37,10 +37,15 @@ struct QueueEvent {
     kind: String,
     #[serde(default)]
     reason: Option<String>,
+    actor: Option<Actor>,
     created_at: DateTime<Utc>,
     /// On a removal for failed checks, the merge group commit the queue tested.
     #[serde(default)]
     before_commit: Option<Commit>,
+}
+#[derive(Deserialize)]
+struct Actor {
+    login: String,
 }
 #[derive(Deserialize)]
 struct Commit {
@@ -51,7 +56,7 @@ enum Since<'a> {
     Nothing,
     Added,
     /// The removal's reason and the merge group commit it names.
-    Removed(&'a str, Option<&'a str>),
+    Removed(&'a str, Option<&'a str>, Option<&'a str>),
 }
 impl QueuedPull {
     // shortcut: compares GitHub's clock with the host's; a removal within the
@@ -62,9 +67,11 @@ impl QueuedPull {
             Some(event) if event.created_at.timestamp_millis() >= since_ms => {
                 let group = event.before_commit.as_ref().map(|c| c.oid.as_str());
                 match (event.kind.as_str(), event.reason.as_deref()) {
-                    ("RemovedFromMergeQueueEvent", reason) => {
-                        Since::Removed(reason.unwrap_or(""), group)
-                    }
+                    ("RemovedFromMergeQueueEvent", reason) => Since::Removed(
+                        reason.unwrap_or(""),
+                        group,
+                        event.actor.as_ref().map(|a| a.login.as_str()),
+                    ),
                     _ => Since::Added,
                 }
             }
@@ -123,7 +130,10 @@ impl MergeTarget<'_> {
         ) {
             // A live entry may belong to a newer enqueue than this operation.
             (true, _) | (false, Since::Added) => MergeOutcome::Queued,
-            (false, Since::Removed(reason, group)) => self.removed(s, reason, group).await?,
+            (false, Since::Removed("manual", _, actor)) => MergeOutcome::QueueRemovedManually {
+                actor: actor.map(str::to_owned),
+            },
+            (false, Since::Removed(reason, group, _)) => self.removed(s, reason, group).await?,
             (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
                 message: "the merge queue wait ended before it was enqueued".into(),
             },

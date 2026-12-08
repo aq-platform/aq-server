@@ -113,10 +113,9 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
     // No failed checks recorded: the delivery playbook returns it as a merge conflict.
     assert!(c.pull_request.is_none());
     removed(&mock, "manual");
-    assert_eq!(
-        done(merge(&delivery, false, 0).await).outcome,
-        "not_mergeable"
-    );
+    let manual = done(merge(&delivery, false, 0).await);
+    assert_eq!(manual.outcome, "not_mergeable");
+    assert_eq!(manual.diagnostic, Some("merge_queue_manual_removal"));
     // A removal before this merge began is an earlier merge's: enqueue again.
     queued(
         &mock,
