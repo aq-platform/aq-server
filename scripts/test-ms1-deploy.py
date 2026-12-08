@@ -1,4 +1,5 @@
 """Deployment decisions against a fake host, plus a disposable local HTTP probe fixture."""
+import dataclasses
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
@@ -16,6 +17,8 @@ spec.loader.exec_module(deploy)
 
 REPO = "ghcr.io/aq-platform/aq-server"
 OLD, NEW = "a" * 40, "b" * 40
+NAMESPACE = "6f1f7c2e-0b5a-4c1d-9a7e-3d2b1c0a9f8e"
+ACTIVE = {"namespace": {"namespace_id": NAMESPACE}, "automatic_driver_state": "active"}
 OLD_REF, NEW_REF = f"{REPO}@sha256:{'1' * 64}", f"{REPO}@sha256:{'2' * 64}"
 
 
@@ -51,6 +54,9 @@ class FakeHost:
         self.now = 0.0
         self.calls = []
         self.fail_start_of = set()
+        # What `aq playbook status` answers on each read (the last repeats); a string is a 503 refusal.
+        self.playbook_answers = [ACTIVE]
+        self.playbook_reads = 0
         self.allocation_fault = None
 
     def pull(self, ref):
@@ -105,6 +111,13 @@ class FakeHost:
         labels = next(i for i in self.images.values() if i["Id"] == self.running)["Config"]["Labels"]
         return {"source_revision": labels[deploy.REVISION], "state_format": int(labels[deploy.STATE_FORMAT]),
                 "database": "ok", "dependencies": "ready"}
+
+    def playbook_status(self):
+        status = self.playbook_answers[min(self.playbook_reads, len(self.playbook_answers) - 1)]
+        self.playbook_reads += 1
+        if isinstance(status, str):
+            raise deploy.Failure(f"aq --local --origin exited 1: {status}")
+        return status
 
     def database_format(self):
         return self.db_format
@@ -669,3 +682,52 @@ def test_heartbeat_timestamp_comparison_handles_docker_precision_and_offsets():
     started = deploy.timestamp("2026-11-26T10:01:00.123456789Z")
     assert deploy.timestamp("2026-11-26T11:01:00.12+01:00") < started
     assert deploy.timestamp("2026-11-26T10:01:00.124Z") > started
+
+
+def with_namespace(cfg, value=NAMESPACE):
+    return dataclasses.replace(cfg, playbook_namespace=value)
+
+
+def test_without_an_installation_namespace_the_driver_is_not_read(cfg):
+    d, host = deployer(cfg)
+    d.apply()
+    assert host.playbook_reads == 0 and state(cfg)["current"]["image"] == NEW_REF
+
+
+def test_release_verification_requires_the_installation_driver_active(cfg):
+    d, host = deployer(with_namespace(cfg))
+    # Unavailable while the owner opens, then retrying, then active: waited for, not a failure.
+    retrying = {**ACTIVE, "automatic_driver_state": "retrying", "automatic_driver_reason": "collecting events"}
+    host.playbook_answers = ["playbooks unavailable: opening the engine", retrying, ACTIVE]
+    d.apply()
+    assert host.playbook_reads == 3
+    assert state(cfg)["current"]["image"] == NEW_REF and host.availability[0] == "on"
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ("playbooks unavailable: playbook owner startup refused: playbook namespace \"installation\" is refused: "
+     "project execution binding revision 93 has enabled=false", "binding revision 93 has enabled=false"),
+    ({"namespace": {"namespace_id": "00000000-0000-4000-8000-000000000000"}, "automatic_driver_state": "active"},
+     "not the installation namespace"),
+    ({**ACTIVE, "automatic_driver_state": "stopped"}, "driver is stopped"),
+])
+def test_an_unavailable_installation_driver_rolls_the_release_back(cfg, answer, reason):
+    d, host = deployer(with_namespace(cfg))
+    host.playbook_answers = [answer]
+    with pytest.raises(deploy.Failure, match="rolled back") as failed:
+        d.apply()
+    assert reason in str(failed.value)
+    s = state(cfg)
+    assert s["current"]["image"] == OLD_REF and NEW_REF in s["failed"] and s["needs_operator"] is None
+    assert reason in s["failed"][NEW_REF]
+    assert host.running == "sha256:old" and host.availability[0] == "on"
+
+
+def test_the_installation_namespace_must_be_a_uuid(cfg, tmp_path):
+    path = tmp_path / "ms1-deploy.toml"
+    text = path.read_text().replace("[compose]", 'playbook_namespace = "installation"\n[compose]')
+    path.write_text(text)
+    with pytest.raises(ValueError, match="playbook_namespace"):
+        deploy.Config.load(path)
+    path.write_text(text.replace('"installation"', f'"{NAMESPACE}"'))
+    assert deploy.Config.load(path).playbook_namespace == NAMESPACE
