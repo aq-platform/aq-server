@@ -158,6 +158,32 @@ fn refused(reason: &str) -> Outcome {
     }
 }
 
+/// Polls `future` as a task of its own, so an owner route called in process
+/// starts at the bottom of a worker stack instead of on top of the sweep, its
+/// lock transaction and timeouts (task 53ef2c08: the stacked frames overflowed
+/// the 2 MiB worker stack). Dropping the returned future aborts the task, as
+/// dropping `future` would cancel it; a panic resumes here as before.
+async fn on_own_task<F>(future: F) -> Result<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(tokio::spawn(future));
+    match (&mut task.0).await {
+        Ok(output) => Ok(output),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => Err(anyhow::anyhow!("recovery command task ended: {error}")),
+        },
+    }
+}
+
 pub(super) async fn run(
     state: &AppState,
     router: &Router,
@@ -339,13 +365,11 @@ pub(super) async fn run(
         attempt,
         publication: dispatch,
     };
-    let reply = RECOVERY
-        .scope(
-            recovery,
-            aq_supervisor_control::owner::DELEGATED_OWNER
-                .scope(user, router.clone().oneshot(request)),
-        )
-        .await?;
+    let reply = on_own_task(RECOVERY.scope(
+        recovery,
+        aq_supervisor_control::owner::DELEGATED_OWNER.scope(user, router.clone().oneshot(request)),
+    ))
+    .await??;
     let status = reply.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(reply.into_body(), 65_536).await?).unwrap_or_default();

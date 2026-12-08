@@ -505,23 +505,31 @@ async fn replay_supervisor_recovery() {
     );
 }
 
+/// Regression for the December 7 worker-thread stack overflows (task
+/// 53ef2c08): installer receipts, source and offer polls, admission capacity
+/// commands, supervisor recovery sweeps and diagnostics and swarm reads run
+/// concurrently on both listeners, as tasks on worker threads with exactly the
+/// production default stack. An overflow aborts the test process.
 #[test]
 fn supervisor_relief_rechecks_last_pins_before_a_new_start() {
-    // The setup fixture needs extra stack in debug builds. Requests, offer
-    // assembly and recovery run on the runtime's default-sized worker stacks.
+    // Only the fixture setup, which runs in `block_on` on this thread, needs
+    // extra stack in debug builds. Every server request, offer assembly and
+    // recovery sweep is a spawned task on a default-sized worker stack.
+    let peaks = Arc::<std::sync::Mutex<Vec<u64>>>::default();
+    let recorded = peaks.clone();
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(admission_relief());
+        .spawn(move || {
+            common::stack::default_runtime(2, recorded).block_on(admission_relief());
         })
         .unwrap()
         .join()
         .unwrap();
+    let peak = peaks.lock().unwrap().iter().copied().max();
+    eprintln!(
+        "peak resident worker stack: {peak:?} of {} bytes",
+        common::stack::DEFAULT
+    );
 }
 
 struct AdmissionListeners {
@@ -718,7 +726,9 @@ async fn admission_relief() {
     assert_eq!(reply["body"]["offers"], json!([]));
     common::native_offer::assembled(&worker).await;
 
-    let token = common::supervisor::supervisor_token(&env.f.state, &pool, Some(project)).await;
+    // The command is authenticated by the worker listener's own clock.
+    let token =
+        common::supervisor::supervisor_token(&worker.env.env.state, &pool, Some(project)).await;
     let command = |id| {
         listeners
             .http
