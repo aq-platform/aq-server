@@ -68,6 +68,7 @@ fn material_intelligence(f: &Fixture, path: &std::path::Path) -> IntelligenceCon
             kind: Default::default(),
             allowed_backends: aq_selection::default_allowed_backends(),
             credential: AuthorizedCredential {
+                kind: Default::default(),
                 profile: choice.credential_profile.clone(),
                 provider: choice.provider.clone(),
                 account_reference: choice.account_reference.clone(),

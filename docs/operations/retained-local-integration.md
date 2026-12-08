@@ -161,6 +161,17 @@ a live publication operation for the result (a running `branch.publish`,
 authorized `result.publication.redispatch` not yet sent). Wait for that
 operation to finish, or inspect it with `result.publication.show`.
 
+For a Git-granted result whose current attempt is held with
+`pull_request_head_changed`, an owner or supervisor can use
+`result.delivery.ancestry` to settle that exact retained result. AQ requires
+central Git to prove the retained head is in the latest synced main and
+requires passing CI on that main SHA. Later path contents do not participate
+in this decision. The ancestry receipt records
+`ancestry_basis: pull_request_head_changed` and the exact heads and CI.
+The supervisor sweep can use the same operation after collecting CI.
+Graph completion releases the held attempt and records a completed delivery
+decision. Existing human review and in-flight publication gates still apply.
+
 A verified external merge can supersede a queued first publication. Record the
 merge with `result.delivery.merged`, then attest CI on the latest synced main
 with `result.delivery.ancestry`. For the same result and destination, the

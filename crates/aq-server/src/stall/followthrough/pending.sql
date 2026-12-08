@@ -49,7 +49,8 @@ LEFT JOIN LATERAL (
 WHERE a.kind='profiled_v1' AND a.holds_task AND hot.state#>>'{stop,kind}'='stopped'
   AND hot.state->'revoked'='false'::jsonb AND hot.state->>'cancellation_id' IS NULL
   AND ($1::uuid IS NULL OR r.report_id=$1)
-  AND (d.result_id IS NULL OR (d.decision='held' AND d.reason='publication_stuck'))
+  AND (d.result_id IS NULL OR (d.decision='held' AND
+       (d.reason='publication_stuck' OR (g.attempt_id IS NOT NULL AND d.reason='pull_request_head_changed'))))
   AND NOT EXISTS (SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
   AND NOT EXISTS (SELECT 1 FROM task_holds_current x WHERE x.task_id=a.task_id)
   AND (auto.report_id IS NULL

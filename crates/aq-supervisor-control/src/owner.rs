@@ -45,6 +45,7 @@ pub async fn fence(
 mod activity;
 mod attempts;
 mod questions;
+mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
@@ -84,12 +85,22 @@ async fn project_body(
         .await
         .map_err(IntoResponse::into_response)?;
     let refusal = || {
-        aq_manual_sessions::Error(
+        crate::read::Refused(
             StatusCode::FORBIDDEN,
             "Project supervisor can act only on its own project",
         )
         .into_response()
     };
+    if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
+        return Err(aq_manual_sessions::Error(
+            StatusCode::FORBIDDEN,
+            "Project supervisors cannot operate hand-started sessions",
+        )
+        .into_response());
+    }
+    if sessions::authorize(pool, project, method, uri.path()).await? {
+        return Ok(body);
+    }
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
@@ -111,7 +122,9 @@ async fn project_body(
             .bind(project)
             .fetch_one(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
         if !owned {
             return Err(refusal());
         }
@@ -233,7 +246,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         async move {
             let permit = match auth(request.headers().clone()).await {
                 Ok(p) => p,
-                Err(e) => return e.into_response(),
+                Err(e) => return crate::read::Refused::from(e).into_response(),
             };
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);

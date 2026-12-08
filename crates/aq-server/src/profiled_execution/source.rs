@@ -7,11 +7,13 @@ use crate::{
 };
 use AppError::SourceObservation as Failure;
 use aq_admission::{ArtifactRef, ObjectFormat, ObjectId, SourceAdmission, SourceSelection};
-use aq_delivery::main_sync::MainSync;
+use aq_delivery::main_sync::{MainSync, RetainProgress};
 use aq_delivery::source_checks::Repository;
+use aq_machine_control::offer_assembly::TaskClaim;
 use aq_role_settings::refusals::SourceFailure;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use tracing::Instrument;
 use uuid::Uuid;
 #[track_caller]
 fn refused() -> AppError {
@@ -109,6 +111,9 @@ async fn ancestry_wait(
     task: Uuid,
     wait: DeliveryAncestryWait,
 ) -> AppError {
+    if let DeliveryAncestryWait::MainSyncFailed { failure } = wait {
+        return Failure(failure);
+    }
     let refusal = OfferRefusal::DeliveryAncestry { wait };
     tracing::info!(%task, %project, ?refusal, "waiting for delivery ancestry");
     if crate::role_settings::tables(state) {
@@ -195,6 +200,8 @@ pub(super) struct Observer<'a> {
     state: &'a AppState,
     project: &'a FrozenProjectBinding,
     policy: &'a ProjectPolicyRecord,
+    claim: Option<&'a TaskClaim>,
+    retain_progress: Option<&'a (dyn Fn(Uuid, RetainProgress) + Sync)>,
 }
 impl<'a> Observer<'a> {
     pub(super) fn new(
@@ -206,6 +213,8 @@ impl<'a> Observer<'a> {
             state,
             project,
             policy,
+            claim: None,
+            retain_progress: None,
         }
     }
     pub(super) async fn for_offer(
@@ -213,9 +222,46 @@ impl<'a> Observer<'a> {
         context: &TaskContext,
         enrolled: bool,
         recovered: Option<&RecoveredMain>,
+        claim: &'a TaskClaim,
     ) -> Result<OfferObservation, AppError> {
-        self.observe_source(None, enrolled, Some(context), recovered)
+        let state = self.state;
+        let progress = |operation, progress| match progress {
+            RetainProgress::Reading => claim.waiting_for_git("repo.retain_ref", operation),
+            RetainProgress::Recording => {
+                claim.waiting_for_git("recording retained main", operation)
+            }
+            RetainProgress::Retrying(reason) => {
+                if let Some(capture) = &state.store.scheduling_diagnostics {
+                    let assembly = claim.observation();
+                    capture.decision(
+                        assembly.poll_operation_id,
+                        Some(claim.task_id()),
+                        reason.code(),
+                        (state.clock)().timestamp_millis(),
+                        Some(Box::new(assembly)),
+                    );
+                }
+            }
+        };
+        let observer = Observer {
+            claim: Some(claim),
+            retain_progress: Some(&progress),
+            ..self
+        };
+        let assembly = claim.observation();
+        observer
+            .observe_source(None, enrolled, Some(context), recovered)
+            .instrument(tracing::info_span!(
+                "offer_source", task_id = %context.revision.task_id,
+                claim_id = %assembly.claim_id, poll_operation = %assembly.poll_operation_id,
+            ))
             .await
+    }
+
+    fn waiting_for(self, operation: &'static str) {
+        if let Some(claim) = self.claim {
+            claim.waiting_for(operation);
+        }
     }
     async fn recovered_source(
         self,
@@ -236,6 +282,7 @@ impl<'a> Observer<'a> {
         }
         let pool = &self.state.store.pool;
         let scope = sync.scope();
+        self.waiting_for("retained main evidence");
         let limits = aq_delivery::main_sync::limits(pool)
             .await
             .map_err(git_error)?;
@@ -267,6 +314,7 @@ impl<'a> Observer<'a> {
     ) -> Result<Option<Fixed>, AppError> {
         let task = context.revision.task_id;
         let pool = &self.state.store.pool;
+        self.waiting_for("prior source eligibility");
         let fresh = {
             let mut conn = pool.acquire().await.map_err(|_| AppError::Internal)?;
             aq_profiled_state::replacement_sql::unpublished_fresh_start(&mut conn, task)
@@ -288,6 +336,7 @@ impl<'a> Observer<'a> {
             &publication.target,
         );
         let follower = self.follower()?;
+        self.waiting_for("delivery limits");
         let limits = aq_delivery::main_sync::limits(pool)
             .await
             .map_err(git_error)?;
@@ -304,11 +353,15 @@ impl<'a> Observer<'a> {
             .as_ref()
             .ok_or(Failure(SourceFailure::GitServiceUnavailable))?;
         let clock = move || u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
-        Ok(aq_delivery::main_sync::MainFollower::new(
+        let follower = aq_delivery::main_sync::MainFollower::new(
             &state.store.pool,
             &runtime.config.git_socket,
             clock,
-        ))
+        );
+        Ok(match self.retain_progress {
+            Some(progress) => follower.with_progress(progress),
+            None => follower,
+        })
     }
 
     async fn prove_synced_ancestry(
@@ -318,6 +371,7 @@ impl<'a> Observer<'a> {
     ) -> Result<(), AppError> {
         let scope = synced.scope();
         let follower = self.follower()?;
+        self.waiting_for("prerequisite ancestry");
         let verified = async {
             selection::offer_ancestry(self.state, (&scope).into(), context, true)
                 .await?
@@ -352,6 +406,7 @@ impl<'a> Observer<'a> {
             state,
             project,
             policy,
+            ..
         } = self;
         let configured = state
             .config
@@ -398,16 +453,16 @@ impl<'a> Observer<'a> {
         offer: Option<&TaskContext>,
         recovered: Option<&RecoveredMain>,
     ) -> Result<OfferObservation, AppError> {
+        self.waiting_for("source read capacity");
         let _permit = source_permit().await?;
         let mut renewed = None;
         if offer.is_some() && !binding_current_at(self.project, self.now()?) {
             renewed = Some(self.refresh_binding().await?);
         }
-        let reader = Observer::new(
-            self.state,
-            renewed.as_ref().unwrap_or(self.project),
-            self.policy,
-        );
+        let reader = Observer {
+            project: renewed.as_ref().unwrap_or(self.project),
+            ..self
+        };
         reader.admit()?;
         #[cfg(feature = "research_loops")]
         let fixed = match offer {
@@ -464,6 +519,7 @@ impl<'a> Observer<'a> {
     }
 
     async fn refresh_binding(self) -> Result<FrozenProjectBinding, AppError> {
+        self.waiting_for("project source binding");
         let renewed =
             crate::project_bindings::refresh_source_binding(self.state, self.project).await?;
         let policy = self.policy.artifact().map_err(|_| AppError::Internal)?;
@@ -507,10 +563,7 @@ pub(super) async fn fence_policy<'e>(
 }
 
 fn git_error(error: aq_delivery::DeliveryError) -> AppError {
-    match error {
-        aq_delivery::DeliveryError::Database(error) => crate::error::db(error),
-        _ => Failure(SourceFailure::GitOperationFailed),
-    }
+    Failure(aq_delivery::main_sync::source_failure(&error))
 }
 
 fn fixed_main(synced: &MainSync) -> Result<Fixed, AppError> {

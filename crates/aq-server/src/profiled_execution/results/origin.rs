@@ -110,6 +110,8 @@ impl ResultOrigin {
 }
 /// Caller holds actual common node→attempt/hot locks. Stored history is read
 /// without requiring current launch allowlist or an unexpired execution grant.
+/// The history loads are boxed and take the history boxed: every settlement
+/// future that loads a result would otherwise embed them (task 53ef2c08).
 pub(super) async fn load_locked(
     tx: &mut Transaction<'_, Postgres>,
     node: Uuid,
@@ -121,7 +123,7 @@ pub(super) async fn load_locked(
         None => {
             initial_authority::require_legacy_origin_locked(tx, binding).await?;
             Ok(ResultOrigin::Legacy(Box::new(
-                legacy(tx, node, binding, recording).await?,
+                Box::pin(legacy(tx, node, binding, recording)).await?,
             )))
         }
         Some(phase_profile::Profile::Frozen) => {
@@ -131,7 +133,7 @@ pub(super) async fn load_locked(
                 return Err(conflict());
             };
             Ok(ResultOrigin::Frozen(Box::new(
-                frozen::load(tx, node, binding, *history).await?,
+                Box::pin(frozen::load(tx, node, binding, history)).await?,
             )))
         }
         Some(phase_profile::Profile::Refresh) => {
@@ -141,7 +143,7 @@ pub(super) async fn load_locked(
                 return Err(conflict());
             };
             Ok(ResultOrigin::Refresh(Box::new(
-                refresh::load(tx, node, binding, *history).await?,
+                Box::pin(refresh::load(tx, node, binding, history)).await?,
             )))
         }
     }

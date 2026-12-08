@@ -3615,6 +3615,7 @@ mod delivery {
                 report_id: result,
                 revision: oid('f'),
                 head: oid('a'),
+                checkpoint: None,
             };
             let merged = merge::Merged {
                 pull_request: 7,
@@ -4207,6 +4208,47 @@ mod delivery {
             sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
                 .bind(h.scope.project_id).execute(&pool).await.unwrap();
             assert!(h.service.initialize(h.f.actor).await.is_err());
+        }
+
+        /// The pause lifts only the host project's `enabled` check: another
+        /// owner, generation or catalog is still refused, and the paused
+        /// project's own results get no delivery target.
+        #[tokio::test]
+        async fn paused_namespace_project_still_refuses_owner_generation_catalog_and_own_delivery()
+        {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=binding||'{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.service.initialize_refusal().await.unwrap(), None);
+            assert!(h.service.initialize(Uuid::new_v4()).await.is_err());
+            for (generation, profile) in [(2, CatalogProfile::Host10), (1, CatalogProfile::Host9)] {
+                let mut namespace = h.service.namespace.clone();
+                namespace.generation = generation;
+                let keys = Arc::new(crate::playbook_fixtures::keyring());
+                let graph = h.graph.clone();
+                let other = Service::new_host2(
+                    &h.f.state, namespace, keys, profile, graph, None, None, None,
+                );
+                let mut other = other.await.unwrap();
+                other.installation_routing = true;
+                let refused = other.initialize(h.f.actor).await;
+                assert!(refused.is_err(), "generation {generation}, {profile:?}");
+            }
+            let demote = "UPDATE users SET role=$2 WHERE id=$1";
+            let role = |role: &'static str| sqlx::query(demote).bind(h.f.actor).bind(role);
+            role("viewer").execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            let why = h.service.initialize_refusal().await.unwrap().unwrap();
+            assert!(why.contains("is not an owner"), "{why}");
+            role("owner").execute(&pool).await.unwrap();
+            let host = aq_server::playbooks::host_adapters::ServerDelivery::new(h.f.state.clone());
+            assert!(host.target(h.scope.project_id).await.unwrap().is_none());
         }
 
         #[tokio::test]

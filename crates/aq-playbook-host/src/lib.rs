@@ -257,6 +257,10 @@ pub enum Request {
     ReconcileDelivery {
         intents: Vec<String>,
         scan_after: Option<String>,
+        /// Where the previous page stopped in the engine's recovery queue
+        /// (its dispatched and unknown operations): the answer's `queue_next`.
+        #[serde(default)]
+        queue_after: Option<String>,
         now_ms: i64,
     },
     Binding {
@@ -657,13 +661,14 @@ fn reconcile_delivery<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
     ids: &[String],
-    scan_after: Option<&str>,
+    (scan_after, queue_after): (Option<&str>, Option<&str>),
     now_ms: i64,
 ) -> Result<Value, Error> {
     use runner::transition::{TransitionOutcome, TransitionRequest};
-    let mut page = (Vec::new(), None);
+    let cursors = (scan_after, queue_after);
+    let mut page = RecoveryPage::default();
     let mut plan = |state: &mut runner::State| {
-        page = delivery_recovery_page(state, ids, scan_after, now_ms)?;
+        page = delivery_recovery_page(state, ids, cursors, now_ms)?;
         Ok(false)
     };
     let request = &mut TransitionRequest {
@@ -679,7 +684,7 @@ fn reconcile_delivery<S: Storage>(
             page = delivery_recovery_page(
                 &engine.snapshot().map_err(engine_error)?,
                 ids,
-                scan_after,
+                cursors,
                 now_ms,
             )
             .map_err(engine_error)?;
@@ -687,7 +692,12 @@ fn reconcile_delivery<S: Storage>(
         TransitionOutcome::Unchanged => {}
         TransitionOutcome::Committed { .. } => return Err(Error::Unknown),
     }
-    let (candidates, next_after) = page;
+    let RecoveryPage {
+        candidates,
+        next_after,
+        queue_next,
+        queued,
+    } = page;
     let mut count = 0;
     // The tasks whose routing run was retired for an unissued command: the
     // caller asks about them again.
@@ -705,8 +715,19 @@ fn reconcile_delivery<S: Storage>(
         let Some(answer) = host.reconcile_delivery(&intent) else {
             continue;
         };
-        let close = matches!(&answer, DispatchResult::Rejected { reason } if reason == DELIVERY_ADMISSION_EXPIRED);
-        if !close
+        // An operation the host still runs under the handle the engine holds:
+        // its completion event answers it. Recording the same acceptance again
+        // would only expire it again at the next drive, every quantum.
+        if queued.contains(&intent.id)
+            && matches!(&answer, DispatchResult::Accepted { handle } if intent.handle.as_ref() == Some(handle))
+        {
+            continue;
+        }
+        let closure = match &answer {
+            DispatchResult::Rejected { reason } if delivery_closed(&intent, reason) => Some(reason),
+            _ => None,
+        };
+        if closure.is_none()
             && !matches!(
                 answer,
                 DispatchResult::Accepted { .. } | DispatchResult::Completed { .. }
@@ -715,7 +736,8 @@ fn reconcile_delivery<S: Storage>(
             continue;
         }
         let at = host.transition_time(now_ms).max(now_ms);
-        if !close || intent.reason.as_deref() != Some(DELIVERY_ADMISSION_EXPIRED) {
+        let close = closure.is_some();
+        if closure.is_none_or(|reason| intent.reason.as_ref() != Some(reason)) {
             engine
                 .record_result(&intent.id, answer, at)
                 .map_err(engine_error)?;
@@ -729,10 +751,21 @@ fn reconcile_delivery<S: Storage>(
         }
         count += 1;
     }
-    Ok(serde_json::json!({"reconciled":count,"next_after":next_after,"retired_tasks":retired}))
+    Ok(
+        serde_json::json!({"reconciled":count,"next_after":next_after,
+        "queue_next":queue_next,"retired_tasks":retired}),
+    )
 }
 
 pub const DELIVERY_ADMISSION_EXPIRED: &str = "delivery_request_expired_before_admission";
+
+/// Recovery found a definite refusal in the host ledger for this read.
+pub const DELIVERY_READ_REFUSED: &str = "delivery_read_refused";
+
+fn delivery_closed(intent: &Intent, reason: &str) -> bool {
+    reason == DELIVERY_ADMISSION_EXPIRED
+        || (intent.command.name == "work.read" && reason == DELIVERY_READ_REFUSED)
+}
 
 /// The reason a host gives when it refuses a command because the command's
 /// deadline had passed before the host started it. Nothing was done, so a
@@ -745,18 +778,43 @@ pub const HOST_DEADLINE_EXPIRED: &str = "command deadline expired before host di
 /// transaction may have been made, so nothing may be retired on this reason.
 pub const HOST_DEADLINE_ELAPSED: &str = "command deadline elapsed during host dispatch";
 
+/// One page of delivery operations to reconcile, and where the next page
+/// continues the engine scan and the recovery queue.
+#[derive(Default)]
+struct RecoveryPage {
+    candidates: Vec<Intent>,
+    next_after: Option<String>,
+    queue_next: Option<String>,
+    /// The candidates only the recovery queue named.
+    queued: BTreeSet<String>,
+}
+
+/// The most operations one page takes from the engine's recovery queue.
+const QUEUED_PER_PAGE: usize = 4;
+
+/// The delivery operations to reconcile: the ledger's `ids`, then the
+/// dispatched or unknown operations in the engine's own recovery queue, then
+/// expired ones from a bounded scan of every intent. The recovery queue holds
+/// exactly the operations whose outcome the engine lost (a publication whose
+/// reply was lost or whose deadline elapsed while it ran), so they are found
+/// in the next quantum. Before task 5d1e2f30 they were found only when the
+/// ledger's rotation or the scan of every intent reached them, which can take
+/// hours, and the result waited for a manual `playbook.driver.recover`.
 fn delivery_recovery_page(
     state: &runner::State,
     ids: &[String],
-    after: Option<&str>,
+    (after, queue_after): (Option<&str>, Option<&str>),
     now_ms: i64,
-) -> runner::Result<(Vec<Intent>, Option<String>)> {
+) -> runner::Result<RecoveryPage> {
     const SCAN: usize = 32;
     let mut candidates = reconcilable_delivery(state, ids)?;
+    let ledger = candidates.len();
+    let queue_next = queued_delivery(state, &mut candidates, queue_after)?;
+    let queued = candidates[ledger..].iter().map(|i| i.id.clone()).collect();
     let keys = state.intents.keys_after(after, SCAN);
     let mut expired = 0;
     for key in &keys {
-        if ids.contains(key) {
+        if candidates.iter().any(|taken| &taken.id == key) {
             continue;
         }
         if let Some(intent) = reconcilable_delivery(state, std::slice::from_ref(key))?.pop()
@@ -765,12 +823,54 @@ fn delivery_recovery_page(
             candidates.push(intent);
             expired += 1;
             if expired == 4 {
-                return Ok((candidates, Some(key.clone())));
+                return Ok(RecoveryPage {
+                    candidates,
+                    next_after: Some(key.clone()),
+                    queue_next,
+                    queued,
+                });
             }
         }
     }
     let next = (keys.len() == SCAN).then(|| keys.last().cloned()).flatten();
-    Ok((candidates, next))
+    Ok(RecoveryPage {
+        candidates,
+        next_after: next,
+        queue_next,
+        queued,
+    })
+}
+
+/// Adds up to [`QUEUED_PER_PAGE`] reconcilable delivery operations from the
+/// engine's recovery queue after `after` to `candidates`; the cursor where the
+/// next page continues (`None`: the queue's end, start again).
+fn queued_delivery(
+    state: &runner::State,
+    candidates: &mut Vec<Intent>,
+    after: Option<&str>,
+) -> runner::Result<Option<String>> {
+    let Some(scopes) = state.indexes.effects.get(EffectQueueKind::Recovery.key()) else {
+        return Ok(None);
+    };
+    let queued: BTreeSet<&String> = scopes
+        .values()
+        .flatten()
+        .filter(|id| after.is_none_or(|after| id.as_str() > after))
+        .collect();
+    let mut taken = 0;
+    for id in queued {
+        if candidates.iter().any(|taken| &taken.id == id) {
+            continue;
+        }
+        if let Some(intent) = reconcilable_delivery(state, std::slice::from_ref(id))?.pop() {
+            candidates.push(intent);
+            taken += 1;
+            if taken == QUEUED_PER_PAGE {
+                return Ok(Some(id.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Commands that durably admit an asynchronous delivery operation before doing any external work.
@@ -922,7 +1022,10 @@ fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Resul
         if !DELIVERY_RECOVERY_COMMANDS.contains(&intent.command.name.as_str())
             || !(blocked_rejection
                 || (intent.status == IntentStatus::Rejected
-                    && intent.reason.as_deref() == Some(DELIVERY_ADMISSION_EXPIRED))
+                    && intent
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| delivery_closed(intent, reason)))
                 || matches!(
                     intent.status,
                     IntentStatus::Dispatched | IntentStatus::Unknown

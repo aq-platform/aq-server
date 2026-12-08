@@ -71,20 +71,22 @@ pub struct Transition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
-    /// Waiting on a dependency or held.
+    /// Not currently eligible, for example waiting on a dependency.
     Waiting,
     /// Eligible to be offered.
     Ready,
-    /// An attempt has started on it.
+    /// An attempt holds it or has started on it.
     PickedUp,
     Completed,
+    Canceled,
 }
 
 /// What was read of a waiting task, for [`TaskState::of`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaiterFacts {
     pub completed: bool,
-    /// An attempt started after the cause began.
+    pub canceled: bool,
+    /// A current holding attempt started after the cause began.
     pub started: bool,
     /// An attempt holds the task.
     pub held: bool,
@@ -103,7 +105,9 @@ impl TaskState {
     pub fn of(f: WaiterFacts) -> Self {
         if f.completed {
             Self::Completed
-        } else if f.started {
+        } else if f.canceled {
+            Self::Canceled
+        } else if f.started || f.held {
             Self::PickedUp
         } else if f.open && !f.held && !f.gated && f.unblocked {
             Self::Ready
@@ -114,7 +118,7 @@ impl TaskState {
 
     /// Whether [`WaiterFacts::unblocked`] decides the state.
     pub fn needs_readiness(f: WaiterFacts) -> bool {
-        !f.completed && !f.started && f.open && !f.held && !f.gated
+        !f.completed && !f.canceled && !f.started && f.open && !f.held && !f.gated
     }
 }
 
@@ -223,11 +227,6 @@ pub struct Affected {
     pub ready_at_ms: Option<u64>,
     pub picked_up_at_ms: Option<u64>,
 }
-impl Affected {
-    fn picked_up(&self) -> bool {
-        self.picked_up_at_ms.is_some()
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -283,6 +282,9 @@ pub struct Finding {
     pub cause: Cause,
     pub owner: Actor,
     pub affected: BTreeMap<Uuid, Affected>,
+    /// Remember identities separately so a resolved finding can watch for readiness again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tracked_waiters: BTreeMap<Uuid, Option<Uuid>>,
     pub evidence: Vec<String>,
     pub status: Status,
     pub next_action: String,
@@ -606,6 +608,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         },
         owner,
         affected: BTreeMap::new(),
+        tracked_waiters: BTreeMap::new(),
         evidence: Vec::new(),
         status: Status::Recovering,
         next_action: "choose a recovery path".into(),
@@ -695,6 +698,9 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 f.next_action = format!("follow finding {into}");
             }
             (Status::Grouped { .. }, None) => {
+                // The upstream finding owns downstream pickup verification.
+                f.affected.clear();
+                f.tracked_waiters.clear();
                 f.status = Status::Resolved { at_ms: now };
                 f.next_action = "none: cleared with the cause it was grouped under".into();
             }
@@ -703,19 +709,39 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
     }
     let states: BTreeMap<Uuid, TaskState> = obs.tasks.iter().map(|v| (v.task, v.state)).collect();
     for f in ledger.findings.values_mut() {
-        for (task, a) in f.affected.iter_mut() {
-            if let Some(&state) = states.get(task) {
-                a.state = Some(state);
-                if matches!(
-                    state,
-                    TaskState::Ready | TaskState::PickedUp | TaskState::Completed
-                ) {
-                    a.ready_at_ms.get_or_insert(now);
-                }
-                if matches!(state, TaskState::PickedUp | TaskState::Completed) {
-                    a.picked_up_at_ms.get_or_insert(now);
-                }
+        // Older ledgers only have affected. Preserve those identities before
+        // dropping stale entries, including after the cause's edges disappear.
+        for (&task, a) in &f.affected {
+            f.tracked_waiters
+                .entry(task)
+                .and_modify(|project| *project = project.or(a.project))
+                .or_insert(a.project);
+        }
+        let settled = !obs.unsettled.contains(&f.cause.task) && holding(f, obs).is_none();
+        let pickup = matches!(f.status, Status::Verifying { .. } | Status::Resolved { .. });
+        f.affected.retain(|task, a| {
+            a.state = states.get(task).copied();
+            match a.state {
+                Some(TaskState::Completed | TaskState::Canceled | TaskState::PickedUp) => false,
+                Some(TaskState::Ready) => true,
+                _ => !pickup || !settled,
             }
+        });
+        for (&task, &project) in &f.tracked_waiters {
+            if states.get(&task) == Some(&TaskState::Ready) {
+                let a = f.affected.entry(task).or_insert(Affected {
+                    project,
+                    state: Some(TaskState::Ready),
+                    ready_at_ms: None,
+                    picked_up_at_ms: None,
+                });
+                a.ready_at_ms.get_or_insert(now);
+                a.picked_up_at_ms = None;
+            }
+        }
+        if matches!(f.status, Status::Resolved { .. }) && settled && !f.affected.is_empty() {
+            f.status = Status::Verifying { cleared_at_ms: now };
+            f.next_check_ms = now.saturating_add(policy.pickup_ms);
         }
         match f.status {
             Status::Recovering | Status::Escalated => {
@@ -895,9 +921,9 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         }
         return;
     }
-    if f.affected.values().all(Affected::picked_up) {
+    if f.affected.is_empty() {
         f.status = Status::Resolved { at_ms: now };
-        f.next_action = "none: the waiting tasks were picked up".into();
+        f.next_action = "none: no waiting task is ready and unplaced".into();
         notify(f, f.owner, "resolved", out);
         return;
     }
@@ -918,33 +944,12 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         return;
     }
     f.next_check_ms = now.saturating_add(policy.pickup_ms);
-    // Only a task that is ready now and still unplaced is late. A draft, a
-    // gated task or one with another unsatisfied blocker is waiting.
-    let ready: BTreeSet<Uuid> = obs
-        .tasks
-        .iter()
-        .filter(|v| v.state == TaskState::Ready)
-        .map(|v| v.task)
-        .collect();
+    // Reconciliation retained only currently ready and unplaced waiters.
     let late: Vec<(Uuid, Option<Uuid>)> = f
         .affected
         .iter()
-        .filter(|(task, a)| !a.picked_up() && ready.contains(task))
         .map(|(task, a)| (*task, a.project))
         .collect();
-    if late.is_empty() {
-        let waiting: Vec<String> = f
-            .affected
-            .iter()
-            .filter(|(_, a)| !a.picked_up())
-            .map(|(task, a)| format!("{task} ({:?})", a.state))
-            .collect();
-        f.next_action = format!(
-            "wait: the waiting tasks are not ready yet: {}",
-            waiting.join(", ")
-        );
-        return;
-    }
     let names: Vec<String> = late
         .iter()
         .map(|(task, _)| format!("{task} (Ready)"))

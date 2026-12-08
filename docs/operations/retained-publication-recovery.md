@@ -13,6 +13,44 @@ Agent grants are unchanged. The configured `source_retention.git_socket` must
 reach the **original** aq-git installation; a supervisor-host `operation.show`
 is a different journal. Its `not_found` says nothing about the push.
 
+## Bind a reported central receipt before first publication
+
+In the reported G11b case, the success report named a central import in
+`source_receipt_ids` and carried no push headers. The server wrote the
+`delivery_pushed_results` row only when it confirmed push headers, and
+enrolled settlement and publication both read their retained head from that
+table. The phase registry refresh path validated and stored the report and
+its stopped origin through the common report owner, leaving the central
+receipt unbound to delivery.
+
+Migration 0240 adds the receipt link to `delivery_pushed_results`. The
+common report writer binds the first confirmed checkpoint named in a
+successful delivery report when there is no recorded push or push conflict.
+The receipt must match the attempt, launch binding and admitted source.
+The delivery host publishes a candidate at that exact checkpoint under
+the existing forge lease.
+
+For an older, still-held result where `result.publication.show` replies
+`exact retained result not found`, an authorized owner or project supervisor
+can repair the binding and queue first publication with the recorded project,
+repository, report and revision. Use a fresh operation UUID and preserve it
+for retries of the same request.
+
+```sh
+aq run result.publication.redispatch \
+  --param project_id="$project" \
+  --param repository_id="$repository" \
+  --param report_id="$report" \
+  --param revision="$revision" \
+  --param operation_id="$operation" --json
+```
+
+The response returns `state: "queued"` and the bound checkpoint identity.
+Use `result.publication.show` to follow the delivery host's first dispatch.
+The report and its revision are reused. Git must still be able to resolve
+the retained checkpoint, and the normal delivery holds and forge lease
+apply. A missing or unconfirmed receipt leaves the result unavailable.
+
 ## Read the original request and journal
 
 First read `result.review.show` for the exact report digest. That authenticated
@@ -407,9 +445,10 @@ aq run result.delivery.merged \
   --param pull_request=32 --param operation_id=$(uuidgen) --json
 ```
 
-`pull_request` is optional. AQ itself reads the forge (no write): the one
-merged pull request from `aq/<task>` into the onboarded default branch, and
-that branch's protection. It refuses unless all of these hold:
+AQ reads the forge and the onboarded default branch's protection. Omit
+`pull_request` to find the merged pull request from `aq/<task>`. Supply its
+number to identify a merge from another branch in the same repository
+(for example, `recover/<task>`). All of these conditions apply:
 
 - the exact current result of a stopped Git-granted attempt that still holds
   its task, at the named attempt and assignment generation, with no
@@ -417,15 +456,18 @@ that branch's protection. It refuses unless all of these hold:
 - the project's current delivery target is the result's repository and
   binding generation;
 - the base is protected (classic protection or an active ruleset)
-  (`base_not_protected`), the pull request merged from the task branch into it
-  (`wrong_target`, `no_merged_pull_request`, `pull_request_differs`) and
+  (`base_not_protected`), the pull request merged into it
+  (`wrong_target`, `no_merged_pull_request`) and
   GitHub reports its merge commit (`no_merge_commit`);
-- the merged head is the exact retained commit, or, for a branch updated
-  with main, central aq-git proves that the merge is on the synced main
-  (`merge_not_in_synced_main`), that the merged head contains the retained
-  commit (`retained_head_not_merged`) and that every change of the retained
-  result survived the update, judged as `result.delivery.ancestry` judges
-  it (`delivered_change_reverted`, `delivery_unverifiable`).
+- for the task branch, the merged head is the exact retained commit. If the
+  branch was updated with main, central aq-git verifies that the merge is on
+  synced main (`merge_not_in_synced_main`), the merged head contains the
+  retained commit (`retained_head_not_merged`) and the retained change
+  survived the update (`delivered_change_reverted`, `delivery_unverifiable`);
+- for a named pull request from another branch, central aq-git proves that
+  its head and merge commit both contain the exact retained commit and that
+  its merge commit is on synced main. The receipt records the named pull
+  request and its merge SHA with `fit: alternate_branch`.
 
 A verified merge is recorded once per result: the same
 `delivery_merge_evidence` the playbook's own merge records (with the retained

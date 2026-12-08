@@ -1348,6 +1348,71 @@
   },
   {
     "args": [
+      "settings",
+      "list",
+      "--prefix",
+      "global.intelligence"
+    ],
+    "calls": [
+      {
+        "body": {
+          "params": {
+            "prefix": "global.intelligence"
+          }
+        },
+        "method": "POST",
+        "path": "/api/v1/commands/settings.list"
+      }
+    ],
+    "mode": "owner"
+  },
+  {
+    "args": [
+      "settings",
+      "get",
+      "global.intelligence.profiles.standard-high"
+    ],
+    "calls": [
+      {
+        "body": {
+          "params": {
+            "key": "global.intelligence.profiles.standard-high"
+          }
+        },
+        "method": "POST",
+        "path": "/api/v1/commands/settings.get"
+      }
+    ],
+    "mode": "owner"
+  },
+  {
+    "args": [
+      "settings",
+      "set",
+      "global.intelligence.profiles.standard-high",
+      "--expected-revision",
+      "7",
+      "--value",
+      "null"
+    ],
+    "calls": [
+      {
+        "body": {
+          "operation_id": "<new-1>",
+          "params": {
+            "expected_revision": "7",
+            "key": "global.intelligence.profiles.standard-high",
+            "value": null
+          }
+        },
+        "method": "POST",
+        "path": "/api/v1/commands/settings.set"
+      }
+    ],
+    "mode": "owner"
+  },
+  {
+    "args": [
       "run",
       "task.cancel",
       "--subject",

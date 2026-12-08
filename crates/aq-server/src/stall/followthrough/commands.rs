@@ -159,6 +159,32 @@ fn refused(reason: &str) -> Outcome {
     }
 }
 
+/// Polls `future` as a task of its own, so an owner route called in process
+/// starts at the bottom of a worker stack instead of on top of the sweep, its
+/// lock transaction and timeouts (task 53ef2c08: the stacked frames overflowed
+/// the 2 MiB worker stack). Dropping the returned future aborts the task, as
+/// dropping `future` would cancel it; a panic resumes here as before.
+async fn on_own_task<F>(future: F) -> Result<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(tokio::spawn(future));
+    match (&mut task.0).await {
+        Ok(output) => Ok(output),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => Err(anyhow::anyhow!("recovery command task ended: {error}")),
+        },
+    }
+}
+
 pub(super) async fn run(
     state: &AppState,
     router: &Router,
@@ -200,7 +226,8 @@ pub(super) async fn run(
     let current = observe::pending(pool, Some(*subject))
         .await?
         .pop()
-        .filter(|row| row.project == *project && row.task == *task);
+        .filter(|row| row.project == *project && row.task == *task)
+        .filter(|row| !row.head_held() || command == "result.delivery.ancestry");
     let (payload, attempt, dispatch) = if let Some((
         owner,
         attempt,
@@ -221,7 +248,9 @@ pub(super) async fn run(
                USING (report_id,attempt_id)
              WHERE x.report_id=$1 AND x.attempt_id=$2 AND s.disposition='confirmed'
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=x.report_id
-                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')))",
+                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')
+                            AND ((d.decision,d.reason) IS DISTINCT FROM ('held','pull_request_head_changed')
+                                 OR x.evidence->>'ancestry_basis' IS DISTINCT FROM 'pull_request_head_changed')))",
         ).bind(subject).bind(attempt).fetch_one(pool).await?;
         if !finalize_ancestry && (current.is_none() || (!active && !replay_ancestry)) {
             // The observation changed after journaling. Check receipts retained by
@@ -343,13 +372,11 @@ pub(super) async fn run(
         attempt,
         publication: dispatch,
     };
-    let reply = RECOVERY
-        .scope(
-            recovery,
-            aq_supervisor_control::owner::DELEGATED_OWNER
-                .scope(user, router.clone().oneshot(request)),
-        )
-        .await?;
+    let reply = on_own_task(RECOVERY.scope(
+        recovery,
+        aq_supervisor_control::owner::DELEGATED_OWNER.scope(user, router.clone().oneshot(request)),
+    ))
+    .await??;
     let status = reply.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(reply.into_body(), 65_536).await?).unwrap_or_default();
@@ -544,9 +571,22 @@ fn refusal_reason(status: StatusCode, body: &Value) -> String {
     }
 }
 
+/// `reconciled` counts the operations recovery moved on (task 5d1e2f30); a
+/// receipt that moved none is refused with the first reason it gives.
 fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
     match body["reconciled"].as_u64() {
-        Some(0) => Ok(refused("the driver found no operations to reconcile")),
+        Some(0) => {
+            let first = &body["unresolved"][0];
+            Ok(refused(&match first["reason"].as_str() {
+                Some(reason) => format!(
+                    "the driver advanced no operation: {} {} is {}: {reason}",
+                    first["command"].as_str().unwrap_or("operation"),
+                    first["operation"].as_str().unwrap_or_default(),
+                    first["status"].as_str().unwrap_or("unresolved"),
+                ),
+                None => "the driver found no operations to reconcile".into(),
+            }))
+        }
         Some(_) => Ok(Outcome::Done),
         None => anyhow::bail!("driver recovery receipt omitted its count"),
     }
@@ -567,6 +607,13 @@ mod tests {
             Outcome::Done
         );
         assert!(driver_recovery_outcome(&json!({})).is_err());
+        let stuck = json!({"reconciled":0,"attempted":1,"unresolved":[{
+            "operation":"intent-1","command":"branch.publish","status":"unknown",
+            "reason":"operation expired"}]});
+        let Outcome::Refused { reason } = driver_recovery_outcome(&stuck).unwrap() else {
+            panic!("an attempt that moved nothing is refused");
+        };
+        assert!(reason.contains("branch.publish intent-1 is unknown: operation expired"));
     }
 
     #[test]
