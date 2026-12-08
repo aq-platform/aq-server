@@ -4,4 +4,4 @@ ALTER TABLE research_batches ADD COLUMN graph_plan JSONB;
 
 CREATE UNIQUE INDEX research_batches_one_open ON research_batches (loop_id) WHERE state <> 'finished';
 
-UPDATE meta SET value='236' WHERE key='state_format_version';
+UPDATE meta SET value='239' WHERE key='state_format_version';
