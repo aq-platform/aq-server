@@ -125,7 +125,7 @@ async fn a_behind_green_pr_is_refreshed_checked_again_and_merged_at_the_new_head
 }
 
 #[tokio::test]
-async fn a_head_that_is_not_a_recorded_refresh_of_the_result_is_not_accepted() {
+async fn an_unverified_head_is_never_used_for_checks_or_merge() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
     // A pending refresh from b, but 3's parents are not [b, a base commit].
@@ -133,14 +133,16 @@ async fn a_head_that_is_not_a_recorded_refresh_of_the_result_is_not_accepted() {
     for parents in [&['b', 'e'][..], &['d', 'b'], &['b']] {
         mock.reply(200, vec![], at('3', 'd', "clean"));
         mock.reply(200, vec![], commit('3', parents));
+        mock.reply(503, vec![], json!({"message":"comparison unavailable"}));
         let run = wait(&delivery, pending.clone()).await;
         assert_eq!((run.step, run.refreshed), (None, None), "{parents:?}");
     }
-    // No refresh recorded: GitHub is not even asked about 1.
+    // No recorded refresh and no ancestry proof.
     mock.reply(200, vec![], at('1', 'd', "clean"));
+    mock.reply(503, vec![], json!({"message":"comparison unavailable"}));
     let run = wait(&delivery, json!({"allow": true})).await;
     assert_eq!((run.step, run.refreshed), (None, None));
-    assert!(!mock.seen().iter().any(|r| r.path.ends_with(&sha('1'))));
+    assert!(!mock.seen().iter().any(|r| r.path.ends_with("/check-runs")));
     // A merge for b without a recorded refresh head refuses the moved head.
     mock.reply(200, vec![], at('1', 'd', "clean"));
     let c = merge(&delivery, None).await;
@@ -334,7 +336,12 @@ async fn a_held_behind_green_pr_rejoins_only_under_a_merge_queue() {
         mock.reply(200, vec![], green());
         mock.reply(200, vec![], no_statuses());
         let passed = delivery
-            .held_checks_passed(&target(), 7, &sha('b'), Some(&required[..]))
+            .held_head_ready(
+                &target(),
+                &json!({"pull_request":7,"required":required}),
+                &sha('b'),
+                false,
+            )
             .await;
         assert_eq!(passed, rejoins);
     }

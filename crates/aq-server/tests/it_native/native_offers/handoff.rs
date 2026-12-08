@@ -28,6 +28,9 @@ use aq_server::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "handoff/workspace_requests.rs"]
+mod workspace_requests;
+
 async fn auth(c: &Case) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     let bearer = format!("Bearer {}", c.env.env.credential);
@@ -60,6 +63,43 @@ async fn run_and_hand_off(
     checkpoint: &str,
     expanded: bool,
 ) {
+    let completion = if expanded {
+        Completion::WorkspaceExpansion
+    } else {
+        Completion::Handoff
+    };
+    record_stopped_result(c, grant, checkpoint, completion).await;
+    let state = &c.env.env.state;
+    let task = c.env.lineage.task_id;
+    let now = (state.clock)().timestamp_millis() as u64;
+    let assessed = replacement::assess_task(state, task, now).await.unwrap();
+    let Assessment::Replace(r) = assessed else {
+        panic!("the handed-off attempt is replaceable: {assessed:?}");
+    };
+    assert_eq!(r.exempt_attempts, 1, "an owner stop is not charged");
+    replacement::release(state, task, &r).await.unwrap();
+}
+
+/// A completed retained result whose local publication lost a sibling race.
+pub(super) async fn unpublished(c: &mut Case, offer: &NativeOffer, checkpoint: &str) -> Uuid {
+    let grant = granted(c, offer).await;
+    record_stopped_result(c, &grant, checkpoint, Completion::Unpublished).await
+}
+
+enum Completion {
+    Handoff,
+    WorkspaceExpansion,
+    Unpublished,
+}
+
+async fn record_stopped_result(
+    c: &Case,
+    grant: &InitialGrantDelivery,
+    checkpoint: &str,
+    completion: Completion,
+) -> Uuid {
+    let expanded = matches!(completion, Completion::WorkspaceExpansion);
+    let handoff = matches!(completion, Completion::Handoff);
     let state = &c.env.env.state;
     let auth = auth(c).await;
     let g = &grant.original;
@@ -95,7 +135,7 @@ async fn run_and_hand_off(
             .execute(&c.env.env.pool).await.unwrap();
     }
     let mut stop = native_started::stop_request(&start);
-    if expanded {
+    if !handoff {
         stop.evidence.reason = aq_admission::transport::StopReason::Completed;
     }
     // The legacy stop and result owners need host stop evidence: the synthetic
@@ -144,8 +184,8 @@ async fn run_and_hand_off(
         unreachable!()
     };
     let source = retain_checkpoint(c, binding, checkpoint).await;
-    if !expanded {
-        sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now())")
+    if handoff {
+        sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now()) ON CONFLICT(attempt_id) DO NOTHING")
             .bind(binding.attempt_id).bind(node_id).execute(pool).await.unwrap();
     }
     let report = ResultReport {
@@ -155,15 +195,20 @@ async fn run_and_hand_off(
         identity: c.request.identity.clone(),
         binding: binding.clone(),
         supersedes: None,
-        outcome: if expanded {
-            ProcessOutcome::Success
-        } else {
+        outcome: if handoff {
             ProcessOutcome::Failed
+        } else {
+            ProcessOutcome::Success
         },
         stop: stop.evidence,
         source_receipt_ids: vec![source],
         pending_effect_ids: vec![],
-        conclusion: Label::new("Handoff (owner stop): step1 and step2 saved").unwrap(),
+        conclusion: Label::new(if matches!(completion, Completion::Unpublished) {
+            "Completed work retained after publication refusal"
+        } else {
+            "Handoff (owner stop): step1 and step2 saved"
+        })
+        .unwrap(),
     };
     results::record(state, &auth, &report).await.unwrap();
     if expanded {
@@ -209,14 +254,7 @@ async fn run_and_hand_off(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let task = c.env.lineage.task_id;
-    let now = (state.clock)().timestamp_millis() as u64;
-    let assessed = replacement::assess_task(state, task, now).await.unwrap();
-    let Assessment::Replace(r) = assessed else {
-        panic!("the handed-off attempt is replaceable: {assessed:?}");
-    };
-    assert_eq!(r.exempt_attempts, 1, "an owner stop is not charged");
-    replacement::release(state, task, &r).await.unwrap();
+    report.report_id
 }
 
 pub(super) async fn retain_checkpoint(

@@ -74,6 +74,21 @@ pub(crate) async fn current(state: &AppState, id: Uuid) -> Result<ProjectRecord>
     let row=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1").bind(id).fetch_optional(&state.store.pool).await.map_err(db)?.ok_or_else(||AppError::NotFound("project not found".into()))?;
     record(row)
 }
+pub(crate) async fn current_locked(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<ProjectRecord> {
+    let row = sqlx::query(
+        "SELECT revision,binding,validated_at_ms,binding_observation
+         FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    record(row)
+}
 async fn inspect(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
@@ -470,7 +485,7 @@ pub async fn check_eligibility(
     id: Uuid,
     request: &EligibilityRequest,
 ) -> Result<Eligibility> {
-    check_eligibility_current(state, id, request, false, false).await
+    check_eligibility_current(state, id, request, BindingRead::Admin).await
 }
 /// For an alternative justified by the scheduler's frozen workspace scope.
 pub(crate) async fn check_workspace_eligibility(
@@ -479,7 +494,15 @@ pub(crate) async fn check_workspace_eligibility(
     request: &EligibilityRequest,
     workspace_alternative: bool,
 ) -> Result<Eligibility> {
-    check_eligibility_current(state, id, request, false, workspace_alternative).await
+    check_eligibility_current(
+        state,
+        id,
+        request,
+        BindingRead::Offer {
+            workspace_alternative,
+        },
+    )
+    .await
 }
 /// Fresh current binding facts for continuing a pinned execution. This chooses
 /// no model and does not reuse an original admission observation or decision.
@@ -490,7 +513,7 @@ pub(crate) async fn check_execution_eligibility(
     id: Uuid,
     request: &EligibilityRequest,
 ) -> Result<Eligibility> {
-    check_eligibility_current(state, id, request, true, false).await
+    check_eligibility_current(state, id, request, BindingRead::Execution).await
 }
 /// A new launch names documents of the active role snapshot: the role exists
 /// and is enabled, the level exists, the execution profile is the role's and
@@ -525,13 +548,18 @@ async fn launch_reason(
         None
     })
 }
+enum BindingRead {
+    Admin,
+    Offer { workspace_alternative: bool },
+    Execution,
+}
 async fn check_eligibility_current(
     state: &AppState,
     id: Uuid,
     request: &EligibilityRequest,
-    execution_read: bool,
-    workspace_alternative: bool,
+    read: BindingRead,
 ) -> Result<Eligibility> {
+    let execution_read = matches!(read, BindingRead::Execution);
     if request.expected_project_revision == 0 || request.node_id.is_nil() {
         return Err(bad("invalid eligibility identity/revision"));
     }
@@ -548,10 +576,10 @@ async fn check_eligibility_current(
             frozen_binding: None,
         });
     }
-    let observation = if execution_read {
-        external::observe_execution(state, &record.binding).await
-    } else {
-        external::observe(state, &record.binding).await
+    let observation = match read {
+        BindingRead::Admin => external::observe(state, &record.binding).await,
+        BindingRead::Offer { .. } => external::observe_for_offer(state, &record.binding).await?,
+        BindingRead::Execution => external::observe_execution(state, &record.binding).await,
     };
     // Read local admission-sensitive revisions after external I/O.
     let latest = current(state, id).await?;
@@ -571,6 +599,12 @@ async fn check_eligibility_current(
             .reasons
             .push("project_changed_during_external_validation".into());
     }
+    let workspace_alternative = matches!(
+        read,
+        BindingRead::Offer {
+            workspace_alternative: true
+        }
+    );
     if !execution_read
         && let Some(reason) = launch_reason(state, request, workspace_alternative).await?
     {
@@ -601,6 +635,58 @@ async fn check_eligibility_current(
 async fn node_current(state: &AppState, node: Uuid) -> Result<bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE id=$1 AND revoked_at IS NULL AND last_seen_at>=$2)").bind(node).bind((state.clock)()-chrono::Duration::seconds(state.config.workers.offline_after_secs as i64)).fetch_one(&state.store.pool).await.map_err(db)
 }
+/// Refresh the external proof for the same project and placement after slow
+/// source I/O. A different binding needs a new offer assembly from scratch.
+pub(crate) async fn refresh_source_binding(
+    state: &AppState,
+    frozen: &FrozenProjectBinding,
+) -> Result<FrozenProjectBinding> {
+    use aq_role_settings::refusals::SourceFailure;
+    let changed = AppError::SourceObservation(SourceFailure::BindingChanged);
+    let id = frozen.project.binding.project_id;
+    let observation = external::observe_for_offer(state, &frozen.project.binding).await;
+    let record = current(state, id).await.map_err(|error| match error {
+        AppError::NotFound(_) => AppError::SourceObservation(SourceFailure::BindingChanged),
+        error => error,
+    })?;
+    if record.revision != frozen.project.revision
+        || serde_json::to_value(&record.binding).map_err(|_| AppError::Internal)?
+            != serde_json::to_value(&frozen.project.binding).map_err(|_| AppError::Internal)?
+    {
+        return Err(changed);
+    }
+    let observation = observation?;
+    let now = (state.clock)().timestamp_millis().max(1) as u64;
+    if !(observation.observed_at_ms..observation.expires_at_ms).contains(&now) {
+        return Err(AppError::SourceObservation(SourceFailure::BindingExpired));
+    }
+    let result = decide(
+        &record,
+        &offer_request(frozen),
+        &state.config.projects,
+        EligibilityEvidence::new(
+            &observation,
+            node_current(state, frozen.node_id).await?,
+            now,
+        ),
+    );
+    result.frozen_binding.ok_or(AppError::SourceObservation(
+        SourceFailure::BindingUnverified,
+    ))
+}
+
+fn offer_request(frozen: &FrozenProjectBinding) -> EligibilityRequest {
+    EligibilityRequest {
+        expected_project_revision: frozen.project.revision,
+        node_id: frozen.node_id,
+        environment: frozen.environment.clone(),
+        role: frozen.role.clone(),
+        intelligence_profile: frozen.intelligence_profile.clone(),
+        execution_profile: frozen.execution_profile.clone(),
+        snapshot_digest: frozen.snapshot_digest.clone(),
+    }
+}
+
 /// Final local fence for a future real profiled-offer transaction. This must run
 /// INSIDE the same transaction as offer insertion, with these locks retained.
 /// The caller still owns current authority/budgets and must check time again at
@@ -618,15 +704,7 @@ pub(crate) async fn fence_for_offer(
         .ok_or_else(|| conflict("node_not_eligible"))?;
     let row=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1 FOR SHARE").bind(frozen.project.binding.project_id).fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(||conflict("project_absent"))?;
     let record = record(row)?;
-    let request = EligibilityRequest {
-        expected_project_revision: frozen.project.revision,
-        node_id: frozen.node_id,
-        environment: frozen.environment.clone(),
-        role: frozen.role.clone(),
-        intelligence_profile: frozen.intelligence_profile.clone(),
-        execution_profile: frozen.execution_profile.clone(),
-        snapshot_digest: frozen.snapshot_digest.clone(),
-    };
+    let request = offer_request(frozen);
     let now = (state.clock)();
     let live = node
         .get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at")

@@ -318,6 +318,24 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     );
     // The persisted grant and the review requirement are published together.
     let git = if enrolled {
+        #[cfg(feature = "research_loops")]
+        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
+            .and_then(|base| base.pushed_from)
+        {
+            let retention = state
+                .source_retention
+                .as_ref()
+                .ok_or_else(|| refused("source retention unavailable"))?;
+            let current = aq_delivery::git_grant::base_task_ref_matches(
+                &retention.config.git_socket,
+                &source.admission,
+                base_task,
+            )
+            .await;
+            if !matches!(current, Ok(true)) {
+                return Err(refused("research base task ref unavailable or moved"));
+            }
+        }
         Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
     } else {
         None
@@ -716,10 +734,16 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         required_capabilities: required_caps,
     };
     let time = now(state)?;
+    if !super::super::source::binding_current_at(&decision.project, time) {
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::BindingExpired,
+        ));
+    }
     let deadline = [
         time.checked_add(30000)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
+        decision.project.binding_observation.expires_at_ms,
         selected.expires_at_ms,
         ready.stamp.expires_at_ms,
         context.stamp.expires_at_ms,

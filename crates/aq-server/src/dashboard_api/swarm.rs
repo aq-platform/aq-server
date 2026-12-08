@@ -68,7 +68,6 @@ pub(super) async fn swarm(
     let now = stamp(state)?;
     let Loaded {
         input,
-        mut allocations,
         admission,
         reason,
     } = timed("database", load(request, &scope, cap, now)).await?;
@@ -77,13 +76,6 @@ pub(super) async fn swarm(
         let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
         data.waiting.admission_capacity = admission;
         aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
-        for node in data
-            .machines
-            .iter_mut()
-            .flat_map(|machine| &mut machine.nodes)
-        {
-            node.allocation = allocations.remove(&node.node.id);
-        }
         state.store.inventory_diagnostics.annotate(&mut data);
         Ok(data)
     })
@@ -102,7 +94,6 @@ pub(super) async fn swarm(
 
 struct Loaded {
     input: SwarmInput,
-    allocations: allocation::Counts,
     admission: Vec<AdmissionCapacity>,
     reason: Option<String>,
 }
@@ -170,9 +161,6 @@ async fn load(
         now_ms: now,
         limit: MAX_CANDIDATES,
     };
-    let allocations = allocation::counts(&mut tx, &ids, now)
-        .await?
-        .unwrap_or_default();
     let held = aq_swarm::agents::load(&mut tx, query).await?;
     tx.commit().await?;
     let info = version_info();
@@ -198,7 +186,6 @@ async fn load(
     };
     Ok(Loaded {
         input,
-        allocations,
         admission,
         reason,
     })

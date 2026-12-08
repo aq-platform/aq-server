@@ -301,3 +301,139 @@ impl SlotPopulation {
         );
     }
 }
+
+/// Exercise the production serializer, including compute-release filtering and
+/// the laptop/desktop distinction when both report ten unavailable slots.
+#[tokio::test]
+async fn allocation_json_distinguishes_live_claims_from_local_holds() {
+    use aq_dashboard_contract::{SlotAvailabilityReport, UnavailableSlot};
+    let f = common::profiled::fixture().await;
+    let pool = f.db.pool().await;
+    let now = common::profiled::NOW;
+    let mut expected = Vec::new();
+    for (name, holds, compute, manual, occupied) in [
+        ("idle", 0, 0, 0, 0),
+        ("held-idle-laptop", 10, 0, 0, 10),
+        ("active-desktop", 10, 1, 0, 10),
+        ("released", 10, 0, 0, 10),
+        ("manual-pending", 0, 0, 1, 0),
+        ("manual-running", 0, 0, 1, 1),
+        ("manual-stopped", 0, 0, 0, 0),
+        ("legacy", 0, 1, 0, 12),
+        ("unbound", 0, 1, 0, 12),
+    ] {
+        let node = add_node(&pool, name, Some(now)).await;
+        let boot = Uuid::new_v4();
+        let mut c = pool.acquire().await.unwrap().detach();
+        sqlx::query("SET session_replication_role=replica")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE worker_settings SET max_agents=12 WHERE kind='node' AND id=$1")
+            .bind(node.to_string())
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO execution_nodes(node_id,state) VALUES($1,$2)")
+            .bind(node)
+            .bind(json!({"slots":12,"identity":{"boot_id":boot}}))
+            .execute(&mut c)
+            .await
+            .unwrap();
+        if compute > 0 || name == "released" {
+            let (attempt, _) = hold(
+                &mut c,
+                Holder {
+                    node,
+                    project: f.selection.lineage.project_id,
+                    status: "offered",
+                    stop: "unknown",
+                    held: true,
+                },
+            )
+            .await;
+            if name != "unbound" {
+                sqlx::query(
+                    "INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1)",
+                )
+                .bind(attempt)
+                .bind(node)
+                .execute(&mut c)
+                .await
+                .unwrap();
+            }
+            if name == "legacy" {
+                sqlx::query(
+                    "UPDATE execution_attempts SET kind='legacy_fixture' WHERE attempt_id=$1",
+                )
+                .bind(attempt)
+                .execute(&mut c)
+                .await
+                .unwrap();
+            }
+            if name == "released" {
+                sqlx::query("INSERT INTO execution_attempt_compute(attempt_id,node_id,released) VALUES($1,$2,TRUE)")
+                    .bind(attempt).bind(node).execute(&mut c).await.unwrap();
+            }
+        }
+        if name.starts_with("manual-") {
+            let session = Uuid::new_v4();
+            let status = name.strip_prefix("manual-").unwrap();
+            sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms,stopped_at_ms) VALUES($1,$2,$3,$4,'{}',$5,'fixture',1,1,$6)")
+                .bind(session).bind(f.actor).bind(node).bind(f.selection.lineage.project_id)
+                .bind(status).bind((status == "stopped").then_some(2_i64))
+                .execute(&mut c).await.unwrap();
+            if status == "running" {
+                sqlx::query(
+                    "INSERT INTO manual_agent_slots(session_id,node_id,slot) VALUES($1,$2,1)",
+                )
+                .bind(session)
+                .bind(node)
+                .execute(&mut c)
+                .await
+                .unwrap();
+            }
+        }
+        // Restore before dropping this fixture-only connection.
+        sqlx::query("SET session_replication_role=origin")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        drop(c);
+        let mut report = windows_report();
+        report.machine.key = Some(name.into());
+        report.slot_availability = Some(SlotAvailabilityReport {
+            node_id: node,
+            boot_id: boot,
+            observed_at_ms: now,
+            unavailable: (1..=holds)
+                .map(|slot| UnavailableSlot {
+                    slot,
+                    code: "local_recovery".into(),
+                    since_ms: now - 1000,
+                })
+                .collect(),
+        });
+        aq_swarm::machine::record(&pool, node, &report, now)
+            .await
+            .unwrap();
+        expected.push((node, compute, manual, occupied));
+    }
+    let app = aq_server::build_admin_router(f.state.clone());
+    let (status, body) = read(&app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let view = SwarmView { body: &body };
+    for (node, compute, manual, occupied) in expected {
+        let row = view.node(node);
+        assert_eq!(
+            row["allocation"],
+            json!({
+                "schema_version":1, "compute_claims":compute,
+                "manual_sessions":manual, "observed_at":at(now),
+            }),
+            "{row}"
+        );
+        assert_eq!(row["slots"]["occupied"], occupied, "{row}");
+        assert_eq!(row["slots"]["idle"], 12 - occupied, "{row}");
+    }
+}

@@ -184,15 +184,11 @@ fn machine_control(control: ControlFact) -> Result<MachineControl> {
     })
 }
 
-pub(super) type Counts = BTreeMap<Uuid, SwarmAllocation>;
+type Counts = BTreeMap<Uuid, SwarmAllocation>;
 
 /// Compute release is independent of settlement. Pending manual sessions are
 /// evidence even before they occupy a slot.
-pub(super) async fn counts(
-    conn: &mut sqlx::PgConnection,
-    nodes: &[Uuid],
-    now: u64,
-) -> Result<Option<Counts>> {
+async fn counts(conn: &mut sqlx::PgConnection, nodes: &[Uuid], now: u64) -> Result<Option<Counts>> {
     if !aq_machine_control::slots::available(conn)
         .await
         .map_err(AppError::from)?

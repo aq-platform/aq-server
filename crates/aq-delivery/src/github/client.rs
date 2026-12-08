@@ -113,7 +113,17 @@ impl GitHubClient {
         &self.base
     }
     fn url(&self, path: &str) -> GitHubResult<Url> {
-        let escapes_path = path.contains("..") || path.contains(['?', '#']);
+        // GitHub's compare route uses a literal three-dot separator between
+        // object IDs. Continue to reject dot sequences in every other part.
+        let checked_path = path
+            .rsplit_once("/compare/")
+            .and_then(|(prefix, pair)| {
+                let (base, head) = pair.split_once("...")?;
+                (crate::commands::object_id(base) && crate::commands::object_id(head))
+                    .then_some(prefix)
+            })
+            .unwrap_or(path);
+        let escapes_path = checked_path.contains("..") || path.contains(['?', '#']);
         if !path.starts_with('/') || escapes_path {
             return Err(GitHubApiError::InvalidInput("invalid API path"));
         }

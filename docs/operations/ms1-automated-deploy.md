@@ -5,7 +5,7 @@ reaches the live single-host stack without anyone running a command:
 
 | Repository | On merge to main (GitHub Actions) | On the host (systemd user timer) |
 | --- | --- | --- |
-| aq-server | `server-image.yml` pushes `ghcr.io/aq-platform/aq-server:sha-<sha>` and moves `:main` | `aq-ms1-deploy.timer` runs `ms1-deploy.py apply` |
+| aq-server | `server-image.yml` publishes the [verified server and supervisor base pair](ms1-supervisor-base.md) and moves the server's `:main` | `aq-ms1-deploy.timer` runs `ms1-deploy.py apply` |
 | aq-worker | `worker-image.yml` pushes `ghcr.io/aq-platform/aq-worker:sha-<sha>` and moves `:main` | `aq-ms1-worker-deploy.timer` runs `ms1-worker-deploy.py apply` |
 
 `:main` moves only while the built commit is still main's head, so a late,
@@ -70,7 +70,11 @@ readiness, restore availability. If that fails, availability stays off,
 `state.json` holds `needs_operator`, and every later run refuses until `ack`.
 
 **Workers** (`ms1-worker-deploy.py apply`), one machine at a time, for every
-machine with a hosted receiver seen in the last `receiver_fresh_secs`:
+machine with a hosted receiver seen in the last `receiver_fresh_secs`. Before a
+new worker revision rolls out, run `scripts/check-observation-parsers.py check`
+against that revision and the server's `config.toml`: a parser digest the
+accounting catalog does not list makes the server refuse every session's
+observations ([observation-parser-drift.md](observation-parser-drift.md)).
 
 1. Publish once per revision: copy `/usr/local/bin/aq-worker` out of the image,
    require `--version` to end in `+<revision>`, and run that revision's
@@ -100,8 +104,9 @@ only with a full install, which stays an operator action.
 ## Owner prerequisites
 
 - **GHCR packages.** The first push of each workflow creates
-  `ghcr.io/aq-platform/aq-server` and `ghcr.io/aq-platform/aq-worker`,
-  private and linked to their repository. If Settings → Actions → General
+  `ghcr.io/aq-platform/aq-server`, `ghcr.io/aq-platform/aq-supervisor-host`
+  and `ghcr.io/aq-platform/aq-worker`, private and linked to their repository.
+  If Settings → Actions → General
   restricts workflow permissions, allow the jobs' `packages: write`.
 - **A read-only registry login for the host.** Docker's `desktop.exe`
   credential store fails outside an interactive session (a `docker buildx
@@ -143,7 +148,8 @@ gh run list -R aq-platform/aq-server -w server-image.yml -L 3
 gh run list -R aq-platform/aq-worker -w worker-image.yml -L 3
 ```
 Check: the run for the merge commit is green and its summary names the
-digest. Rollback: none; fix the workflow and re-run it (`gh workflow run`).
+digest. A failed server image job can be rerun from the original protected
+push run (`gh run rerun RUN_ID --failed`).
 
 **A3. Registry login for the timers** (the owner types the token).
 ```sh

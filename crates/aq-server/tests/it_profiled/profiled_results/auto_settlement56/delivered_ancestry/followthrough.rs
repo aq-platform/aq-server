@@ -92,19 +92,24 @@ async fn supervisor_keeps_publication_human_patch_and_ci_gates() {
         .bind(NOW as i64).execute(&pool).await.unwrap();
     held_for(&held, &pool, observed::PUBLICATION_IN_FLIGHT).await;
     assert!(held.git.operations().is_empty());
-    sqlx::query("UPDATE playbook_host_operations SET status='refused',output='{\"reason\":\"unreachable\"}',completed_at_ms=$2 WHERE operation_id=$1")
+    sqlx::query("UPDATE playbook_host_operations SET status='refused',output='{\"reason\":\"unreachable\"}',completed_at_ms=$2,
+                 request=request || '{\"answer_note\":\"publication_not_dispatched\"}'::jsonb WHERE operation_id=$1")
         .bind(publish).bind(OVERDUE as i64)
         .execute(&pool)
         .await
         .unwrap();
     attest(&held, &pool, &"6".repeat(40), 0).await;
     held_for(&held, &pool, "no onboarded protected default branch").await;
+    let (id, target, _) = queue_first(&held).await;
+    record_external(&held, &id, &target).await;
     attest(&held, &pool, MAIN, 1).await;
     held_for(&held, &pool, observed::CI_FAILED).await;
 
     held.history(reverted_then_edited());
     held_for(&held, &pool, observed::UNVERIFIABLE).await;
     held.history(intact());
+    env.f.time.store(OVERDUE as i64 + 1, Ordering::SeqCst);
+    attest(&held, &pool, MAIN, 0).await;
     // A real pending decision is scoped to this result's review subject.
     let subject = "d".repeat(64);
     sqlx::query("INSERT INTO review_subjects(subject_digest,report_id,project_id,workspace_id,task_id,sealed_version,key_id,nonce,ciphertext)
@@ -114,7 +119,7 @@ async fn supervisor_keeps_publication_human_patch_and_ci_gates() {
     sqlx::query("INSERT INTO human_decision_requests(decision_id,requester_id,operation_id,request_digest,subject_digest,decision_revision,state,expires_at_ms,sealed_version,key_id,nonce,ciphertext)
                  VALUES($1,$2,$3,repeat('a',64),$4,1,'pending',$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
         .bind(Uuid::new_v4()).bind(env.f.actor).bind(Uuid::new_v4()).bind(subject)
-        .bind(OVERDUE as i64 + 1).execute(&pool).await.unwrap();
+        .bind(OVERDUE as i64 + 60_000).execute(&pool).await.unwrap();
     held_for(&held, &pool, "an explicit human decision is required").await;
 }
 
@@ -124,11 +129,23 @@ async fn supervisor_reuses_exact_attestation_and_recovers_a_lost_graph_answer() 
     held.history(intact());
     let env = &held.env;
     let pool = authorize(&held).await;
+    let (id, target, retry) = queue_first(&held).await;
+    let merge = record_external(&held, &id, &target).await;
     attest(&held, &pool, MAIN, 0).await;
     env.recovery.write_status.store(503, Ordering::SeqCst);
     sweep(&held).await;
     assert!(env.holds_task().await);
     assert_eq!(held.receipts().await, 1);
+    let evidence: Value =
+        sqlx::query_scalar("SELECT evidence FROM delivery_ancestry_receipts WHERE report_id=$1")
+            .bind(id.report_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        evidence["superseded_first_publication"],
+        json!({"request_id":retry,"verified_merge_id":merge})
+    );
     let (next_check, payload): (i64, Vec<u8>) = sqlx::query_as(
         "SELECT next_graph_check_at_ms,payload_bytes FROM profiled_auto_settlements
          WHERE report_id=$1 AND disposition='possible'",
@@ -313,6 +330,9 @@ async fn replay_supervisor_recovery() {
     common::supervisor::session_token(&pool, None, OVERDUE - 1).await;
     let report = held.env.report.report_id;
     let task = held.env.f.selection.lineage.task_id;
+    let forge = forge(&mut held, &pool).await;
+    let (id, target, retry) = queue_first(&held).await;
+    let merge = record_external(&held, &id, &target).await;
     sqlx::query(
         "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
                  VALUES($1,$2,'held','publication_stuck',$3)",
@@ -323,7 +343,6 @@ async fn replay_supervisor_recovery() {
     .execute(&pool)
     .await
     .unwrap();
-    let forge = forge(&mut held, &pool).await;
     held_for(&held, &pool, "forge branch head has superseded synced main").await;
     assert_eq!(forge.check_reads.load(Ordering::SeqCst), 0);
 
@@ -398,6 +417,14 @@ async fn replay_supervisor_recovery() {
     .unwrap();
     assert_eq!(receipt["original_head"], held.head);
     assert_eq!(receipt["published_head"], MAIN);
+    assert_eq!(
+        receipt["superseded_first_publication"],
+        json!({"request_id":retry,"verified_merge_id":merge})
+    );
+    assert!(held.git.operations().iter().all(|operation| matches!(
+        operation.as_str(),
+        "contains" | "capabilities" | "diff.patch"
+    )));
     assert_eq!(settlement["task_id"], json!(task));
     assert_eq!(
         env.recovery.context.lock().unwrap()["node"]["task_state"],
@@ -711,4 +738,129 @@ async fn start_new_offer(
     request.observation_digest = request.observation.digest().unwrap();
     started::record(state, &node, &request).await.unwrap();
     request.binding.attempt_id
+}
+
+#[test]
+fn supervisor_recovers_a_no_grant_result_and_reevaluates_dependents() {
+    common::on_large_stack(recover_no_grant_result);
+}
+
+async fn recover_no_grant_result() {
+    let mut held = Box::pin(retained::unpublished(vec![
+        aq_delivery::local_integration::required_check(),
+    ]))
+    .await;
+    held.history(intact());
+    let pool = authorize(&held).await;
+    let forge = forge(&mut held, &pool).await;
+    let env = &held.env;
+    env.assert_not_completed(
+        &env.settle().await,
+        AutoDisposition::Held,
+        "required_check_evidence_missing",
+    )
+    .await;
+    let dependent = Uuid::new_v4();
+    let mut node = env.recovery.active.lock().unwrap().clone();
+    node["id"] = json!(dependent);
+    env.recovery.downstream.lock().unwrap().push(node);
+    env.recovery.write_status.store(503, Ordering::SeqCst);
+
+    held_for(&held, &pool, "forge branch head has superseded synced main").await;
+    assert!(retained::landings(&held).await.is_empty());
+
+    *forge.head.lock().unwrap() = MAIN.into();
+    *forge.status_head.lock().unwrap() = MAIN.into();
+    env.f.time.store(OVERDUE as i64 + 60_001, Ordering::SeqCst);
+    sweep(&held).await;
+    assert_eq!(retained::landings(&held).await.len(), 1);
+    assert_eq!(forge.check_reads.load(Ordering::SeqCst), 1);
+    assert!(env.holds_task().await);
+    let next_check: i64 = sqlx::query_scalar(
+        "SELECT next_graph_check_at_ms FROM profiled_auto_settlements
+         WHERE report_id=$1 AND disposition='possible'",
+    )
+    .bind(env.report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let saved = ledger(&pool).await;
+    let finding = saved
+        .findings
+        .values()
+        .find(|f| f.cause.subject == env.report.report_id)
+        .unwrap();
+    assert_eq!(finding.affected[&dependent].state, Some(TaskState::Waiting));
+    assert!(
+        finding
+            .actions
+            .iter()
+            .any(|a| a.command == "result.delivery.ancestry" && a.outcome == Outcome::Pending)
+    );
+
+    // Graph wrote the task update even though its answer was lost.
+    env.recovery.active.lock().unwrap()["task_state"] = json!("completed");
+    env.recovery.has_receipt.store(true, Ordering::SeqCst);
+    env.f.time.store(next_check + 1, Ordering::SeqCst);
+    sweep(&held).await;
+    assert_eq!(env.recovery.lookups.lock().unwrap().len(), 1);
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "confirmed"
+    );
+    assert!(!env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    sweep(&held).await;
+    let source = admitted(env).await;
+    let git = aq_delivery::commands::GitTarget {
+        repository_id: source.repository_id,
+        binding_generation: source.repository_binding_generation,
+    };
+    let required = main_sync::OfferAncestry::of_completed(
+        &pool,
+        git,
+        dependent,
+        vec![env.f.selection.lineage.task_id],
+    )
+    .await
+    .unwrap();
+    let socket = &env
+        .f
+        .state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .config
+        .git_socket;
+    let follower = main_sync::MainFollower::new(&pool, socket, || OVERDUE + 60_001);
+    held.git
+        .ancestry
+        .lock()
+        .unwrap()
+        .insert((held.head.clone(), held.base.clone()), false);
+    assert!(
+        required
+            .verify_or_refresh(&follower, &held.base, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        required
+            .verify_or_refresh(&follower, MAIN, None)
+            .await
+            .is_ok()
+    );
+    let saved = ledger(&pool).await;
+    let finding = saved
+        .findings
+        .values()
+        .find(|f| f.cause.subject == env.report.report_id)
+        .unwrap();
+    assert_eq!(finding.affected[&dependent].state, Some(TaskState::Ready));
+    assert!(
+        finding
+            .actions
+            .iter()
+            .any(|a| a.command == "result.delivery.ancestry" && a.outcome == Outcome::Done)
+    );
 }
