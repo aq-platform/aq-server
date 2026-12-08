@@ -1,6 +1,8 @@
 use super::catalog::{HEAD_IN_MAIN, RETAINED_PATCH};
 use super::*;
 
+mod pickup;
+
 const MIN: u64 = 60_000;
 const T0: u64 = 1_796_000_000_000;
 const SERVER: Uuid = Uuid::from_u128(0x5e);
@@ -124,6 +126,7 @@ fn incident(now: u64) -> Observation {
         ],
         supervised: [SERVER, WORKER].into(),
         grants: all,
+        unsettled: BTreeSet::new(),
     }
 }
 
@@ -485,7 +488,11 @@ fn a_finding_cleared_while_down_is_verified_on_the_next_reconciliation() {
             .values()
             .all(|f| matches!(f.status, Status::Verifying { .. }))
     );
-    // Not picked up in time: the waiting tasks' supervisor is told, not the owner.
+    // Ready but not picked up in time: the waiting tasks' supervisor is
+    // told, not the owner.
+    for t in [B, C, D] {
+        set(&mut obs, t, TaskState::Ready);
+    }
     obs.now_ms += policy.pickup_ms;
     let effects = step(&mut l, &obs, &policy);
     assert_eq!(escalations(&effects), 0);
@@ -535,6 +542,7 @@ fn deployment(global_may_deploy: bool) -> Observation {
         tasks: vec![task(WORKER, B, TaskState::Waiting)],
         supervised: [SERVER, WORKER].into(),
         grants,
+        unsettled: BTreeSet::new(),
     }
 }
 
