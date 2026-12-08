@@ -73,7 +73,7 @@ async fn additive_settings_fields_keep_delivering_queued_mail_and_honoring_disab
         .await;
     let id = f.mail(true).await;
     c.step(1002).await.unwrap();
-    f.wait_input(&f.owner_pointer(id)).await;
+    f.wait_input(&f.mail_input(&[id]).await).await;
     f.wait_idle().await;
     let cursor: i64 = sqlx::query_scalar(
         "SELECT delivered_cursor FROM supervisor_sessions WHERE conversation_id=$1",
