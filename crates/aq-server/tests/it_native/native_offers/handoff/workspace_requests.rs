@@ -1,0 +1,351 @@
+//! Real PostgreSQL and mounted agent/worker routes; synthetic Git and host peers.
+use super::*;
+use axum::{body::Body, http::Request};
+use http_body_util::BodyExt;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tower::ServiceExt;
+
+async fn call(c: &Case, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+    let request = if body.is_some() {
+        Request::post(path)
+    } else {
+        Request::get(path)
+    };
+    let response = aq_server::build_worker_router(c.env.env.state.clone())
+        .oneshot(
+            request
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("X-AQ-Request", "1")
+                .header("X-AQ-Refusal-Version", "1")
+                .body(Body::from(body.map_or_else(String::new, |b| b.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+struct Fixture {
+    c: Case,
+    first: NativeOffer,
+    grant: InitialGrantDelivery,
+    token: String,
+    target: Uuid,
+    repository: Uuid,
+    git: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.git.abort();
+    }
+}
+
+async fn setup(share: Option<&str>) -> Fixture {
+    let mut c = native_offer::setup().await;
+    // Seal only the attempt-scoped workspace grant, without project-wide authority.
+    let config = Arc::make_mut(&mut c.env.env.state.config);
+    Arc::make_mut(config.profiled_execution.as_mut().unwrap()).projects[0].agent_grants =
+        Some(aq_agent_grants::resolve::ProjectGrants {
+            ceiling: Some(vec![aq_agent_grants::Grant::new(
+                aq_agent_grants::op::WORKSPACE_REQUEST,
+                aq_agent_grants::Scope::AttemptSelf,
+            )]),
+            ..Default::default()
+        });
+
+    let target = Uuid::new_v4();
+    let repository = Uuid::new_v4();
+    let mut target_binding = c.env.env.body.clone();
+    target_binding["project_id"] = json!(target);
+    target_binding["name"] = json!("Shared source");
+    target_binding["repository_id"] = json!(repository);
+    target_binding["ceilings"]["permissions"] = json!(share.map(|operation| {
+        json!({"operation":operation,"scope_reference":format!("project:{}", c.env.lineage.project_id)})
+    }).into_iter().collect::<Vec<_>>());
+    serde_json::from_value::<aq_project_policy::ProjectBinding>(target_binding.clone()).unwrap();
+    let mut observation: Value = sqlx::query_scalar(
+        "SELECT binding_observation FROM project_execution_bindings WHERE project_id=$1",
+    )
+    .bind(c.env.lineage.project_id)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    observation["repository_id"] = json!(repository);
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,$3)")
+        .bind(target).bind(target_binding).bind(observation).execute(&c.env.env.pool).await.unwrap();
+    let policy = c
+        .env
+        .env
+        .state
+        .config
+        .profiled_execution
+        .as_ref()
+        .unwrap()
+        .projects[0]
+        .clone();
+    Arc::make_mut(
+        Arc::make_mut(&mut c.env.env.state.config)
+            .profiled_execution
+            .as_mut()
+            .unwrap(),
+    )
+    .projects
+    .push(aq_server::profiled_execution::config::ProjectPolicy {
+        project_id: target,
+        ..policy
+    });
+
+    // Route source verification to a Git peer that also knows the sibling repository.
+    let old_runtime = c.env.env.state.source_retention.as_ref().unwrap();
+    let original_socket = old_runtime.config.git_socket.clone();
+    let mut retention = old_runtime.config.clone();
+    retention.git_socket = c.env.env._dir.path().join("workspace-git.sock");
+    let listener = tokio::net::UnixListener::bind(&retention.git_socket).unwrap();
+    let git = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            if request["repository_id"] != json!(repository) {
+                let mut upstream = tokio::net::UnixStream::connect(&original_socket)
+                    .await
+                    .unwrap();
+                upstream.write_all(line.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                BufReader::new(upstream)
+                    .read_line(&mut reply)
+                    .await
+                    .unwrap();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                continue;
+            }
+            let result = match request["operation"].as_str().unwrap() {
+                "inspect" => json!({"oid":request["params"]["oid"],
+                    "tree":{"algorithm":"sha1","hex":"b".repeat(40)}}),
+                "retention.inspect" => json!({"version":1,"id":request["params"]["handle_id"],
+                    "repository_id":repository,"binding_generation":1,"generation":1,"state":"active",
+                    "refs":[{"name":"refs/aq-git/checkpoints/sibling","oid":"a".repeat(40)}],
+                    "release_operation":null,"release_reason":null}),
+                other => panic!("unexpected sibling Git operation {other}"),
+            };
+            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    c.env.env.state.source_retention = Some(Arc::new(
+        aq_server::source_retention::Runtime::new(retention).unwrap(),
+    ));
+    let config = Arc::make_mut(&mut c.env.env.state.config);
+    Arc::make_mut(config.profiled_execution.as_mut().unwrap()).revision += 1;
+    aq_server::profiled_execution::policies::install(&c.env.env.state)
+        .await
+        .unwrap();
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let first = sole_offer(&body);
+    let grant = granted(&mut c, &first).await;
+    let binding = &first.offered.offer.binding;
+    let aq_session_protocol::SessionIdentity::Remote { session_id, .. } = binding.session else {
+        panic!("expected remote session")
+    };
+    let (status, issued) = call(
+        &c,
+        "/v2/worker/agent-session",
+        &c.env.env.credential,
+        Some(json!({"identity":c.request.identity,
+            "attempt":{"attempt_id":binding.attempt_id,"session_id":session_id,
+                       "generation":binding.assignment_generation},
+            "expected_credential_version":0})),
+    )
+    .await;
+    assert_eq!(status, 200, "agent credential issuance");
+    let token = issued["token"].as_str().unwrap().to_owned();
+    let sealed: Value =
+        sqlx::query_scalar("SELECT grants FROM agent_launch_grants WHERE attempt_id=$1")
+            .bind(binding.attempt_id)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sealed,
+        json!([{"operation":"task.workspace.request","scope":"attempt:self"}])
+    );
+
+    Fixture {
+        c,
+        first,
+        grant,
+        token,
+        target,
+        repository,
+        git,
+    }
+}
+
+async fn listing(f: &Fixture, access: Value) {
+    let (status, body) = call(
+        &f.c,
+        "/api/v1/commands/task.workspace.targets",
+        &f.token,
+        Some(json!({"params":{}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body["items"].as_array().unwrap();
+    if access == json!([]) {
+        assert!(items.is_empty(), "{body}");
+    } else {
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0]["project_id"], json!(f.target));
+        assert_eq!(items[0]["access"], access);
+    }
+}
+
+async fn request(f: &Fixture, access: &str) -> (u16, Value) {
+    call(
+        &f.c,
+        "/api/v1/commands/task.workspace.request",
+        &f.token,
+        Some(json!({"params":{"target_project_id":f.target,"access":access}})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn attempt_scoped_read_with_standing_share_reaches_next_attempt_workspace() {
+    let mut f = setup(Some("workspace.share.read")).await;
+    listing(&f, json!(["read"])).await;
+    let (status, body) = request(&f, "read").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["sources"][0]["state"], "approved");
+    assert_eq!(
+        body["sources"][0]["requested_attempt_id"],
+        json!(f.first.offered.offer.binding.attempt_id)
+    );
+    Arc::make_mut(&mut f.c.env.env.state.config).delivery =
+        Some(aq_delivery::github::DeliveryConfig {
+            git_http_socket: Some(f.c.env.env._dir.path().join("git-http.sock")),
+            ..Default::default()
+        });
+    let first = f.first.offered.offer.binding.attempt_id;
+    let (status, before) = call(
+        &f.c,
+        &format!("/v1/git/grants/{first}/workspaces"),
+        &f.c.env.env.credential,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(
+        before["workspaces"],
+        json!([]),
+        "expansion is for the next attempt"
+    );
+    run_and_hand_off(&f.c, &f.grant, &"5".repeat(40), false).await;
+    let mut reply = workspace_poll(&f.c).await;
+    native_offer::assembled(&f.c).await;
+    if reply["body"]["offers"] == json!([]) {
+        reply = workspace_poll(&f.c).await;
+    }
+    let decoded = aq_profiled_state::git_author::decode_poll_reply(
+        &serde_json::to_vec(&reply).unwrap(),
+        &f.c.request,
+    )
+    .unwrap();
+    assert_eq!(decoded.offers.len(), 1, "{reply}");
+    assert!(decoded.offers[0].workspace_required);
+    let offer = &decoded.offers[0].native;
+    let next = offer.offered.offer.binding.attempt_id;
+    assert_ne!(first, next);
+    let grant = granted(&mut f.c, offer).await;
+    assert_eq!(grant.original.grant.binding.attempt_id, next);
+    let (status, checkout) = call(
+        &f.c,
+        &format!("/v1/git/grants/{next}/workspaces"),
+        &f.c.env.env.credential,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{checkout}");
+    assert_eq!(checkout["workspaces"].as_array().unwrap().len(), 1);
+    let source = &checkout["workspaces"][0];
+    assert_eq!(source["project_id"], json!(f.target));
+    assert_eq!(source["repository_id"], json!(f.repository));
+    assert_eq!(source["access"], "read");
+    assert_eq!(source["checkout_head"], "a".repeat(40));
+    assert_eq!(
+        source["endpoint"],
+        format!("/v1/git/workspaces/{}/{}", f.target, f.repository)
+    );
+}
+
+#[tokio::test]
+async fn attempt_scoped_read_with_request_share_creates_owner_review_item() {
+    let f = setup(Some("workspace.share.request")).await;
+    listing(&f, json!(["read", "write"])).await;
+    let (status, body) = request(&f, "read").await;
+    assert_eq!(status, 200, "{body}");
+    let source = &body["sources"][0];
+    assert_eq!(source["state"], "pending");
+    assert_eq!(source["access"], "read");
+    assert_eq!(
+        source["requested_attempt_id"],
+        json!(f.first.offered.offer.binding.attempt_id)
+    );
+    let (status, inbox) = crate::common::selection::call(
+        &aq_server::build_admin_router(f.c.env.env.state.clone()),
+        &format!("/api/projects/{}/workspace-requests", f.target),
+        None,
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{inbox}");
+    assert_eq!(inbox["sources"], json!([source]));
+    assert_eq!(source["task_id"], json!(f.c.env.lineage.task_id));
+}
+
+async fn refused(f: &Fixture, access: &str, missing: &str) {
+    let (status, body) = request(f, access).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"], "target_share_not_granted", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains(missing), "{body}");
+    assert!(message.contains("workspace.share.request"), "{body}");
+    assert!(
+        message.contains(&format!("project:{}", f.c.env.lineage.project_id)),
+        "{body}"
+    );
+    let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM task_workspace_sources), (SELECT count(*) FROM attempt_handoffs)")
+        .fetch_one(&f.c.env.env.pool).await.unwrap();
+    assert_eq!(
+        counts,
+        (0, 0),
+        "refusal must not persist a request or stop the attempt"
+    );
+}
+
+#[tokio::test]
+async fn attempt_scoped_read_without_target_share_names_missing_grant() {
+    let f = setup(None).await;
+    listing(&f, json!([])).await;
+    refused(&f, "read", "workspace.share.read").await;
+}
+
+#[tokio::test]
+async fn attempt_scoped_write_without_target_write_share_is_refused() {
+    let f = setup(Some("workspace.share.read")).await;
+    listing(&f, json!(["read"])).await;
+    refused(&f, "write", "workspace.share.write").await;
+}

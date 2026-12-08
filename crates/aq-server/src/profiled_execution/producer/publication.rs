@@ -4,11 +4,12 @@ use super::{build::Built, now, observation::StoredOffer, on_heap, refused};
 use crate::{
     AppState,
     error::AppError,
-    profiled_execution::{artifacts, registration, source_exports},
+    profiled_execution::{artifacts, registration, source, source_exports},
     source_retention::profiled_base::{RetentionObservation, VerifiedExport},
     worker_api::AuthenticatedNode,
 };
 use aq_profiled_state::{git_author::*, replacement_sql::repins_retained};
+use aq_role_settings::refusals::SourceFailure;
 use aq_selection::ExecutionTarget;
 
 use crate::error::db;
@@ -31,7 +32,15 @@ pub(super) async fn publish(
     slot: u32,
 ) -> Result<Outcome, AppError> {
     let at = now(state)?;
-    if at >= built.deadline || at >= inspection.expires_at_ms() {
+    if !source::binding_current_at(&built.decision.project, at) {
+        return Err(AppError::SourceObservation(SourceFailure::BindingExpired));
+    }
+    if at >= inspection.expires_at_ms() || at >= built.source.admission.expires_at_ms {
+        return Err(AppError::SourceObservation(
+            SourceFailure::ObservationExpired,
+        ));
+    }
+    if at >= built.deadline {
         return Ok(Outcome::Unavailable);
     }
     let mut digests = built
@@ -102,7 +111,25 @@ pub(super) async fn publish(
     } else if task_held {
         return Err(refused("task already held"));
     }
-    crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision).await?;
+    crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision)
+        .await
+        .map_err(|error| match error {
+            AppError::Conflict(reason) if reason == "binding_observation_stale" => {
+                AppError::SourceObservation(SourceFailure::BindingExpired)
+            }
+            AppError::Conflict(reason)
+                if reason == "project_revision_changed" || reason == "project_absent" =>
+            {
+                AppError::SourceObservation(SourceFailure::BindingChanged)
+            }
+            other => other,
+        })?;
+    source::fence_policy(
+        &mut *tx,
+        built.source.admission.project_id,
+        &built.source.admission.policy,
+    )
+    .await?;
     // A project paused since the poll admits no new attempt.
 
     crate::project_bindings::pause::fence_not_paused(
@@ -123,13 +150,18 @@ pub(super) async fn publish(
             && retained.fact().canonical_bytes()? == fact.canonical_bytes()?;
         // Spec 0007: a handoff successor's own export of the saved commit, or a re-pin; or an
         // export of the moving ref, observed for a retained base out of date.
+        // A fresh research export is authorized by its batch base evidence.
         let predecessor = replacement.predecessor_attempt_id;
-        let moving = matches!(
+        let reselected = matches!(
             built.source.admission.selection,
             aq_admission::SourceSelection::NamedRef { .. }
         );
+        #[cfg(feature = "research_loops")]
+        let reselected = reselected
+            || aq_research::base::Origin::from_observation(&built.source.bytes)
+                .is_some_and(|origin| origin.task == built.spec.task.task_id);
         if !shared
-            && !moving
+            && !reselected
             && !super::super::handoff::export_is_handoff(&mut tx, predecessor, export.request())
                 .await?
             && !repins_retained(&mut tx, predecessor, export.request()).await?
@@ -185,13 +217,17 @@ pub(super) async fn publish(
         .read_provenance
         .validate_at(time)
         .map_err(|_| refused("offer read provenance"))?;
+    if !source::binding_current_at(&built.decision.project, time) {
+        return Err(AppError::SourceObservation(SourceFailure::BindingExpired));
+    }
     if time >= built.deadline
-        || time < built.source.admission.observed_at_ms
-        || time >= built.source.admission.expires_at_ms
-        || time < inspection.observed_at_ms()
-        || time >= inspection.expires_at_ms()
+        || !(built.source.admission.observed_at_ms..built.source.admission.expires_at_ms)
+            .contains(&time)
+        || !(inspection.observed_at_ms()..inspection.expires_at_ms()).contains(&time)
     {
-        return Err(refused("source inspection/deadline stale"));
+        return Err(AppError::SourceObservation(
+            SourceFailure::ObservationExpired,
+        ));
     }
     // Final publication clock is sampled after locks, while absolute original
     // expiry is fixed. No persisted original is later retimed on replay.
@@ -303,9 +339,6 @@ pub(super) async fn publish(
     })
     .await?;
     let end = now(state)?;
-    if end >= built.deadline || end >= inspection.expires_at_ms() {
-        return Err(refused("offer/source expired before publication"));
-    }
     super::load_original_offer_locked(&mut tx, binding.attempt_id).await?;
     super::super::closure::history::for_attempt_locked(&mut tx, binding).await?;
     aq_machine_control::slots::assign(&mut tx, binding.attempt_id, node, slot)
@@ -324,8 +357,20 @@ pub(super) async fn publish(
     }
     // At this point the task and compatible slot passed publication's gates.
     // Keep the episode local to the transaction so a rollback cannot qualify.
+    let end = now(state)?;
+    if !source::binding_current_at(&built.decision.project, end) {
+        return Err(AppError::SourceObservation(SourceFailure::BindingExpired));
+    }
+    if end >= built.deadline
+        || end >= inspection.expires_at_ms()
+        || end >= built.source.admission.expires_at_ms
+    {
+        return Err(AppError::SourceObservation(
+            SourceFailure::ObservationExpired,
+        ));
+    }
     let capture = state.store.scheduling_diagnostics.as_ref();
-    let eligible = capture.map(|_| (state.clock)().timestamp_millis());
+    let eligible = capture.map(|_| end as i64);
     tx.commit().await.map_err(db)?;
     if let Some((capture, eligible)) = capture.zip(eligible) {
         let claimed = (state.clock)().timestamp_millis();

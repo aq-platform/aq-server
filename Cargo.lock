@@ -674,6 +674,7 @@ dependencies = [
  "aq-machine-control",
  "aq-playbook-host",
  "aq-playbooks-compiler",
+ "aq-project-policy",
  "aq-role-settings",
  "aq-routing",
  "aq-session-protocol",
@@ -873,8 +874,10 @@ dependencies = [
 name = "aq-research"
 version = "0.1.0"
 dependencies = [
+ "aq-delivery",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror",
  "uuid",
 ]
@@ -1147,6 +1150,8 @@ dependencies = [
 name = "aq-supervisor-control"
 version = "0.1.0"
 dependencies = [
+ "aq-command-registry",
+ "aq-dashboard-contract",
  "aq-delivery",
  "aq-manual-sessions",
  "aq-role-settings",

@@ -119,12 +119,63 @@ impl TaskWork<'_> {
             }
         }
     }
-    async fn offer_hold(&self, open: bool, execution: &Value) -> Option<Value> {
-        let no_attempt = open && execution.is_null();
-        if no_attempt && crate::role_settings::tables(self.state) {
-            return aq_role_settings::refusals::shown(self.pool, self.id).await;
+    async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
+        if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
+            return None;
         }
-        None
+        if let Err(error) =
+            super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await
+        {
+            tracing::debug!(task = %self.id, ?error, "offer prerequisite wait refresh deferred");
+        }
+        let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
+        #[cfg(feature = "project_environments")]
+        if reason["code"] == "no_node_has_environment" {
+            return self.environment_hold(reason).await;
+        }
+        Some(reason)
+    }
+    #[cfg(feature = "project_environments")]
+    async fn environment_hold(&self, previous: Value) -> Option<Value> {
+        use aq_playbook_domain::supervisor_digest::{WorkerScope, environment_capacity};
+
+        let environment = previous["environment"].as_str()?;
+        let binding = &self.record.binding;
+        if !binding.enabled
+            || !binding
+                .allowed_environments
+                .iter()
+                .any(|e| e == environment)
+        {
+            return None;
+        }
+        let now = (self.state.clock)().timestamp_millis();
+        let scope = WorkerScope {
+            projects: &self.state.config.projects,
+            offline_after_secs: self.state.config.workers.offline_after_secs,
+        };
+        let mut tx = self.pool.begin().await.ok()?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .ok()?;
+        let capacity = environment_capacity::read(&mut tx, binding, scope, environment, now)
+            .await
+            .inspect_err(|error| tracing::warn!(task = %self.id, ?error, "environment eligibility unavailable"))
+            .ok()?;
+        tx.commit().await.ok()?;
+        if capacity.reporting_nodes == 0 {
+            return Some(previous);
+        }
+        (capacity.eligible_nodes == 0).then(|| {
+            json!({
+                "code": "environment_workers_ineligible",
+                "environment": environment,
+                "capacity": capacity,
+                "message": format!("Workers report environment `{environment}`. {}.", capacity.message()),
+                "observed_at_ms": now,
+            })
+        })
     }
     async fn role_hold(&self, node: &Value) -> Result<Option<Value>> {
         // Spec 0014 §5.5: a task whose effective role is disabled or gone is held.
@@ -203,7 +254,7 @@ pub(super) async fn work(
     let open = root["task_state"] == "active" && root["retired"] != true;
     let held = task.recorded_hold(open).await?;
     let role_hold = task.role_hold(&raw["node"]).await?;
-    let offer_hold = task.offer_hold(open, &execution).await;
+    let offer_hold = task.offer_hold(open, &execution, &raw).await;
     let graph_wait = match (&hold, open) {
         (Some(h), true) if h.stopped => aq_human_work::graph_completion_wait(&r.pool, h).await,
         _ => None,

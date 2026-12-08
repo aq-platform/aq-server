@@ -13,6 +13,8 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod held_slot;
+
 #[tokio::test]
 async fn owner_can_manage_machine_and_node_names_limits_and_removal() {
     let f = common::profiled::fixture().await;

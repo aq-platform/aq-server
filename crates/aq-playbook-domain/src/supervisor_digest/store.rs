@@ -21,18 +21,27 @@ const FAILED: [&str; 6] = [
 
 /// Attempts that hold their task, started, and have neither stopped nor a
 /// hold, with their newest progress: a semantic progress event, a command or
-/// the start. `{progress}` is the stall ladder's own predicate.
+/// the start. `{progress}` is the stall ladder's own predicate. The refusal
+/// columns are the newest refusal of the attempt's newest source generation
+/// (a later generation enrolled after a catalog change starts clean).
 const ACTIVE: &str = "
 SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,
  GREATEST(
   (SELECT max(e.recorded_at_ms) FROM observation_events e WHERE e.attempt_id=a.attempt_id AND {progress}),
   (SELECT max(c.recorded_at_ms) FROM command_audit c WHERE c.attempt_id=a.attempt_id),
   performance_started_at(s.receipt_bytes)) AS active_at_ms,
- se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled
+ se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled,
+ rf.reason AS refusal_reason,rf.sequence AS refusal_sequence,rf.refused_at_ms
 FROM execution_attempts a
 JOIN profiled_launches l ON l.attempt_id=a.attempt_id
 JOIN profiled_started_receipts s ON s.attempt_id=a.attempt_id
 LEFT JOIN stall_episodes se ON se.attempt_id=a.attempt_id
+LEFT JOIN LATERAL (
+ SELECT x.reason,x.sequence,x.refused_at_ms
+ FROM observation_source_refusals x JOIN observation_sources rs USING(node_id,source_id,generation)
+ WHERE rs.attempt_id=a.attempt_id
+  AND rs.generation=(SELECT max(g.generation) FROM observation_sources g WHERE g.attempt_id=a.attempt_id)
+ ORDER BY x.refused_at_ms DESC,x.sequence DESC LIMIT 1) rf ON true
 WHERE a.holds_task AND a.kind='profiled_v1' AND l.execution_spec#>>'{lifecycle,project_id}' IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM profiled_stopped_receipts x WHERE x.attempt_id=a.attempt_id)
  AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=a.task_id)
@@ -184,7 +193,12 @@ fn bound(value: u64) -> i64 {
 }
 
 /// The source rows of every signal at `now`, read in one snapshot.
-pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Result<Sources> {
+pub async fn gather(
+    pool: &PgPool,
+    now: i64,
+    limits: &SupervisorLimits,
+    worker_scope: WorkerScope<'_>,
+) -> Result<Sources> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -204,6 +218,14 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
                 active_at_ms: row.try_get::<Option<i64>, _>("active_at_ms")?.unwrap_or(0),
                 stall_rung: row.try_get("rung")?,
                 observation_enrolled: row.try_get("observation_enrolled")?,
+                observation_refusal: match row.try_get::<Option<String>, _>("refusal_reason")? {
+                    Some(reason) => Some(ObservationRefusal {
+                        reason,
+                        sequence: row.try_get("refusal_sequence")?,
+                        refused_at_ms: row.try_get("refused_at_ms")?,
+                    }),
+                    None => None,
+                },
             })
         })
         .fetch_all(&mut *db)
@@ -323,6 +345,10 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
     .bind(ROWS)
     .fetch_all(&mut *db)
     .await?;
+    #[cfg(feature = "project_environments")]
+    let environments = environment_observations(db, worker_scope, now).await?;
+    #[cfg(not(feature = "project_environments"))]
+    let _ = worker_scope;
     let waiting = sqlx::query_as(WAITING)
         .bind(now)
         .fetch_all(&mut *db)
@@ -419,6 +445,8 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         holds,
         unstarted,
         capacity,
+        #[cfg(feature = "project_environments")]
+        environments,
         waiting,
         context_truncated,
         completions,
@@ -426,6 +454,48 @@ pub async fn gather(pool: &PgPool, now: i64, limits: &SupervisorLimits) -> Resul
         retries,
         credentials,
     })
+}
+
+#[cfg(feature = "project_environments")]
+async fn environment_observations(
+    db: &mut sqlx::PgConnection,
+    worker_scope: WorkerScope<'_>,
+    now: i64,
+) -> Result<Vec<environment_capacity::Observation>> {
+    use aq_project_policy::ProjectBinding;
+    use sqlx::types::Json;
+
+    let rows: Vec<(Uuid, Uuid, String, i64, Json<ProjectBinding>)> = sqlx::query_as(
+        "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding
+         FROM task_offer_refusals r JOIN project_execution_bindings p USING (project_id)
+         WHERE r.refusal->>'code'='no_node_has_environment'
+           AND p.binding->'enabled' = 'true'::jsonb
+           AND p.binding->'allowed_environments' ? (r.refusal->>'environment')
+           AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=r.task_id AND a.holds_task)
+         ORDER BY r.recorded_at_ms,r.task_id LIMIT $1",
+    )
+    .bind(ROWS)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut capacities = BTreeMap::new();
+    let mut observations = Vec::with_capacity(rows.len());
+    for (project, task, environment, since_ms, Json(binding)) in rows {
+        let key = (project, environment.clone());
+        let capacity = match capacities.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                environment_capacity::read(db, &binding, worker_scope, &environment, now).await?,
+            ),
+        };
+        observations.push(environment_capacity::Observation {
+            project,
+            task,
+            environment,
+            since_ms,
+            capacity: capacity.clone(),
+        });
+    }
+    Ok(observations)
 }
 
 /// What one tick did.
@@ -444,6 +514,7 @@ pub struct Tick {
 pub async fn tick<E: Debug>(
     pool: &PgPool,
     now: i64,
+    worker_scope: WorkerScope<'_>,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -466,7 +537,7 @@ pub async fn tick<E: Debug>(
             limits: limits.clone(),
             longest_merge_queue_wait_ms: delivery.longest_merge_queue_wait_ms,
         };
-        let sources = gather(pool, now, &limits).await?;
+        let sources = gather(pool, now, &limits, worker_scope).await?;
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =
@@ -507,10 +578,11 @@ async fn compose_one<E: Debug>(
     if !free {
         return Ok(None);
     }
-    let (last, delivered): (Option<i64>, Option<String>) = sqlx::query_as(
+    let (last, delivered, sent_at): (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
         "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
          (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL \
-          ORDER BY composed_at_ms DESC LIMIT 1)",
+          ORDER BY composed_at_ms DESC LIMIT 1), \
+         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL)",
     )
     .bind(conversation)
     .fetch_one(&mut *tx)
@@ -520,7 +592,13 @@ async fn compose_one<E: Debug>(
         return Ok(None);
     }
     let mut message = None;
-    if should_deliver(&findings, &digest, delivered.as_deref()) {
+    let changed = should_deliver(&findings, &digest, delivered.as_deref());
+    let follow_up = !changed
+        && sent_at.is_some_and(|sent| reached(now, sent, settings.limits.digest_stale_finding_ms))
+        && findings
+            .iter()
+            .any(|f| matches!(f.signal, Signal::Hold | Signal::NeverStarted));
+    if changed || follow_up {
         let body = render(scope, now, &findings);
         let mut mail = tx.begin().await?;
         match send(&mut mail, conversation, &body, now as u64).await {

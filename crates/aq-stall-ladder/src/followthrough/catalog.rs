@@ -35,12 +35,15 @@ const fn path(
 pub const HEAD_IN_MAIN: &str = "head_in_main";
 /// Protected main already carries a Git-granted result.
 pub const GRANTED_HEAD_IN_MAIN: &str = "granted_head_in_main";
+/// Exact delivery can release a live charge needed for another offer.
+pub const ADMISSION_CAPACITY: &str = "admission_capacity";
+pub const ANCESTRY_MECHANISM: &str = "main_ancestry";
 /// A retained patch and its source provenance exist for a fresh integration.
 pub const RETAINED_PATCH: &str = "retained_patch";
 
 pub(super) const ANCESTRY: Path = path(
     "result.delivery.ancestry",
-    "main_ancestry",
+    ANCESTRY_MECHANISM,
     Some(HEAD_IN_MAIN),
     "record delivery from main's ancestry after CI on the synced main commit",
 );

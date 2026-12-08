@@ -1,20 +1,15 @@
 //! Prepare exact report and CI evidence for the authoritative ancestry route.
 mod protected_ci;
 
-use super::{Result, app_error, observe::Pending};
-use crate::{
-    AppState,
-    profiled_execution::{results, settlement::publication::ancestry},
-};
+use super::{Result, observe::Pending};
+use crate::{AppState, profiled_execution::settlement::publication::ancestry};
 use aq_delivery::{
-    PublicationMode,
-    commands::GitTarget,
     local_integration::{self as ci, CiCommand},
-    main_sync::{self, MainSync},
+    main_sync::MainSync,
 };
 use serde_json::{Value, json};
 
-pub(super) async fn granted_evidence(
+pub(super) async fn evidence(
     state: &AppState,
     row: &Pending,
 ) -> Result<std::result::Result<Value, String>> {
@@ -23,11 +18,15 @@ pub(super) async fn granted_evidence(
         report: row.report,
         revision: &row.revision,
     };
-    let (mut observation, main) =
-        match ancestry::recovery_candidate(state, &subject, row.attempt).await {
-            Ok(candidate) => candidate,
-            Err(error) => return Ok(Err(error.to_api_error().message)),
-        };
+    let candidate = if row.git_granted {
+        ancestry::recovery_candidate(state, &subject, row.attempt).await
+    } else {
+        ancestry::retained_recovery_candidate(state, &subject, row.attempt).await
+    };
+    let (mut observation, main) = match candidate {
+        Ok(candidate) => candidate,
+        Err(error) => return Ok(Err(error.to_api_error().message)),
+    };
     if let Some(main) = main {
         observation.commands = match attested_ci(state, &main).await? {
             Some(commands) if ci::passed(&commands) => commands,
@@ -48,74 +47,6 @@ pub(super) async fn granted_evidence(
     params["report_id"] = json!(row.report);
     params["revision"] = json!(row.revision);
     Ok(Ok(params))
-}
-
-pub(super) async fn evidence(state: &AppState, row: &Pending) -> Result<Option<Value>> {
-    let Some(retention) = &state.source_retention else {
-        return Ok(None);
-    };
-    let pool = &state.store.pool;
-    let binding = crate::project_bindings::current(state, row.project)
-        .await
-        .map_err(app_error)?
-        .binding;
-    let Some(target) = binding
-        .publication
-        .filter(|target| target.mode == PublicationMode::FastForward)
-    else {
-        return Ok(None);
-    };
-    if binding.repository_id != row.repository {
-        return Ok(None);
-    }
-    let git = GitTarget {
-        repository_id: binding.repository_id,
-        binding_generation: binding.repository_binding_generation,
-    };
-    let Some(main) = main_sync::latest(
-        pool,
-        &main_sync::Scope::new(
-            row.project,
-            git.repository_id,
-            git.binding_generation,
-            &target.target,
-        ),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let Some(commands) = attested_ci(state, &main).await?.filter(|c| ci::passed(c)) else {
-        return Ok(None);
-    };
-
-    let mut tx = pool.begin().await?;
-    let result = results::load_locked(state, &mut tx, row.report)
-        .await
-        .map_err(app_error)?;
-    if !result.is_current_report_head
-        || result.spec.source.repository_binding_generation != git.binding_generation
-    {
-        return Ok(None);
-    }
-    let source = crate::source_retention::first_confirmed_locked(&mut tx, &result)
-        .await
-        .map_err(app_error)?;
-    tx.rollback().await?;
-    let Some((_, source)) = source else {
-        return Ok(None);
-    };
-    let original = source.manifest.checkpoint.hex;
-    let contains =
-        main_sync::commit_contains(&retention.config.git_socket, &git, &original, &main.head).await;
-    if !matches!(contains, Ok(true)) {
-        return Ok(None);
-    }
-    Ok(Some(json!({
-        "project_id":row.project,"report_id":row.report,"revision":row.revision,
-        "attempt_id":row.attempt,"assignment_generation":result.report.binding.assignment_generation,
-        "original_head":original,"published_head":main.head,"commands":commands,
-    })))
 }
 
 async fn attested_ci(state: &AppState, main: &MainSync) -> Result<Option<Vec<CiCommand>>> {
