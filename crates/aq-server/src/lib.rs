@@ -326,6 +326,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(hibernation::admin_routes())
         .merge(source_retention::admin_routes())
         .merge(profiled_execution::source_exports::orphans::routes())
+        .merge(profiled_execution::source_exports::pressure::routes())
         .merge(execution::api::admin_routes(state.clone()))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readiness::readyz))
