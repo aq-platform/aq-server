@@ -1,6 +1,6 @@
 use super::{
     RECOVERY, Recovery, Result, admission,
-    observe::{self, Pending},
+    observe::{self, Pending, Prepared, REVIEW_COMMAND},
 };
 use crate::{AppState, profiled_execution::settlement::publication::ancestry as delivery_ancestry};
 use aq_command_registry::{CommandRequest, Principal};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 const PROJECT_COMMANDS: &[&str] = &[
     "result.publication.reconcile",
     "result.delivery.ancestry",
+    REVIEW_COMMAND,
     "task.retry",
 ];
 const GLOBAL_COMMANDS: &[&str] = &["result.publication.redispatch"];
@@ -158,12 +159,38 @@ fn refused(reason: &str) -> Outcome {
     }
 }
 
+/// Polls `future` as a task of its own, so an owner route called in process
+/// starts at the bottom of a worker stack instead of on top of the sweep, its
+/// lock transaction and timeouts (task 53ef2c08: the stacked frames overflowed
+/// the 2 MiB worker stack). Dropping the returned future aborts the task, as
+/// dropping `future` would cancel it; a panic resumes here as before.
+async fn on_own_task<F>(future: F) -> Result<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(tokio::spawn(future));
+    match (&mut task.0).await {
+        Ok(output) => Ok(output),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => Err(anyhow::anyhow!("recovery command task ended: {error}")),
+        },
+    }
+}
+
 pub(super) async fn run(
     state: &AppState,
     router: &Router,
     effect: &Effect,
     active: bool,
-    ancestry_params: &BTreeMap<Uuid, Value>,
+    prepared: &Prepared,
 ) -> Result<Outcome> {
     let Effect::Run {
         id,
@@ -190,6 +217,9 @@ pub(super) async fn run(
     else {
         return Ok(refused("supervisor authority unavailable"));
     };
+    if command == REVIEW_COMMAND {
+        return request_review(state, effect, active, prepared).await;
+    }
     let frozen: Option<(Uuid, Uuid, Option<Uuid>, sqlx::types::Json<CommandRequest>)> = sqlx::query_as(
         "SELECT owner_id,attempt_id,publication_operation_id,request FROM supervisor_followthrough_commands WHERE operation_id=$1",
     ).bind(id).fetch_optional(pool).await?;
@@ -288,7 +318,7 @@ pub(super) async fn run(
             command,
             *id,
             version,
-            ancestry_params.get(subject),
+            prepared.ancestry.get(subject),
         )
         .await?
         else {
@@ -339,13 +369,11 @@ pub(super) async fn run(
         attempt,
         publication: dispatch,
     };
-    let reply = RECOVERY
-        .scope(
-            recovery,
-            aq_supervisor_control::owner::DELEGATED_OWNER
-                .scope(user, router.clone().oneshot(request)),
-        )
-        .await?;
+    let reply = on_own_task(RECOVERY.scope(
+        recovery,
+        aq_supervisor_control::owner::DELEGATED_OWNER.scope(user, router.clone().oneshot(request)),
+    ))
+    .await??;
     let status = reply.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(reply.into_body(), 65_536).await?).unwrap_or_default();
@@ -441,6 +469,89 @@ pub(super) async fn run(
     Ok(Outcome::Done)
 }
 
+/// The review path (task 27bbf312): acceptance needs a reviewer's evidence
+/// for every pinned criterion and listed later edit, so the follow-through
+/// never calls the accept route itself. It hands the acting supervisor the
+/// verified integration and the exact next commands in its inbox; the
+/// supervisor reviews and accepts through `result.delivery.correction.show`
+/// and `.accept`, whose route keeps every gate. A crash after the inbox
+/// commit and before the ledger settles can repeat the request once.
+async fn request_review(
+    state: &AppState,
+    effect: &Effect,
+    active: bool,
+    prepared: &Prepared,
+) -> Result<Outcome> {
+    let Effect::Run {
+        actor,
+        project,
+        task,
+        subject,
+        ..
+    } = effect
+    else {
+        unreachable!("command effect")
+    };
+    let current = observe::pending(&state.store.pool, Some(*subject))
+        .await?
+        .pop()
+        .filter(|row| row.project == *project && row.task == *task && active);
+    let Some(row) = current else {
+        return Ok(refused("result is no longer current"));
+    };
+    let Some(found) = prepared.reviews.get(subject) else {
+        return Ok(Outcome::Superseded {
+            reason: "the alternate integration evidence changed".into(),
+        });
+    };
+    let body = review_body(&row, found);
+    let mut end = body.len().min(16_384);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let inbox = match actor {
+        Actor::ProjectSupervisor(project) => Some(*project),
+        _ => None,
+    };
+    let now = u64::try_from((state.clock)().timestamp_millis())?;
+    let mut tx = state.store.pool.begin().await?;
+    crate::agent_access::messaging::global::system_message_in(&mut tx, inbox, &body[..end], now)
+        .await
+        .map_err(super::app_error)?;
+    tx.commit().await?;
+    Ok(Outcome::Done)
+}
+
+fn review_body(row: &Pending, found: &Value) -> String {
+    let i = &found["integration"];
+    let listed = i["later_edits"]["state"] == "review_required";
+    format!(
+        "review requested: {}. Do not resubmit result.delivery.ancestry for this result. \
+         Run result.delivery.correction.show with project_id {}, report_id {}, revision {}, repository_id {}; \
+         judge the reviewed patch (the original change) and the correction patch (every later edit on synced main) against each pinned criterion{}; \
+         run applicable CI on main {}; then call result.delivery.correction.accept with review_digest {}, evidence keyed by criterion ID{}, the commands and exit codes, and a fresh operation ID kept for a pending settlement retry. \
+         Escalate a pending owner decision through its existing flow. Evidence: {}",
+        observe::review_summary(found),
+        row.project,
+        row.report,
+        row.revision,
+        row.repository,
+        if listed {
+            " and each later edit listed for review"
+        } else {
+            ""
+        },
+        i["main_head"].as_str().unwrap_or_default(),
+        found["review_digest"].as_str().unwrap_or_default(),
+        if listed {
+            ", later_edits evidence keyed by each listed path"
+        } else {
+            ""
+        },
+        i,
+    )
+}
+
 /// The refusal a route answered: its reason or message, else its typed code
 /// (`{"code":"playbook_runtime_fenced",...}`), with the status.
 fn refusal_reason(status: StatusCode, body: &Value) -> String {
@@ -457,9 +568,22 @@ fn refusal_reason(status: StatusCode, body: &Value) -> String {
     }
 }
 
+/// `reconciled` counts the operations recovery moved on (task 5d1e2f30); a
+/// receipt that moved none is refused with the first reason it gives.
 fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
     match body["reconciled"].as_u64() {
-        Some(0) => Ok(refused("the driver found no operations to reconcile")),
+        Some(0) => {
+            let first = &body["unresolved"][0];
+            Ok(refused(&match first["reason"].as_str() {
+                Some(reason) => format!(
+                    "the driver advanced no operation: {} {} is {}: {reason}",
+                    first["command"].as_str().unwrap_or("operation"),
+                    first["operation"].as_str().unwrap_or_default(),
+                    first["status"].as_str().unwrap_or("unresolved"),
+                ),
+                None => "the driver found no operations to reconcile".into(),
+            }))
+        }
         Some(_) => Ok(Outcome::Done),
         None => anyhow::bail!("driver recovery receipt omitted its count"),
     }
@@ -480,6 +604,13 @@ mod tests {
             Outcome::Done
         );
         assert!(driver_recovery_outcome(&json!({})).is_err());
+        let stuck = json!({"reconciled":0,"attempted":1,"unresolved":[{
+            "operation":"intent-1","command":"branch.publish","status":"unknown",
+            "reason":"operation expired"}]});
+        let Outcome::Refused { reason } = driver_recovery_outcome(&stuck).unwrap() else {
+            panic!("an attempt that moved nothing is refused");
+        };
+        assert!(reason.contains("branch.publish intent-1 is unknown: operation expired"));
     }
 
     #[test]

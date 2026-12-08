@@ -190,6 +190,63 @@ impl From<sqlx::Error> for Error {
         }
     }
 }
+/// A failed pass of the rolling deletion of finished bridge rows: which
+/// table, the class of the failure and, for a storage failure, the
+/// database's own identity of it (SQLSTATE, constraint, table and, for a
+/// foreign key, the referenced key). It never names row contents.
+#[derive(Debug)]
+pub struct PruneFailure {
+    pub table: &'static str,
+    pub error: Error,
+    pub storage: Option<String>,
+}
+impl PruneFailure {
+    pub fn new(table: &'static str, error: Error) -> Self {
+        Self {
+            table,
+            error,
+            storage: None,
+        }
+    }
+    /// `error` from the deletion statement of `table`.
+    pub fn storage(table: &'static str, error: sqlx::Error) -> Self {
+        let storage = error.as_database_error().map(|db| {
+            let mut found = format!("sqlstate {}", db.code().unwrap_or_default());
+            if let Some(constraint) = db.constraint() {
+                found.push_str(&format!(", constraint {constraint}"));
+            }
+            if let Some(table) = db.table() {
+                found.push_str(&format!(", table {table}"));
+            }
+            // Only a foreign key's detail: it names the key, not the row.
+            let referenced = db
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .filter(|pg| pg.code() == "23503")
+                .and_then(|pg| pg.detail());
+            if let Some(detail) = referenced {
+                found.push_str(&format!(
+                    ": {}",
+                    detail.chars().take(240).collect::<String>()
+                ));
+            }
+            found
+        });
+        Self {
+            table,
+            error: error.into(),
+            storage,
+        }
+    }
+}
+impl std::fmt::Display for PruneFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.table, self.error)?;
+        match &self.storage {
+            Some(storage) => write!(f, " ({storage})"),
+            None => Ok(()),
+        }
+    }
+}
 impl From<serde_json::Error> for Error {
     fn from(_: serde_json::Error) -> Self {
         Self::Invalid

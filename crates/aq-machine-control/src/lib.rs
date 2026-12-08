@@ -34,6 +34,7 @@ pub mod offer_assembly;
 pub mod owner_retry;
 pub mod platform_retry;
 pub mod recent;
+pub mod skip_memo;
 pub mod slots;
 
 /// First `state_format_version` with these tables.

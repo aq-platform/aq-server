@@ -23,6 +23,8 @@ mod git;
 mod host;
 mod renumber;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+mod retired;
+pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
 pub use git::{
     CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
@@ -211,6 +213,9 @@ pub struct OpenPullRequest<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub known_pr: Option<u64>,
+    /// Finished pull requests of the task branch's earlier results, which a
+    /// new result's pull request never reuses ([`Delivery::retired_pull_request`]).
+    pub retired: &'a [u64],
 }
 #[derive(Clone, Copy)]
 pub struct MergeGuard<'a> {
@@ -500,17 +505,17 @@ impl Delivery {
             title,
             body,
             known_pr,
+            retired,
         } = request;
         let opened = match known_pr {
             Some(pr) => self.github.pull_request(&target.github, pr).await,
             None => {
                 self.github
-                    .open_or_find(
+                    .open_or_find_after(
                         &target.github,
-                        short(&task_branch(task)),
-                        &target.default_branch,
-                        title,
-                        body,
+                        (short(&task_branch(task)), &target.default_branch),
+                        (title, body),
+                        retired,
                     )
                     .await
             }

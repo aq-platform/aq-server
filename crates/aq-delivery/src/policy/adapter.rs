@@ -44,6 +44,21 @@ pub struct TaskPullRequest {
     pub merge_sha: Option<String>,
 }
 
+/// A merged pull request whose commits include a given commit, as the
+/// forge's commit association and detail read report it (task 27bbf312).
+/// It may come from any branch, including another task's or a fork's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitPullRequest {
+    pub pull_request: PullRequest,
+    /// The short head branch name.
+    pub head_branch: String,
+    /// The head repository's `owner/name`; `None` when the forge omits it
+    /// (a deleted fork).
+    pub head_repository: Option<String>,
+    /// GitHub's `merge_commit_sha` of the merged pull request.
+    pub merge_sha: Option<String>,
+}
+
 /// Whether a branch is protected (classic protection or an active ruleset),
 /// and the check names that protection requires before a merge.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,6 +244,20 @@ pub trait GitHubAdapter: Send + Sync {
         title: &str,
         body: &str,
     ) -> GitHubResult<PullRequest>;
+    /// [`Self::open_or_find`], skipping the pull requests `retired` names:
+    /// finished pull requests of earlier results of the same task branch
+    /// (task 5e6ef613). A new result of the branch gets a new pull request.
+    async fn open_or_find_after(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        let _ = retired;
+        self.open_or_find(repo, head_branch, base_branch, title, body)
+            .await
+    }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// The one merged pull request from `head_branch` into `base_branch`,
@@ -240,6 +269,17 @@ pub trait GitHubAdapter: Send + Sync {
         _head_branch: &str,
         _base_branch: &str,
     ) -> GitHubResult<Option<TaskPullRequest>> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// The merged pull requests into `base_branch` whose commits include
+    /// `sha`, read without any write. An empty list when the forge knows no
+    /// such pull request; more than a bounded number is a protocol error.
+    async fn commit_pull_requests(
+        &self,
+        _repo: &GitHubRepository,
+        _sha: &str,
+        _base_branch: &str,
+    ) -> GitHubResult<Vec<CommitPullRequest>> {
         Err(GitHubApiError::Unconfigured)
     }
     /// Whether `branch` is protected, and the checks its protection requires.

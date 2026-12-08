@@ -368,7 +368,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
-        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction"
+        | "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap" => {
             const { &[req("repository_id", UUID)] }
         }
         // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
@@ -439,6 +440,9 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
         "/api/projects/{project}/source-transfers/{transfer}"
         | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // profiled_execution/source_exports/pressure.rs::show, ::reconcile
+        "/api/projects/{project}/source-exports"
+        | "/api/projects/{project}/source-exports/{operation}/reconcile" => NONE,
         // observations/activity.rs::read (`ActivityQuery`)
         "/api/projects/{project}/attempt-activity" => {
             const {

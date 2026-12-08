@@ -259,6 +259,21 @@ fn owner_mail() -> Vec<Vec<String>> {
 }
 fn owner_operations() -> Vec<Vec<String>> {
     vec![
+        args(&["settings", "list", "--prefix", "global.intelligence"]),
+        args(&[
+            "settings",
+            "get",
+            "global.intelligence.profiles.standard-high",
+        ]),
+        args(&[
+            "settings",
+            "set",
+            "global.intelligence.profiles.standard-high",
+            "--expected-revision",
+            "7",
+            "--value",
+            "null",
+        ]),
         args(&[
             "run",
             "task.cancel",
