@@ -272,8 +272,9 @@ async fn unreceipted(
 }
 
 fn sync_failed(error: DeliveryError) -> Wait {
-    tracing::warn!(%error, "retaining main for an offer failed");
-    Wait::MainSyncUnavailable
+    Wait::MainSyncFailed {
+        failure: super::source_failure(&error),
+    }
 }
 
 fn completed_blockers(task: Uuid, context: &Value) -> std::result::Result<Vec<Uuid>, Wait> {

@@ -48,7 +48,7 @@ fn routing_draft() -> Value {
     draft
 }
 
-fn with_scope_branch(mut draft: Value) -> Value {
+pub(super) fn with_scope_branch(mut draft: Value) -> Value {
     draft["entries"]["main"]["start"] = json!("scope");
     draft["steps"]["scope"] = json!({
         "op": {"kind":"decide", "predicate":{"op":"literal","value":true}},

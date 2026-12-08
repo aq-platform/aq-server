@@ -10,7 +10,7 @@ DOMAINS = {"it_access", "it_dashboard", "it_native", "it_phase", "it_playbook",
 
 def classify(paths):
     domains = set()
-    delivery = False
+    rust_suite = False
     if not paths:
         return "full", []
     for path in paths:
@@ -21,15 +21,18 @@ def classify(paths):
             domains.add(match[1])
             continue
         if re.fullmatch(r"crates/aq-playbook-domain/src/delivery_(runs|store)\.rs", path):
-            delivery = True
+            rust_suite = True
             continue
-        if path.startswith(("crates/aq-delivery/src/", "crates/aq-human-work/src/",
+        if re.fullmatch(r"crates/aq-stall-ladder/src/followthrough(?:/[^/]+)*\.rs", path):
+            rust_suite = True
+            continue
+        if path.startswith(("crates/aq-supervisor-host/tests/", "crates/aq-delivery/src/", "crates/aq-human-work/src/",
                             "crates/aq-server/src/task_workspace_delivery/")) and path.endswith(".rs"):
-            delivery = True
+            rust_suite = True
             continue
         return "full", []
-    if delivery:
-        return "delivery", []
+    if rust_suite:
+        return "rust", []
     return ("domains", sorted(domains)) if domains else ("docs", [])
 
 

@@ -128,6 +128,9 @@ pub enum DeliveryAncestryWait {
     },
     MergeEvidenceUnavailable,
     MainSyncUnavailable,
+    MainSyncFailed {
+        failure: SourceFailure,
+    },
     AncestryUnavailable {
         prerequisite: Uuid,
         merge_sha: String,
@@ -157,6 +160,7 @@ impl DeliveryAncestryWait {
             Self::MainSyncUnavailable => {
                 "the repository's followed branch could not be refreshed and retained".into()
             }
+            Self::MainSyncFailed { failure } => failure.message().into(),
             Self::AncestryUnavailable {
                 prerequisite,
                 merge_sha,
@@ -186,6 +190,9 @@ pub enum SourceFailure {
     GitServiceUnavailable,
     GitReadBusy,
     GitOperationFailed,
+    GitTransport,
+    GitProtocol,
+    SourceDatabase,
     BindingExpired,
     BindingChanged,
     BindingUnverified,
@@ -205,6 +212,9 @@ impl SourceFailure {
             Self::GitServiceUnavailable => "source_git_service_unavailable",
             Self::GitReadBusy => "source_git_read_busy",
             Self::GitOperationFailed => "source_git_operation_failed",
+            Self::GitTransport => "source_git_transport",
+            Self::GitProtocol => "source_git_protocol",
+            Self::SourceDatabase => "source_database",
             Self::BindingExpired => "source_binding_expired",
             Self::BindingChanged => "source_binding_changed",
             Self::BindingUnverified => "source_binding_unverified",
@@ -224,6 +234,13 @@ impl SourceFailure {
             Self::GitServiceUnavailable => "The source Git service is unreachable.",
             Self::GitReadBusy => "Git could not complete the source read within its retry budget.",
             Self::GitOperationFailed => "Git did not return a valid source operation result.",
+            Self::GitTransport => "Transport to the source Git service failed or timed out.",
+            Self::GitProtocol => {
+                "The source Git service returned an invalid or uncorrelated response."
+            }
+            Self::SourceDatabase => {
+                "The source observation could not be read from or recorded in the database."
+            }
             Self::BindingExpired => "The verified project binding expired while checking source.",
             Self::BindingChanged => "The project binding changed while checking source.",
             Self::BindingUnverified => "The project binding could not be verified again.",
@@ -240,7 +257,10 @@ impl SourceFailure {
     }
 
     pub fn node_wide(self) -> bool {
-        matches!(self, Self::ReadContention | Self::GitServiceUnavailable)
+        matches!(
+            self,
+            Self::ReadContention | Self::GitServiceUnavailable | Self::SourceDatabase
+        )
     }
 }
 
