@@ -22,7 +22,6 @@ struct Repository {
 pub(super) struct QueuedPull {
     id: String,
     is_merge_queue_enabled: bool,
-    head_ref_oid: Option<String>,
     merge_queue_entry: Option<Value>,
     timeline_items: Timeline,
     state: Option<String>,

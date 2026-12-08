@@ -370,7 +370,7 @@ pub trait GitHubAdapter: Send + Sync {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
         _observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         self.merge(repo, pr, method, expected_head_sha, expected_base, queue)
