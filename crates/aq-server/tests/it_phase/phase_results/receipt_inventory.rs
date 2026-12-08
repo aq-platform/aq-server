@@ -1,0 +1,160 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use tower::ServiceExt;
+
+async fn post(
+    app: &Router,
+    credential: &str,
+    path: &str,
+    document: &impl serde::Serialize,
+) -> Vec<u8> {
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("aq-phase-terminal-api-version", "1")
+        .header("authorization", format!("Bearer {credential}"))
+        .body(Body::from(serde_json::to_vec(document).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap()
+        .to_vec();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    body
+}
+
+#[tokio::test]
+async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
+    use aq_admission::Digest;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let f = Box::pin(terminal::prepared_terminal()).await;
+    let issued = on_heap(|| terminal::issue(&f)).await;
+    let start = terminal::started_request(&f, &issued);
+    let stop = terminal::stop_request(&start);
+    let binding = &start.original.binding;
+    let SessionIdentity::Remote {
+        node_id, boot_id, ..
+    } = binding.session
+    else {
+        panic!()
+    };
+    let env = &f.c.env.env;
+    let state = env.state.clone();
+    let app = aq_server::profiled_execution::phase_terminal::routes::routes(state.clone())
+        .with_state(state);
+    sqlx::query("UPDATE nodes SET machine_key='inventory-fixture',slot=1 WHERE id=$1")
+        .bind(node_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let slot: i32 =
+        sqlx::query_scalar("SELECT slot FROM execution_attempt_slots WHERE attempt_id=$1")
+            .bind(binding.attempt_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let ack = post(
+        &app,
+        &env.credential,
+        "/v1/worker/profiled-v2/started",
+        &start,
+    )
+    .await;
+    let start_digest = Digest::of(&serde_json::to_vec(&start).unwrap());
+    let stop_digest = Digest::of(&serde_json::to_vec(&stop).unwrap());
+    let report = ResultReport {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        identity: WorkerIdentity { node_id, boot_id },
+        binding: binding.clone(),
+        report_id: Uuid::new_v4(),
+        supersedes: None,
+        outcome: ProcessOutcome::Success,
+        stop: stop.original.evidence.clone(),
+        source_receipt_ids: vec![],
+        pending_effect_ids: vec![],
+        conclusion: Label::new("Inventory fixture result").unwrap(),
+    };
+    let result_digest = Digest::of(&serde_json::to_vec(&report).unwrap());
+    let req = json!({"contract":"receipt-inventory-v2","machine_id":"inventory-fixture","node_id":node_id,
+        "boot_id":boot_id,"items":[{"attempt_id":binding.attempt_id,"generation":binding.assignment_generation,
+        "slot":slot,"stopped_digest":stop_digest,"result":{"report_id":report.report_id,"body_digest":result_digest,"pushed_ref":null,"pushed_head":null},
+        "outbox":[{"local_seq":501,"kind":"started","digest":start_digest},{"local_seq":509,"kind":"stopped","digest":stop_digest},
+        {"local_seq":530,"kind":"result","digest":result_digest}]}]});
+    async fn inventory(app: &Router, token: &str, req: &Value) -> Value {
+        let bytes = post(app, token, "/v1/worker/profiled-v2/receipt-inventory", req).await;
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["contract"], "receipt-inventory-v2");
+        v["items"][0].clone()
+    }
+    let missing = inventory(&app, &env.credential, &req).await;
+    assert_eq!(missing["status"], "missing");
+    assert_eq!(missing["missing"]["outbox_local_seqs"], json!([509, 530]));
+    assert_eq!(missing["started"]["request_digest"], json!(start_digest));
+    assert_eq!(missing["started"]["ack_digest"], json!(Digest::of(&ack)));
+    assert_eq!(missing["started"]["ack_body_b64"], STANDARD.encode(&ack));
+    assert_eq!(missing["release"]["state"], "held");
+    post(
+        &app,
+        &env.credential,
+        "/v1/worker/profiled-v2/stopped",
+        &stop,
+    )
+    .await;
+    let stopped = inventory(&app, &env.credential, &req).await;
+    assert_eq!(stopped["missing"]["outbox_local_seqs"], json!([530]));
+    assert_eq!(stopped["release"]["state"], "released");
+    let task_id: Uuid =
+        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(binding.attempt_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO delivery_git_grants(attempt_id,repository_id,base,task_ref) VALUES($1,$2,$3,$4)")
+        .bind(binding.attempt_id).bind(Uuid::new_v4()).bind("1".repeat(40)).bind(format!("refs/heads/aq/{task_id}"))
+        .execute(&env.pool).await.unwrap();
+    let auth = terminal::auth(&f).await;
+    on_heap(|| results::record(&env.state, &auth, &report))
+        .await
+        .unwrap();
+    let done = inventory(&app, &env.credential, &req).await;
+    assert_eq!(done["status"], "complete");
+    assert_eq!(done["handoff"]["state"], "delivered");
+    assert_eq!(done, inventory(&app, &env.credential, &req).await);
+    // Simulate a recorded result whose independent delivery-facts write was deferred.
+    sqlx::query("DELETE FROM delivery_result_facts WHERE report_id=$1")
+        .bind(report.report_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let pending = inventory(&app, &env.credential, &req).await;
+    assert_eq!(pending["status"], "complete");
+    assert_eq!(pending["handoff"]["state"], "pending");
+    for (path, value, reason) in [
+        (
+            "/items/0/generation",
+            json!(binding.assignment_generation + 1),
+            "generation_mismatch",
+        ),
+        ("/boot_id", json!(Uuid::new_v4()), "boot_mismatch"),
+        ("/items/0/slot", json!(slot + 1), "slot_reassigned"),
+        (
+            "/items/0/stopped_digest",
+            json!(Digest::of(b"conflict")),
+            "digest_mismatch",
+        ),
+        ("/node_id", json!(Uuid::new_v4()), "node_scope_mismatch"),
+    ] {
+        let mut bad = req.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        let refused = inventory(&app, &env.credential, &bad).await;
+        assert_eq!(refused["refusal"], reason);
+        assert!(refused["started"].is_null());
+    }
+}
