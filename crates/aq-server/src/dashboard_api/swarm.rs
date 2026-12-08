@@ -8,16 +8,99 @@ use super::{
 use crate::agent_access::human::{self as graph, ReadRuntime};
 use crate::{store::User, version_info};
 use aq_swarm::assemble::{MAX_CANDIDATES, NodeExtra, SwarmInput, assemble};
+use std::future::Future;
+use tokio::time::Instant;
 
-pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<Envelope<Swarm>> {
+pub(super) const READ_SECS: u64 = 4;
+
+struct Stage {
+    name: &'static str,
+    start: Instant,
+    outcome: &'static str,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        tracing::debug!(
+            target: "aq_server::swarm_read",
+            stage = self.name,
+            elapsed_ms = self.start.elapsed().as_millis() as u64,
+            outcome = self.outcome,
+            "swarm read stage"
+        );
+    }
+}
+
+pub(super) async fn timed<T>(
+    name: &'static str,
+    read: impl Future<Output = Result<T>> + Send,
+) -> Result<T> {
+    let mut stage = Stage {
+        name,
+        start: Instant::now(),
+        outcome: "cancelled",
+    };
+    let result = read.await;
+    stage.outcome = if result.is_ok() { "ok" } else { "failed" };
+    result
+}
+
+pub(super) async fn swarm(
+    request: &DashboardRequest,
+    scope: Scope,
+    deadline: Instant,
+) -> Result<Envelope<Swarm>> {
     let (state, runtime, user) = request.parts();
     let a = auth(state, runtime, user).await?;
     if !a.owner {
         return Err(AppError::Forbidden("swarm requires owner".into()).into());
     }
-    let cap = super::capacity::capacity(request, scope.clone()).await?;
-    let ids: Vec<Uuid> = cap.data.nodes.iter().map(|n| n.node.id).collect();
+    let cap = timed(
+        "capacity",
+        super::capacity::capacity(request, scope.clone()),
+    )
+    .await?;
     let now = stamp(state)?;
+    let Loaded {
+        input,
+        admission,
+        reason,
+    } = timed("database", load(request, &scope, cap, now)).await?;
+    let mut data = timed("assembly", async move {
+        let data = assemble(input)?;
+        let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
+        data.waiting.admission_capacity = admission;
+        aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
+        state.store.inventory_diagnostics.annotate(&mut data);
+        Ok(data)
+    })
+    .await?;
+    // Leave time for the final authorization fence. The titles are optional
+    // even when the database stages have consumed most of the request budget.
+    let title_deadline = deadline - Duration::from_millis(750);
+    timed("graph_titles", async {
+        task_titles(state, user, &mut data, title_deadline).await;
+        Ok(())
+    })
+    .await?;
+    timed("authorization_fence", fence(state, runtime, user, &a)).await?;
+    envelope(state, scope, data, reason.as_deref())
+}
+
+struct Loaded {
+    input: SwarmInput,
+    admission: Vec<AdmissionCapacity>,
+    reason: Option<String>,
+}
+
+async fn load(
+    request: &DashboardRequest,
+    scope: &Scope,
+    cap: Envelope<Capacity>,
+    now: u64,
+) -> Result<Loaded> {
+    let (state, runtime, _) = request.parts();
+    let ids: Vec<Uuid> = cap.data.nodes.iter().map(|n| n.node.id).collect();
     let mut tx = tx(runtime).await?;
     // Placement needs no measurement (spec 0014 §8), so none is ever a hold.
     let mut extras = NodeExtra::load(&mut tx, &ids, &[], now).await?;
@@ -74,9 +157,8 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         now_ms: now,
         limit: MAX_CANDIDATES,
     };
-    let mut held = aq_swarm::agents::load(&mut tx, query).await?;
+    let held = aq_swarm::agents::load(&mut tx, query).await?;
     tx.commit().await?;
-    task_titles(state, user, &mut held).await;
     let info = version_info();
     let server = SwarmServer {
         version: info.server_version,
@@ -85,7 +167,7 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         owner_availability,
     };
     let reason = aq_swarm::assemble::reason(cap.coverage.reason.clone(), held.cut);
-    let data = assemble(SwarmInput {
+    let input = SwarmInput {
         now_ms: now,
         server,
         capacity: cap.data,
@@ -97,21 +179,34 @@ pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<En
         history,
         task_holds,
         launch_overdue,
-    })?;
-    let mut data = aq_swarm::management::apply(&state.store.pool, data, now).await?;
-    data.waiting.admission_capacity = admission;
-    aq_swarm::routing::apply(&mut *state.store.pool.acquire().await?, &mut data).await?;
-    state.store.inventory_diagnostics.annotate(&mut data);
-    fence(state, runtime, user, &a).await?;
-    envelope(state, scope, data, reason.as_deref())
+    };
+    Ok(Loaded {
+        input,
+        admission,
+        reason,
+    })
 }
-async fn task_titles(state: &AppState, user: &User, held: &mut aq_swarm::agents::Held) {
+async fn task_titles(state: &AppState, user: &User, data: &mut Swarm, deadline: Instant) {
     let reader =
         (state.agent_access.is_some()).then(|| ReadRuntime::with_pool(state.store.pool.clone()));
-    let until = tokio::time::Instant::now() + aq_swarm::agents::TITLE_BUDGET;
-    held.titles(async |project, task| {
-        let read = graph::task_brief(state, reader.as_ref()?, user, project, task);
-        let brief = tokio::time::timeout_at(until, read).await.ok()?;
+    let until = deadline.min(Instant::now() + aq_swarm::agents::TITLE_BUDGET);
+    let agents = data
+        .machines
+        .iter_mut()
+        .flat_map(|m| &mut m.nodes)
+        .flat_map(|n| &mut n.agents)
+        .collect();
+    let reader = reader.as_ref();
+    aq_swarm::agents::titles(agents, |project, task| async move {
+        let reader = reader.filter(|_| Instant::now() < until)?;
+        let read = graph::task_brief(state, reader, user, project, task);
+        let Ok(brief) = tokio::time::timeout_at(until, read).await else {
+            tracing::debug!(target: "aq_server::swarm_read", "Graph title budget exhausted");
+            return None;
+        };
+        if brief.is_err() {
+            tracing::debug!(target: "aq_server::swarm_read", "Graph title unavailable");
+        }
         Some(brief.ok().and_then(|b| b.title))
     })
     .await;
