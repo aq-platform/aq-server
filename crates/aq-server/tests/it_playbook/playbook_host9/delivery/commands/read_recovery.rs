@@ -266,7 +266,13 @@ impl std::io::Write for LogWriter {
 impl LogWriter {
     /// Captures this thread's log, and the playbook owner thread's once a
     /// driver is started under the returned guard.
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    ///
+    /// The guard also keeps a second, silent dispatcher registered. With only
+    /// one registered dispatcher, tracing-core computes a new callsite's
+    /// cached interest from the registering thread's default alone, so
+    /// another test thread of the same `cargo test` process that reaches the
+    /// refusal warning first would disable it for this capture too.
+    fn capture() -> (Self, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
         let log = Self::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -274,7 +280,8 @@ impl LogWriter {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        (log, tracing::subscriber::set_default(subscriber))
+        let silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (log, (tracing::subscriber::set_default(subscriber), silent))
     }
     fn lines(&self, containing: &str) -> Vec<String> {
         let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
