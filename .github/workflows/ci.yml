@@ -81,17 +81,32 @@ jobs:
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract
         run: python3 scripts/check-lifecycle-contract.py
+      - name: Lint selected integration test binaries
+        if: needs.postgres-only.outputs.scope == 'domains'
+        env:
+          DOMAINS: ${{ needs.postgres-only.outputs.domains }}
+        run: |
+          read -ra domains <<< "$DOMAINS"
+          (( ${#domains[@]} > 0 )) || exit 1
+          targets=()
+          for domain in "${domains[@]}"; do targets+=(--test "$domain"); done
+          cargo clippy -p aq-server "${targets[@]}" --locked -- -D warnings
+          cargo clippy -p aq-server "${targets[@]}" --all-features --locked -- -D warnings
       - name: cargo clippy (default features)
+        if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo clippy (all features, including long-running supervisors)
+        if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo clippy (aq-updater with test-verifier)
+        if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings
       # The feature only changes src/execution.rs, src/execution/api.rs,
       # src/store.rs and tests/it_server/execution.rs; lint the lib and the
       # it_server test binary (execution and readiness, which the test job runs
       # with the feature), not every test binary again.
       - name: cargo clippy (recovery fixture)
+        if: needs.postgres-only.outputs.scope != 'domains' || contains(format(' {0} ', needs.postgres-only.outputs.domains), ' it_server ')
         run: cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings
 
   agent-contract:
