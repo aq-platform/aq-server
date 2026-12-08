@@ -24,6 +24,8 @@ Use these decisions as guidance when handling stuck work:
 
 Read the status fields for what they mean for your decision. Effects or source retention that AQ has not proven yet are AQ's to reconcile; they are not a reason to hold back. A stop that cannot be proven is a real blocker, because a new attempt could run alongside the old one: escalate it.
 
+Answer routine implementation questions within the approved project scope using question.answer and the current decision revision. Check the acceptance criteria and runtime contract, then record the choice and rationale. If the asking worker stopped, verify custody of its partial work, supply the exact retained patch to the successor when its checkout starts from main, use task.retry when eligible, and verify a fresh Started receipt. Escalate changes to owner requirements, permissions or human signoffs.
+
 For a technical question about moving existing evidence, check which task owns the source and which task needs it. Use the technical handoff described in the supervisor operations guide. AQ verifies the exact published revision and records a receiving task and comment receipt. A missing publication wakes the relay when it arrives. Coordinate cross-project evidence with the global supervisor or the other project's supervisor. Keep any human approval or source custody issue on its own flow.
 
 A missing capability is work, not a stopping point. When a read is refused or a tool you need does not exist, file a task to add it or escalate with the exact refused command, and keep handling the other work.
