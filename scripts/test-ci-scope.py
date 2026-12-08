@@ -12,6 +12,19 @@ classify = runpy.run_path(SCRIPT)["classify"]
 
 
 class Selection(unittest.TestCase):
+    def test_feature_commands_keep_only_targeted_binaries_for_test_edits(self):
+        select = runpy.run_path(SCRIPT.with_name("ci-feature-run.py"))["selected"]
+        command = ["cargo", "nextest", "run", "--features", "project_environments",
+                   "--test", "it_playbook", "--test", "it_profiled", "-E", "test(/example/)"]
+        for scope in ("full", "rust"):
+            self.assertEqual(select(command, scope, []), command)
+        self.assertEqual(select(command, "domains", ["it_profiled"]), command[:5] + command[7:])
+        self.assertEqual(select(command, "domains", ["it_playbook", "it_profiled"]), command)
+        self.assertEqual(select(command, "domains", ["it_schema"]), [])
+        self.assertEqual(select(["cargo", "nextest", "run", "--lib"], "domains", ["it_schema"]), [])
+        with self.assertRaises(ValueError):
+            select(command, "domains", [])
+
     def test_mixed_changes_take_broader_scope(self):
         docs = "docs/operations/install.md"
         schema = "crates/aq-server/tests/it_schema/example.rs"
