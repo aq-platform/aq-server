@@ -217,6 +217,49 @@ explicit state and message. Only files of messages received by that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
 identities and receipts are retained across uncertain responses.
 
+### Checking a worker attempt before recovering a stall
+
+A project supervisor cannot read `session.events`, `session.usage` or
+`session.operations` (they name only an attempt or session, so the bridge
+refuses them with `manual_session_refused`). It reads `attempt.activity`
+(`GET /api/projects/{project}/attempt-activity`) instead. The read names the
+project, and the server selects attempts by their launch's project (the same
+ownership `attempt.cancel` uses). Another project's attempt, a manual session
+or an unknown ID given as `attempt_id` answers 404. Another project's path is
+refused with 403. Without a filter the read lists the attempts that hold a
+task now. `task_id` lists that task's attempts, stopped ones included, and
+`attempt_id` reads one. `limit` is 1 to 50 (default 20).
+
+Each attempt carries:
+
+- `assessment`: `working`, `declared_wait`, `quiet`, `telemetry_missing` or
+  `ended`. It is computed from the observation ledger with the stall ladder's
+  windows (`windows` in the reply) and from declared waits only.
+- `activity`: the ledger `state` and `reason`, `telemetry` (`fresh`,
+  `expired` or `missing`), last progress and observation times with their
+  ages, the terminal's last output time (`output_recent` when inside the
+  evidence window) and the terminal peer's last contact. Peer contact shows a
+  connected worker. It never counts as progress, and neither it nor terminal
+  output changes the assessment.
+- `declared_waits`: open agent waits and pending owner questions, with their
+  due times. Neither the wait's predicate nor the question text is read.
+- `recovery`: stall ladder rung, nudge count and last nudge, the stop request,
+  the stopped receipt time and an abandonment.
+- `replacement`: for an attempt that no longer holds its task, the attempt
+  that holds it or started after it, with its `started_at_ms`.
+- `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
+  needs, and the worker's node, machine slot and last contact.
+
+No terminal bytes, message bodies or credentials are read. A supervisor reads
+this before `session.nudge` or `attempt.cancel`. After a stop it checks the
+stopped receipt, the retained source of the work (`task.work`, `result.show`)
+and the replacement's actual start. The project supervisor's role text says
+so. The PostgreSQL regression runs in the `it_access` test binary:
+
+```sh
+cargo nextest run -p aq-server --test it_access -E 'test(/^observation_activity::/)'
+```
+
 ### Recovering a confirmed source import
 
 Use `source.transfer.show` with `project_id` and `transfer_id` to inspect
