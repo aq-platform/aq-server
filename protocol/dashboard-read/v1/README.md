@@ -239,8 +239,12 @@ current identity, state, project and limit for five minutes; any change returns
 graph `task_title` (null when the graph is unavailable to the read), the exact
 question, `asked_at_ms` and `expires_at_ms`. `answer`, `answered_at_ms` and
 `delivery` are null while pending and all set once answered; `delivery` is
-`{kind: wait}` when the answer woke the waiting attempt, or
-`{kind: task_mail, message_id}` when it was queued for the continuation.
+`{kind: wait}` when the answer woke the waiting attempt,
+`{kind: task_mail, message_id}` when it was queued for the continuation, or
+`{kind: technical_handoff, project_id, task_id, comment_id, revision,
+source_comment_id, source_revision, sha256}` when the supervisor reconciler
+delivered a verified evidence comment. The project, task, comment and revision
+identify the receiving thread and its receipt.
 `questions.answer@1` is enabled with `dashboard.actions` and names the
 dashboard-actions-1 kind `question.answer`. Fixtures:
 `question-inbox-{open,closed}.json` and `question-detail.json`.

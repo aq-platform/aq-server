@@ -167,6 +167,35 @@ pub struct SocketGit {
     deadline: Duration,
 }
 impl SocketGit {
+    /// Pin an exact local commit. An empty candidate retains its base without
+    /// merging or fetching a ref from the remote.
+    #[cfg(feature = "research_loops")]
+    pub async fn retain_commit(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        let base = sha1(head)?;
+        let params = json!({
+            "base": base, "sources": [],
+            "commit": {"name":"AQ", "email":"aq@example.invalid", "message":"Retain source"}
+        });
+        let result = self
+            .call((operation, "candidate.create"), repo, params)
+            .await?;
+        let id = json!(operation);
+        if result["state"] != "ready"
+            || result["candidate"] != base
+            || result["clean_prefix"] != base
+            || result["candidate_id"] != id
+            || result["retention_handle"] != id
+        {
+            return Err(GitFailure::protocol());
+        }
+        Ok(())
+    }
+
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -384,10 +413,17 @@ impl GitPort for SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
+        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
-                "queued" | "prepared" | "dispatched" | "indeterminate" | "terminal" | "complete"
+                "intent"
+                    | "queued"
+                    | "prepared"
+                    | "dispatched"
+                    | "indeterminate"
+                    | "terminal"
+                    | "complete"
             )
         });
         let reply = &result["result"];

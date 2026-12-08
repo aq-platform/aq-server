@@ -5661,7 +5661,7 @@
           }
         }
       },
-      "summary": "Recover a receipt for an exact retained result by observation only; never publishes, forces, releases or accepts",
+      "summary": "Recover a receipt for an exact retained result by observation, or by resuming the current dispatch's own pre-dispatch aq-git intent; never sends a new publication, forces, releases or accepts",
       "target": {
         "rule": "own"
       }
@@ -8412,6 +8412,98 @@
         }
       },
       "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "source",
+        "transfer",
+        "reconcile"
+      ],
+      "grant": "attempt.control",
+      "kind": "mutation",
+      "name": "source.transfer.reconcile",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:1767fe8aa4219720c5a2ed1af3d3af7e61440d274076924397a105644f5ee6f5",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transfer_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "transfer_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project}/source-transfers/{transfer}/reconcile"
+          }
+        }
+      },
+      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "source",
+        "transfer",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "source.transfer.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:1767fe8aa4219720c5a2ed1af3d3af7e61440d274076924397a105644f5ee6f5",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transfer_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "transfer_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project}/source-transfers/{transfer}"
+          }
+        }
+      },
+      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
       "target": {
         "rule": "own"
       }

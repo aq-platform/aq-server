@@ -2706,7 +2706,7 @@
       "type": "object"
     },
     "QuestionDelivery": {
-      "description": "How a recorded answer reached the agent: the waiting attempt's H4 wait, or\ntask-addressed mail for the continuation when the asking attempt had ended.",
+      "description": "How a recorded answer reached the agent: the waiting attempt's H4 wait, or\ntask-addressed mail for an ended attempt, or a verified technical handoff.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -2736,6 +2736,51 @@
           "required": [
             "kind",
             "message_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "comment_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "kind": {
+              "const": "technical_handoff",
+              "type": "string"
+            },
+            "project_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "source_comment_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "source_revision": {
+              "type": "string"
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "project_id",
+            "task_id",
+            "comment_id",
+            "revision",
+            "source_comment_id",
+            "source_revision",
+            "sha256"
           ],
           "type": "object"
         }
