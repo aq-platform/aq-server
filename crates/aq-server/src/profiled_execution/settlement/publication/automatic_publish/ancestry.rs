@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 mod granted;
 mod retained;
 pub use granted::PUBLICATION_IN_FLIGHT;
+pub(crate) use granted::fence_recovery_settlement;
 #[cfg(feature = "supervisor_full_access")]
-pub(crate) use granted::{fence_recovery_settlement, recovery_candidate};
+pub(crate) use granted::recovery_candidate;
 pub(in crate::profiled_execution::settlement) use retained::current_landing;
 #[cfg(feature = "supervisor_full_access")]
 pub(crate) use retained::recovery_candidate as retained_recovery_candidate;
@@ -164,18 +165,23 @@ async fn latest(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, scope: &Scope) -
         .ok_or_else(|| refused("no synced main"))
 }
 
-/// Git reads only: ancestry, then the original and later patches of the
-/// change from `base`.
-async fn verify(state: &AppState, base: &str, git: &GitTarget, o: &Observation) -> Result<Verdict> {
+/// Verify exact-main CI and ancestry. When given a patch base, also check
+/// whether the original change survived later edits.
+async fn verify(
+    state: &AppState,
+    patch_base: Option<&str>,
+    git: &GitTarget,
+    o: &Observation,
+) -> Result<Verdict> {
     if !ci::passed(&o.commands) {
         return Ok(Verdict::Held(CI_FAILED, Value::Null));
     }
-    verify_change(state, base, git, o).await
+    verify_change(state, patch_base, git, o).await
 }
 
 async fn verify_change(
     state: &AppState,
-    base: &str,
+    patch_base: Option<&str>,
     git: &GitTarget,
     o: &Observation,
 ) -> Result<Verdict> {
@@ -196,7 +202,12 @@ async fn verify_change(
             ));
         }
     }
-    verify_survival(socket, git, base, o, &o.original_head).await
+    match patch_base {
+        Some(base) => verify_survival(socket, git, base, o, &o.original_head).await,
+        None => Ok(Verdict::Delivered {
+            patches: Value::Null,
+        }),
+    }
 }
 
 /// Judge the original patch against the edits since its integration commit.

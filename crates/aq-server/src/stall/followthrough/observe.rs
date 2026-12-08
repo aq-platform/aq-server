@@ -67,6 +67,10 @@ impl Waiting {
 }
 
 impl Pending {
+    pub(super) fn head_held(&self) -> bool {
+        self.delivery_hold.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD)
+    }
+
     fn transition(&self, limits: &aq_role_settings::supervisor::SupervisorLimits) -> Transition {
         let (stage, state, mechanism, since, window) = match (
             self.publication_status.as_deref(),
@@ -352,6 +356,11 @@ pub(super) async fn read(
             } else {
                 t.evidence
                     .push("supervisor ancestry authority unavailable".into());
+            }
+            // The changed-head hold belongs to the delivery playbook until
+            // ancestry and CI independently prove the retained result landed.
+            if row.head_held() && !t.facts.contains(catalog::GRANTED_HEAD_IN_MAIN) {
+                continue;
             }
             if overdue
                 && row.git_granted

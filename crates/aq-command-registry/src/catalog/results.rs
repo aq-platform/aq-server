@@ -15,7 +15,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.ancestry",
         "result.delivery.ancestry",
-        "Attest CI on the exact latest synced main SHA that contains an exact retained result's original head after an indeterminate publication or an external merge of a Git-granted result; AQ verifies ancestry and no revert, records delivery once and lets policy or the delivery playbook settle; never publishes or approves a human phase",
+        "Attest CI on the exact latest synced main SHA for a retained result. AQ verifies ancestry and usually checks that the change survived later edits. A Git-granted result held for pull_request_head_changed can settle on exact ancestry and passing CI after later edits.",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/ancestry",
             &[],
@@ -25,7 +25,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.merged",
         "result.delivery.merged",
-        "Record a Git-granted retained result whose pull request was opened and merged outside delivery: AQ finds the task branch's merged pull request into the protected base, verifies repository, base, branch and exact retained head (or, for a branch updated with main, that the retained change survived), records the merge once and lets the delivery playbook replay it; never pushes, merges, settles or approves",
+        "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. The delivery playbook can replay the recorded merge.",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
             &[],

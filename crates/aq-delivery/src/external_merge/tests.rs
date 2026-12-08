@@ -155,6 +155,7 @@ impl GitPort for NoGit {
 struct Forge {
     protected: Option<BaseProtection>,
     merged: Option<TaskPullRequest>,
+    alternate: Option<TaskPullRequest>,
     /// (repository, head branch, base branch) of each merged-PR read.
     asked: Mutex<Vec<(String, String, String)>>,
 }
@@ -175,6 +176,16 @@ impl GitHubAdapter for Forge {
     }
     async fn pull_request(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         panic!("recovery reads the task branch's merged pull request")
+    }
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        number: u64,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        Ok(self
+            .alternate
+            .clone()
+            .filter(|pr| pr.pull_request.number == number))
     }
     async fn checks(
         &self,
@@ -307,6 +318,76 @@ fn reason(verdict: Verdict) -> &'static str {
 }
 fn sha(c: char) -> String {
     c.to_string().repeat(40)
+}
+
+#[tokio::test]
+async fn d1bdd28e_recovers_pr_555_instead_of_task_branch_pr_488() {
+    let repo = Repo::new();
+    let base = repo.write("file", "base\n").commit();
+    let old = repo.on("aq/task").write("old", "first result\n").commit();
+    let old_merge = repo.switch("main").merge("aq/task");
+    let retained = repo
+        .on("recover/d1bdd28e")
+        .write("file", "retained\n")
+        .commit();
+    let recovery_head = repo.write("extra", "recovery\n").commit();
+    let recovery_merge = repo.switch("main").merge("recover/d1bdd28e");
+    let main = repo.write("file", "later edit\n").commit();
+    let id = identity(&retained);
+    let mut alternate = merged(555, &recovery_head, &recovery_merge);
+    alternate.head_branch = "recover/d1bdd28e".into();
+    let forge_for = |alternate| {
+        Arc::new(Forge {
+            protected: protected(),
+            merged: Some(merged(488, &old, &old_merge)),
+            alternate: Some(alternate),
+            ..Forge::default()
+        })
+    };
+    let Verdict::Merged(verified) = judge(
+        forge_for(alternate.clone()),
+        &id,
+        (&base, Some(&main), Some(555)),
+        &repo,
+    )
+    .await
+    .unwrap() else {
+        panic!("#555 should deliver the retained head")
+    };
+    assert_eq!(verified.pull_request, 555);
+    assert_eq!(verified.fit, Fit::AlternateBranch);
+    assert_eq!(verified.merge_sha, recovery_merge);
+    assert_eq!(verified.pull_request_head, recovery_head);
+
+    let verdict = judge(
+        forge_for(alternate.clone()),
+        &id,
+        (&base, Some(&old_merge), Some(555)),
+        &repo,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reason(verdict), NOT_IN_SYNCED_MAIN);
+    let unrelated = identity(&repo.on("unmerged").write("file", "unmerged\n").commit());
+    let verdict = judge(
+        forge_for(alternate.clone()),
+        &unrelated,
+        (&base, Some(&main), Some(555)),
+        &repo,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reason(verdict), WRONG_CHANGE);
+    alternate.pull_request.state = PullRequestState::Open;
+    let verdict = judge(
+        forge_for(alternate),
+        &id,
+        (&base, Some(&main), Some(555)),
+        &NoLineage,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reason(verdict), NO_MERGED_PULL_REQUEST);
 }
 
 /// aq-git PR 32: the exact retained commit, restored to its task branch,
