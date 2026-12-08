@@ -17,6 +17,15 @@ async fn auto_env(delivery: &str, status: axum::http::StatusCode) -> AutoEnv {
     finish_auto_env(f, report, status, ReportSource::Pushed { changed: true }).await
 }
 
+async fn record_merge(env: &AutoEnv) {
+    let lineage = &env.f.selection.lineage;
+    sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+                 VALUES($1,$2,$3,$4,$5,1,'{}','refs/heads/main',$6,repeat('8',40),$7)")
+        .bind(Uuid::new_v4()).bind(lineage.project_id).bind(lineage.task_id)
+        .bind(env.report.binding.attempt_id).bind(env.report.report_id).bind(&env.checkpoint)
+        .bind(NOW as i64).execute(&env.f.db.pool().await).await.unwrap();
+}
+
 async fn complete(env: &AutoEnv) -> Settled {
     complete_by_playbook(&env.f.state, env.report.report_id)
         .await
@@ -30,9 +39,9 @@ async fn send_back(env: &AutoEnv, reason: &str) -> Settled {
 
 #[tokio::test]
 async fn work_complete_completes_on_the_graph_receipt_and_releases_the_claim_once() {
-    // No check or delivery evidence: only the playbook's decision completes.
-    // The release guards (migrations 0059, 0066) accept its receipt.
+    // The playbook's decision completes after the merge, through the Graph receipt.
     let env = auto_env("required", axum::http::StatusCode::OK).await;
+    record_merge(&env).await;
     assert!(env.holds_task().await);
     assert_eq!(complete(&env).await, Settled::Completed);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
@@ -54,6 +63,7 @@ async fn work_complete_completes_on_the_graph_receipt_and_releases_the_claim_onc
 #[tokio::test]
 async fn a_graph_version_conflict_is_stale_and_never_dispatched_again() {
     let env = auto_env("not_required", axum::http::StatusCode::CONFLICT).await;
+    record_merge(&env).await;
     assert_eq!(complete(&env).await, Settled::Stale);
     check_version_conflict(&env).await;
     assert_eq!(complete(&env).await, Settled::Stale);
@@ -80,6 +90,7 @@ async fn compare_and_set_env() -> AutoEnv {
         ReportSource::Pushed { changed: true },
     )
     .await;
+    record_merge(&env).await;
     env.recovery.cas.store(true, Ordering::SeqCst);
     env
 }
@@ -244,9 +255,9 @@ async fn work_return_reworks_the_result_once_and_leaves_the_claim_to_the_replace
         "a playbook return does not trigger the legacy D1 hold"
     );
 
-    // The replacement facts the first call could not prove are swept later.
+    // This fixture has a retained task ref and a quiescent effect ledger.
     let swept = settlement::reworked_without_facts(&env.f.state, None, 8).await;
-    assert!(swept.unwrap().contains(&env.report.report_id));
+    assert!(!swept.unwrap().contains(&env.report.report_id));
     // A replay answers the same; the result is no longer completed, and a
     // duplicate record of the report keeps the rework.
     assert_eq!(send_back(&env, "policy").await, Settled::Returned);

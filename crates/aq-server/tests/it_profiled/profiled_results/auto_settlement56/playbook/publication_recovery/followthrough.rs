@@ -145,6 +145,10 @@ async fn stalled_repair_survives_restart_and_closes_after_three_worker_starts() 
     assert_eq!(step.outcome, "published");
     assert_eq!(c.pushes(), [(publication, None, Some(c.id.head.clone()))]);
     assert_eq!(c.redispatch(publication).await.2, Some(action.id));
+    // This fixture steps the publisher directly. Retain its terminal answer
+    // as the host would before the playbook uses it to settle the result.
+    sqlx::query("UPDATE playbook_host_operations SET status='published',output=$2,completed_at_ms=$3 WHERE operation_id=$1")
+        .bind(publication).bind(&step.output).bind(now as i64).execute(&c.pool).await.unwrap();
     assert_eq!(complete(&c.env).await, Settled::Completed);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
     assert!(!c.env.holds_task().await);
