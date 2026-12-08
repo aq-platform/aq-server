@@ -78,7 +78,7 @@ pub async fn observe_overlap(
 
 /// Verify protection, distinct commits from the task base, survival on the
 /// protected branch, and forge CI on both the amended PR and integrated main.
-/// Without a merged pull request of the task branch, verify an integration
+/// When the task PR is absent or predates the retained commit, verify an integration
 /// of the exact retained commit through another branch instead: its
 /// `reviewed` patch is then the original change and its `correction` patch
 /// every later edit on synced main.
@@ -91,25 +91,32 @@ pub async fn observe(
     lineage: &dyn Lineage,
 ) -> Result<Candidate> {
     let merged = match external_merge::find(delivery, target, identity, None).await? {
-        Verdict::Merged(merged) => merged,
+        Verdict::Merged(merged) => {
+            let head = &merged.pull_request_head;
+            if head != &identity.head && lineage.contains(head, &identity.head).await? {
+                None
+            } else {
+                Some(merged)
+            }
+        }
         Verdict::Refused {
             reason: external_merge::NO_MERGED_PULL_REQUEST,
             ..
-        } => {
-            let found =
-                alternate_integration::observe(delivery, target, identity, base, main, lineage)
-                    .await?;
-            return Ok(Candidate {
-                change: found.original,
-                correction: found.later,
-                evidence: found.evidence,
-            });
-        }
+        } => None,
         Verdict::Refused { .. } => {
             return Err(invalid(
                 "no scoped pull request merged into the protected branch",
             ));
         }
+    };
+    let Some(merged) = merged else {
+        let found =
+            alternate_integration::observe(delivery, target, identity, base, main, lineage).await?;
+        return Ok(Candidate {
+            change: found.original,
+            correction: found.later,
+            evidence: found.evidence,
+        });
     };
     let head = merged.pull_request_head.as_str();
     if head == identity.head || !lineage.contains(base, head).await? {
