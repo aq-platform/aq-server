@@ -1,7 +1,7 @@
 //! One count and durable allocation per node. Callers hold management then node locks.
 use crate::Error;
 use serde::Serialize;
-use sqlx::{PgConnection, Row};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub async fn available(conn: &mut PgConnection) -> Result<bool, Error> {
@@ -21,8 +21,18 @@ pub async fn count(conn: &mut PgConnection, node: Uuid) -> Result<u32, Error> {
     Ok(count as u32)
 }
 
+/// Authoritative claims before union with worker-reported unavailable slots.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AllocationCounts {
+    pub compute_claims: u64,
+    /// Includes pending sessions, which do not yet occupy scheduler slots.
+    pub manual_sessions: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SlotView {
+    /// None means native allocation evidence is unavailable, not zero claims.
+    pub allocation: Option<AllocationCounts>,
     pub availability: Option<aq_dashboard_contract::SlotAvailabilityObservation>,
     pub total: u32,
     pub occupied: u32,
@@ -107,6 +117,7 @@ pub async fn view_at(conn: &mut PgConnection, node: Uuid, now: u64) -> Result<Sl
         .fetch_one(conn)
         .await?;
         return Ok(SlotView {
+            allocation: None,
             availability: None,
             total,
             occupied: u32::from(held),
@@ -115,29 +126,48 @@ pub async fn view_at(conn: &mut PgConnection, node: Uuid, now: u64) -> Result<Sl
             all_blocked: held,
         });
     }
-    let rows = sqlx::query("SELECT s.slot, a.kind<>'profiled_v1' AS legacy FROM execution_attempts a LEFT JOIN execution_attempt_slots s USING(attempt_id) WHERE a.node_id=$1 AND a.holds_task AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released) UNION ALL SELECT s.slot,FALSE FROM manual_agent_sessions m LEFT JOIN manual_agent_slots s ON s.session_id=m.id WHERE m.node_id=$1 AND m.stopped_at_ms IS NULL AND m.status<>'pending'")
+    // Each row carries (slot, legacy, manual, pending). Keep pending sessions
+    // in allocation evidence while excluding them from scheduling below.
+    let rows = sqlx::query_as::<_, (Option<i32>, bool, bool, bool)>("SELECT s.slot, a.kind<>'profiled_v1', FALSE, FALSE FROM execution_attempts a LEFT JOIN execution_attempt_slots s USING(attempt_id) WHERE a.node_id=$1 AND a.holds_task AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released) UNION ALL SELECT s.slot,FALSE,TRUE,m.status='pending' FROM manual_agent_sessions m LEFT JOIN manual_agent_slots s ON s.session_id=m.id WHERE m.node_id=$1 AND m.stopped_at_ms IS NULL")
         .bind(node).fetch_all(&mut *conn).await?;
+    let availability = crate::slot_availability::latest(conn, node, now).await?;
+    Ok(assemble_claims(total, rows, availability))
+}
 
-    let claims = rows.len() as u32;
+fn assemble_claims(
+    total: u32,
+    rows: Vec<(Option<i32>, bool, bool, bool)>,
+    availability: aq_dashboard_contract::SlotAvailabilityObservation,
+) -> SlotView {
+    let mut allocation = AllocationCounts::default();
+    let mut claims = 0;
     let mut all_blocked = false;
     let mut blocked = Vec::new();
-    for row in rows {
-        if row.get::<bool, _>("legacy") {
-            all_blocked = true;
+    for (slot, legacy, manual, pending) in rows {
+        if manual {
+            allocation.manual_sessions += 1;
+        } else {
+            allocation.compute_claims += 1;
         }
-        match row.get::<Option<i32>, _>("slot") {
+        // Pending sessions are rollout holds but have never occupied a slot.
+        if pending {
+            continue;
+        }
+        claims += 1;
+        all_blocked |= legacy;
+        match slot {
             Some(slot) => blocked.push(slot as u32),
             None => all_blocked = true,
         }
     }
-    let availability = crate::slot_availability::latest(conn, node, now).await?;
     let mut view = assemble(total, blocked, all_blocked, availability);
+    view.allocation = Some(allocation);
     if all_blocked {
         // Unbound claims have no identities to union. Preserve known overload
         // above the configured limit while treating every configured slot as held.
         view.occupied = view.occupied.max(claims);
     }
-    Ok(view)
+    view
 }
 
 /// Server claims and worker holds share slot identities, not additive counts.
@@ -160,6 +190,7 @@ pub fn assemble(
         blocked.len() as u32
     };
     SlotView {
+        allocation: None,
         total,
         occupied,
         idle: total.saturating_sub(occupied),
@@ -376,6 +407,53 @@ pub async fn active(
 mod tests {
     use super::*;
     #[test]
+    fn allocation_counts_are_independent_of_scheduler_holds() {
+        use aq_dashboard_contract::{
+            SlotAvailabilityObservation, SlotAvailabilityReport, SlotAvailabilityState,
+            UnavailableSlot,
+        };
+        let facts = |held| SlotAvailabilityObservation {
+            state: SlotAvailabilityState::Fresh,
+            age_ms: Some(0),
+            report: Some(SlotAvailabilityReport {
+                node_id: Uuid::from_u128(1),
+                boot_id: Uuid::from_u128(2),
+                observed_at_ms: 1000,
+                unavailable: (1..=held)
+                    .map(|slot| UnavailableSlot {
+                        slot,
+                        code: "local_recovery".into(),
+                        since_ms: 500,
+                    })
+                    .collect(),
+            }),
+        };
+        // Idle, recovery only, overlapping compute, pending/running manual
+        // sessions, legacy and unbound compute claims.
+        for (rows, holds, compute, manual, occupied) in [
+            (vec![], 0, 0, 0, 0),
+            (vec![], 10, 0, 0, 10),
+            (vec![(Some(1), false, false, false)], 10, 1, 0, 10),
+            (vec![(None, false, true, true)], 0, 0, 1, 0),
+            (vec![(Some(1), false, true, false)], 0, 0, 1, 1),
+            (vec![(Some(1), true, false, false)], 0, 1, 0, 12),
+            (vec![(None, false, false, false)], 0, 1, 0, 12),
+            (vec![(None, false, true, false)], 0, 0, 1, 12),
+        ] {
+            let view = assemble_claims(12, rows, facts(holds));
+            let counts = view.allocation.as_ref().unwrap();
+            assert_eq!(
+                (counts.compute_claims, counts.manual_sessions),
+                (compute, manual)
+            );
+            assert_eq!((view.occupied, view.idle), (occupied, 12 - occupied));
+            assert_eq!(view.first_free().is_some(), occupied < 12);
+        }
+        // A union assembled without authoritative claims must stay unknown.
+        assert!(assemble(12, vec![], false, facts(0)).allocation.is_none());
+    }
+
+    #[test]
     fn header_rejects_duplicates_and_noncanonical_values() {
         assert!(matches!(
             header([Some("2"), Some("2")].into_iter()),
@@ -391,6 +469,7 @@ mod tests {
     #[test]
     fn occupancy_above_a_lowered_limit_blocks_even_an_empty_lower_index() {
         let view = SlotView {
+            allocation: None,
             availability: None,
             total: 1,
             occupied: 1,

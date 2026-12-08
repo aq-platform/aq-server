@@ -228,13 +228,22 @@ and the publication lease. If the branch already contains the exact result
 head or the lease is usable again, the host announces the same result. The
 delivery playbook owns the next decision and its normal checks still apply.
 
+The check wait accepts an advanced pull-request head when its first-parent
+history reaches the published result through merges of the protected base and
+all required checks pass on the advanced head. The merge uses that checked SHA.
+Merges made by GitHub, the owner, and a merge bot use the same ancestry rule.
+Set `delivery-limits.pr_head_owner_id` to a GitHub user ID to also permit
+verified commits authored and committed by that account. It defaults to unset.
+The delivery driver rechecks eligible holds after startup and on its delivery
+interval, using the original result and attempt.
+
 A refused `branch.publish` (`refused`, reason `unreachable`) keeps its result
 and claim too, and the result is announced again on the same interval. Three
 rules keep that safe:
-- Before it answers `conflict` or `refused`, the command observes the forge
-  branch. If it is already at the exact result head, the command completes
-  `published` with that head and pushes nothing, so a push whose answer was
-  lost, or whose lease moved because it had landed, recovers its receipt.
+- Publication preflight and reconciliation read the forge task branch. If
+  it already contains the exact retained result head, they recover a
+  `published` receipt for that result without pushing. A push that reports a
+  stale lease or an uncertain outcome also checks for this evidence.
 - It never forces. Every retry is a new operation under the lease frozen from
   the last recorded publication; a branch that moved elsewhere stays a
   `conflict`.

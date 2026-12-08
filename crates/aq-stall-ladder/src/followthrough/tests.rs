@@ -943,3 +943,208 @@ fn a_downstream_stall_is_grouped_under_the_upstream_cause() {
     step(&mut l, &obs, &policy);
     assert!(matches!(l.findings[&b].status, Status::Resolved { .. }));
 }
+
+fn resolved_notices(effects: &[Effect], finding: Uuid) -> usize {
+    effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Notify { finding: f, body, .. } if *f == finding && body.starts_with("resolved:")))
+        .count()
+}
+
+/// A2 stopped with result_ready and nothing waits on it.
+fn held_without_waiters(now: u64) -> Observation {
+    let mut obs = incident(now);
+    obs.transitions.retain(|t| t.task == A2);
+    obs.edges.clear();
+    obs
+}
+
+/// The same retained result of A2, now in the publication stage.
+fn publication_of_a2(due: u64) -> Transition {
+    transition(
+        SERVER,
+        A2,
+        Stage::Publication,
+        "publication_stuck",
+        "forge_observation",
+        due,
+    )
+}
+
+#[test]
+fn result_ready_without_waiters_stays_open_until_released_or_delivered() {
+    let policy = Policy::v1();
+    let mut l = Ledger::default();
+    let mut obs = held_without_waiters(T0 + 50 * MIN);
+    let mut effects = step(&mut l, &obs, &policy);
+    let a2 = finding_of(&l, A2).id;
+    assert!(finding_of(&l, A2).affected.is_empty());
+    // The held result moves to another stage (not yet overdue) and back:
+    // the task stays held, so the finding stays open the whole time.
+    for (i, held) in [
+        publication_of_a2(T0 + 200 * MIN),
+        publication_of_a2(T0 + 55 * MIN),
+        transition(
+            SERVER,
+            A2,
+            Stage::Attempt,
+            "result_ready",
+            "delivery_event",
+            T0 + 300 * MIN,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        obs.transitions = vec![held];
+        for _ in 0..3 {
+            obs.now_ms += policy.pickup_ms;
+            effects.extend(step(&mut l, &obs, &policy));
+            let l2 = Ledger::from_bytes(&l.to_bytes()).expect("readable");
+            assert_eq!(l2, l);
+            assert!(
+                !matches!(l.findings[&a2].status, Status::Resolved { .. }),
+                "round {i}: {:?}",
+                l.findings[&a2].status
+            );
+        }
+    }
+    assert_eq!(resolved_notices(&effects, a2), 0);
+    // Delivered, settled or released: no transition holds the result any more.
+    obs.transitions.clear();
+    obs.now_ms += MIN;
+    effects.extend(step(&mut l, &obs, &policy));
+    assert!(matches!(
+        l.findings[&a2].status,
+        Status::Resolved { .. } | Status::Verifying { .. }
+    ));
+    obs.now_ms += MIN;
+    effects.extend(step(&mut l, &obs, &policy));
+    assert!(matches!(l.findings[&a2].status, Status::Resolved { .. }));
+    assert!(
+        l.findings
+            .values()
+            .all(|f| matches!(f.status, Status::Resolved { .. }))
+    );
+}
+
+#[test]
+fn result_ready_with_waiter_requires_clearance_and_pickup() {
+    let policy = Policy::v1();
+    let mut l = Ledger::default();
+    let mut obs = held_without_waiters(T0 + 50 * MIN);
+    obs.edges.push(Edge {
+        upstream: A2,
+        downstream: D,
+    });
+    step(&mut l, &obs, &policy);
+    let a2 = finding_of(&l, A2).id;
+    assert!(l.findings[&a2].affected.contains_key(&D));
+    // Delivered: the finding verifies, and resolves on D's pickup as before.
+    obs.transitions.clear();
+    obs.now_ms += MIN;
+    step(&mut l, &obs, &policy);
+    assert!(matches!(l.findings[&a2].status, Status::Verifying { .. }));
+    set(&mut obs, D, TaskState::PickedUp);
+    obs.now_ms += MIN;
+    let effects = step(&mut l, &obs, &policy);
+    assert!(matches!(l.findings[&a2].status, Status::Resolved { .. }));
+    assert_eq!(resolved_notices(&effects, a2), 1);
+}
+
+#[test]
+fn verifying_result_ready_cannot_resolve_while_same_result_still_blocks() {
+    let policy = Policy::v1();
+    let mut l = Ledger::default();
+    let mut obs = held_without_waiters(T0 + 50 * MIN);
+    obs.edges.push(Edge {
+        upstream: A2,
+        downstream: D,
+    });
+    step(&mut l, &obs, &policy);
+    let a2 = finding_of(&l, A2).id;
+    let mut held = obs.transitions[0].clone();
+    // One sweep misses the transition: the finding verifies.
+    obs.transitions.clear();
+    obs.now_ms += MIN;
+    step(&mut l, &obs, &policy);
+    assert!(matches!(l.findings[&a2].status, Status::Verifying { .. }));
+    // The result is still held (a new deadline, not yet overdue) while the
+    // waiter is picked up: pickup alone does not resolve it.
+    held.expected_by_ms = obs.now_ms + 120 * MIN;
+    obs.transitions = vec![held];
+    set(&mut obs, D, TaskState::PickedUp);
+    let mut effects = Vec::new();
+    for _ in 0..3 {
+        obs.now_ms += MIN;
+        effects.extend(step(&mut l, &obs, &policy));
+        assert!(matches!(l.findings[&a2].status, Status::Verifying { .. }));
+    }
+    assert!(
+        l.findings[&a2]
+            .next_action
+            .contains("delivered, settled or released")
+    );
+    assert_eq!(resolved_notices(&effects, a2), 0);
+    obs.transitions.clear();
+    obs.now_ms += MIN;
+    effects.extend(step(&mut l, &obs, &policy));
+    assert!(matches!(l.findings[&a2].status, Status::Resolved { .. }));
+    assert_eq!(resolved_notices(&effects, a2), 1);
+}
+
+#[test]
+fn result_ready_remains_blocked_across_publication_stage_changes() {
+    let policy = Policy::v1();
+    let mut l = Ledger::default();
+    let mut obs = held_without_waiters(T0 + 50 * MIN);
+    let attempt = obs.transitions[0].clone();
+    let mut effects = step(&mut l, &obs, &policy);
+    let a2 = finding_of(&l, A2).id;
+    let publication = finding_id(&publication_of_a2(0));
+    // The held result flaps between the attempt and publication stages,
+    // both overdue: neither finding resolves or repeats a notice.
+    for round in 0..6 {
+        obs.transitions = vec![if round % 2 == 0 {
+            publication_of_a2(T0 + 40 * MIN)
+        } else {
+            attempt.clone()
+        }];
+        obs.now_ms += MIN;
+        effects.extend(step(&mut l, &obs, &policy));
+        for f in l.findings.values() {
+            assert!(
+                !matches!(f.status, Status::Resolved { .. } | Status::Verifying { .. }),
+                "round {round}: {:?}",
+                f.status
+            );
+        }
+    }
+    // The last round is back in the attempt stage: that finding leads.
+    assert_eq!(l.findings[&a2].status, Status::Recovering);
+    assert_eq!(
+        l.findings[&publication].status,
+        Status::Grouped { into: a2 }
+    );
+    assert_eq!(resolved_notices(&effects, a2), 0);
+    assert_eq!(resolved_notices(&effects, publication), 0);
+    // Delivered: each finding resolves once; unchanged sweeps and ledger
+    // reloads after that send no further resolution notice.
+    obs.transitions.clear();
+    let mut after = Vec::new();
+    for _ in 0..5 {
+        obs.now_ms += MIN;
+        l = Ledger::from_bytes(&l.to_bytes()).expect("readable");
+        after.extend(step(&mut l, &obs, &policy));
+        for e in &after {
+            l.settle(e.id(), Outcome::Done, obs.now_ms);
+        }
+    }
+    assert!(
+        l.findings
+            .values()
+            .all(|f| matches!(f.status, Status::Resolved { .. }))
+    );
+    assert_eq!(resolved_notices(&after, a2), 1);
+    assert_eq!(resolved_notices(&after, publication), 0);
+}

@@ -32,6 +32,7 @@ pub enum AppError {
     InputDeadline,
     Conflict(String),
     ExternalSettlementRefused(&'static str, String),
+    SourceObservation(aq_role_settings::refusals::SourceFailure),
     DefinitionIdentityConflict,
     RepositoryAdoptionUnavailable(&'static str),
     /// Fixed endpoint diagnostic; never includes database or terminal payloads.
@@ -72,6 +73,7 @@ impl AppError {
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
             | AppError::ExternalSettlementRefused(..)
+            | AppError::SourceObservation(_)
             | AppError::ExecutionCancelled
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -107,6 +109,7 @@ impl AppError {
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
             AppError::ExternalSettlementRefused(code, detail) => (*code, detail.clone()),
+            AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),

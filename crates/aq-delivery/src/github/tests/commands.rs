@@ -14,6 +14,7 @@ mod fixture;
 use fixture::*;
 mod branches;
 mod checks;
+mod descendant_heads;
 mod frozen;
 mod logs;
 mod merges;
