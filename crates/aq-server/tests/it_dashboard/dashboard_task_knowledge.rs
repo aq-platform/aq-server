@@ -29,6 +29,7 @@ type Receipts = Arc<Mutex<HashMap<String, (Vec<u8>, Value)>>>;
 pub(crate) struct Graph {
     pub(crate) nodes: Arc<Mutex<HashMap<Uuid, Value>>>,
     pub(crate) posts: Arc<Mutex<Vec<Value>>>,
+    pub(crate) contexts: Arc<Mutex<HashMap<Uuid, Value>>>,
     pub(crate) reply: Arc<Mutex<Option<(u16, Value)>>>,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     receipts: Receipts,
@@ -54,6 +55,24 @@ async fn read_node(State(g): State<Graph>, Path((workspace, id)): Path<(Uuid, Uu
         .filter(|n| n["workspace_id"] == json!(workspace))
     {
         Some(n) => graph_response(200, n),
+        None => graph_response(
+            404,
+            &json!({"error":{"code":"not_found","message":"missing"}}),
+        ),
+    }
+}
+async fn read_context(
+    State(g): State<Graph>,
+    Path((workspace, id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    match g
+        .contexts
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|v| v["node"]["workspace_id"] == json!(workspace))
+    {
+        Some(context) => graph_response(200, context),
         None => graph_response(
             404,
             &json!({"error":{"code":"not_found","message":"missing"}}),
@@ -231,6 +250,7 @@ pub(crate) async fn graph_runtime(
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
+        .route("/v1/workspaces/{w}/nodes/{id}/context", get(read_context))
         .route("/v1/workspaces/{w}/mutations", post(mutate))
         .with_state(graph.clone());
     let server = tokio::spawn(async move {
