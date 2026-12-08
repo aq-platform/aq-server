@@ -874,11 +874,18 @@ dependencies = [
 name = "aq-research"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "aq-delivery",
+ "aq-human-work",
+ "aq-role-settings",
+ "async-trait",
+ "chrono",
+ "futures-util",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 
@@ -928,7 +935,9 @@ name = "aq-role-settings"
 version = "0.1.0"
 dependencies = [
  "aq-profiles",
+ "aq-settings",
  "aq-task-thread",
+ "async-trait",
  "axum",
  "serde",
  "serde_json",
@@ -1031,6 +1040,7 @@ dependencies = [
  "aq-session-api",
  "aq-session-host",
  "aq-session-protocol",
+ "aq-settings",
  "aq-stall-ladder",
  "aq-supervisor-control",
  "aq-swarm",
@@ -1133,6 +1143,24 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "aq-settings"
+version = "0.1.0"
+dependencies = [
+ "aq-agent-grants",
+ "async-trait",
+ "axum",
+ "hex",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "sqlx",
+ "sqlx-postgres",
+ "tracing",
  "uuid",
 ]
 

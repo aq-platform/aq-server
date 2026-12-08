@@ -69,7 +69,7 @@ pub mod op {
 /// Operations no agent can hold (§6.2). Answers, decisions, verification,
 /// waivers, playbook control, administration and grant changes stay with the
 /// owner, so nothing an agent writes can approve its own work.
-pub const OWNER_ONLY: [&str; 10] = [
+pub const OWNER_ONLY: [&str; 11] = [
     "question.answer",
     "decision.resolve",
     "knowledge.verify",
@@ -80,6 +80,7 @@ pub const OWNER_ONLY: [&str; 10] = [
     "worker.admin",
     "project.admin",
     "grant.admin",
+    "settings.admin",
 ];
 pub fn owner_only(operation: &str) -> bool {
     OWNER_ONLY.contains(&operation)

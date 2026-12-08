@@ -1756,7 +1756,54 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
     )
     .await
     .1;
-    assert_eq!(next["installer_sha256"], "b".repeat(64));
+    assert_eq!(next["operation_id"], Value::Null);
+    async fn receiver_request(
+        worker: &Router,
+        credential: &str,
+        id: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let req = Request::post("/v1/worker/diagnostics")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {credential}"))
+            .header("x-aq-receiver-version", "2")
+            .header("x-aq-receiver-id", id)
+            .header("x-aq-receiver-features", "receiver_update_v1")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = worker.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    let local = "local_diagnosis";
+    let hosted = "hosted";
+    let receipt = json!({"operation_id":update,"report":{"ok":true}});
+    let post = |id, body| receiver_request(&worker, &f.credential, id, body);
+    assert_eq!(
+        post(local, json!({})).await,
+        (StatusCode::OK, json!({"operation_id":null}))
+    );
+    assert_eq!(post(local, receipt.clone()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(post(hosted, receipt.clone()).await.0, StatusCode::NOT_FOUND);
+    let (status, claimed) = post(hosted, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(claimed["installer_sha256"], "b".repeat(64));
+    assert_eq!(post(local, json!({})).await.1["operation_id"], Value::Null);
+    assert_eq!(post(local, receipt.clone()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(post(hosted, receipt.clone()).await.0, StatusCode::OK);
+    assert_eq!(post(hosted, receipt).await.0, StatusCode::OK);
+    let feed = call(&admin, "/api/worker-diagnostics", None, None, false)
+        .await
+        .1;
+    let receivers = feed["receivers"].as_array().unwrap();
+    let features =
+        |id: &str| receivers.iter().find(|r| r["receiver_id"] == id).unwrap()["features"].clone();
+    assert_eq!(features(local), json!([]));
+    assert_eq!(features(hosted), json!(["receiver_update_v1"]));
     let pool = f.db.pool().await;
     sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
         .bind(node)

@@ -81,6 +81,7 @@ impl GitHubAdapter for Forge {
             .find(|p| p.pull_request.number == pr)
             .expect("checks of a listed pull request");
         Ok(Checks {
+            required_progress: None,
             state: self.pull_ci,
             failed: failed(self.pull_ci),
             required: vec!["tests".into()],
@@ -107,7 +108,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         write()
     }
@@ -151,6 +152,7 @@ impl GitHubAdapter for Forge {
 
 fn identity(task: u128, head: &str) -> Identity {
     Identity {
+        checkpoint: None,
         project_id: Uuid::from_u128(1),
         repository_id: Uuid::from_u128(2),
         binding_generation: 3,

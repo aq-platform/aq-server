@@ -201,6 +201,11 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             if !name.ends_with(".rs") || name == "dashboard_assets.rs" {
                 continue;
             }
+            if !cfg!(feature = "research_loops")
+                && path.ends_with("profiled_execution/project_execution.rs")
+            {
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             for route in parse_source_routes(&path, &text, &consts) {
                 out.entry(route).or_default().insert(name.clone());

@@ -1,0 +1,30 @@
+[
+  {
+    "body": {
+      "live": true,
+      "ready": true,
+      "valid": true,
+      "unique": false,
+      "primary": false,
+      "immediate": true,
+      "definition": "CREATE INDEX work_review_pending ON public.human_decision_requests USING btree (subject_digest, expires_at_ms) WHERE (state = 'pending'::text)",
+      "nulls_not_distinct": false
+    },
+    "kind": "index",
+    "name": "work_review_pending"
+  },
+  {
+    "body": {
+      "live": true,
+      "ready": true,
+      "valid": true,
+      "unique": false,
+      "primary": false,
+      "immediate": true,
+      "definition": "CREATE INDEX work_review_subject ON public.review_subjects USING btree (report_id, project_id, workspace_id, task_id)",
+      "nulls_not_distinct": false
+    },
+    "kind": "index",
+    "name": "work_review_subject"
+  }
+]

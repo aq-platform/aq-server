@@ -720,17 +720,19 @@ async fn offers(
         return Ok(page);
     }
     // Node/server holds end the poll; a project hold skips that project.
-    let config = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or_else(|| refused("profiled configuration missing"))?;
     let mut conn = state
         .store
         .pool
         .acquire()
         .await
         .map_err(|_| refused("staging limits connection"))?;
+    use super::super::config::effective;
+    let projects = effective::projects(state, &mut *conn).await.map_err(db)?;
+    let enabled_projects: Vec<_> = projects
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.project_id)
+        .collect();
     let staging = if state.source_retention.is_some() {
         let limits = crate::source_retention::limits(&mut conn).await;
         let limits = limits.map_err(|_| refused("source retention limits lookup"))?;
@@ -742,7 +744,7 @@ async fn offers(
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),
-        &config.enabled_projects(),
+        &enabled_projects,
         aq_history_caps::Snapshot::new(observed_at, staging),
     )
     .await
@@ -757,8 +759,7 @@ async fn offers(
         tracing::info!(node_id = %auth.id(), "{}; no new offers", h.log_line());
         return Ok(page);
     }
-    let mut candidates = config
-        .projects
+    let mut candidates = projects
         .iter()
         .filter(|p| p.enabled && !gate.is_held(p.project_id))
         .map(|p| fairness::Candidate {
@@ -784,10 +785,7 @@ async fn offers(
     // A project skipped whole names its ready tasks with the reason, so no
     // ready task is skipped silently (2026-12-07: a held project's routed
     // task was never offered and no record named it).
-    let considered: Vec<Uuid> = (config.projects.iter())
-        .filter(|p| p.enabled)
-        .map(|p| p.project_id)
-        .collect();
+    let considered: Vec<Uuid> = enabled_projects;
     let whole: Vec<(Uuid, &'static str)> = (considered.iter())
         .filter_map(|&project| match () {
             _ if gate.is_held(project) => Some((project, "project_history_capacity_hold")),
@@ -848,8 +846,7 @@ async fn offers(
             .into_iter()
             .take(MAX_PROJECTS_PER_POLL)
         {
-            let policy = config
-                .projects
+            let policy = projects
                 .iter()
                 .find(|p| p.project_id == candidate.project_id)
                 .ok_or_else(|| refused("project policy missing"))?;
@@ -1213,9 +1210,7 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
-        let policy_record = config
-            .project_policy_record(policy.project_id)
-            .map_err(|_| refused("project policy record"))?;
+        let policy_record = effective::record(state, &state.store.pool, policy.project_id).await?;
         let handoff = match &replacement {
             Some(r) => {
                 on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?
@@ -1291,7 +1286,7 @@ async fn offers(
                 let frozen = match (&handoff, &repin) {
                     (Some(base), _) => Some(base.oid.as_str()),
                     (None, Some(r)) => Some(r.base.hex.as_str()),
-                    (None, None) => frozen_commit(&policy.source, &observed),
+                    (None, None) => frozen_commit(&policy_record.source, &observed),
                 };
                 let operation = aq_delivery::offer_source::export_operation(
                     aq_delivery::offer_source::ExportScope {
@@ -1301,9 +1296,7 @@ async fn offers(
                         enrolled,
                     },
                     &task,
-                    config
-                        .project_policy_ref(policy.project_id)
-                        .map_err(|_| refused("project policy reference"))?,
+                    observed.admission.policy.clone(),
                     frozen,
                 )
                 .map_err(|_| AppError::Internal)?;
