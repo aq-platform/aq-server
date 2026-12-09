@@ -173,13 +173,33 @@ pub async fn check_graph_completion(
 /// Central-only housekeeping. No new scheduler, external service, or worker
 /// connection is required. Shutdown can cancel an uncertain close; its atomic
 /// owner receipt, not this cursor, remains authoritative on the next startup.
-pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
+pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
+    // A slow source read must not delay expiry, retry or delivery for other tasks.
+    // Keep one cursor and one in-flight page. Shutdown drops any outstanding read.
+    let offer_state = state.clone();
+    let refresh_offer_waits = async {
+        let mut sweep = crate::agent_access::human::offer_waits::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = sweep.tick(&offer_state).await {
+                tracing::debug!(?error, "offer prerequisite wait sweep deferred");
+            }
+        }
+    };
+    tokio::select! {
+        _ = refresh_offer_waits => {},
+        _ = run_housekeeping(state, stop) => {},
+    }
+}
+
+async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
     let profiled = state.config.profiled_execution.is_some();
     let retry_checks = state.agent_access.is_some();
     let mut sweep = Sweep::default();
     let mut rework = ReworkSweep::default();
     let mut closures = ClosureSweep::default();
-    let mut offer_waits = crate::agent_access::human::offer_waits::Sweep::default();
     let mut graph_completion = None;
     let mut completed_facts = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
@@ -196,9 +216,6 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = ticks.tick() => {}
         }
         tick_count = tick_count.wrapping_add(1);
-        if let Err(error) = offer_waits.tick(&state).await {
-            tracing::debug!(?error, "offer prerequisite wait sweep deferred");
-        }
         // Independent of admission, staging capacity and worker availability.
         if let Err(error) = super::source_exports::orphans::reconcile(&state, false, "reaper").await
         {
