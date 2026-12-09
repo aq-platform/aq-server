@@ -13,7 +13,9 @@ orders owner mail first, and suppresses unchanged digest finding sets. Source
 presence does not establish deployment or effectiveness in real sessions.
 The remaining clear source-level delivery cost is a body-less wake pointer.
 
-**Real owner-message to first `supervisor.post` samples: 0, not 10.** There
+**Initial coverage (2026-12-05): 0 real owner/reply samples.** The
+[2026-12-09 follow-up](#measurement-follow-up-2026-12-09) below supersedes
+this initial coverage with 81 owner messages and 72 anchored replies. There
 are no authorized session telemetry exports in the supplied assignment. On
 2026-12-05, `aq commands` and `aq whoami` exposed project knowledge/task reads
 and task-subtree mail, but no `session.events`, `session.usage`,
@@ -335,3 +337,124 @@ percentiles/usage and runtime wake verification remain unmet. Completing those
 requires scoped supervisor telemetry and independent server/fleet revision
 evidence. No production behavior, task state, follow-up drafts or deployment
 was changed in this attempt.
+
+## Measurement follow-up: 2026-12-09
+
+Task `87730f89-2a0b-4ef7-814b-909813d65b32`, content revision 10.
+This update supersedes the earlier zero-sample finding. It does not undertake
+the parent task's implementation proposals or create more draft tasks.
+
+### Retained real-session evidence
+
+`aq knowledge show 5b640412-8191-451a-99ec-a3c7cddeb5cc --json` succeeded
+at `2026-12-09T00:12:17.034342294Z`. The record is revision 1, verification
+`unverified`, titled “Owner message to first anchored supervisor post, seven
+days ending 2026-12-08 07:15 UTC.” Its supplied provenance is live AQ Server
+`mailbox_messages`, `supervisor_conversation_ids`, `supervisor_inbox_receipts`
+and `supervisor_posts`. This attempt read the authorized knowledge export;
+it did not query production tables or independently audit the extraction.
+
+[Retained observations](supervisor-latency-samples.csv) contain all **81 rows**
+from the export, including nine unpaired messages, with full conversation,
+message and first-post IDs, cursor and integer Unix-millisecond timestamps.
+Blank cells preserve source nulls. No message bodies are retained. The exporter
+describes a fixed seven-day window ending at the title's cutoff; exact query
+text and lower-bound inclusivity were not supplied. All supplied rows are kept
+rather than selecting fast responses. There are 78 global messages in one
+conversation and three project messages across two conversations. The export
+does not map those two conversations to project IDs, profiles or CLI instances.
+Thus the project result is not specifically an aq-server supervisor estimate.
+
+A pair is the first durable post with the **same conversation and anchor
+cursor**. It is not necessarily the first shared or differently anchored reply.
+Nine global messages have no matching post by the cutoff; they are censored
+for this join, not proven unanswered. Percentiles below exclude them and
+describe matched pairs only, not all owner-message response times. The supplied
+record does not establish owner-chat rendering time or native event boundaries.
+
+### Recomputed latency results
+
+Run `python3 docs/investigations/supervisor-latency-summary.py` to validate
+row counts, unique message IDs, UUIDs, timestamp ordering and per-row interval
+partitioning, and reproduce the following nearest-rank percentiles. Seconds
+retain the millisecond resolution of the export; they do not imply independent
+clock precision beyond the supplied timestamps.
+
+| Scope | Interval | n | p50 seconds | p95 seconds |
+| --- | --- | --- | --- | --- |
+| Global | Accepted -> anchored post | 69 | 22.462 | 1542.098 |
+| Global | Accepted -> acknowledgment, ordered subset | 57 | 3.592 | 7.462 |
+| Global | Acknowledgment -> post, same ordered subset | 57 | 19.151 | 1539.418 |
+| Project | Accepted -> anchored post | 3 | 46.492 | 393.257 |
+| Project | Accepted -> acknowledgment, ordered subset | 2 | 2.528 | 4.928 |
+| Project | Acknowledgment -> post, same ordered subset | 2 | 41.564 | 390.729 |
+
+The project p95 is the maximum of only three pairs; it is not a stable fleet
+tail estimate. Eight global and one project paired messages were acknowledged
+**after** posting; four more global pairs lack acknowledgment timestamps.
+Exclude these from the acknowledgment partition, while retaining them in total
+latency. Acknowledgment is a receipt action, not notifier delivery, paste or
+model consumption. Do not rename accepted-to-ack as delivery delay or
+ack-to-post as model think time. For each ordered row the two intervals sum
+exactly to total latency. Their aggregate percentiles must not be added, and
+the total table uses a larger sample set.
+
+| Requested component / metric | Current measured coverage |
+| --- | --- |
+| Delivery/notifier; idle wait/throttle | Not separately observed. Accepted-to-ack spans multiple possible activities. |
+| Startup/resume/adoption; warm/fresh classification | Unknown; no lifecycle or CLI-instance mapping. |
+| Model/provider and tool intervals | Unknown; no native consumption/output events or tool boundaries. The entire accepted-to-post interval remains unattributed to these components. |
+| Post commitment -> owner-chat render | Unknown; no browser observations. |
+| Input/cached/output tokens, cache-hit ratio, context tokens, notes bytes | Unknown; no session usage or notes snapshot. No defaults substituted for measurements. |
+
+The global tail is about 25.7 minutes despite a 22.5-second median. For the
+ordered subset, the ack-to-post p95 is about 25.7 minutes, so a short typical
+receipt interval alone cannot explain the tail. This warrants correlating the
+slow messages with lifecycle, model and tool events before choosing a fix;
+these joins cannot attribute the tail to any one cause or prove a deployment
+improvement. The parent's ranked recommendations remain conditional.
+
+### Deployed wake-fix verification and remaining limits
+
+`aq task show d4f7a2c9-8e15-4b63-a0d1-6c9b3e5f8a72 --json` returned
+`completed`, revision 5. That predecessor concerns project-supervisor reads;
+it does not grant this worker supervisor telemetry access. `aq commands` and
+`aq whoami` still expose no `session.events`, `session.usage`,
+`platform.diagnostics` or deployment read. `aq message inbox --json` returned
+no messages and `has_more: false`; no additional export arrived there.
+Scoped searches for `supervisor latency` and `2d7f4b91` located the evidence
+record above; searches for `digest suppression` and `supervisor session usage`
+returned no additional runtime wake or usage evidence.
+
+The exporter reports that `2d7f4b91` could not be resolved in aq-platform/
+aq-server using its local object database or GitHub commit API. This attempt
+did not repeat those external checks. Neither deployed server nor fleet revision
+is attested by this record, so neither ancestry nor effectiveness is verified.
+The current source mechanisms and necessary restart/adoption and due-digest
+observations are described in the preceding follow-up. The new rows contain no
+delivered cursor, restart, adoption, digest finding identity or composition
+events. Receipt cursors cannot substitute for those observations. Consequently
+**Restart/adoption replay suppression and unchanged digest suppression remain
+unverified in production**, for both scopes.
+
+This update completes retention and arithmetic for the supplied real samples.
+The full criterion remains unmet for component attribution, cache/context
+metrics and deployed wake verification. Required additional evidence is an
+authorized correlated supervisor event/usage export and server/fleet revision
+attestation, including restart/adoption and unchanged due-digest observations.
+No production behavior, settings, deployment or task state was changed.
+
+### Checks for this update
+
+`python3 docs/investigations/supervisor-latency-summary.py` passed with
+81 rows, 72 pairs and 59 ordered receipt partitions, reproducing the table.
+`python3 /tmp/check-latency-export.py` passed: every CSV row exactly matches
+the authorized export; the original document is preserved apart from the
+historical coverage correction and this appended update; no trailing whitespace.
+`diff -u /tmp/supervisor-latency-before.md docs/investigations/supervisor-latency.md`
+was reviewed (exit 1, expected differences), along with the full new CSV and
+summary script. Prior attempts' Rust checks above were not rerun or counted as
+passes here. Runtime telemetry checks were unavailable; Rust builds, database
+tests, Clippy, formatting and migration checks were not run for these evidence
+and documentation changes. Git inspection remains unavailable without `.git`;
+no commit or push was attempted.
