@@ -18,4 +18,4 @@ CREATE INDEX task_attempt_recovery_due ON task_attempt_recovery(next_check_at_ms
     WHERE next_check_at_ms IS NOT NULL;
 CREATE INDEX task_attempt_recovery_task ON task_attempt_recovery(project_id, task_id, project_revision)
     WHERE next_check_at_ms IS NOT NULL;
-UPDATE meta SET value='243' WHERE key='state_format_version';
+UPDATE meta SET value='251' WHERE key='state_format_version';

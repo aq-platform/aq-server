@@ -331,17 +331,14 @@ pub(super) async fn work(
     if let Some(summary) = &summary {
         readiness["blocker_counts"] = summary.counts();
     }
-<<<<<<< HEAD
     if let Some(supervised) = supervised {
         readiness["recovery"] = supervised;
     }
-=======
     let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
         .ok()
         .flatten()
         .and_then(|route| route.limits().balancing)
         .filter(aq_routing::BalancingPolicy::valid);
->>>>>>> refs/remotes/central/main
     aq_swarm_settings::admission::show_task_wait(
         &mut readiness,
         &r.pool,
