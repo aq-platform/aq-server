@@ -29,6 +29,7 @@ pub use policy::{
 pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
+pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
 pub mod result_patch;

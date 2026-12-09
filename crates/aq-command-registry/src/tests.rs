@@ -1391,6 +1391,52 @@ fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
 }
 
 #[test]
+fn pull_request_interventions_reach_owner_and_global_supervisor_with_a_reason() {
+    let registry = Registry::new(&actions()).unwrap();
+    for (name, path) in [
+        ("pull_request.close", "/api/pull-requests/close"),
+        ("pull_request.dequeue", "/api/pull-requests/dequeue"),
+    ] {
+        let command = registry.get(name).unwrap();
+        assert_eq!(command.kind, Kind::Mutation);
+        assert!(command.owner_only(), "{name} is never granted to an agent");
+        assert!(available(command, Some(Principal::Owner), None).is_ok());
+        assert!(available(command, Some(Principal::Agent), None).is_err());
+        assert_eq!(
+            available(command, Some(Principal::Supervisor), None).is_ok(),
+            cfg!(feature = "supervisor_full_access")
+        );
+        let route = command.owner.unwrap();
+        assert_eq!((route.method, route.path), ("POST", path));
+        // The path names no project: the owner bridge refuses every project
+        // supervisor, so only the global supervisor reaches it.
+        assert!(!route.path.contains("projects"));
+        if let Some(route) = command.supervisor {
+            assert_eq!(route.path, format!("{OWNER_PREFIX}{path}"));
+        }
+        let schema = params_schema(&route, &BTreeMap::new(), name);
+        assert_eq!(
+            schema["required"],
+            json!(["operation_id", "project_id", "number", "reason"])
+        );
+        assert_eq!(schema["properties"]["reason"]["minLength"], 1);
+        // The outer operation ID and reason travel in the body.
+        let (operation, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut outer = request(json!({"project_id": project, "number": 615}));
+        outer.operation_id = Some(operation);
+        outer.reason = Some("duplicate of #614".into());
+        let forwarded = command.forward(&route, &outer, None).unwrap();
+        assert_eq!(
+            forwarded.body,
+            Some(
+                json!({"operation_id": operation, "project_id": project, "number": 615,
+                "reason": "duplicate of #614"})
+            )
+        );
+    }
+}
+
+#[test]
 fn every_role_settings_value_route_has_show_and_set_commands() {
     let registry = Registry::new(&actions()).unwrap();
     // Read the actual route assembly, not a second manually maintained list.

@@ -499,3 +499,64 @@ async fn assert_invalid_open(app: &GitHubApp, mock: &Mock) {
 
 mod checks;
 mod merges;
+
+/// `pull_request.dequeue`: a queued pull request is taken out by its node ID;
+/// one without a queue entry is left alone; an App without the permission is
+/// refused with GitHub's answer and nothing else is sent.
+#[tokio::test]
+async fn dequeue_removes_only_a_queued_pull_request() {
+    let entry = |state: Option<&str>| {
+        json!({"data": {"repository": {"pullRequest": {"id": "PR_615",
+            "mergeQueueEntry": state.map(|s| json!({"state": s}))}}}})
+    };
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(Some("AWAITING_CHECKS")));
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "AWAITING_CHECKS"}}}}),
+    );
+    assert!(app.dequeue(&repo(), 615).await.unwrap());
+    assert_eq!(requests(&mock), [graphql(), graphql()]);
+    let bodies: Vec<Value> = mock.seen().iter().skip(1).map(|s| s.body.clone()).collect();
+    assert_eq!(
+        bodies[0]["variables"],
+        json!({"owner": "Acme", "name": "widgets", "number": 615})
+    );
+    assert!(
+        bodies[1]["query"]
+            .as_str()
+            .unwrap()
+            .contains("dequeuePullRequest(input:{id:$id})")
+    );
+    assert_eq!(bodies[1]["variables"], json!({"id": "PR_615"}));
+    assert_eq!(mock.seen()[1].headers["authorization"], "Bearer ghs_pulls");
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(None));
+    assert!(!app.dequeue(&repo(), 615).await.unwrap());
+    assert_eq!(requests(&mock), [graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(Some("QUEUED")));
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": null, "errors": [{"type": "FORBIDDEN",
+            "message": "Resource not accessible by integration"}]}),
+    );
+    let error = app.dequeue(&repo(), 615).await.unwrap_err();
+    assert!(matches!(error, GitHubApiError::Invalid { .. }), "{error:?}");
+    assert_eq!(requests(&mock), [graphql(), graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"repository": {"pullRequest": null}}}),
+    );
+    assert_eq!(
+        app.dequeue(&repo(), 615).await.unwrap_err(),
+        GitHubApiError::NotFound
+    );
+}
