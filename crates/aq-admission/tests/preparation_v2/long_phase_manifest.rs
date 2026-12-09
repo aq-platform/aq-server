@@ -1,6 +1,5 @@
-//! MS1 review: the long (schema 3) phase admits interactive Codex and the
-//! docker-local Claude or Codex manifest only when it declares container
-//! confinement.
+//! The long (schema 3) phase admits docker-local manifests with container
+//! confinement and terminal input disabled.
 
 use aq_admission::preparation_v2::PhasePolicy;
 use aq_session_protocol::{Capability, LaunchManifest, Text};
@@ -126,4 +125,20 @@ fn long_phase_docker_local_codex_manifest_requires_exact_adapter_and_container_c
             .validate_for_manifest(&claude(&[&base[..], &[container]].concat()))
             .is_ok()
     );
+}
+
+#[test]
+fn long_phase_opencode_manifest_requires_container_confinement_without_terminal_input() {
+    let mut manifest = claude(&[aq_session_protocol::CONTAINER_CONFINEMENT_CAPABILITY]);
+    manifest.harness.harness = Text::new("opencode").unwrap();
+    manifest.harness.cli_version = Text::new("1.18.35").unwrap();
+    manifest.harness.adapter.id = Text::new("aq.opencode-result-local-adapter").unwrap();
+    assert!(long().validate_for_manifest(&manifest).is_ok());
+
+    manifest.terminal.input_enabled = true;
+    assert!(long().validate_for_manifest(&manifest).is_err());
+    manifest.terminal.input_enabled = false;
+    manifest.harness.required_capabilities[0].id =
+        Text::new(aq_session_protocol::NATIVE_CONFINEMENT_CAPABILITY).unwrap();
+    assert!(long().validate_for_manifest(&manifest).is_err());
 }
