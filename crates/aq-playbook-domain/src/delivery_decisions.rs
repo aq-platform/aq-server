@@ -183,6 +183,56 @@ pub async fn settle(
     Ok(answer)
 }
 
+/// The reason of the return that ends an expired hold.
+pub const HOLD_EXPIRED: &str = "hold_expired";
+
+/// No hold is kept for good. The oldest hold that has lasted `after_ms`
+/// ends as a return: the task goes back to an agent on its branch with current main merged
+/// in, told to test again. One per call. A result that cannot be sent back now is looked at
+/// again after another `after_ms`. Returns the task sent back.
+pub async fn expire_hold(
+    port: &dyn DeliverySettlement,
+    pool: &PgPool,
+    now_ms: i64,
+    after_ms: i64,
+) -> Result<Option<Uuid>> {
+    let held: Option<(Uuid, Uuid)> = sqlx::query_as(
+        // A result whose attempt no longer holds the task has nothing to send back.
+        "SELECT d.task_id,d.result_id FROM delivery_decisions d \
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND NOT EXISTS(\
+             SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
+             WHERE r.report_id=d.result_id AND NOT a.holds_task) \
+         ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
+    )
+    .bind(now_ms.saturating_sub(after_ms))
+    .fetch_optional(pool)
+    .await?;
+    let Some((task, result)) = held else {
+        return Ok(None);
+    };
+    let input = json!({"reason": HOLD_EXPIRED, "update_from_main": true});
+    let sent = settle(
+        port,
+        pool,
+        || Ok(now_ms),
+        "work.return",
+        &input,
+        (task, result),
+    )
+    .await;
+    if matches!(&sent, Ok(answer) if answer.outcome == "returned") {
+        return Ok(Some(task));
+    }
+    sqlx::query(
+        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'",
+    )
+    .bind(result)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    sent.map(|_| None)
+}
+
 /// The task and result a decision command names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Named {
