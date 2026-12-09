@@ -194,8 +194,10 @@ new `operation_id` and a `target` containing `machine_id`, `node_id`, the
 launch's `boot_id`, the runtime `slot`, `expected_attempt_id` and
 `expected_generation`. The server resolves the project's identity from the
 sealed launch and slot assignment. The current receiver boot can differ from
-the launch boot when a hold survives a restart. The slot must be held in a
-fresh report from the current boot.
+the launch boot when a hold survives a restart. For a cancelling attempt
+with a compute claim, the supervisor can also request diagnosis when a
+fresh report shows the slot available. This requires the receiver to be
+on the launch boot.
 
 Repeat the operation ID with the same target to retry. Poll
 `worker.hold_diagnosis.show` with that operation ID. A completed diagnosis can
@@ -212,5 +214,18 @@ The worker uses the same diagnostic endpoint and empty v1 poll body, with
 only its kind, operation ID, node, historical boot, slot, expected attempt and
 generation. Acknowledgements use the existing envelope with phase
 `held_slot_diagnosis`. Readback is limited to the worker's enumerated codes and
-typed IDs, timestamps, receipt digest and journal flags. Diagnosis leaves the
-slot and node allocation unchanged.
+typed IDs, timestamps, receipt digest and journal flags.
+
+For an available slot, inspect `result.diagnosis.available_slot`. A
+`stopped` result carries a stop-proof digest validated by the worker for the targeted
+attempt, boot and generation. An unknown or running state leaves the
+compute claim held. `slot_reused` describes another occupant without
+disclosing its identity.
+
+After a positive stop, `result.compute_settlement` reports whether the
+compute claim was released and lists the remaining effects or source
+blockers. The existing effect and retention owners still supply those
+facts. Replay the original native stop and result receipts through their
+normal routes when they are missing centrally. The diagnostic digest
+serves as compute stop evidence. The native stopped acknowledgement
+continues to own result and terminal-retention receipt handling.

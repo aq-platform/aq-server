@@ -7,6 +7,9 @@ use aq_server::profiled_execution::{lost, registration};
 use common::native_offer::Case;
 use serde_json::json;
 
+#[path = "node_slots/available_diagnosis.rs"]
+mod available_diagnosis;
+
 async fn auth(c: &Case) -> aq_server::worker_api::AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
