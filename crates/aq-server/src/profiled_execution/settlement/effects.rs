@@ -183,7 +183,7 @@ pub async fn inspect_aq_effects_locked(
 
 /// For settlement callers holding the exact current result's B1, stop and
 /// attempt locks from `results::load_locked` in this transaction.
-pub(super) async fn inspect_current_aq_effects_locked(
+pub(in crate::profiled_execution) async fn inspect_current_aq_effects_locked(
     tx: &mut Transaction<'_, Postgres>,
     current: &results::RecordedResult,
 ) -> Result<AqEffectsSnapshot, AppError> {

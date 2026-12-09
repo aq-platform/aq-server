@@ -253,6 +253,28 @@ pub async fn inspect(
     attempt: uuid::Uuid,
     now: u64,
 ) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    let Some(mut view) = inspect_replacement(conn, attempt, now).await? else {
+        return Ok(None);
+    };
+    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 243;
+    if format(conn).await? >= PHASE_PREPARE_FAILURE_FORMAT
+        && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT failure FROM profiled_phase_prepare_failures WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_optional(conn)
+        .await?
+    {
+        view["last_phase_prepare_failure"] = failure;
+    }
+    Ok(Some(view))
+}
+
+async fn inspect_replacement(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
     use sqlx::Row;
     let Some(row) = sqlx::query(concat!(
         "SELECT a.task_id,a.holds_task,h.state,",

@@ -1083,6 +1083,19 @@ async fn offers(
                             {
                                 return Ok(Assessment::Blocked("owner_retry_pending"));
                             }
+                            if replacement.needs_release
+                                && super::super::policy_retry::report_of(
+                                    &mut connection,
+                                    task,
+                                    replacement.predecessor,
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Assessment::Blocked(
+                                    super::super::policy_retry::NEEDS_RETRY,
+                                ));
+                            }
                         }
                         if let Assessment::Blocked(reason) = a {
                             holds::selection_hold(
@@ -1242,6 +1255,16 @@ async fn offers(
             )
         };
         let compiled = match on_heap(compile).await {
+            Err(AppError::Conflict(reason))
+                if super::super::policy_retry::refusal_code(&reason).is_some() =>
+            {
+                diagnostics.record(
+                    Some(task.task_id),
+                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
             Err(AppError::SourceObservation(reason)) => {
                 record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
@@ -1325,19 +1348,25 @@ async fn offers(
             }
             None => None,
         };
-        // A replacement whose retained base is out of date observes the moving ref, as a new
-        // offer does (`replacement::fresh_base`); its work is on the task branch it starts from.
-        let fresh_base = match replacement
-            .as_ref()
-            .filter(|_| enrolled && retained.is_some())
-        {
-            Some(r) => {
+        // The policy retry carries its own patch and can follow the moving ref.
+        // Other replacements follow the existing stale-base checks.
+        let fresh_base = match replacement.as_ref().filter(|_| retained.is_some()) {
+            Some(_)
+                if compiled.policy_retry.is_some()
+                    && matches!(
+                        policy.source,
+                        aq_admission::SourceSelection::NamedRef { .. }
+                    ) =>
+            {
+                true
+            }
+            Some(r) if enrolled => {
                 let fresh = || {
                     replacement::fresh_base(state, task.task_id, r.predecessor, &context.context)
                 };
                 on_heap(fresh).await?
             }
-            None => false,
+            _ => false,
         };
         let retained = retained.filter(|_| !fresh_base);
         // Past the fence, a newer revision differs only in placement: export it again.
@@ -1545,6 +1574,16 @@ async fn offers(
             )
         };
         let mut compiled = match on_heap(compile).await {
+            Err(AppError::Conflict(reason))
+                if super::super::policy_retry::refusal_code(&reason).is_some() =>
+            {
+                diagnostics.record(
+                    Some(task.task_id),
+                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
             Err(AppError::SourceObservation(reason)) => {
                 record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
@@ -1689,6 +1728,16 @@ async fn offers(
         // The publication transaction rolled back. Keep polling other tasks and
         // reconsider this task with fresh capacity on a later poll.
         let offer = match offer {
+            Err(AppError::Conflict(reason))
+                if super::super::policy_retry::refusal_code(&reason).is_some() =>
+            {
+                diagnostics.record(
+                    Some(task.task_id),
+                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
             Err(AppError::SourceObservation(reason)) => {
                 record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 skipped.insert(task.task_id);
