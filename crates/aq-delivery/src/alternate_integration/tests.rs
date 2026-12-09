@@ -88,6 +88,7 @@ impl GitHubAdapter for Forge {
             required: vec!["tests".into()],
             pull_request: found.pull_request.clone(),
             merge_queue: false,
+            required_progress: None,
         })
     }
     async fn protected_branch_checks(

@@ -86,6 +86,20 @@ pub async fn record(
     Ok(())
 }
 
+/// The journal's kept count from the store limits (`settings_journal_kept`),
+/// for backends outside the role store.
+pub async fn kept(conn: &mut PgConnection) -> Result<u32, Error> {
+    let kept: Option<i64> = sqlx::query_scalar(
+        "SELECT (limits->>'settings_journal_kept')::BIGINT FROM role_settings WHERE singleton",
+    )
+    .fetch_optional(conn)
+    .await?
+    .flatten();
+    Ok(kept
+        .and_then(|kept| u32::try_from(kept).ok())
+        .unwrap_or(default_kept()))
+}
+
 pub async fn revision(pool: &PgPool) -> Result<String, Error> {
     let latest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(entry_id),0) FROM settings_journal")
         .fetch_one(pool)
