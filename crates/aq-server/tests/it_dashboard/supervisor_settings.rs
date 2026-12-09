@@ -326,7 +326,7 @@ async fn project_delivery_reporting_restores_inheritance_and_replays() {
     let f = Fixture::new().await;
     let scoped = Some(f.scoped.as_str());
     let parent = key(PROJECT, "delivery_reporting");
-    let child = key(PROJECT, "delivery_reporting.work_classes.feature%2Einitial");
+    let child = key(PROJECT, "delivery_reporting.work_classes.feature%2einitial");
     f.apply(scoped, &parent, json!({"kind":CONFIRMED}), "0")
         .await;
     assert_eq!(f.get(scoped, &child).await["inherited_from"], parent);

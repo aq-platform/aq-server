@@ -8,7 +8,7 @@ mod scope;
 mod service;
 pub mod transport;
 
-pub use backends::{Backends, decode_segment, encode_segment, join, merged};
+pub use backends::{Backends, join, merged};
 pub use error::{Error, Problem};
 pub use key::{Key, decode_segment, encode_segment, under};
 pub use merge::{authorize_changes, changed_fields, merge_field};

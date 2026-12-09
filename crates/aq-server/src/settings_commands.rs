@@ -189,27 +189,18 @@ async fn run(
         .ok()
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
-<<<<<<< HEAD
-    let roles = aq_role_settings::settings_backend::RoleStore::new(
-        pool,
-        crate::project_bindings::role_references,
-    );
+    let available = crate::swarm_settings::available(state).await;
+    let stores = backends(state, available.as_deref().unwrap_or(&[]));
     let bindings = crate::project_bindings::settings::Bindings(state);
     let delivery =
         crate::dashboard_api::performance::outcomes::settings::command::DeliveryReporting(pool);
     let slots = aq_manual_sessions::ManualSlots(pool);
     let supervisors = aq_supervisor_control::ProjectSupervisor(pool);
     let backends: [&dyn aq_settings::Backend; 5] =
-        [&roles, &bindings, &delivery, &slots, &supervisors];
+        [&stores, &bindings, &delivery, &slots, &supervisors];
     let service = Service::new(pool, &backends);
-    let response = match request {
-        Ok(request) => {
-=======
-    let available = crate::swarm_settings::available(state).await;
-    let service = Service::new(pool, backends(state, available.as_deref().unwrap_or(&[])));
     let response = match (request, available) {
         (Ok(request), Ok(_)) => {
->>>>>>> refs/remotes/central/main
             request
                 .run(&service, actor, (state.clock)().timestamp_millis())
                 .await

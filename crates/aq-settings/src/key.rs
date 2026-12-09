@@ -76,7 +76,7 @@ pub fn encode_segment(segment: &str) -> String {
         {
             encoded.push(char::from(byte));
         } else {
-            write!(&mut encoded, "%{byte:02X}").expect("encode setting segment");
+            write!(&mut encoded, "%{byte:02x}").expect("encode setting segment");
         }
     }
     encoded
