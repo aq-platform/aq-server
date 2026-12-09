@@ -233,6 +233,18 @@ async fn revisioned_binding_replay_history_and_retained_snapshot_survive_updates
     let request = json!({"operation_id":operation,"expected_revision":0,"binding":env.body});
     let (status, first) = call(&env.app, &path(), Some(request.clone()), "owner@localhost").await;
     assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, capacity) = call(
+        &env.app,
+        &format!("{}/admission-capacity", path()),
+        None,
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{capacity}");
+    assert_eq!(capacity["project"]["artifacts_needed"], 0);
+    assert_eq!(capacity["server"]["artifacts_needed"], 0);
+    assert_eq!(capacity["recent_unattached"], 0);
+    assert_eq!(capacity["candidates"], json!([]));
     let frozen = call(
         &env.app,
         &format!("{}/eligibility", path()),
