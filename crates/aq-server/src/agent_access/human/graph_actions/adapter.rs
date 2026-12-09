@@ -76,7 +76,8 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             .reason
             .as_deref()
             .is_some_and(|r| !r.trim().is_empty());
-        let reason_ok = !P::reason_required() || has_reason;
+        let reason_ok =
+            !(P::reason_required() || payload.reopen_unretained().is_some()) || has_reason;
         if !payload.valid() || !reason_ok {
             return Err(ApiError::invalid());
         }

@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use aq_supervisor_control::read::DelegatedSupervisor;
-use aq_wait_engine::question::{CommentIntent, comment_intent};
+use aq_wait_engine::question::{CheckpointAction, CommentIntent, comment_intent};
 use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
@@ -232,7 +232,7 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
         )),
         Outcome::Clarify => None,
     };
-    let recorded = match &answer {
+    let reply = match &answer {
         Some(text) => {
             let text = bounded(text, MAX_ANSWER_BYTES);
             let reply = match &checkpoint.options {
@@ -241,16 +241,7 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
                 }
                 None => Reply::Text(text),
             };
-            let (_, recorded) = questions::record_in(
-                state,
-                &mut tx,
-                comment.author,
-                DecisionRevision::new(d.decision_id, d.expected_revision),
-                d.operation_id,
-                reply,
-            )
-            .await?;
-            recorded
+            Some(reply)
         }
         None => {
             if !comment.thread_open {
@@ -260,7 +251,23 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
             None
         }
     };
+    // Keep the comment outcome available when the shared answer path queues the
+    // wake, including for a legacy question whose answer has no typed choice.
     let row = record(&mut tx, actor, &d, &comment, now).await?;
+    let recorded = if let Some(reply) = reply {
+        let (_, recorded) = questions::record_in(
+            state,
+            &mut tx,
+            comment.author,
+            DecisionRevision::new(d.decision_id, d.expected_revision),
+            d.operation_id,
+            reply,
+        )
+        .await?;
+        recorded
+    } else {
+        None
+    };
     tx.commit().await?;
     if let Some(recorded) = recorded {
         recorded.notify(state).await;
@@ -299,13 +306,15 @@ fn checkpoint_choice<'a>(
     outcome: Outcome,
     body: &str,
 ) -> Result<&'a str> {
-    let (intended, plain): (_, &[&str]) = match outcome {
+    let (intended, action, plain): (_, _, &[&str]) = match outcome {
         Outcome::Approve => (
             CommentIntent::Approves,
+            CheckpointAction::Approve,
             &["approve", "approved", "approve checkpoint"],
         ),
         Outcome::ChangesRequested => (
             CommentIntent::RequestsChanges,
+            CheckpointAction::RequestChanges,
             &["request changes", "changes requested"],
         ),
         Outcome::Clarify => return Err(DecideError("invalid_request")),
@@ -313,15 +322,23 @@ fn checkpoint_choice<'a>(
     if comment_intent(body) != intended {
         return Err(DecideError("choice_requires_clarification"));
     }
-    if let Some(option) = options
+    // If the creator declared actions, a comment cannot select a button
+    // whose meaning is missing or opposite. Keep the wording guard below
+    // for choices that also authorize another operation.
+    let typed = options
         .iter()
+        .any(|option| option.checkpoint_action.is_some());
+    let eligible = options
+        .iter()
+        .filter(|option| !typed || option.checkpoint_action == Some(action));
+    if let Some(option) = eligible
+        .clone()
         .find(|o| o.label.trim().eq_ignore_ascii_case(body.trim()))
     {
         return Ok(&option.option_id);
     }
-    let mut candidates = options
-        .iter()
-        .filter(|o| plain.iter().any(|s| o.label.trim().eq_ignore_ascii_case(s)));
+    let mut candidates =
+        eligible.filter(|o| plain.iter().any(|s| o.label.trim().eq_ignore_ascii_case(s)));
     match (candidates.next(), candidates.next()) {
         (Some(option), None) => Ok(&option.option_id),
         _ => Err(DecideError("choice_requires_clarification")),
@@ -476,14 +493,16 @@ mod choice_tests {
     use super::*;
     #[test]
     fn approval_only_picks_an_unambiguous_checkpoint_option() {
-        let options = [
+        let mut options = [
             ChoiceOption {
                 option_id: "ok".into(),
                 label: "Approve".into(),
+                checkpoint_action: None,
             },
             ChoiceOption {
                 option_id: "publish".into(),
                 label: "Approve and publish".into(),
+                checkpoint_action: None,
             },
         ];
         assert_eq!(
@@ -492,5 +511,14 @@ mod choice_tests {
         );
         assert!(checkpoint_choice(&options[1..], Outcome::Approve, "Looks good!").is_err());
         assert!(checkpoint_choice(&options, Outcome::Approve, "Looks good if CI passes").is_err());
+        options[0].checkpoint_action = Some(CheckpointAction::RequestChanges);
+        options[1].checkpoint_action = Some(CheckpointAction::Approve);
+        assert!(checkpoint_choice(&options, Outcome::Approve, "Approve").is_err());
+        options[0].checkpoint_action = Some(CheckpointAction::Approve);
+        options[1].checkpoint_action = None;
+        assert_eq!(
+            checkpoint_choice(&options, Outcome::Approve, "Looks good!"),
+            Ok("ok")
+        );
     }
 }

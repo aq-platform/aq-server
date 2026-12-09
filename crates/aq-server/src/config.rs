@@ -91,6 +91,9 @@ pub struct Config {
     /// Epic 0 (spec 0016) `[delivery]`; without `[delivery.github]` the adapter is unavailable.
     #[serde(default, deserialize_with = "aq_delivery::github::deserialize")]
     pub delivery: Option<aq_delivery::github::DeliveryConfig>,
+    /// Trusted host watcher and required suite per AQ-managed project.
+    #[serde(default)]
+    pub host_ci: std::collections::BTreeMap<uuid::Uuid, aq_delivery::host_ci::Watcher>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -514,6 +517,7 @@ mod tests {
             internal_work: None,
             supervisor_attachments: Default::default(),
             delivery: None,
+            host_ci: Default::default(),
         }
     }
 

@@ -93,6 +93,82 @@ async fn opening() -> Recovery {
 }
 
 #[tokio::test]
+async fn an_ordinary_delivery_reads_publishes_and_settles_after_restart() {
+    let mut r = opening().await;
+    for _ in 0..40 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert!(r.checking().await.is_some());
+    let publications = r.publications().await;
+    assert_eq!(publications.len(), 1);
+    let publication = &publications[0];
+    assert_eq!(publication.status, "published");
+    assert_eq!(
+        r.dispatched(r.original.result_id).await,
+        [publication.operation]
+    );
+    let run = &publication.run;
+    let effects = r.effects(run).await;
+    let read = effects
+        .iter()
+        .find(|effect| effect.command == "work.read")
+        .unwrap();
+    assert_eq!(read.status, "completed");
+    let namespace = &r.h.service.namespace;
+    let read_operation: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM playbook_effects WHERE namespace_id=$1 AND generation=$2
+         AND run_id=$3 AND intent_id=$4 AND command_name='work.read' AND status='observed'",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(run)
+    .bind(&read.id)
+    .fetch_one(&r.h.pool().await)
+    .await
+    .unwrap();
+    assert!(r.settled().is_empty());
+
+    r.driver.stop().await.unwrap();
+    r.driver = reopen_driver(&r.h).await;
+    r.driver.recover().await.unwrap();
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    r.h.later(poll as i64);
+    r.until("the original run completes delivery", |runs| {
+        runs.iter()
+            .any(|item| &item.id == run && item.outcome.as_deref() == Some("delivered"))
+    })
+    .await;
+    assert_eq!(r.settled(), [("complete".into(), r.original.result_id)]);
+    assert_eq!(r.pushes().len(), 1);
+    assert_eq!(r.opened(), 1);
+    assert_eq!(r.publications().await.len(), 1);
+    assert_eq!(
+        r.dispatched(r.original.result_id).await,
+        [publication.operation]
+    );
+    let (settle_intent, settle_effect): (String, Uuid) = sqlx::query_as(
+        "SELECT intent_id,operation_id FROM playbook_effects
+         WHERE namespace_id=$1 AND generation=$2 AND run_id=$3
+         AND command_name='work.complete' AND status='completed'",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(run)
+    .fetch_one(&r.h.pool().await)
+    .await
+    .unwrap();
+    println!(
+        "delivery run={run} read_intent={} read_effect={read_operation} publication_effect={} settlement_intent={settle_intent} settlement_effect={settle_effect}",
+        read.id, publication.operation
+    );
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second_push() {
     use aq_delivery::retained_publication as publication;
     let r = opening().await;

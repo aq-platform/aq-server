@@ -207,7 +207,8 @@ impl DeliveryPort for PgDelivery {
             aq_machine_control::platform_interruption_sql!("r.report_bytes"),
             " AND NOT EXISTS (SELECT 1 FROM reviewed_revision_deliveries d WHERE d.report_id=h.report_id) ",
             " AND NOT EXISTS (SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id ",
-            "AND s.disposition='rework_required' AND s.reason='branch_publication_rejected') FOR UPDATE OF h",
+            "AND s.disposition='rework_required' ",
+            "AND s.reason IN ('branch_publication_rejected','failed_checkpoint_retained')) FOR UPDATE OF h",
         ))
         .bind(event.attempt_id)
         .fetch_optional(db)
@@ -512,8 +513,7 @@ pub async fn plan(
         return Ok(planned);
     }
     let mut savepoint = db.begin().await?;
-    let resumed =
-        recover_held_delivery(&mut savepoint, operations, project, now_ms, repeat_ms).await;
+    let resumed = recover_held_delivery(&mut savepoint, operations, project, now_ms, limits).await;
     let resumed = match resumed {
         Ok(resumed) => {
             savepoint.commit().await?;
@@ -564,11 +564,16 @@ async fn recover_held_delivery(
     operations: &dyn DeliveryOps,
     project: Option<Uuid>,
     now_ms: i64,
-    repeat_ms: i64,
+    limits: &aq_role_settings::delivery::DeliveryLimits,
 ) -> Result<Option<Pending>> {
     let row = sqlx::query(
-        "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,
+        "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
+         COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
+                  FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+                  AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
+                  AND m.completed_at_ms<=d.decided_at_ms
+                  ORDER BY m.completed_at_ms DESC,m.operation_id DESC LIMIT 1),'') = 'merge_queue_manual_removal' AS manually_removed,
          (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,
          (l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,
          l.execution_spec#>>'{source,repository_binding_generation}' AS repository_generation
@@ -585,7 +590,8 @@ async fn recover_held_delivery(
              JOIN profiled_result_reports r ON r.report_id=h.report_id AND r.attempt_id=a.attempt_id
              JOIN delivery_pull_requests pr ON pr.task_id=a.task_id AND pr.state='open'
              WHERE o.subject_id=a.task_id::text AND o.command_name='pull_request.await_checks'
-             AND o.status IN ('conflict','failed','passed') AND o.completed_at_ms<=d.decided_at_ms
+             AND o.status IN ('conflict','failed','passed','timeout')
+             AND (o.completed_at_ms<=d.decided_at_ms OR d.reason=$3)
              AND ah.state->>'status'='finished' AND ah.state->'revoked'='false'::jsonb
              AND o.request#>>'{result_ready,task_id}'=a.task_id::text
              AND o.request#>>'{result_ready,project_id}'=l.execution_spec#>>'{lifecycle,project_id}'
@@ -596,23 +602,27 @@ async fn recover_held_delivery(
              AND jsonb_typeof(o.request->'check_target')='object' AND o.request?'required'
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
-         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable')
+         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
          WHERE d.decision='held' AND a.holds_task
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
-              OR (d.reason='returns_exhausted' AND check_run.status='failed'
+              OR (d.reason=$3 AND check_run.status IS NOT NULL)
+              OR (d.reason='checks_timed_out' AND check_run.status='timeout')
+              OR (d.reason='returns_exhausted' AND check_run.status IN ('failed','timeout','conflict')
               AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence m WHERE m.attempt_id=a.attempt_id)
               AND NOT EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.status NOT IN ('conflict','refused','not_mergeable')
                   AND m.request#>>'{result_ready,result_id}'=h.report_id::text)))
          AND ah.state#>>'{stop,kind}'='stopped' AND p.head IS NOT NULL
+         AND p.task_ref='refs/heads/aq/'||a.task_id::text
          AND ($1::uuid IS NULL OR l.execution_spec#>>'{lifecycle,project_id}'=$1::uuid::text)
          AND GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0))<=$2
          ORDER BY GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0)),h.report_id
          LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
     )
     .bind(project)
-    .bind(now_ms.saturating_sub(repeat_ms))
+    .bind(now_ms.saturating_sub(limits.decision_repeat_ms as i64))
+    .bind(aq_delivery::commands::PR_HEAD_HOLD)
     .fetch_optional(&mut *db)
     .await?;
     let Some(row) = row else { return Ok(None) };
@@ -621,6 +631,7 @@ async fn recover_held_delivery(
     let repository: Uuid = row.get("repository_id");
     let generation: Option<&str> = row.get("repository_generation");
     let reason: &str = row.get("reason");
+    let check_status: Option<&str> = row.get("status");
     let check_request: Option<Value> = row.get("request");
     let refusal: Option<String> = row.get("refusal");
     sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
@@ -639,14 +650,30 @@ async fn recover_held_delivery(
         {
             return Ok(false);
         }
+        // A verified external merge delivers this result even when the original
+        // publication lease conflicted. Rejoin the playbook using its immutable
+        // receipt, including receipts recorded before this recovery path existed.
+        if reason == "publish_conflict"
+            && aq_delivery::external_merge::replay(
+                db,
+                (project, task, row.get("attempt_id"), row.get("report_id")),
+                &target,
+            )
+            .await
+            .map_err(|_| crate::Error::Unknown)?
+            .is_some_and(|merged| merged.result_head == head)
+        {
+            return Ok(true);
+        }
         let Some(commands) = operations.commands().await else {
             return Ok(false);
         };
         if reason == "publish_conflict" {
-            return Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
-                .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?);
+            let recovered = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1 AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)")
+                .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?;
+            return Ok(recovered || commands.observe_publication(&target, task, head).await.is_some());
         }
-        let Some(request) = check_request.filter(|request| {
+        let Some(mut request) = check_request.filter(|request| {
             old.as_deref() == Some(accepted)
                 && serde_json::to_value(&target)
                     .is_ok_and(|target| request["check_target"] == target)
@@ -656,11 +683,7 @@ async fn recover_held_delivery(
         let Some(pr) = request["pull_request"].as_u64() else {
             return Ok(false);
         };
-        let Ok(required) =
-            serde_json::from_value::<Option<Vec<String>>>(request["required"].clone())
-        else {
-            return Ok(false);
-        };
+        request["pr_head_owner_id"] = serde_json::json!(limits.pr_head_owner_id);
         if reason == "not_mergeable" {
             // A merge outside delivery (the merge queue, the owner) lands the result: it rejoins,
             // and the playbook's merge records that merge's evidence and completes the task.
@@ -673,14 +696,18 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
+                    if row.get::<bool, _>("manually_removed") {
+                        return Ok(false);
+                    }
                 }
-                _ => return Ok(false),
+                _ => {}
             }
         }
         // Clean and green again: a transient refusal is retried by the playbook's merge.
         Ok::<_, crate::Error>(
             commands
-                .held_checks_passed(&target, pr, accepted, required.as_deref())
+                .held_head_ready(&target, &request, accepted,
+                    reason == "returns_exhausted" && check_status == Some("conflict"))
                 .await,
         )
     })
@@ -887,6 +914,45 @@ fn publication_refusal_text(r: &Refusal<'_>) -> String {
     text
 }
 
+/// The evidence of a result held as `publication_refused` (task 5e6ef613): its
+/// publication refused before dispatch with one reason, repeatedly. Names the
+/// latest refused operation, the reason, the pull request and the lease it was
+/// frozen with, and how often and over what window, so that a supervisor can
+/// find the delivery operations of this one result.
+pub async fn preflight_refusal(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
+    let refusal = sqlx::query(
+        "SELECT o.operation_id,o.output->>'reason' AS reason,o.request->>'expected_old' AS lease,
+                o.request->>'pull_request' AS pull_request,o.request->>'result_head' AS head,
+                o.completed_at_ms,count(*) OVER() AS refused,min(o.completed_at_ms) OVER() AS first_ms
+         FROM playbook_host_operations o
+         WHERE o.command_name='branch.publish' AND o.status='refused'
+           AND o.request#>>'{result_ready,result_id}'=$1::text
+           AND o.request->>'answer_note'='publication_not_dispatched'
+         ORDER BY o.completed_at_ms DESC,o.operation_id LIMIT 1",
+    )
+    .bind(result)
+    .fetch_optional(db)
+    .await?;
+    Ok(refusal.map(|row| {
+        let id: Uuid = row.get("operation_id");
+        let text = |name: &str| row.get::<Option<String>, _>(name);
+        let (refused, first, last): (i64, Option<i64>, Option<i64>) = (
+            row.get("refused"),
+            row.get("first_ms"),
+            row.get("completed_at_ms"),
+        );
+        format!(
+            "Publication of commit {} was refused before dispatch ({}) {refused} times, first at {} ms, latest at {} ms; latest delivery operation {id}, frozen with pull request {} and lease {}. A pull request of an earlier result that is merged or closed is retired when the next publication is accepted. result.publication.show lists every publication operation of this result; result.publication.redispatch lifts this hold and queues the publication again.",
+            text("head").as_deref().unwrap_or("unknown"),
+            text("reason").as_deref().unwrap_or("unknown"),
+            first.map_or("unknown".into(), |ms| ms.to_string()),
+            last.map_or("unknown".into(), |ms| ms.to_string()),
+            text("pull_request").as_deref().unwrap_or("none"),
+            text("lease").as_deref().unwrap_or("none"),
+        )
+    }))
+}
+
 /// A check operation still running for this exact result, attempt and published head.
 pub async fn checking_pr(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
     let check: Option<(String, String)> = sqlx::query_as(
@@ -974,26 +1040,46 @@ pub async fn returned_result_evidence(
 
 /// Last final PR failure observed by AQ on this result's published head.
 pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
-    let observed: Option<(String, String, String, Uuid, bool)> = sqlx::query_as(
-        "SELECT o.command_name,o.status,p.head,a.task_id,COALESCE(o.request->>'answer_note'='behind_base',false) FROM delivery_pushed_results p
+    let observed: Option<(String, String, String, Uuid, Option<String>, Uuid)> = sqlx::query_as(
+        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note',o.operation_id FROM delivery_pushed_results p
          JOIN profiled_result_heads h ON h.report_id=p.report_id JOIN execution_attempts a ON a.attempt_id=h.attempt_id
          JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
          WHERE p.report_id=$1 AND o.request#>>'{result_ready,result_id}'=p.report_id::text
            AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
            AND COALESCE(o.request->>'result_head',o.request->>'expected_head_sha')=p.head
            AND ((o.command_name='pull_request.await_checks' AND o.status IN ('conflict','failed'))
-             OR (o.command_name='pull_request.merge' AND o.status='conflict'))
+             OR (o.command_name='pull_request.merge' AND o.status='conflict')
+             OR (o.command_name IN ('pull_request.await_checks','pull_request.merge')
+                 AND o.request->>'answer_note' LIKE $2)
+             OR (o.command_name='pull_request.merge' AND o.status='not_mergeable'
+                 AND split_part(o.request->>'answer_note',':',1) IN ($3,$4)))
          ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id LIMIT 1",
     )
     .bind(result)
+    .bind(format!("{}: %", aq_delivery::commands::PR_HEAD_HOLD))
+    .bind(aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL)
+    .bind(aq_delivery::commands::MERGE_QUEUE_AQ_REMOVAL)
     .fetch_optional(&mut *db)
     .await?;
-    let Some((command, status, head, task, behind)) = observed else {
+    let Some((command, status, head, task, note, operation)) = observed else {
         return Ok(None);
     };
     let mut evidence = format!("AQ recorded {status} from {command} on published head {head}.");
-    if behind {
+    if let Some(removal) = note
+        .as_deref()
+        .and_then(|note| queue_removal_evidence(note, operation))
+    {
+        evidence.push(' ');
+        evidence.push_str(&removal);
+    }
+    if note.as_deref() == Some("behind_base") {
         evidence.push_str(" GitHub reported that this head is behind its base branch.");
+    }
+    if let Some((code, detail)) = note.as_deref().and_then(|note| note.split_once(": "))
+        && code == aq_delivery::commands::PR_HEAD_HOLD
+    {
+        evidence.push(' ');
+        evidence.push_str(detail);
     }
     if aq_delivery::git_grant::held_report(&mut *db, task).await? == Some(result) {
         evidence.push_str(
@@ -1004,6 +1090,47 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
         }
     }
     Ok(Some(evidence))
+}
+
+/// What a merge operation's recorded queue removal says about who made it.
+/// Only a removal the host proved to be AQ's own (its App took out the entry
+/// this operation recorded it enqueued at its head) reads as AQ's. An AQ
+/// dequeue command records the operator's intervention. Other manual removals
+/// keep unknown provenance and wait for an owner retry.
+pub fn queue_removal_evidence(note: &str, operation: Uuid) -> Option<String> {
+    let (code, detail) = match note.split_once(':') {
+        Some((code, detail)) => (code, detail.trim()),
+        None => (note, ""),
+    };
+    let recorded = |detail: &str| {
+        if detail.is_empty() {
+            "no actor recorded".to_owned()
+        } else if detail.contains(' ') {
+            detail.to_owned()
+        } else {
+            format!(
+                "recorded actor {detail}, without its GitHub user ID or an enqueue record of merge operation {operation}"
+            )
+        }
+    };
+    match code {
+        aq_delivery::commands::MERGE_QUEUE_AQ_REMOVAL => Some(format!(
+            "AQ's own GitHub App removed the pull request from the merge queue, verified against merge operation {operation}: {}. This is not an owner removal.",
+            recorded(detail)
+        )),
+        aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL
+            if detail == aq_delivery::pull_request_interventions::DEQUEUE_DETAIL =>
+        {
+            Some(format!(
+                "An owner or global supervisor stopped merge operation {operation} with an AQ dequeue command. AQ waits for an owner retry."
+            ))
+        }
+        aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL => Some(format!(
+            "GitHub recorded a manual removal from the merge queue for merge operation {operation} ({}). Its provenance is unknown: no durable record proves AQ made it, so it stands as an owner removal and AQ does not enqueue the result again until an owner retries it.",
+            recorded(detail)
+        )),
+        _ => None,
+    }
 }
 
 /// The redacted log tail of the failed required check on this result's
@@ -1231,9 +1358,10 @@ async fn due(
     }
     let results: Vec<Uuid> = pending.iter().map(|p| p.result_id).collect();
     let decided: Vec<Uuid> =
-        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable'))")
+        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$3))")
             .bind(&results)
             .bind(recovering_hold)
+            .bind(aq_delivery::commands::PR_HEAD_HOLD)
             .fetch_all(&mut *db)
             .await?;
     for p in pending
@@ -1577,6 +1705,48 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Holds show who removed a pull request from the merge queue only as far
+    /// as the recorded evidence proves it (#570 and #571 recorded the bot's
+    /// login alone, before enqueue records: unknown provenance, still held).
+    #[test]
+    fn a_queue_removal_hold_shows_verified_or_unknown_provenance() {
+        let op = uuid::Uuid::from_u128(6);
+        let historical =
+            super::queue_removal_evidence("merge_queue_manual_removal: agent-queue-train", op)
+                .unwrap();
+        for part in [
+            "provenance is unknown",
+            "recorded actor agent-queue-train, without its GitHub user ID or an enqueue record",
+            &op.to_string(),
+            "until an owner retries it",
+        ] {
+            assert!(historical.contains(part), "{part}: {historical}");
+        }
+        assert!(!historical.contains("AQ's own"));
+        let bare = super::queue_removal_evidence("merge_queue_manual_removal", op).unwrap();
+        assert!(bare.contains("no actor recorded") && bare.contains("provenance is unknown"));
+        let owner = "merge_queue_manual_removal: actor owner (GitHub user 7) removed pull request #7 at head abc at 5 ms (GitHub clock), merge operation x; provenance unknown: no AQ action of this operation is proven";
+        let shown = super::queue_removal_evidence(owner, op).unwrap();
+        assert!(
+            shown.contains("actor owner (GitHub user 7)")
+                && shown.contains("provenance is unknown")
+        );
+        let aq = "merge_queue_aq_removal: actor agent-queue-train (GitHub user 42) removed pull request #7 at head abc at 5 ms (GitHub clock), merge operation x; provenance AQ: this operation enqueued that head at 4 ms (GitHub clock) and AQ's App removed it";
+        let shown = super::queue_removal_evidence(aq, op).unwrap();
+        assert!(shown.contains("AQ's own GitHub App") && shown.contains("not an owner removal"));
+        assert!(shown.contains("enqueued that head at 4 ms"));
+        let intervention = format!(
+            "merge_queue_manual_removal: {}",
+            aq_delivery::pull_request_interventions::DEQUEUE_DETAIL
+        );
+        let shown = super::queue_removal_evidence(&intervention, op).unwrap();
+        assert!(shown.contains("AQ dequeue command") && shown.contains("waits for an owner retry"));
+        assert_eq!(
+            super::queue_removal_evidence("merge_group_failed", op),
+            None
+        );
+    }
+
     #[test]
     fn a_checks_comment_keeps_the_front_of_the_log_within_its_bound() {
         let log = "== unit ==\nFAIL [ 0.1s] t::a\nthread 't::a' panicked at a.rs:1:1:\nboom";

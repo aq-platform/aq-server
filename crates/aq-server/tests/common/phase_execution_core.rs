@@ -196,6 +196,14 @@ async fn setup_from_presence_observed(
                 .unwrap()
         });
     }
+    let (p, request) = on_heap(|| acceptance_for_offer(&c, &offer)).await;
+    (c, p, request)
+}
+
+pub async fn acceptance_for_offer(
+    c: &Case,
+    offer: &aq_admission::startup::NativeOffer,
+) -> (phase::Proposal, AcceptRequest) {
     let negotiation = phase::Negotiation {
         contract: phase::contract_artifact().unwrap(),
         features: phase::required_features(),
@@ -205,11 +213,11 @@ async fn setup_from_presence_observed(
         binding: offer.offered.offer.binding.clone(),
         negotiation: negotiation.clone(),
     };
-    let node = auth(&c).await;
+    let node = auth(c).await;
     let p = on_heap(|| owner::propose(&c.env.env.state, &node, &q))
         .await
         .unwrap();
-    let mut original = native_offer::acceptance(&c, &offer);
+    let mut original = native_offer::acceptance(c, offer);
     original.reservation_remaining_ms = 1000;
     let request = AcceptRequest {
         schema_version: 2,
@@ -229,7 +237,7 @@ async fn setup_from_presence_observed(
         },
         original,
     };
-    (c, p, request)
+    (p, request)
 }
 /// Refresh the operator observation, optionally adding the short node scope.
 async fn refresh_observation(
@@ -320,8 +328,33 @@ async fn prepare_from_parts(c: Case, p: phase::Proposal, q: AcceptRequest) -> Pr
         .await
         .unwrap()
         .receipt;
-    let artifacts = on_heap(|| artifact_receipts(&c, &p, &q)).await;
-    let materials = vec![on_heap(|| material_receipt(&c, &q, &a)).await];
+    Box::pin(prepare_from_accepted(c, p, q, a)).await
+}
+
+pub async fn prepare_from_accepted(
+    c: Case,
+    p: phase::Proposal,
+    q: AcceptRequest,
+    a: phase::AcceptedReceipt,
+) -> Prepared {
+    let prepared = on_heap(|| prepare_wire(&c, &p, &q, &a)).await;
+    Prepared {
+        c,
+        p,
+        q,
+        a,
+        prepared,
+    }
+}
+
+pub async fn prepare_wire(
+    c: &Case,
+    p: &phase::Proposal,
+    q: &AcceptRequest,
+    a: &phase::AcceptedReceipt,
+) -> phase::PrepareRequest {
+    let artifacts = on_heap(|| artifact_receipts(c, p, q)).await;
+    let materials = vec![on_heap(|| material_receipt(c, q, a)).await];
     let prepared = phase::PrepareRequest {
         schema_version: 2,
         negotiation: q.negotiation.clone(),
@@ -342,19 +375,13 @@ async fn prepare_from_parts(c: Case, p: phase::Proposal, q: AcceptRequest) -> Pr
         },
     };
 
-    prepared.validate_for(&a, &q, &p).unwrap();
+    prepared.validate_for(a, q, p).unwrap();
     if let Some(clock) = &c.controlled_clock {
         // Explicit logical Prepared boundary after the actual fetch/receipt.
         // Existing acceptance/selection/health timestamps remain immutable.
         clock.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
     }
-    Prepared {
-        c,
-        p,
-        q,
-        a,
-        prepared,
-    }
+    prepared
 }
 async fn artifact_receipts(
     c: &Case,

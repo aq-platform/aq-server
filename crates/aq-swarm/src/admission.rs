@@ -3,6 +3,8 @@ use aq_dashboard_contract::{AdmissionCandidate, AdmissionCapacity};
 use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
+/// One numeric snapshot per requested project, including when pressure has cleared.
+/// Candidates are populated only while the admission artifact cap is under pressure.
 pub async fn read(
     conn: &mut PgConnection,
     projects: &[Uuid],

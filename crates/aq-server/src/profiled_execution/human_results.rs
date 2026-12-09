@@ -15,8 +15,11 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod ancestry;
 mod correction;
+mod independent;
+pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
+pub(crate) use merged::record_task_branch_merge;
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -39,6 +42,13 @@ use crate::error::db;
 /// one more report's lock wait (1 s) and the final fence it stays well inside
 /// the 4 s read bound of [`bounded`].
 const LIST_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+/// When a listing stops waiting for the report it is loading. One report's
+/// load waits on several rows, each wait bounded only by the 1 s lock
+/// timeout, so it alone can outlast the 4 s bound of [`bounded`], which
+/// would drop the whole page as `identity_unavailable` (task 6a2d9e41). The
+/// report is named unavailable instead and the page ends there; the final
+/// fence (1 s lock wait) still fits in the bound.
+const LOAD_DEADLINE: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Validated keyset discovery. UUID order is stable; it is not chronological Latest.
 pub async fn read(
     state: &AppState,
@@ -117,6 +127,7 @@ async fn read_inner(
         sql::page_ids(&mut tx, query).await.map_err(db)?
     };
     let mut more = ids.len() > limit as usize;
+    let mut abandoned = false;
     let mut found = Collector::new(page.profile, page.project_id, exact.map(|(_, r)| r));
     for (index, id) in ids.into_iter().take(limit as usize).enumerate() {
         // A listing that has spent its budget (reports waiting on common
@@ -136,7 +147,20 @@ async fn read_inner(
         // is reported in its place; an exact read still fails as a whole.
         let isolate = exact.is_none();
         sql::savepoint(&mut tx, isolate).await.map_err(db)?;
-        let loaded = super::results::load_locked(state, &mut tx, id).await;
+        let load = super::results::load_locked(state, &mut tx, id);
+        let loaded = if isolate {
+            let Ok(loaded) = tokio::time::timeout_at(started + LOAD_DEADLINE, load).await else {
+                // The load was dropped mid-statement: the transaction is
+                // not used again, and the page continues after this report.
+                found.unavailable(id, unavailable_reason(&AppError::Busy));
+                more = true;
+                abandoned = true;
+                break;
+            };
+            loaded
+        } else {
+            load.await
+        };
         sql::settle(&mut tx, isolate, loaded.is_ok())
             .await
             .map_err(db)?;
@@ -170,6 +194,18 @@ async fn read_inner(
         u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
     // B1 takes common Node/attempt locks. Acquire human identity only afterward,
     // and retain the user SHARE lock through commit; never user -> common owner.
+    if abandoned {
+        // Dropping rolls back the abandoned transaction; the reports read in
+        // it were validated under its locks. The identity is fenced anew.
+        drop(tx);
+        tx = state.store.pool.begin().await.map_err(db)?;
+        sql::bound_waits(&mut tx).await.map_err(db)?;
+        if let Some(actor) = owner_check
+            && !sql::is_owner(&mut tx, actor).await.map_err(db)?
+        {
+            return Err(AppError::Forbidden("result metadata requires Owner".into()));
+        }
+    }
     if let Some(pin) = pin {
         pin.fence(&mut tx).await?;
     }
@@ -183,6 +219,7 @@ pub fn routes() -> Router<AppState> {
         .merge(ancestry::routes())
         .merge(merged::routes())
         .merge(correction::routes())
+        .merge(independent::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))

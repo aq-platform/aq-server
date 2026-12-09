@@ -1257,6 +1257,45 @@ mod platform_diagnostics {
     }
 
     #[tokio::test]
+    async fn diagnostics_rank_proxy_rest_requests_per_supervisor_in_the_window() {
+        let o = owner().await;
+        let now = Utc::now();
+        let limits = SupervisorLimits::default();
+        let (heavy, light) = (Uuid::new_v4(), Uuid::new_v4());
+        for (caller, requests, at) in [
+            (heavy, Some(7), now.timestamp_millis()),
+            (heavy, Some(3), now.timestamp_millis()),
+            (light, Some(2), now.timestamp_millis()),
+            (light, None, now.timestamp_millis()), // audit from before measurement
+            (
+                light,
+                Some(100),
+                now.timestamp_millis() - limits.digest_throughput_window_ms as i64 - 1,
+            ),
+        ] {
+            sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,command,target,decision,request_id) VALUES($1,$2,'supervisor',$3,'gh',$4,'allow',$1)")
+                .bind(Uuid::new_v4()).bind(at).bind(caller)
+                .bind(requests.map_or(json!({}), |n| json!({"rest_requests":n})))
+                .execute(&o.f.pool).await.unwrap();
+        }
+        let out = collect(&o.f.pool, &LogRing::default(), &limits, now)
+            .await
+            .unwrap();
+        let consumers = out["github_rest"]["gh_proxy"]["consumers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            consumers[0],
+            json!({"supervisor_id":heavy,"commands":2,"rest_requests":10})
+        );
+        assert_eq!(
+            consumers[1],
+            json!({"supervisor_id":light,"commands":2,"rest_requests":2})
+        );
+        assert!(out["github_rest"]["forge"].is_array());
+    }
+
+    #[tokio::test]
     async fn diagnostics_stay_inside_the_settings_bounds_and_change_nothing() {
         let o = owner().await;
         let pool = &o.f.pool;
@@ -1353,6 +1392,9 @@ mod platform_diagnostics {
 
 mod settings;
 
+mod handoffs;
 mod questions;
 
 mod decisions;
+
+mod sessions;

@@ -74,7 +74,7 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
         "task.edit" => "Edit a task's title, body, acceptance criteria, labels or story points",
         "task.reopen" => {
-            "Make a completed or canceled task schedulable again, if it never had an attempt"
+            "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason"
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
         "task.retry" => {

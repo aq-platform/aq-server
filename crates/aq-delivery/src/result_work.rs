@@ -2,20 +2,17 @@
 //! must read the exact diff (a read; nothing here approves, settles, moves a
 //! ref or recreates work).
 //!
-//! A delivery attempt's result is its task branch in central aq-git: the
-//! report names `refs/heads/aq/<task>` at a head, and `delivery_pushed_results`
-//! records that pair once aq-git showed the ref at it. "The branch ref is the
-//! record of the result; no retention handle" (migration 0156), so a result's
-//! work is found by `report_id` here, never by guessing an artifact id from
-//! the result id. The base is the attempt's frozen git grant. A result with
-//! no such row has no retained diff of its own: it reports `missing`, or
-//! names its worker-claimed source receipts, which this module does not
-//! resolve or vouch for.
+//! `delivery_pushed_results` records a delivery result's exact head by
+//! `report_id`. A confirmed node push names its task ref. A receipt-backed
+//! result pins the central checkpoint's retention handle. Both use the base
+//! from the attempt's frozen Git grant. Without a retained row, only the
+//! worker's receipt claims are available.
 //!
 //! This reports the exact provenance and a digest binding it. The patch bytes
 //! come from aq-git's `diff.patch` query ([`crate::diff_patch`]) where the
 //! deployment offers it; otherwise the steps that read the diff from the
 //! retained commit are listed.
+use crate::retained_publication::RetainedCheckpoint;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, Row};
@@ -34,15 +31,17 @@ pub struct Recorded {
     /// The repository binding generation of the attempt's launch, which aq-git
     /// checks every query against.
     pub binding_generation: Option<u64>,
+    pub checkpoint: Option<RetainedCheckpoint>,
 }
 
 /// The recorded push and the attempt's git grant for `report_id`.
 pub async fn recorded(db: impl PgExecutor<'_>, report_id: Uuid) -> sqlx::Result<Recorded> {
     let row = sqlx::query(
-        "SELECT p.report_id IS NOT NULL AS row,p.task_ref,p.head,g.repository_id,g.base,\
+        "SELECT p.report_id IS NOT NULL AS row,p.task_ref,p.head,g.repository_id,g.base,p.source_receipt_id,s.artifact_id,\
          (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation \
          FROM profiled_result_reports r \
          LEFT JOIN delivery_pushed_results p ON p.report_id=r.report_id \
+         LEFT JOIN source_transfers s ON s.import_operation_id=p.source_receipt_id \
          LEFT JOIN delivery_git_grants g ON g.attempt_id=r.attempt_id \
          LEFT JOIN profiled_launches l ON l.attempt_id=r.attempt_id WHERE r.report_id=$1",
     )
@@ -58,6 +57,12 @@ pub async fn recorded(db: impl PgExecutor<'_>, report_id: Uuid) -> sqlx::Result<
         binding_generation: row
             .get::<Option<i64>, _>("generation")
             .and_then(|g| u64::try_from(g).ok()),
+        checkpoint: row
+            .get::<Option<Uuid>, _>("source_receipt_id")
+            .map(|receipt_id| RetainedCheckpoint {
+                receipt_id,
+                retention_handle: row.get("artifact_id"),
+            }),
     }))
 }
 
@@ -93,7 +98,7 @@ pub fn provenance_digest(revision: &str, repository: Uuid, reference: RetainedRe
 }
 
 /// The `work` object of a result revision. `state` is one of `pushed_ref`
-/// (exact head retained), `push_conflict` (the push lost its lease: no head),
+/// (exact head retained), `retained_checkpoint`, `push_conflict` (the push lost its lease: no head),
 /// `source_receipts_only` (claimed receipts, nothing resolved here) or
 /// `missing` (no retained work found; this reports that and recreates nothing).
 pub fn describe(subject: &Subject<'_>, recorded: &Recorded) -> Value {
@@ -113,6 +118,32 @@ pub fn describe(subject: &Subject<'_>, recorded: &Recorded) -> Value {
     };
     match (&recorded.task_ref, &recorded.head, recorded.row) {
         (Some(task_ref), Some(head), true) => {
+            if let Some(checkpoint) = &recorded.checkpoint {
+                let reference = format!("refs/aq-git/transfers/{}", checkpoint.retention_handle);
+                let digest = provenance_digest(
+                    subject.revision,
+                    repository,
+                    RetainedRef {
+                        base,
+                        head,
+                        task_ref: &reference,
+                    },
+                );
+                return json!({
+                    "state": "retained_checkpoint",
+                    "report_id": subject.report_id, "attempt_id": subject.attempt_id,
+                    "revision": subject.revision,
+                    "provenance": {
+                        "repository_id": repository, "base": base, "head": head,
+                        "ref": reference, "target_ref": task_ref, "digest": digest,
+                        "source_receipt_id": checkpoint.receipt_id,
+                    },
+                    "patch": {
+                        "served": false, "route": "/v1/agent/results/patch",
+                        "requires": "aq-git capability diff.patch with limits.diff_patch_bytes",
+                    },
+                });
+            }
             let digest = provenance_digest(
                 subject.revision,
                 repository,
@@ -184,6 +215,7 @@ mod tests {
             repository_id: Some(Uuid::from_u128(4)),
             base: Some("3333333333333333333333333333333333333333".into()),
             binding_generation: Some(1),
+            checkpoint: None,
         }
     }
     #[test]
@@ -242,6 +274,7 @@ mod tests {
             repository_id: Some(repository),
             base: Some(base.into()),
             binding_generation: Some(1),
+            checkpoint: None,
         };
         let v = describe(&subject, &row);
         assert_eq!(v["state"], "pushed_ref");

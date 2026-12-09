@@ -1,5 +1,9 @@
 # Protected supervisor build cache for MS1 releases
 
+For normal deploys, use the immutable base described in
+[MS1 immutable image preparation](host-control.md#ms1-immutable-image-preparation).
+The cache policy below applies to release preparations that compile locally.
+
 The MS1 release adapter, `~/.local/share/aq-ms1/deploy/host-control/release.py`
 (`prepare`), builds `Dockerfile.supervisor-host` from a pristine `git archive`
 of a protected main commit. The adapter file is installed on the host and is

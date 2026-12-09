@@ -13,6 +13,44 @@ Agent grants are unchanged. The configured `source_retention.git_socket` must
 reach the **original** aq-git installation; a supervisor-host `operation.show`
 is a different journal. Its `not_found` says nothing about the push.
 
+## Bind a reported central receipt before first publication
+
+In the reported G11b case, the success report named a central import in
+`source_receipt_ids` and carried no push headers. The server wrote the
+`delivery_pushed_results` row only when it confirmed push headers, and
+enrolled settlement and publication both read their retained head from that
+table. The phase registry refresh path validated and stored the report and
+its stopped origin through the common report owner, leaving the central
+receipt unbound to delivery.
+
+Migration 0240 adds the receipt link to `delivery_pushed_results`. The
+common report writer binds the first confirmed checkpoint named in a
+successful delivery report when there is no recorded push or push conflict.
+The receipt must match the attempt, launch binding and admitted source.
+The delivery host publishes a candidate at that exact checkpoint under
+the existing forge lease.
+
+For an older, still-held result where `result.publication.show` replies
+`exact retained result not found`, an authorized owner or project supervisor
+can repair the binding and queue first publication with the recorded project,
+repository, report and revision. Use a fresh operation UUID and preserve it
+for retries of the same request.
+
+```sh
+aq run result.publication.redispatch \
+  --param project_id="$project" \
+  --param repository_id="$repository" \
+  --param report_id="$report" \
+  --param revision="$revision" \
+  --param operation_id="$operation" --json
+```
+
+The response returns `state: "queued"` and the bound checkpoint identity.
+Use `result.publication.show` to follow the delivery host's first dispatch.
+The report and its revision are reused. Git must still be able to resolve
+the retained checkpoint, and the normal delivery holds and forge lease
+apply. A missing or unconfirmed receipt leaves the result unavailable.
+
 ## Read the original request and journal
 
 First read `result.review.show` for the exact report digest. That authenticated
@@ -273,6 +311,45 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Resume a dispatch that stopped at its pre-dispatch intent
+
+Task 118ca164 (live 2026-12, worker task cd1a4561, result 666b3b3d): the
+result's first dispatch reached aq-git, which journaled the publish intent
+(`status: pending`, `phase: intent`) and stopped before the push. Six later
+publications were refused `reconciliation_required`, and the result was held
+as `publication_stuck`. The supervisor reconciled the latest operation, which
+had no journal. Only an operator's replay of the original aq-git request
+(the same operation UUID, source and target ref, commit and absent-branch lease)
+completed it. Even then no pull request was opened until the operator opened one.
+
+Journal reads now report `phase: "intent"`, and an aq-git `operation_not_found`
+reads as `state: "absent"` instead of `unavailable`. When the selected journal
+proves nothing (a pre-dispatch intent, absent or unreadable), the host's
+duplicate `branch.publish` and `result.publication.reconcile` read the journal of
+the result's **current dispatch** instead:
+
+- An applied receipt there (for example after an operator's own replay) is
+  consumed as the receipt. Nothing is pushed.
+- A pre-dispatch intent there is resumed by sending that dispatch's original
+  aq-git request again: its own operation UUID, the target's repository and
+  binding generation, the task branch, the exact commit and the dispatch's
+  recorded lease. The journal must name exactly these. Every other
+  `branch.publish` of the result (at most 25) must have no aq-git journal or a
+  definitive rejection. A second intent, a dispatched, indeterminate, unreadable
+  or published peer, or more operations than the bound, leaves the result
+  refused as before. aq-git's idempotency key and its own durable `dispatched`
+  phase still apply, so a dispatched intent is never sent again. Nothing is
+  forced. Only the journal's applied receipt, read back afterwards, proves the
+  publication.
+
+Each observation names this evidence under `dispatch` (`operation_id`, `resumed`,
+the `intent` journal and the resulting `journal`). An observation that proves the
+exact commit is published lifts the result's `publication_stuck` hold
+(`hold_cleared: true`). The ordinary timer then announces the result again, and
+its run reuses the receipt and opens or finds the task's pull request.
+Concurrent reconciliations of the result serialize on its attempt lock, and
+only the first resumes the intent.
+
 ## A published result whose pull request was never opened
 
 Task 2c3d4e5f (live 2026-12-06, canary result 1ae25abf): a publication
@@ -302,6 +379,52 @@ outcome and diagnostic code), and a reused publication logs
 `reason=published_by_host_operation`; `platform.diagnostics` returns both under
 `delivery_dispatch`.
 
+## A new result on a branch whose earlier pull request already finished
+
+Task 5e6ef613 (live 2026-12-08, task 25a7152b, result 4986698e): an earlier
+attempt's pull request #442 for `aq/<task>` was merged on 2026-12-06. A later
+retained result of the same task was frozen for `branch.publish` with that
+pull request and a lease (`expected_old`) that was not the forge branch's
+head. The read-only preflight saw a merged pull request at another head and
+refused `no_branch` with diagnostic `publication_not_dispatched` on every run,
+18 times or more. Those refusals never reached aq-git, so the dispatch bound
+above did not count them. `branch.renumber_migrations` then answered
+`head_changed`, and `pull_request.await_checks` waited on #442, which could
+never match.
+
+Now the host checks the task's recorded pull request on the forge when it
+accepts `branch.publish`. A pull request that is merged or closed and is at
+neither the result head nor a refresh AQ recorded for it is **retired**:
+
+- The frozen request names no pull request. It leases on the head the forge
+  branch is at now (or creates the branch when the forge deleted it), and it
+  records `retired_pull_request`. The push replaces the branch under that exact
+  lease. The old pull request's commits are already merged or abandoned.
+- `pull_request.open` freezes `retired_pull_requests` and does not reuse those
+  numbers. It finds an open pull request of the branch or opens a new one. The
+  new pull request replaces the task's `delivery_pull_requests` row, and later
+  checks and merges use it.
+- If either forge read fails, the request is frozen as before, and a later
+  acceptance tries again.
+
+Repeated identical refusals before dispatch are bounded. When one exact
+result's `branch.publish` has been refused before dispatch with the same reason
+Settings `delivery-limits.publication_refusal_limit` times since its last
+`result.publication.redispatch`, the host records the delivery hold
+`publication_refused`. That stops the result's announcements and so its
+delivery events, and the hold reaches the project supervisor. The supervisor's
+task read names the latest refused operation, the reason, the frozen pull
+request and lease, and the count and window. `result.publication.show` lists
+every publication operation of the result (`diagnostic:
+publication_not_dispatched`, `reason`) and its `delivery_decision`.
+
+Recovery is `result.publication.redispatch` on the result. It lifts a
+`publication_refused` hold as it lifts `publication_stuck`, and queues the
+first publication again. That publication is frozen afresh, so it retires the
+finished pull request as above. `result.publication.redispatch` takes no
+branch name: delivery always publishes to the task branch `aq/<task>` and opens
+a new pull request for it, so a fresh branch name is not needed.
+
 ## Record a pull request merged outside delivery
 
 Migration 0228 (task d5ea8d9f). A supervisor or operator sometimes restores
@@ -322,9 +445,10 @@ aq run result.delivery.merged \
   --param pull_request=32 --param operation_id=$(uuidgen) --json
 ```
 
-`pull_request` is optional. AQ itself reads the forge (no write): the one
-merged pull request from `aq/<task>` into the onboarded default branch, and
-that branch's protection. It refuses unless all of these hold:
+AQ reads the forge and the onboarded default branch's protection. Omit
+`pull_request` to find the merged pull request from `aq/<task>`. Supply its
+number to identify a merge from another branch in the same repository
+(for example, `recover/<task>`). All of these conditions apply:
 
 - the exact current result of a stopped Git-granted attempt that still holds
   its task, at the named attempt and assignment generation, with no
@@ -332,15 +456,18 @@ that branch's protection. It refuses unless all of these hold:
 - the project's current delivery target is the result's repository and
   binding generation;
 - the base is protected (classic protection or an active ruleset)
-  (`base_not_protected`), the pull request merged from the task branch into it
-  (`wrong_target`, `no_merged_pull_request`, `pull_request_differs`) and
+  (`base_not_protected`), the pull request merged into it
+  (`wrong_target`, `no_merged_pull_request`) and
   GitHub reports its merge commit (`no_merge_commit`);
-- the merged head is the exact retained commit, or, for a branch updated
-  with main, central aq-git proves that the merge is on the synced main
-  (`merge_not_in_synced_main`), that the merged head contains the retained
-  commit (`retained_head_not_merged`) and that every change of the retained
-  result survived the update, judged as `result.delivery.ancestry` judges
-  it (`delivered_change_reverted`, `delivery_unverifiable`).
+- for the task branch, the merged head is the exact retained commit. If the
+  branch was updated with main, central aq-git verifies that the merge is on
+  synced main (`merge_not_in_synced_main`), the merged head contains the
+  retained commit (`retained_head_not_merged`) and the retained change
+  survived the update (`delivered_change_reverted`, `delivery_unverifiable`);
+- for a named pull request from another branch, central aq-git proves that
+  its head and merge commit both contain the exact retained commit and that
+  its merge commit is on synced main. The receipt records the named pull
+  request and its merge SHA with `fit: alternate_branch`.
 
 A verified merge is recorded once per result: the same
 `delivery_merge_evidence` the playbook's own merge records (with the retained
@@ -362,6 +489,65 @@ the ordinary settlement, which completes it in Graph and readies its
 dependents. If no run picks the result up, re-send `aq.work.result_ready`
 with `playbook.event.retry`. A squash or rebase merge of an updated branch
 cannot be judged (`delivery_unverifiable`) and needs an owner decision.
+
+## Review overlapping edits on fast-forward main
+
+Use `result.delivery.overlap.show` for the exact report ID and revision of a
+stopped, successful Git-granted attempt, with its project and repository IDs.
+The project must fast-forward its onboarded default branch. AQ verifies
+that synced main descends from the original retained head and that the forge's
+required CI passed on that exact current commit. The response includes both
+full-index patches, their commit ranges and digests, the exact overlapping
+paths, the pinned acceptance criteria and a review digest.
+
+Review the original change and later edits together and test the behavior on
+the named main commit. Call `result.delivery.overlap.accept` with the same
+identity, a fresh `operation_id` and the returned `review_digest`. Supply
+`acceptance` keyed by criterion ID, `reviewed_paths` keyed by the exact paths
+in the response and `commands` with the behavior test commands and their exit
+codes. Record how each criterion is fulfilled and how the later edits preserve
+the behavior on each overlapping path. A publication in progress or a
+required owner checkpoint holds the result.
+
+Use `result.delivery.overlap.show` to inspect the immutable review and the
+settlement disposition. A confirmed disposition includes the Graph receipt
+for the original result's task. If Graph's answer is pending, the existing
+settlement owner checks the original request's receipt before any repeat.
+Repeating the same acceptance request preserves the review and Graph
+operation identity.
+
+## Decide an independently delivered task whose stopped attempt still holds it
+
+Use this when a stopped attempt, often a failed one, still holds its task,
+the work was recovered and merged through another change, and the original
+attempt cannot certify success (task 98fd1031). Call
+`result.delivery.independent.show` with the exact report ID and revision of
+the attempt's current report. It names the attempt, its assignment
+generation, the current task version, the latest synced protected main, the
+pinned acceptance criteria and whether the attempt's effects are reconciled.
+It refuses a live attempt, another holder, an owner hold, a pending owner
+decision or retry, a checkpoint, a publication in progress and a result that
+already has another delivery or settlement.
+
+Run CI on exactly the named main commit, and judge every criterion against
+the current task. Then call `result.delivery.independent.accept` with those
+identities, a fresh `operation_id`, `published_head` (the synced main),
+`delivered_base` and `delivered_head` (the delivered change, which must be in
+main's history and not reverted by later edits), the passing `commands`,
+`acceptance` keyed by criterion ID and a `reason`. AQ also verifies required
+checks on that exact commit through GitHub branch protection or an authenticated
+host CI watcher for an AQ-managed repository. A supervisor cannot decide a
+task whose policy requires the owner's review. AQ confirms the original
+source retention and reconciles the attempt's effects before recording a decision.
+
+The accepted decision records the attempt's disposition
+(`superseded_by_independent_delivery`) together with the task's guarded Graph
+completion. The attempt keeps its claim until the Graph receipt releases it,
+so no replacement starts in between, and dependents then wait only for the
+delivered head in their base. The original report, its outcome and its
+source are kept unchanged. Repeating the same request replays the decision.
+The completion sweep and the playbook drive a pending completion with the
+same payload.
 
 ## Evidence and release prerequisites
 
@@ -397,3 +583,28 @@ This read does not inspect either original publisher journal or establish
 publication acceptance.
 
 The [source validation record](../implementation/retained-publication-recovery-validation.md) lists the exact code fingerprint, commands, outcomes and unrun checks.
+
+## Owner commits on a delivery branch (2026-12-08)
+
+Check waits with a frozen delivery target verify descendant PR heads and read
+checks on the verified head. Older waits without that target now report
+`pull_request_head_changed` immediately when the head differs, with instructions
+to retry delivery with a frozen target or reconcile the branch. They do not
+keep silently waiting for checks on the retained commit.
+
+A `publish_conflict` hold can also rejoin delivery using an external merge
+already recorded by `result.delivery.merged`. The recovery sweep checks the
+receipt against the current project, task, attempt, result, retained head and
+delivery target. It then announces the result again; the playbook replays the
+recorded merge and retains its normal completion and review gates. No new push
+or publication lease is needed, even if the merged branch was deleted.
+
+After deploying this fix, inspect task `9a960ace` and its result `3909cded`:
+the existing external merge receipt should wake its publication hold on the
+next delivery recovery sweep. Confirm the new delivery run completes and the
+attempt releases its task. For `ea547fd5` / result `449124eb`, inspect the current
+task and attempt first: the task thread reports manual completion and abandonment.
+An already released attempt needs no replay. If a live check wait remains, expect
+current-head check observation or the explicit head-change hold described above.
+Deployment and these live release checks require operator verification; this
+source change does not perform them.

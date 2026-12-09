@@ -26,6 +26,7 @@ enum Mode {
     Inputs,
     Execution,
     Host,
+    RecoveredHost,
     LostExecutionReply,
     Terminal,
     Output,
@@ -37,7 +38,9 @@ impl Mode {
             Mode::Accepted => "accepted_preparation",
             Mode::Inputs => "prepared_phase_inputs",
             Mode::LostExecutionReply => "phase_history_only",
-            Mode::Execution | Mode::Host | Mode::Terminal | Mode::Output => "granted_phase_execution",
+            Mode::Execution | Mode::Host | Mode::RecoveredHost | Mode::Terminal | Mode::Output => {
+                "granted_phase_execution"
+            }
         }
     }
 
@@ -51,6 +54,7 @@ impl Mode {
             Mode::Inputs
                 | Mode::Execution
                 | Mode::Host
+                | Mode::RecoveredHost
                 | Mode::LostExecutionReply
                 | Mode::Terminal
                 | Mode::Output
@@ -60,16 +64,24 @@ impl Mode {
     fn executes_phase(self) -> bool {
         matches!(
             self,
-            Mode::Execution | Mode::Host | Mode::LostExecutionReply | Mode::Terminal | Mode::Output
+            Mode::Execution
+                | Mode::Host
+                | Mode::RecoveredHost
+                | Mode::LostExecutionReply
+                | Mode::Terminal
+                | Mode::Output
         )
     }
 
     fn starts_host(self) -> bool {
-        matches!(self, Mode::Host | Mode::Terminal | Mode::Output)
+        matches!(
+            self,
+            Mode::Host | Mode::RecoveredHost | Mode::Terminal | Mode::Output
+        )
     }
 
     fn reports_terminal(self) -> bool {
-        matches!(self, Mode::Terminal | Mode::Output)
+        matches!(self, Mode::RecoveredHost | Mode::Terminal | Mode::Output)
     }
 
     fn relays_output(self) -> bool {
@@ -313,14 +325,7 @@ async fn run_worker(mode: Mode) {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-    for _ in 0..200 {
-        if worker_socket.exists() {
-            break;
-        }
-        assert!(git_child.try_wait().unwrap().is_none());
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(worker_socket.exists());
+    wait_for_git(&mut git_child, &worker_socket).await;
     let repo = case.env.frozen.project.binding.repository_id;
     rpc(
         &worker_socket,
@@ -336,6 +341,7 @@ async fn run_worker(mode: Mode) {
     let output_exchanges = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured_output = output_exchanges.clone();
     let admission_clock = case.env.env.state.clock.clone();
+    let recovery_state = matches!(mode, Mode::RecoveredHost).then(|| case.env.env.state.clone());
     let mut app = aq_server::build_worker_router(case.env.env.state.clone());
     if execute_phase && !terminal {
         let routes = phase::execution_routes(case.env.env.state.clone());
@@ -350,12 +356,19 @@ async fn run_worker(mode: Mode) {
             let observed = observed.clone();
             let captured_output = captured_output.clone();
             let admission_clock = admission_clock.clone();
+            let recovery_state = recovery_state.clone();
             async move {
                 let path = request.uri().path().to_owned();
                 let started = std::time::Instant::now();
                 let request_started_ms = (admission_clock)().timestamp_millis();
                 let (request, output_upload) = phase_output::capture_upload_request(request).await;
-                let response = next.run(request).await;
+                let response = if let Some(state) = &recovery_state
+                    && path == "/v1/worker/profiled-v2/prepare"
+                {
+                    Box::pin(prepare_under_bulk_pressure(state, request, next)).await
+                } else {
+                    next.run(request).await
+                };
                 if matches!(
                     path.as_str(),
                     "/v1/worker/profiled-v2/accept" | "/v1/worker/profiled-v2/prepare"
@@ -418,14 +431,24 @@ async fn run_worker(mode: Mode) {
         .as_ref()
         .unwrap();
     let qualified = &config.qualified_runtimes[0];
-    let mut request = json!({"worker":{"server_url":format!("http://{address}"),"node_id":case.env.env.node,"credential":case.env.env.credential},"root":worker_root,"git_socket":worker_socket,"git_root":worker_git_root,"runtime":qualified.runtime,"qualification":qualified.qualification,"capabilities":qualified.capabilities,"features":qualified.features,"renderer":aq_server::profiled_execution::context_budget::Renderer::rule().unwrap().definition});
+    let mut request = json!({"worker":{"server_url":format!("http://{address}"),"node_id":case.env.env.node,"credential":case.env.env.credential},"root":worker_root,"git_socket":worker_socket,"git_root":worker_git_root,"runtime":qualified.runtime,"qualification":qualified.qualification,"capabilities":qualified.capabilities,"features":qualified.features});
+    if !matches!(mode, Mode::RecoveredHost) {
+        request["renderer"] = json!(
+            aq_server::profiled_execution::context_budget::Renderer::rule()
+                .unwrap()
+                .definition
+        );
+    }
     request[PHASE_CONFIG_FIELD] = json!(phase_config);
     input
         .write_all(format!("{request}\n").as_bytes())
         .await
         .unwrap();
     let ready = read_frame(&mut output).await;
-    assert_eq!(ready["phase"], "ready");
+    assert_eq!(
+        ready["phase"], "ready",
+        "worker readiness stage {}", ready["stage"]
+    );
     if REFRESH_PROFILE {
         assert_eq!(ready["worker_version"], "0.4.0");
         assert_eq!(ready["journal_format"], 11);
@@ -438,6 +461,9 @@ async fn run_worker(mode: Mode) {
         serde_json::from_value(ready["identity"].clone()).unwrap();
     assert_eq!(identity.node_id, case.env.env.node);
     record_worker_inventory(case, &identity, inventory_qualification.as_ref(), mode).await;
+    if matches!(mode, Mode::RecoveredHost) {
+        Box::pin(wait_for_published_offer(case, &identity)).await;
+    }
     input.write_all(b"{\"continue\":true}\n").await.unwrap();
     let mut result = read_frame(&mut output).await;
     if relay_output && result["phase"] == "prepared_inputs_awaiting_synthetic_assessment" {
@@ -481,7 +507,12 @@ async fn run_worker(mode: Mode) {
         verify_lost_execution_reply(&http_statuses);
     }
     if use_phase {
-        phase::verify(case, &worker_root, &identity, &result).await;
+        let journal_format = if matches!(mode, Mode::RecoveredHost) {
+            12
+        } else {
+            JOURNAL_FORMAT
+        };
+        phase::verify(case, &worker_root, &identity, &result, journal_format).await;
         if host {
             phase_host::verify(&worker_root, &result);
             if terminal {
@@ -495,6 +526,16 @@ async fn run_worker(mode: Mode) {
         }
     } else {
         verify_legacy_grant(case, &result, &identity, &worker_root, &worker_git_root).await;
+    }
+    if matches!(mode, Mode::RecoveredHost) {
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM profiled_phase_execution_grants),
+                    (SELECT count(*) FROM profiled_started_receipts)",
+        )
+        .fetch_one(&case.env.env.pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1));
     }
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), worker.wait())
@@ -518,4 +559,71 @@ async fn run_worker(mode: Mode) {
         std::mem::forget(case.env.env._db.clone());
         eprintln!("retained_native_demo_database={name}");
     }
+}
+
+async fn wait_for_published_offer(case: &Case, identity: &aq_admission::transport::WorkerIdentity) {
+    let mut poll = case.request.clone();
+    poll.identity = identity.clone();
+    poll.inventory_sequence = 1;
+    poll.available = aq_admission::Resources {
+        slots: 2,
+        memory_bytes: 64 * 1024 * 1024 * 1024,
+        cpu_millis: 120000,
+        disk_bytes: 64 * 1024 * 1024 * 1024,
+    };
+    // The binary asks for work once. Let the ordinary background assembler
+    // finish so that request can receive a redelivery of the published offer.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            poll.operation_id = Uuid::new_v4();
+            let response = native_offer::post(
+                &case.env.env.state,
+                &case.env.env.credential,
+                "/v1/worker/profiled/poll",
+                serde_json::to_vec(&poll).unwrap(),
+            )
+            .await;
+            if response.status() != 503 {
+                assert_eq!(response.status(), 200);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let ControlReply::Poll(page) = decode_reply(&body).unwrap() else {
+                    panic!("expected native offer page");
+                };
+                if !page.offers.is_empty() {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("physical worker offer was not published");
+}
+
+async fn prepare_under_bulk_pressure(
+    state: &aq_server::AppState,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::{
+        body::{Body, to_bytes},
+        http::StatusCode,
+    };
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, phase::wire::MAX_BYTES).await.unwrap();
+    let duplicate = || {
+        let mut q = axum::extract::Request::from_parts(parts.clone(), Body::from(body.clone()));
+        q.headers_mut().insert(
+            "aq-delivery-nonce",
+            Uuid::new_v4().to_string().parse().unwrap(),
+        );
+        q
+    };
+    let original = || axum::extract::Request::from_parts(parts.clone(), Body::from(body.clone()));
+    let _bulk = aq_server::test_support::hold_source_bulk(state);
+    let (first, raced) = tokio::join!(next.clone().run(original()), next.clone().run(duplicate()));
+    assert!(first.status().is_success() || raced.status().is_success());
+    let replay = next.run(original()).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    replay
 }

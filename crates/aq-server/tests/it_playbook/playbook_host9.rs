@@ -2019,12 +2019,15 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
+        /// Whether the task's pull request was merged outside delivery.
+        pub merged: Mutex<bool>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
+                merged: Mutex::default(),
             }
         }
     }
@@ -2037,6 +2040,9 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
+        }
+        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
+            Ok(*self.merged.lock().unwrap())
         }
     }
 
@@ -3152,6 +3158,7 @@ mod delivery {
         use aq_server::playbooks::host_adapters::DeliveryOps;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod read_recovery;
+        mod retired_pr;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -3162,6 +3169,8 @@ mod delivery {
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
+            previous_pr: Mutex<Option<PullRequest>>,
+            comparisons: Mutex<usize>,
             mergeability: Mutex<Mergeability>,
             delete_unavailable: Mutex<bool>,
             merge_sha: Mutex<String>,
@@ -3218,7 +3227,7 @@ mod delivery {
                 _: &GitTarget,
                 reference: &str,
                 expected_old: Option<&str>,
-                _expected_source: Option<&str>,
+                expected_source: Option<&str>,
             ) -> std::result::Result<RefPublication, GitFailure> {
                 let lease = expected_old.unwrap_or("absent");
                 self.log
@@ -3233,7 +3242,8 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
-                Ok(RefPublication::Published { head: oid('a') })
+                let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
                 &self,
@@ -3297,16 +3307,41 @@ mod delivery {
                 self.log.lock().unwrap().push(format!("open {title}"));
                 Ok(pull(*self.pr_state.lock().unwrap()))
             }
+            async fn open_or_find_after(
+                &self,
+                repo: &GitHubRepository,
+                (head, base): (&str, &str),
+                (title, body): (&str, &str),
+                retired: &[u64],
+            ) -> GitHubResult<PullRequest> {
+                let previous = self.previous_pr.lock().unwrap().clone();
+                if let Some(previous) = previous {
+                    if !retired.contains(&previous.number) {
+                        return Ok(previous);
+                    }
+                    self.log.lock().unwrap().push(format!("open {title}"));
+                    return self.pull_request(repo, previous.number + 1).await;
+                }
+                self.open_or_find(repo, head, base, title, body).await
+            }
             async fn pull_request(
                 &self,
                 _: &GitHubRepository,
-                _: u64,
+                number: u64,
             ) -> GitHubResult<PullRequest> {
+                let mut current = pull(*self.pr_state.lock().unwrap());
+                if let Some(previous) = self.previous_pr.lock().unwrap().as_ref() {
+                    if previous.number == number {
+                        return Ok(previous.clone());
+                    }
+                    current.number = previous.number + 1;
+                    current.url = format!("https://example.test/pr/{}", current.number);
+                }
                 Ok(PullRequest {
                     mergeability: *self.mergeability.lock().unwrap(),
                     head_sha: self.pr_head.lock().unwrap().clone(),
                     base_sha: self.pr_base.lock().unwrap().clone(),
-                    ..pull(*self.pr_state.lock().unwrap())
+                    ..current
                 })
             }
             async fn checks(
@@ -3334,6 +3369,12 @@ mod delivery {
                 _: &str,
                 _: aq_delivery::QueueWait,
             ) -> GitHubResult<MergeOutcome> {
+                if expected_head_sha != self.pr_head.lock().unwrap().as_str() {
+                    return Ok(MergeOutcome::Refused {
+                        reason: aq_delivery::MergeRefusal::HeadMoved,
+                        message: "the PR head changed".into(),
+                    });
+                }
                 self.log
                     .lock()
                     .unwrap()
@@ -3354,6 +3395,55 @@ mod delivery {
                 self.log.lock().unwrap().push(format!("observe {branch}"));
                 let head = self.branch_head.lock().unwrap();
                 Ok((!head.is_empty()).then(|| head.clone()))
+            }
+            async fn base_protection(
+                &self,
+                _: &GitHubRepository,
+                _: &str,
+            ) -> GitHubResult<aq_delivery::BaseProtection> {
+                Ok(aq_delivery::BaseProtection {
+                    protected: true,
+                    required_checks: vec!["lint".into()],
+                })
+            }
+            async fn compare_commits(
+                &self,
+                _: &GitHubRepository,
+                base: &str,
+                head: &str,
+                _: bool,
+            ) -> GitHubResult<aq_delivery::CommitComparison> {
+                use aq_delivery::{
+                    CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
+                    ComparedCommitMetadata,
+                };
+                *self.comparisons.lock().unwrap() += 1;
+                if self.previous_pr.lock().unwrap().is_some()
+                    && base == oid('e')
+                    && head == oid('a')
+                {
+                    return Ok(CommitComparison {
+                        ahead_by: 0,
+                        behind_by: 2,
+                        merge_base_commit: CommitOid { sha: head.into() },
+                        commits: vec![],
+                    });
+                }
+                if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
+                    return Err(aq_delivery::github::GitHubApiError::Unconfigured);
+                }
+                Ok(CommitComparison {
+                    ahead_by: 1,
+                    behind_by: 0,
+                    merge_base_commit: CommitOid { sha: base.into() },
+                    commits: vec![ComparedCommit {
+                        sha: head.into(),
+                        parents: vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }],
+                        author: Some(CommitAuthor { id: 42 }),
+                        committer: Some(CommitAuthor { id: 42 }),
+                        commit: ComparedCommitMetadata { verification: None },
+                    }],
+                })
             }
             async fn delete_branch(
                 &self,
@@ -3443,6 +3533,8 @@ mod delivery {
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
+                previous_pr: Mutex::default(),
+                comparisons: Mutex::default(),
                 mergeability: Mutex::new(Mergeability::Clean),
                 delete_unavailable: Mutex::new(false),
                 merge_sha: Mutex::new(oid('d')),
@@ -3555,45 +3647,85 @@ mod delivery {
         }
 
         #[tokio::test]
-        async fn a_publication_hold_rejoins_delivery_only_after_scoped_recovery_receipt() {
+        async fn a_recorded_external_merge_recovers_a_conflicted_publication_lease() {
+            use aq_delivery::{external_merge as merge, retained_publication::Identity};
             let (h, forge) = harness().await;
-            let (attempt, task, result, _branch) =
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "publish_conflict").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE playbook_host_operations SET status='conflict',output='{}' WHERE command_name='branch.publish'")
+                .execute(&pool).await.unwrap();
+            let identity = Identity {
+                project_id: h.scope.project_id,
+                repository_id: Uuid::from_u128(1),
+                binding_generation: 1,
+                task_id: task,
+                attempt_id: attempt,
+                report_id: result,
+                revision: oid('f'),
+                head: oid('a'),
+                checkpoint: None,
+            };
+            let merged = merge::Merged {
+                pull_request: 7,
+                url: "https://example.test/pr/7".into(),
+                pull_request_head: oid('e'),
+                merge_sha: oid('d'),
+                base_branch: "main".into(),
+                required_checks: vec!["lint".into()],
+                fit: merge::Fit::Updated,
+                patches: None,
+            };
+            let mut tx = pool.begin().await.unwrap();
+            merge::record(
+                &mut tx,
+                (&default_target(), &identity),
+                (Uuid::new_v4(), h.f.actor),
+                &merged,
+                h.clock(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            // The branch still differs from the result, and the old lease is
+            // still conflicted. Only the recorded merge can wake delivery.
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty());
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM playbook_host_operations WHERE command_name='branch.publish'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "conflict");
+        }
+
+        #[tokio::test]
+        async fn a_publication_hold_rejoins_delivery_when_the_forge_contains_the_result() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, branch) =
                 seed_recoverable_hold(&h, "publish_conflict").await;
             let pool = h.pool().await;
 
             h.later(120_000);
             assert_eq!(h.asked().await, 0, "a divergent forge branch remains held");
-            *forge.branch_head.lock().unwrap() = oid('a');
+            let first_probe = forge.log.lock().unwrap().clone();
+            let observation = format!("observe {branch}");
+            assert_eq!(first_probe.as_slice(), std::slice::from_ref(&observation));
+            *forge.branch_head.lock().unwrap() = oid('e');
             assert_eq!(
                 h.asked().await,
                 0,
                 "forge probes are spaced by the delivery interval"
             );
-            h.later(120_000);
-            assert_eq!(
-                h.asked().await,
-                0,
-                "a matching forge head alone cannot authorize publication replay"
-            );
-            // This is the immutable observation receipt the separately authorized
-            // recovery route writes. No worker retry or hold override is involved.
-            let original = Uuid::new_v4();
-            let recovery = Uuid::new_v4();
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("SET LOCAL session_replication_role=replica")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            let ns: Uuid = sqlx::query_scalar("SELECT namespace_id FROM playbook_namespaces WHERE project_id=$1 ORDER BY generation DESC LIMIT 1")
-                .bind(h.scope.project_id).fetch_one(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'branch.publish',$4,0,'{}','refused','{\"reason\":\"unreachable\"}',$5,$5)")
-                .bind(original).bind(ns).bind(original.to_string()).bind(task.to_string()).bind(h.clock()).execute(&mut *tx).await.unwrap();
-            sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,'{}','{}')")
-                .bind(recovery).bind(original).bind(result).execute(&mut *tx).await.unwrap();
-            let evidence = json!({"identity":{"task_id":task,"head":oid('a')},"observation":{"state":"published","head":oid('a')}});
-            sqlx::query("INSERT INTO retained_publication_recoveries(operation_id,publication_operation_id,report_id,request,evidence) VALUES($1,$2,$3,'{}',$4)")
-                .bind(recovery).bind(original).bind(result).bind(evidence).execute(&mut *tx).await.unwrap();
-            tx.commit().await.unwrap();
+            assert_eq!(*forge.log.lock().unwrap(), first_probe);
             h.later(120_000);
             assert_eq!(h.asked().await, 1);
             assert_eq!(
@@ -3607,10 +3739,17 @@ mod delivery {
                 0,
                 "the queued event owns the resumed result"
             );
-            assert!(
-                forge.log.lock().unwrap().is_empty(),
-                "held probing does not substitute a forge read for a publisher receipt"
-            );
+            {
+                let calls = forge.log.lock().unwrap();
+                assert!(
+                    calls.len() > first_probe.len(),
+                    "the sweep rechecked the branch"
+                );
+                assert!(
+                    calls.iter().all(|call| call == &observation),
+                    "unexpected forge calls: {calls:?}"
+                );
+            }
             let hold: String =
                 sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
                     .bind(result)
@@ -3620,6 +3759,108 @@ mod delivery {
             assert_eq!(
                 hold, "held",
                 "the playbook still owns the delivery decision"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_train_bot_base_merge_rejoins_delivery_without_a_replacement_attempt() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "checks_timed_out").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE playbook_host_operations SET status='timeout' WHERE command_name='pull_request.await_checks'")
+                .execute(&pool).await.unwrap();
+            *forge.pr_head.lock().unwrap() = oid('e');
+            *forge.branch_head.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(
+                h.asked().await,
+                0,
+                "the bot merge is still waiting for checks"
+            );
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+
+            h.port.latest.lock().unwrap().insert(
+                task,
+                Latest {
+                    workspace_id: h.scope.workspace_id,
+                    project_id: h.scope.project_id,
+                    attempt_id: attempt,
+                    result_id: result,
+                    outcome: "success".into(),
+                    changed: true,
+                    head: oid('a'),
+                    base: oid('c'),
+                    conclusion: String::new(),
+                },
+            );
+            h.port.known.lock().unwrap().insert((task, result));
+            let wait = h
+                .accepted(
+                    "pull_request.await_checks",
+                    json!({"task":task,"deadline_ms":1000}),
+                )
+                .await;
+            assert_eq!(h.pass().await, 1);
+            assert!(
+                h.completions()
+                    .await
+                    .contains(&(wait, json!({"outcome":"passed","output":{}})))
+            );
+            let proof: Value = sqlx::query_scalar("SELECT request->'head_evidence' FROM playbook_host_operations WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'")
+                .bind(task.to_string()).fetch_one(&pool).await.unwrap();
+            assert_eq!(proof["published_head"], oid('a'));
+            assert_eq!(proof["head"], oid('e'));
+            assert_eq!(proof["base_merges"], 1);
+            let merge = h
+                .accepted(
+                    "pull_request.merge",
+                    json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+                )
+                .await;
+            assert_eq!(h.pass().await, 1);
+            assert!(
+                h.completions()
+                    .await
+                    .contains(&(merge, json!({"outcome":"merged","output":{}})))
+            );
+            assert_eq!(
+                h.run(
+                    "complete",
+                    "work.complete",
+                    json!({"task":task,"result_id":result})
+                )
+                .await
+                .outcome,
+                "completed"
+            );
+            let (attempts, replacements): (i64, i64) = sqlx::query_as(
+                "SELECT count(*),count(*) FILTER (WHERE s.disposition='rework_required')
+                 FROM execution_attempts a LEFT JOIN profiled_auto_settlements s USING(attempt_id)
+                 WHERE a.task_id=$1",
+            )
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!((attempts, replacements), (1, 0));
+            assert_eq!(
+                *h.settle.calls.lock().unwrap(),
+                [("complete".to_owned(), result)]
+            );
+            assert!(
+                forge
+                    .log
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("merge merge {}", oid('e')))
             );
         }
 
@@ -4018,6 +4259,47 @@ mod delivery {
             assert!(h.service.initialize(h.f.actor).await.is_err());
         }
 
+        /// The pause lifts only the host project's `enabled` check: another
+        /// owner, generation or catalog is still refused, and the paused
+        /// project's own results get no delivery target.
+        #[tokio::test]
+        async fn paused_namespace_project_still_refuses_owner_generation_catalog_and_own_delivery()
+        {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=binding||'{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.service.initialize_refusal().await.unwrap(), None);
+            assert!(h.service.initialize(Uuid::new_v4()).await.is_err());
+            for (generation, profile) in [(2, CatalogProfile::Host10), (1, CatalogProfile::Host9)] {
+                let mut namespace = h.service.namespace.clone();
+                namespace.generation = generation;
+                let keys = Arc::new(crate::playbook_fixtures::keyring());
+                let graph = h.graph.clone();
+                let other = Service::new_host2(
+                    &h.f.state, namespace, keys, profile, graph, None, None, None,
+                );
+                let mut other = other.await.unwrap();
+                other.installation_routing = true;
+                let refused = other.initialize(h.f.actor).await;
+                assert!(refused.is_err(), "generation {generation}, {profile:?}");
+            }
+            let demote = "UPDATE users SET role=$2 WHERE id=$1";
+            let role = |role: &'static str| sqlx::query(demote).bind(h.f.actor).bind(role);
+            role("viewer").execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            let why = h.service.initialize_refusal().await.unwrap().unwrap();
+            assert!(why.contains("is not an owner"), "{why}");
+            role("owner").execute(&pool).await.unwrap();
+            let host = aq_server::playbooks::host_adapters::ServerDelivery::new(h.f.state.clone());
+            assert!(host.target(h.scope.project_id).await.unwrap().is_none());
+        }
+
         #[tokio::test]
         async fn a_result_is_published_opened_checked_merged_and_its_branch_deleted() {
             let (h, fake) = harness().await;
@@ -4047,8 +4329,9 @@ mod delivery {
             );
             // The first publication leases on an absent branch.
             assert_eq!(
-                fake.log.lock().unwrap()[..2],
+                *fake.log.lock().unwrap(),
                 [
+                    format!("observe {branch}"),
                     format!("publish {branch} lease absent"),
                     "open Task title".to_string()
                 ]

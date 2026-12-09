@@ -43,6 +43,7 @@ const CAPABILITIES: &[&str] = &[
     "session.usage.read",
     "session.events.read",
     "projects.read",
+    "project.delete",
     "status.read",
     "workers.read",
     "notifications.read",

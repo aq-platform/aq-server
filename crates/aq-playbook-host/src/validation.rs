@@ -39,6 +39,7 @@ impl Request {
             }
             Self::Admission { key } => valid_bounded(key, 256),
             Self::Binding { binding } => valid(binding),
+            Self::InstalledArtifact { digest } => valid(digest),
             Self::Event {
                 authenticated_producer,
                 ..
@@ -60,6 +61,13 @@ impl Request {
                 authority: a,
                 ..
             } => authorized(binding, artifact, a),
+            Self::RestoreActivate {
+                artifacts,
+                binding,
+                artifact,
+                authority: a,
+                ..
+            } => artifacts.len() <= 64 && authorized(binding, artifact, a),
             Self::ConfigureBinding {
                 binding,
                 artifact,
