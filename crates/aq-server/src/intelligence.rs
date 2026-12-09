@@ -91,7 +91,9 @@ async fn inspect(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
 ) -> Result<Json<Value>> {
-    loaded(&state)?;
+    // The owner's observation catalog: which (provider, harness) launches carry
+    // an observation source, the parser digests it authorizes, and warnings.
+    let observation_catalog = loaded(&state)?.config.observation_catalog();
     let row = sqlx::query(
         "SELECT revision,credentials FROM intelligence_registry WHERE singleton=TRUE",
     )
@@ -108,7 +110,7 @@ async fn inspect(
     .await
     .map_err(db)?;
     Ok(Json(
-        json!({"revision":row.get::<i64,_>("revision"),"credentials":row.get::<Value,_>("credentials"),"observations":observations,"accounting":"unavailable","hard_cost_enforcement":"unavailable"}),
+        json!({"revision":row.get::<i64,_>("revision"),"credentials":row.get::<Value,_>("credentials"),"observations":observations,"observation_catalog":observation_catalog,"accounting":"unavailable","hard_cost_enforcement":"unavailable"}),
     ))
 }
 #[derive(Deserialize)]

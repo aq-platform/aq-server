@@ -112,6 +112,15 @@ class ParserDriftTests(unittest.TestCase):
         code, report, _ = self.run_check("--config", str(self.config(claude_only)), "check")
         self.assertEqual((code, report["harnesses"]["codex"]["status"]), (1, "no_source"))
 
+    def test_the_provider_and_harness_must_both_match(self):
+        incorrect = example_catalog().replace('provider = "anthropic"', 'provider = "other"')
+        incorrect = incorrect.replace('provider = "openai"', 'provider = "other"')
+        code, report, _ = self.run_check("--config", str(self.config(incorrect)), "check")
+        self.assertEqual(code, 1)
+        for harness, provider in (("claude", "anthropic"), ("codex", "openai")):
+            self.assertEqual(report["harnesses"][harness]["provider"], provider)
+            self.assertEqual(report["harnesses"][harness]["status"], "no_source")
+
     def release_copy(self, edit=None, digest=None):
         """A copy of the pinned release, optionally with one engine file changed."""
         manifest = json.loads(CHECK.DEFAULT_MANIFEST.read_text())
@@ -198,6 +207,35 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
         # The printed change is what makes `check` pass.
         config = self.config(example_catalog().replace(change["before"], change["after"]))
+        self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
+
+    def test_authorize_prints_a_complete_source_when_the_exact_pair_is_missing(self):
+        qualifications = [self.record()]
+        fixtures = CHECK.ROOT / "crates/aq-server/tests/fixtures/observations"
+        transcript = fixtures / "claude-2.1.318.jsonl"
+        claude = json.loads(qualifications[0].read_text())
+        claude.update(
+            harness="claude",
+            parser={"id": "claude-v1-9a9b8e8", "version": VERSION, "digest": CLAUDE},
+            cli={"name": "claude", "version": "2.1.318"},
+            transcript={"path": str(transcript), "sha256": hashlib.sha256(transcript.read_bytes()).hexdigest()},
+            model_attribution={"models": ["claude-sonnet-5-5"], "verified": True},
+            counter_semantics={"counter_basis": "native_message_call", "verified": True},
+        )
+        path = self.dir / "claude-qualification.json"
+        path.write_text(json.dumps(claude))
+        qualifications.append(path)
+        catalog = example_catalog().replace('provider = "openai"', 'provider = "other"')
+        catalog = catalog.replace('provider = "anthropic"', 'provider = "other"')
+        config = self.config(catalog)
+        for qualification in qualifications:
+            code, change, err = self.run_check("--config", str(config), "authorize",
+                                               "--qualification", str(qualification))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(change["rollback"], "")
+            self.assertTrue(change["after"].startswith("[[intelligence.accounting.sources]]\n"))
+            catalog += change["after"] + "\n"
+            config = self.config(catalog)
         self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
 
     def test_authorization_is_refused_without_proof_against_the_selected_cli(self):
