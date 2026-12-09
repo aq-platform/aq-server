@@ -18,7 +18,7 @@ fn target<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
             "execution",
             "attempts",
             id,
-            "cancel" | "disposition",
+            "cancel" | "disposition" | "external-settlement",
         ] => Some(id),
         _ => None,
     }
@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn only_the_registered_attempt_mutations_use_launch_scope() {
-        for verb in ["cancel", "disposition"] {
+        for verb in ["cancel", "disposition", "external-settlement"] {
             let path = format!("/api/execution/attempts/id/{verb}");
             assert_eq!(target(&Method::POST, &path), Some("id"));
             assert_eq!(target(&Method::GET, &path), None);

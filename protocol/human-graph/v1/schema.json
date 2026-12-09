@@ -1482,6 +1482,52 @@
                 },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
+                },
+                "started_by": {
+                  "type": "object",
+                  "properties": {
+                    "mechanism": {
+                      "type": "string",
+                      "enum": [
+                        "first_attempt",
+                        "wait_resume",
+                        "task_retry",
+                        "hold_expiry",
+                        "delivery_return",
+                        "settlement_rework",
+                        "automatic_replacement",
+                        "unknown"
+                      ]
+                    },
+                    "actor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 128
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "predecessor_attempt_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "mechanism",
+                    "actor",
+                    "reason",
+                    "predecessor_attempt_id"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [
