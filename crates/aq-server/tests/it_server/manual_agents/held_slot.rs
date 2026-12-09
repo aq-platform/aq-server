@@ -459,6 +459,11 @@ async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
     // What either of the node's receivers named: the deployer reads this.
     assert_eq!(
         features,
-        json!(["held_slot_diagnosis_v1", "slot_release_v1"])
+        json!([
+            "held_slot_diagnosis_v1",
+            "receiver_update_v1",
+            "sandbox_startup_v1",
+            "slot_release_v1"
+        ])
     );
 }
