@@ -157,6 +157,7 @@ struct Job {
     requested_at: i64,
     expires_at: i64,
     dispatched_at: Option<i64>,
+    receiver_id: Option<String>,
     reason: Option<String>,
     result: Option<Details>,
     received_at: Option<i64>,
@@ -179,6 +180,7 @@ impl Job {
             requested_at: row.try_get("requested_at_ms")?,
             expires_at: row.try_get("expires_at_ms")?,
             dispatched_at: row.try_get("dispatched_at_ms")?,
+            receiver_id: row.try_get("receiver_id")?,
             reason: row.try_get("unavailable_reason")?,
             result: row
                 .try_get::<Option<DbJson<Details>>, _>("result")?
@@ -358,23 +360,23 @@ async fn receiver_unavailable(
     boot: Uuid,
     at: i64,
 ) -> Result<Option<&'static str>> {
-    let receiver: Option<(i64, i32, Option<Uuid>)> = sqlx::query_as(
-        "SELECT seen_at_ms,version,held_slot_boot_id FROM worker_diagnostic_receivers WHERE node_id=$1",
+    let receiver: Option<(bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT $4=ANY(features) AS supported, held_slot_boot_id
+         FROM worker_diagnostic_receivers WHERE node_id=$1 AND seen_at_ms>$2 AND seen_at_ms<=$3
+         ORDER BY supported DESC, (held_slot_boot_id IS NOT DISTINCT FROM $5) DESC LIMIT 1",
     )
     .bind(node)
+    .bind(at - WINDOW_MS)
+    .bind(at)
+    .bind(KIND)
+    .bind(boot)
     .fetch_optional(conn)
     .await?;
     Ok(match receiver {
-        Some((seen, version, receiver_boot)) if (at - WINDOW_MS < seen) && (seen <= at) => {
-            if version < 2 {
-                Some("receiver_unsupported")
-            } else if receiver_boot != Some(boot) {
-                Some("receiver_boot_unconfirmed")
-            } else {
-                None
-            }
-        }
-        _ => Some("receiver_unavailable"),
+        Some((true, Some(receiver_boot))) if receiver_boot == boot => None,
+        Some((true, _)) => Some("receiver_boot_unconfirmed"),
+        Some((false, _)) => Some("receiver_unsupported"),
+        None => Some("receiver_unavailable"),
     })
 }
 
@@ -388,12 +390,18 @@ pub async fn show(
     job.observation(conn).await
 }
 
-pub(super) async fn dispatch(conn: &mut PgConnection, node: Uuid) -> Result<Option<Value>> {
+pub(super) async fn dispatch(
+    conn: &mut PgConnection,
+    node: Uuid,
+    receiver_id: &str,
+) -> Result<Option<Value>> {
     let id: Option<Uuid> = sqlx::query_scalar(
         "SELECT operation_id FROM held_slot_diagnostics
-         WHERE node_id=$1 AND unavailable_reason IS NULL AND result IS NULL",
+         WHERE node_id=$1 AND unavailable_reason IS NULL AND result IS NULL
+           AND (receiver_id IS NULL OR receiver_id=$2)",
     )
     .bind(node)
+    .bind(receiver_id)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(id) = id else {
@@ -409,9 +417,14 @@ pub(super) async fn dispatch(conn: &mut PgConnection, node: Uuid) -> Result<Opti
         return Ok(None);
     }
     sqlx::query(
-        "UPDATE held_slot_diagnostics SET dispatched_at_ms=$2 WHERE operation_id=$1 AND dispatched_at_ms IS NULL",
+        "UPDATE held_slot_diagnostics SET dispatched_at_ms=$2,receiver_id=$3
+         WHERE operation_id=$1 AND dispatched_at_ms IS NULL",
     )
-    .bind(id).bind(now()).execute(conn).await?;
+    .bind(id)
+    .bind(now())
+    .bind(receiver_id)
+    .execute(conn)
+    .await?;
     Ok(Some(json!({
         "operation_id": id, "kind": KIND, "node_id": node, "boot_id": job.target.boot_id,
         "slot": job.target.slot, "expected_attempt_id":job.target.expected_attempt_id,
@@ -422,11 +435,18 @@ pub(super) async fn dispatch(conn: &mut PgConnection, node: Uuid) -> Result<Opti
 pub(super) async fn save(
     conn: &mut PgConnection,
     node: Uuid,
+    receiver_id: &str,
     id: Uuid,
     report: Report,
 ) -> Result<()> {
     let job = Job::load(conn, id).await?;
     if job.target.node_id != node {
+        return Err(missing());
+    }
+    let Some(dispatched_at) = job.dispatched_at else {
+        return Err(conflict("Held-slot diagnostic was not dispatched"));
+    };
+    if job.receiver_id.as_deref() != Some(receiver_id) {
         return Err(missing());
     }
     let mut details = report.details;
@@ -438,9 +458,6 @@ pub(super) async fn save(
     details.verify(report.ok, &job.target, task)?;
     details.scope_marker();
     let at = now();
-    let Some(dispatched_at) = job.dispatched_at else {
-        return Err(conflict("Held-slot diagnostic was not dispatched"));
-    };
     if job.missing_evidence(conn, at).await?.is_some()
         || details.observed_at().is_some_and(|observed| {
             observed < (dispatched_at as u64).saturating_sub(CLOCK_SKEW_MS)

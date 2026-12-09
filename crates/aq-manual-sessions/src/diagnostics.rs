@@ -7,6 +7,13 @@ use axum::{
 };
 use sqlx::Row;
 pub mod held_slot;
+mod receiver;
+use receiver::Receiver;
+
+const SANDBOX_STARTUP: &str = "sandbox_startup_v1";
+const RECEIVER_UPDATE: &str = "receiver_update_v1";
+const SERVICE_RESTART: &str = "service_restart_v1";
+
 pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
@@ -35,13 +42,13 @@ struct Request {
     installer_sha256: Option<String>,
 }
 fn default_kind() -> String {
-    "sandbox_startup_v1".into()
+    SANDBOX_STARTUP.into()
 }
 impl Request {
     fn valid(&self) -> bool {
         match (self.kind.as_str(), self.installer_sha256.as_deref()) {
-            ("sandbox_startup_v1", None) => true,
-            ("receiver_update_v1", Some(hash)) => {
+            (SANDBOX_STARTUP | SERVICE_RESTART, None) => true,
+            (RECEIVER_UPDATE, Some(hash)) => {
                 hash.len() == 64
                     && hash
                         .bytes()
@@ -67,7 +74,7 @@ async fn request(
     valid_id(req.operation_id)?;
     if !req.valid() {
         return Err(bad(
-            "Choose a supported worker check or a pinned receiver update",
+            "Choose a supported worker check, pinned receiver update or service restart",
         ));
     }
     let mut tx = s.pool.begin().await?;
@@ -151,16 +158,8 @@ async fn poll(
     if req.version != 1 || req.operation_id.is_some() != req.report.is_some() {
         return Err(bad("Invalid worker diagnostic receipt"));
     }
-    let supports_hold = headers
-        .get("x-aq-receiver-version")
-        .is_some_and(|v| v == "2")
-        && headers
-            .get("x-aq-receiver-features")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(',')
-                    .any(|feature| feature.trim() == held_slot::KIND)
-            });
+    let receiver = Receiver::from_headers(&headers)?;
+    let supports_hold = receiver.features.iter().any(|f| f == held_slot::KIND);
     let hold_receipt = req
         .report
         .as_ref()
@@ -183,14 +182,12 @@ async fn poll(
         if hold_receipt {
             let report = serde_json::from_value(report)
                 .map_err(|_| bad("Invalid held-slot diagnostic receipt"))?;
-            held_slot::save(&mut tx, node, id, report).await?;
+            held_slot::save(&mut tx, node, receiver.id, id, report).await?;
         } else {
             if !valid_report(&report) {
                 return Err(bad("Invalid worker diagnostic receipt"));
             }
-            sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version) VALUES($1,$2,1) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2")
-                .bind(node).bind(now()).execute(&mut *tx).await?;
-            save_receipt(&mut tx, node, id, report).await?;
+            save_receipt(&mut tx, node, receiver.id, id, report).await?;
         }
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
@@ -200,20 +197,25 @@ async fn poll(
     } else {
         None
     };
-    sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version,held_slot_boot_id) VALUES($1,$2,$3,$4) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2,version=$3,held_slot_boot_id=$4")
-        .bind(node).bind(now()).bind(if supports_hold { 2 } else { req.version }).bind(boot).execute(&mut *tx).await?;
-    // The receiver caches one receipt per node. Keep a dispatched diagnosis
-    // ahead of subsequently queued owner jobs until it settles or expires.
-    if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node).await? {
+    receiver.record(&mut tx, node, boot).await?;
+    // The receiver has one receipt cache. Keep its diagnosis ahead of later jobs.
+    if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node, receiver.id).await? {
         tx.commit().await?;
         return Ok(Json(job));
     }
-    let job:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',id,'kind',kind,'installer_sha256',installer_sha256) FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running') ORDER BY created_at_ms LIMIT 1 FOR UPDATE").bind(node).fetch_optional(&mut *tx).await?;
-    if let Some(ref job) = job {
-        let id: Uuid = serde_json::from_value(job["operation_id"].clone())
-            .map_err(|_| bad("Invalid retained worker check"))?;
-        sqlx::query("UPDATE worker_diagnostic_jobs SET status='running',updated_at_ms=$2 WHERE id=$1 AND status='queued'").bind(id).bind(now()).execute(&mut *tx).await?;
-    }
+    let job: Option<Value> = sqlx::query_scalar(
+        "UPDATE worker_diagnostic_jobs SET status='running', receiver_id=$2,
+            updated_at_ms=CASE WHEN status='queued' THEN $4 ELSE updated_at_ms END
+         WHERE node_id=$1 AND (status='queued' OR (status='running' AND receiver_id=$2))
+            AND kind=ANY($3)
+         RETURNING jsonb_build_object('operation_id',id,'kind',kind,'installer_sha256',installer_sha256)",
+    )
+    .bind(node)
+    .bind(receiver.id)
+    .bind(receiver.job_kinds())
+    .bind(now())
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }
@@ -221,22 +223,29 @@ async fn poll(
 async fn save_receipt(
     conn: &mut sqlx::PgConnection,
     node: Uuid,
+    receiver_id: &str,
     id: Uuid,
     report: Value,
 ) -> Result<()> {
-    let existing: Option<Value> =
-        sqlx::query_scalar("SELECT result FROM worker_diagnostic_jobs WHERE id=$1 AND node_id=$2")
-            .bind(id)
-            .bind(node)
-            .fetch_optional(&mut *conn)
-            .await?
-            .flatten();
-    if existing.as_ref().is_some_and(|v| v != &report) {
-        return Err(conflict("Diagnostic receipt changed"));
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT result FROM worker_diagnostic_jobs
+         WHERE id=$1 AND node_id=$2 AND receiver_id=$3 AND status IN ('running','completed')
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(node)
+    .bind(receiver_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(missing)?;
+    if let Some(existing) = existing {
+        return if existing == report {
+            Ok(())
+        } else {
+            Err(conflict("Diagnostic receipt changed"))
+        };
     }
-    let changed=sqlx::query("UPDATE worker_diagnostic_jobs SET status='completed',result=$3,updated_at_ms=$4 WHERE id=$1 AND node_id=$2").bind(id).bind(node).bind(report).bind(now()).execute(&mut *conn).await?;
-    if changed.rows_affected() != 1 {
-        return Err(missing());
-    }
+    sqlx::query("UPDATE worker_diagnostic_jobs SET status='completed',result=$2,updated_at_ms=$3 WHERE id=$1")
+        .bind(id).bind(report).bind(now()).execute(conn).await?;
     Ok(())
 }

@@ -1,4 +1,4 @@
-use super::{StatusCode, Uuid, Value, build_worker_router, call, common, json};
+use super::{StatusCode, Uuid, Value, build_worker_router, call, common, json, receiver_poll};
 use crate::common::supervisor::{supervised, supervisor_token};
 use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
@@ -187,6 +187,18 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
         })
     );
     assert_eq!(compatible_poll(&worker, &f.credential).await, job);
+    assert!(
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "local_diagnosis",
+            "held_slot_diagnosis_v1",
+            json!({})
+        )
+        .await
+        .1["operation_id"]
+            .is_null()
+    );
     assert_eq!(read(&global, show.clone()).await.1["status"], "running");
 
     let diagnosis = json!({
@@ -202,6 +214,18 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let ack = json!({"operation_id":operation_id,"report":{
         "phase":"held_slot_diagnosis","ok":true,"details":{"status":"observed","diagnosis":diagnosis}
     }});
+    assert_eq!(
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "local_diagnosis",
+            "held_slot_diagnosis_v1",
+            ack.clone()
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         call(
             &worker,

@@ -164,9 +164,13 @@ the same delivery/receipt contract.
 
 Owners can queue a fixed sandbox startup check from the selected worker's pane.
 `POST /api/worker-diagnostics/{node}` accepts an operation identity and one of
-`sandbox_startup_v1` or `receiver_update_v1`. The latter requires the checksum of
-a hosted installer. `GET /api/worker-diagnostics` returns the latest job and
-receiver observation for each worker. These routes require the owner role.
+`sandbox_startup_v1`, `receiver_update_v1` or `service_restart_v1`. A receiver
+update requires the lowercase SHA-256 checksum of a hosted installer in
+`installer_sha256`. The other kinds take no installer checksum.
+`GET /api/worker-diagnostics` returns the latest job for each node and receiver
+observations keyed by `node_id` and `receiver_id`, with `features` (a JSON array),
+the last poll time `seen_at_ms`, `version` and `held_slot_boot_id`. These routes
+require the owner role.
 
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
@@ -177,15 +181,45 @@ commands and existing agent logs are excluded. The probe's uniquely named
 container and volume are cleaned up. Receipts survive a lost acknowledgement so
 retry does not rerun a completed check.
 
-An installation predating this protocol needs the hosted installer once. Later
-receiver updates are owner-requested and remote: download the checksum-pinned
-installer only from the saved HTTPS origin, refuse redirects, extract and compile
-the embedded receiver, then replace only its private Python file atomically.
+The poll and receipt body version stays 1. Scoped receivers on the same node
+use the same enrollment and supply these headers on every poll, receipt and
+receipt replay.
+
+| Header | Value |
+| --- | --- |
+| `X-AQ-Receiver-Version` | `2` |
+| `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
+| `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
+
+Hosted receivers may advertise all three owner job kinds and
+`held_slot_diagnosis_v1`. The server accepts only `held_slot_diagnosis_v1` as a
+feature for `local_diagnosis` or for a version 2 receiver with no ID. Each job
+requires the matching feature. An ineligible poll returns HTTP 200 with
+`{"operation_id":null}` and the job stays queued until an eligible receiver
+polls. Dispatch binds the operation to the receiver ID. An unclaimed job
+or receipt from another node or receiver returns HTTP 404 on the owner-job
+receipt path. A changed receipt from the assigned receiver returns HTTP 409.
+The feed exposes the assigned `receiver_id` and preserves the submitted report,
+including distinct `unsupported` and `identity_mismatch` outcomes.
+
+The `legacy` receiver ID in readback covers requests without a receiver ID.
+Version 1 receivers with no capability headers can still run
+`sandbox_startup_v1`. The older version 2 held-slot wire continues to accept
+headerless receipt replays for its claims.
+Legacy receivers advertise no installer or restart capability. An operator
+can bootstrap a legacy hosted node by running the hosted installer on the
+machine. The remote deployer needs a fresh hosted receiver that advertises
+`receiver_update_v1` before it opens a drain. An in-flight update claimed before
+this migration ends with `receiver_unverified`. Check the host before starting
+a new operation.
+
+For a remote update, the hosted receiver downloads the checksum-pinned
+installer only from the saved HTTPS origin and refuses redirects. It extracts
+and compiles the embedded receiver, then atomically replaces its private Python file.
 The installer shell is not executed. Runtime binaries, enrollment and running
 agents are retained. The next timer invocation loads the new receiver.
 
-Migration 112 stores diagnostic jobs and receiver observations. Report shapes
-and sizes are validated before storage; a worker can report only its own job.
+Report shapes and sizes are validated before storage.
 
 ### Held-slot diagnosis
 
@@ -207,8 +241,7 @@ changes in boot, hold and slot assignment. Request a new operation after the
 window expires.
 
 The worker uses the same diagnostic endpoint and empty v1 poll body, with
-`X-AQ-Receiver-Version: 2` and
-`X-AQ-Receiver-Features: held_slot_diagnosis_v1` on polls. The flat job carries
+`held_slot_diagnosis_v1` among its advertised features. The flat job carries
 only its kind, operation ID, node, historical boot, slot, expected attempt and
 generation. Acknowledgements use the existing envelope with phase
 `held_slot_diagnosis`. Readback is limited to the worker's enumerated codes and
