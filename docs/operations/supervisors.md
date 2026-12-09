@@ -431,36 +431,21 @@ not close pull request #615 on `aq-platform/aq-server`. `PATCH pulls/615` and
 `POST issues/615/labels` answered 403 `Resource not accessible by integration`,
 with `X-Accepted-Github-Permissions: pull_requests=write` and `issues=write`.
 `GET /repos/aq-platform/aq-server` reported every `permissions` flag false.
-GraphQL `dequeuePullRequest` answered FORBIDDEN. The GitHub App installation
-grants Pull requests: Read and write. AQ's delivery uses that installation
-through its own App token for every merge and close: `aq_delivery::github::auth::mint`
-asks for an installation token limited to one repository and does not narrow
-its permissions.
+GraphQL `dequeuePullRequest` returned `FORBIDDEN`. The owner confirmed that
+the GitHub App installation has Pull requests read and write.
 
-The proxy itself does not narrow anything either. `aq-supervisor-host`'s `gh`
-proxy reads the profile file named in `github_profiles` and passes its bytes
-to the GitHub child as `GH_TOKEN`, unchanged. AQ never mints, refreshes or
-scopes that token. So the narrowing is in the credential installed in the
-profile file. `Resource not accessible by integration` is GitHub's answer to
-a GitHub App token, and `X-Accepted-Github-Permissions` names what that token
-lacks: it was issued without Pull requests and Issues write. An installation
-token minted with a `permissions` subset has exactly this shape; the queue
-cleanup section below asks only for Contents read and Actions write. So does
-a token from an installation whose owner has not yet approved the App's
-updated permissions. Neither can be inspected from AQ: the file is
-root-owned on the fleet host and its token bytes never reach AQ.
+The rejection came from GitHub when it evaluated the credential installed
+for `aq-github`. The proxy passes that credential to `gh` as `GH_TOKEN`
+without minting or narrowing it. The response header identifies the
+permissions accepted by each endpoint. It does not identify the token's
+installation or the permissions and repositories requested when it was
+minted. A restricted mint or a profile pointing to a different credential
+could explain the gap. Distinguishing them requires the profile's provisioning
+record, which is unavailable in AQ. The fleet host keeps the token private.
 
-There are two ways to fix it, and both are owner decisions:
-
-- Close and dequeue through AQ instead
-  ([below](#close-or-dequeue-a-pull-request)). This needs no credential
-  change, and it is the supported path.
-- Or reinstall the profile file with a token that has Pull requests and Issues
-  write. Mint it without a `permissions` restriction, or with
-  `pull_requests: write`, `issues: write`, `contents: read` and
-  `actions: write`. Then ask the global supervisor for
-  `gh api repos/OWNER/REPO/pulls/N`. The proxy's own restrictions do not
-  change: the same subcommands, redaction, audit and scope gates apply.
+The AQ commands below use delivery's independently minted App installation
+token. Delivery's mint request limits the token to the target repository and
+inherits the installation's permissions.
 
 ### Close or dequeue a pull request
 
@@ -472,14 +457,13 @@ grant `pull_request.admin` is owner-only. Both commands take `project_id`,
 the pull request `number` in that project's onboarded repository, a
 non-empty `reason` and an `operation_id`:
 
+Send this body to `POST /api/v1/commands/pull_request.close`.
+
 ```json
-POST /api/v1/commands/pull_request.close
 {"operation_id": "<fresh UUID>",
  "reason": "duplicate PR of cancelled task 6bb00370 (owner decision 6bb00370-0e5c)",
  "params": {"project_id": "<project UUID>", "number": 615}}
 ```
-
-(`aq pull-request close --help` shows the CLI form.)
 
 AQ makes the forge call with its own GitHub App installation token, the one
 delivery uses. The token stays in the server, so the supervisor never sees
@@ -490,19 +474,16 @@ when the pull request has a queue entry and answers `not_queued` when it has
 none. The pull request stays open; use `pull_request.close` to keep it from
 being queued again.
 
-When a delivery `pull_request.*` operation of the project named the pull
-request, the pull request backs an AQ publication. Its tasks are listed in
-the answer's `settlement.tasks`. After a close, each task's pull request fact
-(what `work.read` shows the delivery playbook) reads `closed`. The running
-`pull_request.await_checks` and `pull_request.merge` operations of that pull
-request become due at once (only the merge for a dequeue) and are listed in
-`settlement.operations`. The delivery driver's next pass reads the forge and
-completes them exactly once: `closed`, `no_pull_request`, or `not_mergeable`
-with `merge_queue_manual_removal`. The playbook then holds the result, and
-`publication_in_flight` clears. Nothing is completed out of band. Check with
-`result.publication.show`.
+The answer's `settlement.tasks` lists the tasks whose delivery used the pull
+request. A close updates the pull request state for those tasks to `closed`.
+The running check and merge waits listed in `settlement.operations` become due
+immediately. On its next pass the delivery driver uses the recorded
+intervention to end those waits. The check wait completes as `closed`. The
+merge wait completes as `no_pull_request` for a close or `not_mergeable` with
+`merge_queue_manual_removal` for a dequeue. The playbook holds the result and
+`publication_in_flight` clears. Check with `result.publication.show`.
 
-Each call writes a `command_audit` row (`command: pull_request.close` or
+Each call to GitHub writes a `command_audit` row (`command: pull_request.close` or
 `pull_request.dequeue`, the supervisor action log for the global supervisor).
 The row holds the reason, the repository and number, the forge's answer and
 the settlement. A forge refusal is recorded too, as `deny` with

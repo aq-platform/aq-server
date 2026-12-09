@@ -505,12 +505,12 @@ mod merges;
 /// refused with GitHub's answer and nothing else is sent.
 #[tokio::test]
 async fn dequeue_removes_only_a_queued_pull_request() {
-    let entry = |state: Option<&str>| {
-        json!({"data": {"repository": {"pullRequest": {"id": "PR_615",
+    let entry = |state: Option<&str>, merged: bool| {
+        json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": merged,
             "mergeQueueEntry": state.map(|s| json!({"state": s}))}}}})
     };
     let (app, mock) = ready().await;
-    mock.reply(200, vec![], entry(Some("AWAITING_CHECKS")));
+    mock.reply(200, vec![], entry(Some("AWAITING_CHECKS"), false));
     mock.reply(
         200,
         vec![],
@@ -533,12 +533,20 @@ async fn dequeue_removes_only_a_queued_pull_request() {
     assert_eq!(mock.seen()[1].headers["authorization"], "Bearer ghs_pulls");
 
     let (app, mock) = ready().await;
-    mock.reply(200, vec![], entry(None));
+    mock.reply(200, vec![], entry(None, false));
     assert!(!app.dequeue(&repo(), 615).await.unwrap());
     assert_eq!(requests(&mock), [graphql()]);
 
     let (app, mock) = ready().await;
-    mock.reply(200, vec![], entry(Some("QUEUED")));
+    mock.reply(200, vec![], entry(None, true));
+    assert!(matches!(
+        app.dequeue(&repo(), 615).await,
+        Err(GitHubApiError::Invalid { message }) if message.contains("already merged")
+    ));
+    assert_eq!(requests(&mock), [graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(Some("QUEUED"), false));
     mock.reply(
         200,
         vec![],

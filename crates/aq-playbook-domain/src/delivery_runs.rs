@@ -352,6 +352,14 @@ impl DeliveryRuns<'_> {
             .as_str()
             .and_then(|p| Uuid::parse_str(p).ok())
             .ok_or(Error::Unknown)?;
+        if let Some(number) = request["pull_request"].as_u64()
+            && let Some(completion) = aq_delivery::pull_request_interventions::complete_wait(
+                db, project, number, operation, command,
+            )
+            .await?
+        {
+            return Ok(Some(completion));
+        }
         let target = self.operations.target(project).await?;
         let commands = self.operations.commands().await;
         let now = now()?;

@@ -45,7 +45,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "pull_request.dequeue",
         "pull_request.admin",
-        "Take a pull request of the project's onboarded GitHub repository out of the merge queue, with AQ's GitHub App; it stays open. Give a reason: it is kept in the audit log and the receipt. A running AQ merge of it ends on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+        "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
         post_route("/api/pull-requests/dequeue", &[], PULL_REQUEST_INTERVENTION),
     ),
     read(

@@ -3,15 +3,11 @@
 //! call with the GitHub App's installation token; this module only reads and
 //! writes the rows around it.
 //!
-//! A pull request backs an AQ publication when a delivery `pull_request.*`
-//! command of the project names it. After the forge accepted the action,
-//! [`settle`] records a close in the task's pull request fact (what
-//! `work.read` shows the delivery playbook) and makes the publication's
-//! running pull request waits due at once. The driver's next pass then reads
-//! the closed or dequeued pull request and completes them (`closed`,
-//! `no_pull_request` or `not_mergeable`), so the playbook holds the result and
-//! no `publication_in_flight` remains. Nothing is completed here: each
-//! operation still completes exactly once, through its own driver.
+//! After the forge accepts the action, [`settle`] records a close in the
+//! task's pull request fact and marks the running waits for completion on
+//! the driver's next pass. A recorded intervention keeps the driver from
+//! queuing the same merge again while GitHub's timeline catches up.
+use crate::commands::{Completion, MERGE_QUEUE_MANUAL_REMOVAL};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -23,6 +19,8 @@ const PULL_REQUEST_COMMANDS: &[&str] = &[
     "pull_request.merge",
     "pull_request.close",
 ];
+const WAITS: &[&str] = &["pull_request.await_checks", "pull_request.merge"];
+pub const DEQUEUE_DETAIL: &str = "dequeued by an owner or global supervisor command";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -34,14 +32,6 @@ impl Action {
         match self {
             Self::Close => "close",
             Self::Dequeue => "dequeue",
-        }
-    }
-    /// The running waits the forge's answer ends: a close ends both the
-    /// check wait and the merge, a dequeue only the merge (queue) wait.
-    fn waits(self) -> &'static [&'static str] {
-        match self {
-            Self::Close => &["pull_request.await_checks", "pull_request.merge"],
-            Self::Dequeue => &["pull_request.merge"],
         }
     }
 }
@@ -64,6 +54,49 @@ fn commands(list: &[&str]) -> Vec<String> {
     list.iter().map(|c| (*c).to_owned()).collect()
 }
 
+/// Order interventions against delivery steps that can continue the same PR.
+/// Hold the lock in the transaction until the forge decision is recorded.
+pub async fn lock(db: &mut PgConnection, project: Uuid, number: u64) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("pull-request-delivery:{project}:{number}"))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Re-read the wait under the pull request lock. The driver's original read
+/// may predate the intervention. Let an already recorded merge finish cleanup.
+pub async fn complete_wait(
+    db: &mut PgConnection,
+    project: Uuid,
+    number: u64,
+    operation: Uuid,
+    command: &str,
+) -> sqlx::Result<Option<Completion>> {
+    if !WAITS.contains(&command) {
+        return Ok(None);
+    }
+    lock(db, project, number).await?;
+    let action: Option<String> = sqlx::query_scalar(
+        "SELECT request->>'pull_request_intervention' FROM playbook_host_operations o
+         WHERE o.operation_id=$1 AND o.request?'pull_request_intervention'
+         AND NOT EXISTS (SELECT 1 FROM delivery_merge_evidence m WHERE m.operation_id=o.operation_id)",
+    )
+    .bind(operation)
+    .fetch_optional(db)
+    .await?;
+    Ok(match (action.as_deref(), command) {
+        (Some("close" | "dequeue"), "pull_request.await_checks") => Some(Completion::closed()),
+        (Some("close"), _) => Some(Completion::refused("no_pull_request")),
+        (Some("dequeue"), _) => Some(Completion {
+            diagnostic: Some(MERGE_QUEUE_MANUAL_REMOVAL),
+            detail: Some(DEQUEUE_DETAIL.into()),
+            ..Completion::new("not_mergeable", json!({}))
+        }),
+        _ => None,
+    })
+}
+
 /// The tasks of `project` whose delivery named pull request `number`.
 pub async fn backing_tasks(
     db: &mut PgConnection,
@@ -72,7 +105,9 @@ pub async fn backing_tasks(
 ) -> sqlx::Result<Vec<Uuid>> {
     let rows: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT DISTINCT request->>'task' FROM playbook_host_operations
-         WHERE command_name=ANY($3) AND request->>'project'=$1 AND request->>'pull_request'=$2",
+         WHERE command_name=ANY($3) AND request->>'project'=$1
+         AND (request->>'pull_request'=$2 OR (command_name='pull_request.open'
+              AND status='opened' AND output->>'number'=$2))",
     )
     .bind(project.to_string())
     .bind(number.to_string())
@@ -91,7 +126,7 @@ pub async fn backing_tasks(
 
 /// After the forge accepted `action` on pull request `number` of `project`:
 /// a close is recorded in each backing task's pull request fact, and the
-/// running waits it ends are made due for the driver's next pass.
+/// running waits are marked for completion on the driver's next pass.
 pub async fn settle(
     db: &mut PgConnection,
     (project, number): (Uuid, u64),
@@ -109,14 +144,16 @@ pub async fn settle(
             .await?;
     }
     let mut operations: Vec<Uuid> = sqlx::query_scalar(
-        "UPDATE playbook_host_operations SET observed_at_ms=NULL
+        "UPDATE playbook_host_operations SET observed_at_ms=NULL,
+             request=request || jsonb_build_object('pull_request_intervention',$4::text)
          WHERE status='running' AND command_name=ANY($3)
            AND request->>'project'=$1 AND request->>'pull_request'=$2
          RETURNING operation_id",
     )
     .bind(project.to_string())
     .bind(number.to_string())
-    .bind(commands(action.waits()))
+    .bind(commands(WAITS))
+    .bind(action.as_str())
     .fetch_all(&mut *db)
     .await?;
     operations.sort();

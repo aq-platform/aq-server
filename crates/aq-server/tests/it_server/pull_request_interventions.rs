@@ -2,10 +2,13 @@
 //! and the global supervisor close or dequeue a pull request of a project's
 //! onboarded repository through AQ's GitHub App, with a reason; a project
 //! supervisor is refused. A pull request that backs an AQ publication is
-//! settled: its task's pull request fact reads closed and its running waits
-//! are due for the driver's next pass. Every call is audited; the App token
-//! never appears in an answer.
+//! settled by the delivery driver. The calls are audited and keep the App
+//! token private.
 use crate::common::supervisor::supervisor_token;
+use aq_playbook_domain::{
+    Namespace, delivery_runs::DeliveryRuns, delivery_store::PgDelivery,
+    host_operations::Operations, host_values::HostResult,
+};
 use aq_server::{AppState, config::Config, identity::verifier_from_config, test_support::TestDb};
 use axum::{
     Json, Router,
@@ -45,7 +48,7 @@ fn pull(number: u64, state: &str) -> Value {
 
 async fn forge() -> (Shared, String) {
     let shared: Shared = Arc::new(Mutex::new(Forge {
-        token: format!("forge-{}", Uuid::new_v4().simple()),
+        token: format!("{}{}0000", ["gh", "s_"].concat(), Uuid::new_v4().simple()),
         ..Default::default()
     }));
     let mint = |State(f): State<Shared>| async move {
@@ -57,11 +60,14 @@ async fn forge() -> (Shared, String) {
         )
     };
     let close = |State(f): State<Shared>, axum::extract::Path(number): axum::extract::Path<u64>| async move {
-        f.lock().unwrap().calls.push(format!("PATCH {number}"));
+        let mut f = f.lock().unwrap();
+        f.calls.push(format!("PATCH {number}"));
         if number == FORBIDDEN {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({"message": "Resource not accessible by integration"})),
+                Json(
+                    json!({"message": format!("Resource not accessible by integration: {}", f.token)}),
+                ),
             );
         }
         (StatusCode::OK, Json(pull(number, "closed")))
@@ -74,7 +80,7 @@ async fn forge() -> (Shared, String) {
         Json(if query.contains("dequeuePullRequest") {
             json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}})
         } else {
-            json!({"data": {"repository": {"pullRequest": {"id": "PR_615",
+            json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": false,
                 "mergeQueueEntry": {"state": "AWAITING_CHECKS"}}}}})
         })
     };
@@ -99,6 +105,8 @@ struct Fixture {
     forge: Shared,
     project: Uuid,
     task: Uuid,
+    report: Uuid,
+    namespace: Namespace,
     /// The task's running pull request waits.
     waits: [Uuid; 2],
 }
@@ -192,7 +200,15 @@ enabled=true
         // Not in replica mode: the insert trigger makes the project supervisor's scope.
         sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
             .bind(project).bind(json!(binding)).execute(&pool).await.unwrap();
-        let namespace = Uuid::new_v4();
+        let namespace = Namespace {
+            namespace_id: Uuid::new_v4(),
+            generation: 1,
+            name: "delivery".into(),
+            workspace_id: Uuid::new_v4(),
+            project_id: project,
+            owner_user_id: owner,
+        };
+        let report = Uuid::new_v4();
         let waits = [Uuid::new_v4(), Uuid::new_v4()];
         let mut tx = pool.begin().await.unwrap();
         // Fixture construction only: rows stand in for onboarding and the playbook.
@@ -206,18 +222,18 @@ enabled=true
                 "request":{"github":{"owner":"aq","name":"fixture"}}}))
             .bind(NOW).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'delivery',$2,$3,$4,repeat('a',64),repeat('b',64))")
-            .bind(namespace).bind(Uuid::new_v4()).bind(project).bind(owner)
+            .bind(namespace.namespace_id).bind(namespace.workspace_id).bind(project).bind(owner)
             .execute(&mut *tx).await.unwrap();
         let operation = "INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms,observed_at_ms) VALUES($1,$2,1,$3,$4,$5,1,$6,$7,$8,1,$9,$10)";
         let request = json!({"project": project, "task": task, "pull_request": BACKING,
-            "result_ready": {"result_id": Uuid::new_v4(), "task_id": task}});
+            "result_ready": {"result_id": report, "task_id": task}});
         for (id, intent, command, status, output) in [
             (
                 Uuid::new_v4(),
                 "open",
                 "pull_request.open",
                 "opened",
-                Some(json!({})),
+                Some(json!({"number": BACKING})),
             ),
             (
                 waits[0],
@@ -230,7 +246,7 @@ enabled=true
         ] {
             sqlx::query(operation)
                 .bind(id)
-                .bind(namespace)
+                .bind(namespace.namespace_id)
                 .bind(intent)
                 .bind(command)
                 .bind(task.to_string())
@@ -256,6 +272,8 @@ enabled=true
             forge,
             project,
             task,
+            report,
+            namespace,
             waits,
         }
     }
@@ -304,6 +322,63 @@ enabled=true
             .await
             .unwrap()
     }
+
+    async fn complete_waits(&self, expected_merge: &str, diagnostic: Option<&str>) {
+        let operations = Operations(&self.namespace);
+        let driver = DeliveryRuns {
+            pool: &self.pool,
+            namespace: &self.namespace,
+            installation_routing: false,
+            results: &PgDelivery(self.pool.clone()),
+            operations: &aq_server::playbooks::host_adapters::ServerDelivery::new(
+                self.state.clone(),
+            ),
+        };
+        let mut tx = self.pool.begin().await.unwrap();
+        assert!(
+            aq_delivery::retained_publication::in_flight_operation(&mut tx, self.report, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for (id, expected) in self.waits.into_iter().zip(["closed", expected_merge]) {
+            let mut op = operations.load(&mut *tx, id).await.unwrap().unwrap();
+            // The driver may have loaded the operation before the intervention.
+            op.request
+                .as_object_mut()
+                .unwrap()
+                .remove("pull_request_intervention");
+            let answer = driver
+                .step(&mut tx, id, &op.command, &op.request, || Ok(NOW))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.outcome, expected);
+            if op.command == "pull_request.merge" {
+                assert_eq!(answer.diagnostic, diagnostic);
+                if expected == "refused" {
+                    assert_eq!(answer.output["reason"], "no_pull_request");
+                }
+            }
+            let result = HostResult {
+                outcome: answer.outcome.into(),
+                output: answer.output,
+            };
+            assert!(
+                operations
+                    .complete(&mut tx, id, &result, NOW, answer.diagnostic)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            aq_delivery::retained_publication::in_flight_operation(&mut tx, self.report, None)
+                .await
+                .unwrap(),
+            None
+        );
+        tx.commit().await.unwrap();
+    }
 }
 
 fn intervention(project: Uuid, number: u64, operation: Uuid, reason: &str) -> Value {
@@ -331,9 +406,7 @@ async fn owner_closes_a_backing_pull_request_and_settles_its_publication() {
     assert_eq!(answer["settlement"]["operations"], json!(waits));
     assert_eq!(f.calls(), ["PATCH 615"]);
 
-    // The task's pull request fact reads closed, and both running waits are
-    // due at once, so the driver's next look completes them (`closed`,
-    // `no_pull_request`) and no publication stays in flight.
+    // The task's pull request fact reads closed and both waits become due.
     let state: String =
         sqlx::query_scalar("SELECT state FROM delivery_pull_requests WHERE task_id=$1")
             .bind(f.task)
@@ -344,6 +417,7 @@ async fn owner_closes_a_backing_pull_request_and_settles_its_publication() {
     let due: Vec<(String, Option<i64>)> = sqlx::query_as("SELECT status,observed_at_ms FROM playbook_host_operations WHERE operation_id=ANY($1) ORDER BY operation_id")
         .bind(&f.waits[..]).fetch_all(&f.pool).await.unwrap();
     assert_eq!(due, vec![("running".to_owned(), None); 2]);
+    f.complete_waits("refused", None).await;
 
     // Delivery history and the audit log carry the reason and the caller.
     let history = aq_delivery::pull_request_interventions::task_history(&f.pool, f.task, 10)
@@ -414,8 +488,10 @@ async fn global_supervisor_dequeues_and_a_project_supervisor_or_missing_reason_i
         let answer: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(answer["actor"], "supervisor");
         assert_eq!(answer["forge"]["state"], "dequeued");
-        // A dequeue ends only the merge wait; the pull request stays open.
-        assert_eq!(answer["settlement"]["operations"], json!([f.waits[1]]));
+        // Both waits end and the pull request stays open.
+        let mut waits = f.waits;
+        waits.sort();
+        assert_eq!(answer["settlement"]["operations"], json!(waits));
         assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
         let graphql = f.forge.lock().unwrap().graphql.clone();
         assert_eq!(graphql[1]["variables"], json!({"id": "PR_615"}));
@@ -426,6 +502,14 @@ async fn global_supervisor_dequeues_and_a_project_supervisor_or_missing_reason_i
                 .await
                 .unwrap();
         assert_eq!(state, "open");
+        f.complete_waits("not_mergeable", Some("merge_queue_manual_removal"))
+            .await;
+        assert_eq!(f.calls(), ["POST graphql", "POST graphql"]);
+        let history = aq_delivery::pull_request_interventions::task_history(&f.pool, f.task, 10)
+            .await
+            .unwrap();
+        assert_eq!(history[0]["action"], "dequeue");
+        assert_eq!(history[0]["reason"], reason);
         // The global supervisor's action log shows it with the reason.
         let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin'")
             .fetch_one(&f.pool).await.unwrap();
@@ -450,6 +534,11 @@ async fn a_forge_refusal_is_audited_and_keeps_no_receipt() {
     assert_eq!(audits[0]["decision"], "deny");
     assert_eq!(audits[0]["reason_code"], "forge_refused");
     assert_eq!(audits[0]["target"]["forge"]["status"], 403);
+    assert!(
+        !audits[0]
+            .to_string()
+            .contains(&f.forge.lock().unwrap().token)
+    );
     let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM pull_request_interventions")
         .fetch_one(&f.pool)
         .await

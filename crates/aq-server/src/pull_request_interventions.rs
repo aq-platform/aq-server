@@ -176,6 +176,9 @@ async fn intervene(
         }
         return Ok(Json(response));
     }
+    interventions::lock(&mut tx, request.project_id, request.number)
+        .await
+        .map_err(db)?;
     let now = (state.clock)().timestamp_millis().max(1);
     let target = |forge: Value| {
         json!({"action": action.as_str(), "repository": repo, "number": request.number,
