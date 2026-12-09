@@ -140,6 +140,13 @@ impl<'a> CheckRequest<'a> {
         let pr = &checks.pull_request;
         let head = self.head().unwrap_or(&initial.head_sha);
         if !self.matches(pr, base, head) {
+            if pr.state == PullRequestState::Merged
+                && pr.number == self.number
+                && pr.base_branch == base
+            {
+                seen.state = "merged";
+                return Break(Some(Completion::closed()));
+            }
             return Break(None);
         }
         if self.closed(pr.state) {
@@ -422,6 +429,11 @@ impl Delivery {
             return Some(Completion::closed());
         }
         self.accept_head(target, request, initial).await;
+        // Exact results and recorded refreshes can replay a confirmed merge.
+        // An older merged PR cannot carry this result, so skip ancestry checks.
+        if initial.state == PullRequestState::Merged && request.pin.is_none() {
+            return Some(Completion::closed());
+        }
         let ancestry = if let Some(published) = request.expected_head
             && request.pin.is_none()
             && request.repair_behind
