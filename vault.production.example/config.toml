@@ -152,10 +152,15 @@ spool_dir = "/updater"
 # "server_material_v1", and docker-local among its allowed backends.
 #
 # Observation sources (the accounting catalog). One entry per (provider,
-# harness) the installation runs. Without an entry the server enrolls no
-# observation source for that harness's sessions: their records are refused,
-# `observation_events` stays empty and stall detection cannot tell a working
-# session from a stuck one (the server warns at startup and on each offer).
+# harness) the installation runs; the worker stamps provider "anthropic" on
+# `claude` sessions and "openai" on `codex` sessions, so those are the pairs
+# to list. Without an entry the launch carries no observation source module,
+# the worker logs "no observation store or catalog entry" and the session
+# reports no_observation_source: `observation_events` stays empty and stall
+# detection cannot tell a working session from a stuck one. The server warns
+# at startup and on each such launch (platform.diagnostics), and
+# `intelligence.registry.show` lists this catalog under `observation_catalog`
+# with the parser digests it authorizes and these warnings.
 # `reference` and `layout.policy` are the owner's names for this policy; the
 # worker derives the session's source identity from `reference`, which the
 # launch delivers. `parsers[].parser` and `category_claim` must equal the
