@@ -27,4 +27,17 @@ impl Catalog for DriverCatalog<'_> {
     async fn current(&self, binding: &str) -> Result<Option<String>> {
         self.driver.binding_artifact(binding.into()).await
     }
+    async fn artifact(&self, digest: &str) -> Result<Option<Artifact>> {
+        self.driver.installed_artifact(digest.into()).await
+    }
+    async fn installed(&self, digest: &str) -> Result<bool> {
+        Ok(self.artifact(digest).await?.is_some())
+    }
+    async fn restore(&self, binding: &str, digest: &str, artifacts: Vec<Artifact>) -> Result<()> {
+        let grant = (self.grant, self.revision);
+        self.driver
+            .restore_activate(binding.into(), digest.into(), artifacts, grant)
+            .await
+            .map(|_| ())
+    }
 }
