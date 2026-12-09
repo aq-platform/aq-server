@@ -857,7 +857,12 @@ async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     h.later(limits.hold_followup_interval_ms as i64 - 1);
     h.asked().await;
     assert!(h.settled().is_empty());
+    // A task whose pull request was merged outside delivery is not sent back.
+    *h.settle.merged.lock().unwrap() = true;
     h.later(1);
+    h.asked().await;
+    assert!(h.settled().is_empty());
+    *h.settle.merged.lock().unwrap() = false;
     h.asked().await;
     assert_eq!(h.settled(), [("hold_expired".to_owned(), p.result_id)]);
     assert_eq!(

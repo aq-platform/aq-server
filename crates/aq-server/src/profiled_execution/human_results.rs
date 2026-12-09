@@ -19,6 +19,7 @@ mod independent;
 pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
+pub(crate) use merged::record_task_branch_merge;
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{

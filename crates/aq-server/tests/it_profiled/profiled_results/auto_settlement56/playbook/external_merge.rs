@@ -488,6 +488,32 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
 }
 
+/// An expired hold: the task's own pull request merged at a head that was
+/// rewritten by hand. No central Git proof is asked for; the merge is the
+/// delivery, and the playbook's work.complete completes the task.
+#[tokio::test]
+async fn a_task_branch_pull_request_merged_at_another_head_delivers_an_expired_hold() {
+    let c = Box::pin(Case::new()).await;
+    let rewritten = "d".repeat(40);
+    let forge = Forge {
+        merged: c.task_pull(&rewritten),
+        alternate: None,
+    };
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let Verdict::Merged(merged) = merge::task_branch_merge(&delivery, &c.target, &c.id)
+        .await
+        .unwrap()
+    else {
+        panic!("the task branch's merged pull request is the delivery")
+    };
+    assert_eq!((merged.fit, merged.pull_request), (Fit::TaskBranch, 32));
+    assert_eq!(merged.pull_request_head, rewritten);
+    c.record(Uuid::new_v4(), &merged).await.unwrap();
+    assert_eq!(c.evidence().await, 1);
+    assert_eq!(complete(&c.env).await, Settled::Completed);
+    assert!(!c.env.holds_task().await);
+}
+
 /// aq-playbooks PR 22: the task branch was updated with main before it
 /// merged. Only a change that survived the update is delivered; a reverted
 /// or wrong change records nothing.

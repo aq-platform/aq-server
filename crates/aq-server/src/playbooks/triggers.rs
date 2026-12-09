@@ -173,7 +173,8 @@ impl Service {
         }
         pass
     }
-    /// A delivery hold ends after `hold_followup_interval_ms`: its task returns to an agent.
+    /// A delivery hold ends after `hold_followup_interval_ms`: its merged pull request is
+    /// recorded, or its task returns to an agent.
     async fn expire_hold(&self) {
         use aq_playbook_domain::delivery_decisions::expire_hold;
         let Ok((limits, _)) = aq_role_settings::delivery_limits(&self.pool).await else {
@@ -181,13 +182,14 @@ impl Service {
         };
         let Ok(now) = self.now() else { return };
         let after = limits.hold_followup_interval_ms as i64;
-        match expire_hold(&*self.settlement, &self.pool, now, after).await {
+        let owner = self.namespace.owner_user_id;
+        match expire_hold(&*self.settlement, &self.pool, owner, now, after).await {
             Ok(Some(task)) => {
-                tracing::info!(target: DISPATCH_TARGET, %task, "delivery hold expired; task returned to an agent")
+                tracing::info!(target: DISPATCH_TARGET, %task, "delivery hold expired; its merged pull request was recorded or the task returned to an agent")
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not returned")
+                tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not ended")
             }
         }
     }

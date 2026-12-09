@@ -55,6 +55,12 @@ pub trait DeliverySettlement: Send + Sync {
     async fn complete(&self, result: Uuid) -> Result<Settled>;
     /// Refuses `result` for rework with the playbook's `reason` code.
     async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled>;
+    /// For an expired hold: whether the task's own pull request was merged
+    /// outside delivery and that merge is now recorded for `result` in
+    /// `owner`'s name, with the hold removed, so the playbook completes it.
+    async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Rotate through admitted decisions, including final receipts for which the
@@ -186,13 +192,15 @@ pub async fn settle(
 /// The reason of the return that ends an expired hold.
 pub const HOLD_EXPIRED: &str = "hold_expired";
 
-/// No hold is kept for good. The oldest hold that has lasted `after_ms`
-/// ends as a return: the task goes back to an agent on its branch with current main merged
-/// in, told to test again. One per call. A result that cannot be sent back now is looked at
-/// again after another `after_ms`. Returns the task sent back.
+/// No hold is kept for good. The oldest hold that has lasted `after_ms` ends. If the task's
+/// pull request was merged outside delivery, that merge is recorded and the playbook
+/// completes the task. Otherwise the task returns to an agent on its branch with current
+/// main merged in, told to test again. One per call. A result that can go neither way now
+/// is looked at again after another `after_ms`. Returns the task whose hold ended.
 pub async fn expire_hold(
     port: &dyn DeliverySettlement,
     pool: &PgPool,
+    owner: Uuid,
     now_ms: i64,
     after_ms: i64,
 ) -> Result<Option<Uuid>> {
@@ -210,17 +218,24 @@ pub async fn expire_hold(
     let Some((task, result)) = held else {
         return Ok(None);
     };
-    let input = json!({"reason": HOLD_EXPIRED, "update_from_main": true});
-    let sent = settle(
-        port,
-        pool,
-        || Ok(now_ms),
-        "work.return",
-        &input,
-        (task, result),
-    )
-    .await;
-    if matches!(&sent, Ok(answer) if answer.outcome == "returned") {
+    let ended = match port.merged_elsewhere(result, owner).await {
+        Ok(true) => return Ok(Some(task)),
+        Ok(false) => {
+            let input = json!({"reason": HOLD_EXPIRED, "update_from_main": true});
+            settle(
+                port,
+                pool,
+                || Ok(now_ms),
+                "work.return",
+                &input,
+                (task, result),
+            )
+            .await
+        }
+        // An unreadable forge must not send merged work back to an agent.
+        Err(error) => Err(error),
+    };
+    if matches!(&ended, Ok(answer) if answer.outcome == "returned") {
         return Ok(Some(task));
     }
     sqlx::query(
@@ -230,7 +245,7 @@ pub async fn expire_hold(
     .bind(now_ms)
     .execute(pool)
     .await?;
-    sent.map(|_| None)
+    ended.map(|_| None)
 }
 
 /// The task and result a decision command names.
