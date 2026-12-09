@@ -18,7 +18,7 @@ has no route to run or observe a supervisor:
 * Running candidates against the production supervisors would require
   switching their profile, which the acceptance criteria forbid.
 
-Re-checked on 2026-12-09, after current main was merged into this branch:
+Re-checked twice on 2026-12-09, each time after current main was merged into this branch:
 `aq commands` still lists no session telemetry or profile read, and
 `DATABASE_URL` is still unset. The source references in this document
 (`launch.rs` `profile["reasoning"]`, `harness_supports`, `context::tokens`
