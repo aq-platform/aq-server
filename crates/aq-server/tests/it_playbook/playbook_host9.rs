@@ -2019,12 +2019,15 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
+        /// Whether the task's pull request was merged outside delivery.
+        pub merged: Mutex<bool>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
+                merged: Mutex::default(),
             }
         }
     }
@@ -2037,6 +2040,9 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
+        }
+        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
+            Ok(*self.merged.lock().unwrap())
         }
     }
 

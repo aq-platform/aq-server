@@ -1363,21 +1363,24 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
+    let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+    let mut held_as: Option<String> = None;
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);
     }
     if !reworked {
-        let head_held: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM delivery_decisions
-             WHERE result_id=$1 AND decision='held' AND reason=$2)",
+        held_as = sqlx::query_scalar(
+            "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
         )
         .bind(report_id)
-        .bind(aq_delivery::commands::PR_HEAD_HOLD)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(db)?;
-        if head_held {
+        .map_err(db)?
+        .flatten();
+        // The playbook does not return a result whose PR head moved. An expired hold does:
+        // no hold is kept for good.
+        if !expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD) {
             return Ok(Settled::Stale);
         }
         let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact});
@@ -1391,6 +1394,33 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         project_id: r.spec.lifecycle.project_id,
         task_id: r.spec.task.task_id,
     };
+    if expired {
+        // The next attempt reads this at startup.
+        let body = format!(
+            "Delivery held this result ({}) and the hold expired. Your branch now has current main merged in. Resolve any conflict, run the tests again and check the result still does what the task asks before you hand it back.",
+            held_as.as_deref().unwrap_or("no reason recorded")
+        );
+        let author = aq_task_comments::Author::System {
+            component: "aq.swarm".into(),
+        };
+        let id = Uuid::new_v5(
+            &thread.task_id,
+            format!("aq.hold-expired/{report_id}").as_bytes(),
+        );
+        match aq_task_comments::add(
+            &state.store.pool,
+            id,
+            thread,
+            &author,
+            &body,
+            (state.clock)(),
+        )
+        .await
+        {
+            Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
+            Err(error) => tracing::warn!(%report_id, ?error, "hold expiry comment not posted"),
+        }
+    }
     post_failed_checks(state, report_id, thread).await;
     Box::pin(replacement_facts_after_rework(state, report_id)).await;
     Ok(Settled::Returned)

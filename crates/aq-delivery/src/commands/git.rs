@@ -442,7 +442,9 @@ impl SocketGit {
                 params["candidate_id"] == json!(id)
                     && params.get("source_ref").is_none()
                     && params.get("expected_source").is_none()
-                    && params.get("update").is_none()
+                    && params
+                        .get("update")
+                        .is_none_or(|v| old.is_some() && v == "replace")
             }
             None => {
                 params.get("candidate_id").is_none()
@@ -637,13 +639,13 @@ impl GitPort for SocketGit {
     ) -> Result<RefPublication, GitFailure> {
         let reference = task_ref(reference)?;
         let old = sha1(expected_old.unwrap_or("0000000000000000000000000000000000000000"))?;
-        let result = self
-            .call(
-                (operation, "publish"),
-                repo,
-                json!({"candidate_id":candidate.id,"target":reference,"expected_old":old}),
-            )
-            .await?;
+        let mut params = json!({"candidate_id":candidate.id,"target":reference,"expected_old":old});
+        // As `publish_ref`: a returned task may rebuild its branch. The remote
+        // update still requires the exact commit of the lease.
+        if expected_old.is_some() {
+            params["update"] = json!("replace");
+        }
+        let result = self.call((operation, "publish"), repo, params).await?;
         RefPublication::from_reply(&result, reference, &old, Some(candidate.head))
     }
 

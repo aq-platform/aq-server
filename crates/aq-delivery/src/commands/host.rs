@@ -141,6 +141,11 @@ pub struct Accepting<'a> {
     /// `branch.publish`: the task's recorded pull request, when an earlier
     /// result finished it ([`super::retirement`]).
     pub retired: Option<super::RetiredPullRequest>,
+    /// `branch.publish` after an expired hold returned the task: the head the
+    /// forge branch is at now (`Some(None)`: the branch is gone). The
+    /// publication leases on it, so commits pushed to the pull request since
+    /// the last publication are replaced and cannot hold the task again.
+    pub overwrite: Option<Option<String>>,
 }
 
 /// The request the host freezes when it accepts a command from the playbook's
@@ -193,6 +198,8 @@ pub async fn frozen_request(
                 request["expected_old"] = json!(retired.lease);
                 request["pull_request"] = Value::Null;
                 request["retired_pull_request"] = json!(retired.number);
+            } else if let Some(lease) = &accepting.overwrite {
+                request["expected_old"] = json!(lease);
             }
         }
         "pull_request.open" => {

@@ -144,3 +144,62 @@ async fn newer_result_after_merge(forge_head: char) {
     .unwrap();
     assert!(!held);
 }
+
+/// Someone pushed to the open pull request; the hold that followed expired and
+/// returned the task. The next result replaces the branch as the forge has it.
+#[tokio::test]
+async fn a_result_after_an_expired_hold_replaces_what_was_pushed_to_the_pull_request() {
+    let (h, fake) = harness().await;
+    let (task, old) = h.stopped(h.scope.project_id, "success");
+    let input = json!({"task": task});
+    h.accepted("branch.publish", input.clone()).await;
+    assert_eq!(h.pass().await, 1);
+    h.accepted("pull_request.open", input.clone()).await;
+    assert_eq!(h.pass().await, 1);
+    h.acknowledge_ready(None, true).await;
+
+    *fake.branch_head.lock().unwrap() = oid('c');
+    *fake.pr_head.lock().unwrap() = oid('c');
+    fake.log.lock().unwrap().clear();
+    let pool = h.pool().await;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,update_from_main,decided_at_ms)
+         VALUES($1,$2,'returned','hold_expired',true,$3)",
+    )
+    .bind(old.result_id)
+    .bind(task)
+    .bind(h.clock())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(old.attempt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let newer = Pending {
+        attempt_id: Uuid::new_v4(),
+        result_id: Uuid::new_v4(),
+        ..old
+    };
+    {
+        let mut latest = h.port.latest.lock().unwrap();
+        let latest = latest.get_mut(&task).unwrap();
+        latest.attempt_id = newer.attempt_id;
+        latest.result_id = newer.result_id;
+        latest.head = oid('e');
+    }
+    *h.port.pending.lock().unwrap() = vec![newer];
+    h.port.known.lock().unwrap().insert((task, newer.result_id));
+
+    h.accepted("branch.publish", input).await;
+    assert_eq!(h.pass().await, 1);
+    let pushes: Vec<_> = (fake.log.lock().unwrap().iter())
+        .filter(|line| line.starts_with("publish "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        pushes,
+        [format!("publish refs/heads/aq/{task} lease {}", oid('c'))]
+    );
+}
