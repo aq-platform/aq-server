@@ -507,6 +507,8 @@ impl Delivery {
             known_pr,
             retired,
         } = request;
+        // Older frozen requests may still name a retired PR as the cached PR.
+        let known_pr = known_pr.filter(|number| !retired.contains(number));
         let opened = match known_pr {
             Some(pr) => self.github.pull_request(&target.github, pr).await,
             None => {

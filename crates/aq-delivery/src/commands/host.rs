@@ -204,10 +204,9 @@ pub async fn frozen_request(
             request["pull_request"] = json!(known.as_ref().map(number));
             if let Some(task) = task {
                 let retired = super::retired::retired_numbers(pool, task).await?;
-                if known
-                    .as_ref()
-                    .is_some_and(|k| k.1 != "open" && retired.contains(&number(k)))
-                {
+                // Publication reads the forge. The cached PR may still say open
+                // after an external merge.
+                if known.as_ref().is_some_and(|k| retired.contains(&number(k))) {
                     request["pull_request"] = Value::Null;
                 }
                 if !retired.is_empty() {
@@ -627,7 +626,9 @@ pub async fn run_step(
                 record_refresh(db, frozen, (project, task, target), refreshed, now_ms).await?;
             }
             if let (Some(task), Some(seen)) = (task, &run.observed) {
-                record_pull_request(pool, task, seen, now_ms).await?;
+                // A wait polls its frozen PR number. If a newer PR replaced it,
+                // the old observation must not replace the current row.
+                record_pull_request(pool, task, seen, now_ms, true).await?;
             }
             run.step
         }
@@ -663,7 +664,7 @@ pub async fn run_step(
         completion = Completion::pull_request_validation_failed();
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
-        record_pull_request(pool, task, seen, now_ms).await?;
+        record_pull_request(pool, task, seen, now_ms, false).await?;
     }
     // A close or the publication of another head ends the branch's refresh.
     // A merge keeps it, so that a replay still accepts the merged head;
@@ -952,6 +953,7 @@ async fn record_pull_request(
     task: Uuid,
     seen: &PullRequestObserved,
     now_ms: i64,
+    preserve_other_number: bool,
 ) -> Result<(), DeliveryError> {
     let number = i64::try_from(seen.number).map_err(|_| DeliveryError::InvalidInput("number"))?;
     let failed = json!(seen.checks_failed);
@@ -964,8 +966,8 @@ async fn record_pull_request(
     // The head `checks_state` was evaluated on; none when this command did not evaluate checks.
     let checks_head = seen.checks_head.as_deref();
     let query = match &seen.url {
-        Some(url) => sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(task_id) DO UPDATE SET number=$2,url=$3,state=$4,mergeable=$5,checks_state=$6,checks_failed=$7,checks_head=$8,checks_log_head=$9,checks_log_tail=$10,updated_at_ms=$11")
-            .bind(task).bind(number).bind(url.clone()).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms),
+        Some(url) => sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(task_id) DO UPDATE SET number=$2,url=$3,state=$4,mergeable=$5,checks_state=$6,checks_failed=$7,checks_head=$8,checks_log_head=$9,checks_log_tail=$10,updated_at_ms=$11 WHERE NOT $12 OR delivery_pull_requests.number=EXCLUDED.number")
+            .bind(task).bind(number).bind(url.clone()).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms).bind(preserve_other_number),
         None => sqlx::query("UPDATE delivery_pull_requests SET state=$3,mergeable=$4,checks_state=$5,checks_failed=$6,checks_head=$7,checks_log_head=$8,checks_log_tail=$9,updated_at_ms=$10 WHERE task_id=$1 AND number=$2")
             .bind(task).bind(number).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms),
     };
