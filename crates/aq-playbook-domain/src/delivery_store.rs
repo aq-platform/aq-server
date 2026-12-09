@@ -1040,8 +1040,8 @@ pub async fn returned_result_evidence(
 
 /// Last final PR failure observed by AQ on this result's published head.
 pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Option<String>> {
-    let observed: Option<(String, String, String, Uuid, Option<String>)> = sqlx::query_as(
-        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note' FROM delivery_pushed_results p
+    let observed: Option<(String, String, String, Uuid, Option<String>, Uuid)> = sqlx::query_as(
+        "SELECT o.command_name,o.status,p.head,a.task_id,o.request->>'answer_note',o.operation_id FROM delivery_pushed_results p
          JOIN profiled_result_heads h ON h.report_id=p.report_id JOIN execution_attempts a ON a.attempt_id=h.attempt_id
          JOIN playbook_host_operations o ON o.subject_id=a.task_id::text
          WHERE p.report_id=$1 AND o.request#>>'{result_ready,result_id}'=p.report_id::text
@@ -1050,17 +1050,28 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
            AND ((o.command_name='pull_request.await_checks' AND o.status IN ('conflict','failed'))
              OR (o.command_name='pull_request.merge' AND o.status='conflict')
              OR (o.command_name IN ('pull_request.await_checks','pull_request.merge')
-                 AND o.request->>'answer_note' LIKE $2))
+                 AND o.request->>'answer_note' LIKE $2)
+             OR (o.command_name='pull_request.merge' AND o.status='not_mergeable'
+                 AND split_part(o.request->>'answer_note',':',1) IN ($3,$4)))
          ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id LIMIT 1",
     )
     .bind(result)
     .bind(format!("{}: %", aq_delivery::commands::PR_HEAD_HOLD))
+    .bind(aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL)
+    .bind(aq_delivery::commands::MERGE_QUEUE_AQ_REMOVAL)
     .fetch_optional(&mut *db)
     .await?;
-    let Some((command, status, head, task, note)) = observed else {
+    let Some((command, status, head, task, note, operation)) = observed else {
         return Ok(None);
     };
     let mut evidence = format!("AQ recorded {status} from {command} on published head {head}.");
+    if let Some(removal) = note
+        .as_deref()
+        .and_then(|note| queue_removal_evidence(note, operation))
+    {
+        evidence.push(' ');
+        evidence.push_str(&removal);
+    }
     if note.as_deref() == Some("behind_base") {
         evidence.push_str(" GitHub reported that this head is behind its base branch.");
     }
@@ -1079,6 +1090,41 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
         }
     }
     Ok(Some(evidence))
+}
+
+/// What a merge operation's recorded queue removal says about who made it.
+/// Only a removal the host proved to be AQ's own (its App took out the entry
+/// this operation recorded it enqueued at its head) reads as AQ's. Any other,
+/// including removals recorded before the host kept enqueue records (the
+/// detail is then the actor's login alone), keeps unknown provenance: an
+/// actor or an elapsed deadline alone is no proof, and no retry follows.
+pub fn queue_removal_evidence(note: &str, operation: Uuid) -> Option<String> {
+    let (code, detail) = match note.split_once(':') {
+        Some((code, detail)) => (code, detail.trim()),
+        None => (note, ""),
+    };
+    let recorded = |detail: &str| {
+        if detail.is_empty() {
+            "no actor recorded".to_owned()
+        } else if detail.contains(' ') {
+            detail.to_owned()
+        } else {
+            format!(
+                "recorded actor {detail}, without its GitHub user ID or an enqueue record of merge operation {operation}"
+            )
+        }
+    };
+    match code {
+        aq_delivery::commands::MERGE_QUEUE_AQ_REMOVAL => Some(format!(
+            "AQ's own GitHub App removed the pull request from the merge queue, verified against merge operation {operation}: {}. This is not an owner removal.",
+            recorded(detail)
+        )),
+        aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL => Some(format!(
+            "GitHub recorded a manual removal from the merge queue for merge operation {operation} ({}). Its provenance is unknown: no durable record proves AQ made it, so it stands as an owner removal and AQ does not enqueue the result again until an owner retries it.",
+            recorded(detail)
+        )),
+        _ => None,
+    }
 }
 
 /// The redacted log tail of the failed required check on this result's
@@ -1653,6 +1699,42 @@ mod refusal_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Holds show who removed a pull request from the merge queue only as far
+    /// as the recorded evidence proves it (#570 and #571 recorded the bot's
+    /// login alone, before enqueue records: unknown provenance, still held).
+    #[test]
+    fn a_queue_removal_hold_shows_verified_or_unknown_provenance() {
+        let op = uuid::Uuid::from_u128(6);
+        let historical =
+            super::queue_removal_evidence("merge_queue_manual_removal: agent-queue-train", op)
+                .unwrap();
+        for part in [
+            "provenance is unknown",
+            "recorded actor agent-queue-train, without its GitHub user ID or an enqueue record",
+            &op.to_string(),
+            "until an owner retries it",
+        ] {
+            assert!(historical.contains(part), "{part}: {historical}");
+        }
+        assert!(!historical.contains("AQ's own"));
+        let bare = super::queue_removal_evidence("merge_queue_manual_removal", op).unwrap();
+        assert!(bare.contains("no actor recorded") && bare.contains("provenance is unknown"));
+        let owner = "merge_queue_manual_removal: actor owner (GitHub user 7) removed pull request #7 at head abc at 5 ms (GitHub clock), merge operation x; provenance unknown: no AQ action of this operation is proven";
+        let shown = super::queue_removal_evidence(owner, op).unwrap();
+        assert!(
+            shown.contains("actor owner (GitHub user 7)")
+                && shown.contains("provenance is unknown")
+        );
+        let aq = "merge_queue_aq_removal: actor agent-queue-train (GitHub user 42) removed pull request #7 at head abc at 5 ms (GitHub clock), merge operation x; provenance AQ: this operation enqueued that head at 4 ms (GitHub clock) and AQ's App removed it";
+        let shown = super::queue_removal_evidence(aq, op).unwrap();
+        assert!(shown.contains("AQ's own GitHub App") && shown.contains("not an owner removal"));
+        assert!(shown.contains("enqueued that head at 4 ms"));
+        assert_eq!(
+            super::queue_removal_evidence("merge_group_failed", op),
+            None
+        );
+    }
+
     #[test]
     fn a_checks_comment_keeps_the_front_of_the_log_within_its_bound() {
         let log = "== unit ==\nFAIL [ 0.1s] t::a\nthread 't::a' panicked at a.rs:1:1:\nboom";

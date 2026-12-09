@@ -5,6 +5,7 @@
 //! (`profiled_execution::login_refresh`, `manual_agents::session_login`).
 pub mod codex;
 pub mod import;
+pub mod opencode_chatgpt_auth;
 pub mod operator;
 pub mod refresh;
 pub mod rotation;
@@ -287,9 +288,21 @@ pub async fn refresh_of_head(
     if registry.credentials[index].provider != codex::PROVIDER {
         return Ok(true);
     }
+    check_refresh_of_head(registry, index, source, new, codex::refreshed).await
+}
+
+/// Compare a proposed write-back to the protected head while the caller holds
+/// the lineage lock.
+pub async fn check_refresh_of_head(
+    registry: std::sync::Arc<LoadedRegistry>,
+    index: usize,
+    source: Option<HeadSource>,
+    new: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
+    refreshed: fn(&[u8], &[u8]) -> bool,
+) -> Result<bool, Error> {
     tokio::task::spawn_blocking(move || {
         source_or_configured(&registry, index, source.as_ref())
-            .is_ok_and(|stored| codex::refreshed(stored.bytes(), &new))
+            .is_ok_and(|stored| refreshed(stored.bytes(), &new))
     })
     .await
     .map_err(|_| Error::Store)
