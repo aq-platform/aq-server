@@ -45,6 +45,7 @@ pub async fn fingerprint(pool: &PgPool, task: Uuid, project: Uuid) -> Option<Str
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM attempt_handoffs WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM hibernation_suspensions WHERE predecessor_attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(i.xmin::text,',' ORDER BY i.xmin::text) FROM agent_wait_resume_intents i JOIN hibernation_suspensions s USING(wait_id) WHERE s.predecessor_attempt_id IN (SELECT attempt_id FROM a)),\
+ (SELECT coalesce(string_agg(decision_id::text,',' ORDER BY decision_id),'') FROM question_decisions WHERE attempt_id IN (SELECT attempt_id FROM a) AND state='pending'),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM lost_attempt_releases WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_fresh_starts WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_limit_overrides WHERE task_id=$1),\

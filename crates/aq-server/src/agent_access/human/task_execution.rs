@@ -63,7 +63,18 @@ async fn authorize(
             .parse()
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
-        let held = replacement::retry_hold(state, task, now(state)?, revision.revision).await?;
+        let assessment =
+            replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
+                .await?;
+        if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                replacement::OWNER_QUESTION_PENDING,
+                "",
+            )
+            .with_message("Answer the pending owner question before retrying this task."));
+        }
+        let held = assessment.blocked().filter(|code| holds::is_hold(code));
         if held == Some("stall_quarantined") && !explicit_reason(request) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -545,6 +556,9 @@ async fn execute(
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
         let held = assessment.blocked();
+        if held == Some(replacement::OWNER_QUESTION_PENDING) {
+            return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
+        }
         let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
         // The exact proof a failed checkpoint's recovery still misses, if that is the case.
         let mut missing = None;
@@ -678,10 +692,13 @@ async fn execute(
         Ok::<_, AppError>(released(r.predecessor))
     };
     run.await.unwrap_or_else(|error| {
-        if let AppError::Conflict(reason) = &error
-            && let Some(code) = policy_retry::refusal_code(reason)
-        {
-            return Outcome::refused(code);
+        if let AppError::Conflict(reason) = &error {
+            if reason == replacement::OWNER_QUESTION_PENDING {
+                return Outcome::refused(replacement::OWNER_QUESTION_PENDING);
+            }
+            if let Some(code) = policy_retry::refusal_code(reason) {
+                return Outcome::refused(code);
+            }
         }
         existing::failure(error)
     })

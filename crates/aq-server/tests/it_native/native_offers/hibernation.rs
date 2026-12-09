@@ -545,6 +545,15 @@ async fn stopped_writer_proof_without_retained_parking_releases_no_compute() {
 /// continuation; every replay returns the same successor and identity.
 #[tokio::test]
 async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answer() {
+    Box::pin(verify_retained_parking_handoff(false)).await;
+}
+
+#[tokio::test]
+async fn pending_owner_question_blocks_a_parked_task_even_when_its_wait_is_ready() {
+    Box::pin(verify_retained_parking_handoff(true)).await;
+}
+
+async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     let mut p = Box::pin(parked()).await;
     p.stop().await;
 
@@ -595,19 +604,52 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
         "{before}"
     );
 
-    // Criterion 4: before the answer the claim and the open question stay,
-    // B4 is held, and the poll offers nothing for the task.
-    let now = p.clock.load(Ordering::SeqCst) as u64;
-    let assessed = replacement::assess_task(p.state(), p.task(), now)
-        .await
-        .unwrap();
-    assert_eq!(assessed, Assessment::Blocked(hibernation::SUSPENDED));
+    if wait_deadline_reached {
+        // A wait deadline readies the continuation even though the owner has not answered.
+        // Advance only the wait reconciler so the worker's observations remain fresh.
+        let deadline: i64 =
+            sqlx::query_scalar("SELECT deadline_ms FROM agent_waits WHERE wait_id=$1")
+                .bind(p.wait_id)
+                .fetch_one(p.pool())
+                .await
+                .unwrap();
+        let mut later = p.state().clone();
+        later.clock = Arc::new(move || chrono::DateTime::from_timestamp_millis(deadline).unwrap());
+        waits::reconcile_due(&later, 64).await.unwrap();
+        assert!(p.release().await.outcome_ready);
+    }
+
     let (status, body) = native_offer::poll(&p.c).await;
     assert_eq!(status, 200, "{body}");
     native_offer::assembled(&p.c).await;
+    assert_eq!(p.attempts().await, vec![p.predecessor], "pending question");
     assert!(p.holds_task(p.predecessor).await);
-    assert_eq!(p.attempts().await, vec![p.predecessor]);
     assert_eq!(p.question().await["state"], "pending");
+    if wait_deadline_reached {
+        let readiness = super::holds::work(&p.c, p.task()).await;
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        let reasons = readiness["reasons"].as_array().unwrap();
+        assert!(
+            reasons.iter().any(|reason| {
+                reason["code"] == "owner_question_pending"
+                    && reason["decision_id"] == json!(p.decision_id)
+            }),
+            "{readiness}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .all(|reason| reason["code"] != "replacement_facts_ready")
+        );
+        #[cfg(feature = "supervisor_full_access")]
+        verify_supervisor_retry_refused(&mut p).await;
+    } else {
+        let now = p.clock.load(Ordering::SeqCst) as u64;
+        let assessed = replacement::assess_task(p.state(), p.task(), now)
+            .await
+            .unwrap();
+        assert!(matches!(assessed, Assessment::Blocked(_)), "{assessed:?}");
+    }
 
     // The registered answer reaches the parked wait, not task mail.
     let operation = Uuid::new_v4();
@@ -624,9 +666,8 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
             .await
             .unwrap();
     assert_eq!(receipt, json!({"kind":"wait"}));
-    // The answer alone moves nothing until the wait records its outcome.
     assert!(p.holds_task(p.predecessor).await);
-    assert!(!p.release().await.outcome_ready);
+    assert_eq!(p.release().await.outcome_ready, wait_deadline_reached);
     // The wait reconciler's next check, one check interval later. Only the
     // reconciler's clock moves: the synthetic host's 30 s observations of the
     // node stay fresh for the poll below, as a live worker keeps them.
@@ -669,6 +710,10 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
 
     let (grant, _) = granted(&mut p.c, &successor).await;
     assert_eq!(grant.original.grant.binding.attempt_id, next);
+    let answer = questions::show(p.state(), p.node(), next, p.decision_id)
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "Use the disposable schema");
     let offer_digest = aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap();
     let lookup = |binding: lc::Binding| {
         let body = json!({"successor":binding,"fresh_offer_digest":offer_digest}).to_string();
@@ -745,6 +790,43 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
     assert_eq!(shown["state"], "answered");
     assert_eq!(shown["answer"], "Use the disposable schema");
     assert_eq!(preserved(p.pool(), report.report_id).await, before);
+}
+
+#[cfg(feature = "supervisor_full_access")]
+async fn verify_supervisor_retry_refused(p: &mut Parked) {
+    super::holds::owner_actions(&mut p.c).await;
+    let token = crate::common::supervisor::supervisor_token(p.state(), p.pool(), None).await;
+    let state = p.state().clone();
+    let app = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state),
+    );
+    for fresh in [false, true] {
+        let body = json!({"operation_id":Uuid::new_v4(),"reason":"Retry the parked task",
+            "params":{"project_id":p.c.env.lineage.project_id,"task_id":p.task(),
+                "expected_version":"1","fresh":fresh}});
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/commands/task.retry")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "owner_question_pending", "{body}");
+        assert_eq!(
+            body["message"], "Answer the pending owner question before retrying this task.",
+            "{body}"
+        );
+    }
+    assert!(p.holds_task(p.predecessor).await);
 }
 
 /// The original result, its settlement and every approval/delivery decision.

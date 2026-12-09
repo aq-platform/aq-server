@@ -805,6 +805,20 @@ fn an_owner_retry_hold_takes_precedence_over_ready_replacement_evidence() {
 }
 
 #[test]
+fn a_pending_owner_question_takes_precedence_over_ready_replacement_evidence() {
+    let question = json!({"code":"owner_question_pending","decision_id":Uuid::new_v4()});
+    let proof = json!({"code":"replacement_facts_ready","wake_condition":"worker_poll"});
+    let blocked = readiness(
+        Some("active"),
+        None,
+        [proof, question.clone()],
+        TaskDependencies::new(vec![], true),
+    );
+    assert_eq!(blocked["state"], "held");
+    assert_eq!(blocked["reasons"], json!([question]));
+}
+
+#[test]
 fn closed_launch_shows_the_owner_and_the_event_that_can_release_it() {
     let attempt = Uuid::new_v4();
     let hold = Hold::from_authority(attempt, &authority("cancelling", "unknown", Value::Null));

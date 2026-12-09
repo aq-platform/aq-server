@@ -110,6 +110,8 @@ pub async fn load_complete(
 pub const AUTO_SETTLEMENT_FORMAT: u32 = 59;
 /// First `state_format_version` carrying `stall_quarantines` (migration 81, H3).
 pub const STALL_QUARANTINE_FORMAT: u32 = 81;
+const QUESTION_FORMAT: u32 = 92;
+pub const OWNER_QUESTION_PENDING: &str = "owner_question_pending";
 async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control::Error> {
     let version: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
@@ -118,6 +120,30 @@ async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control
     version
         .parse()
         .map_err(|_| aq_machine_control::Error::Invalid("format"))
+}
+
+/// An unanswered question for the task, including questions whose waits have ended.
+/// Admission uses the task-wide claim key. Work reads also fence the project and workspace.
+pub async fn pending_owner_question(
+    conn: &mut sqlx::PgConnection,
+    task: uuid::Uuid,
+    scope: Option<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<Option<uuid::Uuid>, aq_machine_control::Error> {
+    if format(conn).await? < QUESTION_FORMAT {
+        return Ok(None);
+    }
+    let (project, workspace) = scope.unzip();
+    Ok(sqlx::query_scalar(
+        "SELECT q.decision_id FROM execution_attempts a JOIN question_decisions q USING(attempt_id)
+         WHERE a.task_id=$1 AND q.task_id=$1 AND q.state='pending'
+           AND ($2::uuid IS NULL OR (q.project_id=$2 AND q.workspace_id=$3))
+         ORDER BY q.created_at_ms,q.decision_id LIMIT 1",
+    )
+    .bind(task)
+    .bind(project)
+    .bind(workspace)
+    .fetch_optional(conn)
+    .await?)
 }
 /// Whether the H3 stall ladder quarantined this lineage. A store held at an earlier migration
 /// prefix has no quarantine table and so records no quarantine, instead of failing every poll
