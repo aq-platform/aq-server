@@ -152,6 +152,7 @@ static CATALOG: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         aq_swarm_settings::settings_backend::PROVIDER_PATTERNS,
         aq_manual_sessions::settings_backend::PATTERNS,
         crate::notifications::settings_backend::PATTERNS,
+        aq_login_store::settings_backend::PATTERNS,
     ])
 });
 
@@ -172,6 +173,10 @@ fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
             Box::new(aq_manual_sessions::settings_backend::Workers::new(pool)),
             Box::new(crate::notifications::settings_backend::Routes::new(
                 state.store.notification_pool.clone(),
+            )),
+            Box::new(aq_login_store::settings_backend::Credentials::new(
+                pool,
+                state.config.intelligence.as_deref(),
             )),
         ],
     )
