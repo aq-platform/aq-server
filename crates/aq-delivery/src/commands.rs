@@ -191,6 +191,51 @@ pub enum Step {
 enum MergeAttempt {
     Confirmed(String),
     Unconfirmed(Step),
+    /// Enqueued in the merge queue at the expected head, at GitHub's
+    /// `enqueuedAt` (ms): the operation keeps it, then looks again.
+    Enqueued(i64),
+}
+
+/// The diagnostic of a merge the queue took out by a `manual` removal that
+/// no evidence attributes to AQ: an owner's removal, held until an owner acts.
+pub const MERGE_QUEUE_MANUAL_REMOVAL: &str = "merge_queue_manual_removal";
+/// The diagnostic of a `manual` removal proven to be AQ's own: AQ's App took
+/// out the entry this operation recorded it enqueued at its expected head.
+pub const MERGE_QUEUE_AQ_REMOVAL: &str = "merge_queue_aq_removal";
+
+/// The retained evidence of a manual queue removal (`<diagnostic>: <detail>`).
+fn queue_removal(
+    operation: Uuid,
+    pr: u64,
+    head: &str,
+    removal: crate::policy::QueueRemoval,
+) -> Completion {
+    use crate::policy::RemovalProvenance;
+    let actor = removal.actor.as_deref().unwrap_or("unknown");
+    let id = removal
+        .actor_id
+        .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+    let mut detail = format!(
+        "actor {actor} (GitHub user {id}) removed pull request #{pr} at head {head} at {} ms (GitHub clock), merge operation {operation};",
+        removal.removed_at_ms
+    );
+    let diagnostic = match removal.provenance {
+        RemovalProvenance::AqOperation { enqueued_at_ms } => {
+            detail.push_str(&format!(
+                " provenance AQ: this operation enqueued that head at {enqueued_at_ms} ms (GitHub clock) and AQ's App removed it"
+            ));
+            MERGE_QUEUE_AQ_REMOVAL
+        }
+        RemovalProvenance::Unknown => {
+            detail.push_str(" provenance unknown: no AQ action of this operation is proven");
+            MERGE_QUEUE_MANUAL_REMOVAL
+        }
+    };
+    Completion {
+        diagnostic: Some(diagnostic),
+        detail: Some(detail),
+        ..Completion::new("not_mergeable", json!({}))
+    }
 }
 
 /// The task branch and the idempotency key for one operation on it.
@@ -600,9 +645,15 @@ impl Delivery {
         pr: u64,
         guard: MergeGuard<'_>,
     ) -> Step {
-        if let MergeAttempt::Unconfirmed(step) = self.merge_on_github(scope.target, pr, guard).await
+        match self
+            .merge_on_github(scope.target, (scope.operation, pr), guard)
+            .await
         {
-            return step;
+            MergeAttempt::Confirmed(_) => {}
+            MergeAttempt::Unconfirmed(step) => return step,
+            MergeAttempt::Enqueued(_) => {
+                return Step::Retry("enqueued in the merge queue".into());
+            }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
         self.finish_merge(scope, pr, (central, guard.expected_head))
@@ -612,7 +663,7 @@ impl Delivery {
     async fn merge_on_github(
         &self,
         target: &DeliveryTarget,
-        pr: u64,
+        (operation, pr): (Uuid, u64),
         guard: MergeGuard<'_>,
     ) -> MergeAttempt {
         let MergeGuard {
@@ -645,17 +696,16 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
-            Ok(MergeOutcome::QueueRemovedManually { actor }) => done(Completion {
-                diagnostic: Some("merge_queue_manual_removal"),
-                detail: actor,
-                ..Completion::new("not_mergeable", json!({}))
-            }),
+            Ok(MergeOutcome::QueueRemovedManually { removal }) => {
+                done(queue_removal(operation, pr, expected_head, removal))
+            }
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }
             Ok(MergeOutcome::Queued) => {
                 MergeAttempt::Unconfirmed(Step::Retry("in the merge queue".into()))
             }
+            Ok(MergeOutcome::Enqueued { enqueued_at_ms }) => MergeAttempt::Enqueued(enqueued_at_ms),
             // Live 2026-11-30 (museum #92): refused only while required
             // checks ran is no reason to hold the result. The request's
             // merge wait bounds this; past it the adapter says NotMergeable.

@@ -334,6 +334,8 @@ impl Accepting<'_> {
         request["queue_deadline_at_ms"] =
             json!(now_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)));
         request["check_log_bytes"] = json!(self.check_log_bytes.unwrap_or(0));
+        // AQ's own App, so that a queue removal it made can be told apart.
+        request["pr_head_owner_id"] = json!(self.pr_head_owner_id);
         Ok(Ok(()))
     }
 }
@@ -847,7 +849,7 @@ impl MergeStep<'_> {
         let sha = match delivery
             .merge_on_github(
                 target,
-                pr,
+                (self.frozen.operation, pr),
                 MergeGuard {
                     method: merge_method(method),
                     expected_head: pin,
@@ -872,6 +874,12 @@ impl MergeStep<'_> {
             super::MergeAttempt::Unconfirmed(step) => {
                 return Ok(std::ops::ControlFlow::Break(Some(step)));
             }
+            super::MergeAttempt::Enqueued(enqueued_at_ms) => {
+                self.record_enqueue(pool, (pr, pin), enqueued_at_ms).await?;
+                return Ok(std::ops::ControlFlow::Break(Some(Step::Retry(
+                    "enqueued in the merge queue".into(),
+                ))));
+            }
         };
         let number = i64::try_from(pr).map_err(|_| DeliveryError::InvalidInput("number"))?;
         let evidence = MergeEvidence {
@@ -886,6 +894,32 @@ impl MergeStep<'_> {
         } else {
             std::ops::ControlFlow::Break(None)
         })
+    }
+    /// Keeps this operation's own enqueue with the operation, so that it
+    /// survives a restart: GitHub's enqueue time for the entry at exactly the
+    /// pinned head. Later looks count queue events from it on GitHub's clock
+    /// ([`FrozenCommand::queue_wait`]) and prove a removal of that entry by
+    /// AQ's App to be AQ's own.
+    async fn record_enqueue(
+        &self,
+        pool: &PgPool,
+        (pr, head): (u64, &str),
+        enqueued_at_ms: i64,
+    ) -> Result<(), DeliveryError> {
+        let operation = self.frozen.operation;
+        let record = json!({
+            "operation": operation,
+            "pull_request": pr,
+            "head": head,
+            "enqueued_at_ms": enqueued_at_ms,
+            "recorded_at_ms": self.now_ms,
+        });
+        sqlx::query("UPDATE playbook_host_operations SET request=request||jsonb_build_object('queue_enqueue',$2::jsonb) WHERE operation_id=$1 AND status='running'")
+            .bind(operation)
+            .bind(record)
+            .execute(pool)
+            .await?;
+        Ok(())
     }
     async fn record(
         &self,
