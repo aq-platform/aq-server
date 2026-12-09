@@ -279,6 +279,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "worker.slot.release",
+        "worker.admin",
+        "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
+        post_route(
+            "/api/worker-diagnostics/{node}",
+            &[("node", "node_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["node_id","operation_id","kind","slot"],"properties":{"node_id":{"type":"string","format":"uuid","description":"The worker node, as worker.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"kind":{"const":"slot_release_v1"},"slot":{"type":"integer","minimum":1,"maximum":1024,"description":"The held slot's number on that node"}}}"#,
+        ),
+    ),
+    owner_write(
         "worker.enroll",
         "worker.admin",
         "Create a one-time enrollment code for a new worker (each call makes a new code)",
