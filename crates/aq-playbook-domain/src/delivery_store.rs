@@ -606,6 +606,9 @@ async fn recover_held_delivery(
          WHERE d.decision='held' AND a.holds_task
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
+              OR (d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
+                  AND EXISTS(SELECT 1 FROM delivery_external_merges x
+                      WHERE x.report_id=h.report_id AND x.attempt_id=a.attempt_id))
               OR (d.reason=$3 AND check_run.status IS NOT NULL)
               OR (d.reason='checks_timed_out' AND check_run.status='timeout')
               OR (d.reason='returns_exhausted' AND check_run.status IN ('failed','timeout','conflict')
@@ -651,10 +654,10 @@ async fn recover_held_delivery(
             return Ok(false);
         }
         // A verified external merge delivers this result even when the original
-        // publication lease conflicted. Rejoin the playbook using its immutable
-        // receipt, including receipts recorded before this recovery path existed.
-        if reason == "publish_conflict"
-            && aq_delivery::external_merge::replay(
+        // publication lease conflicted or its pull request head changed. Rejoin
+        // the playbook using its immutable receipt, including receipts recorded
+        // before this recovery path existed (task a50895ab, case 3b869a7f).
+        if aq_delivery::external_merge::replay(
                 db,
                 (project, task, row.get("attempt_id"), row.get("report_id")),
                 &target,

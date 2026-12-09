@@ -6,13 +6,16 @@
 //! the merge once per result under the same fences as settlement. It pushes,
 //! merges, settles and approves nothing: the delivery playbook replays its
 //! publication, pull request, checks and merge against the recorded merge and
-//! decides `work.complete` itself, with every gate it has.
+//! decides `work.complete` itself, with every gate it has. A result held
+//! `pull_request_head_changed` is verified by proven ancestry even when its
+//! branch edited an original path again (task a50895ab, case 90c3ed77), and
+//! the recorded merge brings it back to the playbook (case 3b869a7f).
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use crate::profiled_execution::results::RecordedResult;
 use crate::profiled_execution::settlement::publication::ancestry::unbound;
 use aq_delivery::{
-    commands::{DeliveryTarget, GitTarget},
+    commands::{DeliveryTarget, GitTarget, PR_HEAD_HOLD},
     external_merge::{self, CentralLineage, Claim, Verdict},
     main_sync::{self, Scope},
     retained_publication::{Identity, PUBLICATION_HOLD},
@@ -57,6 +60,8 @@ struct Frozen {
     target: DeliveryTarget,
     base: Option<String>,
     synced_main: Option<String>,
+    /// The result is held because its pull request head changed.
+    head_changed: bool,
 }
 
 async fn record(
@@ -103,6 +108,7 @@ async fn record(
         source_base: frozen.base.as_deref(),
         synced_main: frozen.synced_main.as_deref(),
         pull_request: q.pull_request,
+        head_changed: frozen.head_changed,
     };
     let merged = match external_merge::verify(&delivery, &frozen.target, &claim, &lineage)
         .await
@@ -116,6 +122,14 @@ async fn record(
     let mut tx = s.store.pool.begin().await.map_err(db)?;
     let (hold, result) = eligible(&s, &mut tx, &id).await?;
     assignment(&result, &q)?;
+    if merged
+        .patches
+        .as_ref()
+        .is_some_and(|p| p["basis"] == PR_HEAD_HOLD)
+        && hold.as_deref() != Some(PR_HEAD_HOLD)
+    {
+        return Err(refused("the pull request head hold changed"));
+    }
     aq_profiled_state::result_reads::lock_settlement(&mut tx, id.report_id)
         .await
         .map_err(db)?;
@@ -229,7 +243,7 @@ fn assignment(result: &RecordedResult, report: &Report) -> Result<()> {
 /// Reads under the result lock, released before any forge or Git read.
 async fn freeze(s: &AppState, id: &Identity, q: &Report) -> Result<Frozen> {
     let mut tx = s.store.pool.begin().await.map_err(db)?;
-    let (_, r) = eligible(s, &mut tx, id).await?;
+    let (hold, r) = eligible(s, &mut tx, id).await?;
     assignment(&r, q)?;
     let target = ServerDelivery::new(s.clone())
         .target(id.project_id)
@@ -262,5 +276,6 @@ async fn freeze(s: &AppState, id: &Identity, q: &Report) -> Result<Frozen> {
         target,
         base,
         synced_main,
+        head_changed: hold.as_deref() == Some(PR_HEAD_HOLD),
     })
 }

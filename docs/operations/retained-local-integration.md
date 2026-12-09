@@ -172,6 +172,19 @@ The supervisor sweep can use the same operation after collecting CI.
 Graph completion releases the held attempt and records a completed delivery
 decision. Existing human review and in-flight publication gates still apply.
 
+`result.delivery.merged` uses the same scope. For a result held with
+`pull_request_head_changed`, a merged pull request whose head contains the
+retained commit, and whose merge is on synced main, is recorded even when
+the branch edited an original path again before the merge. The receipt's
+`patches` records `basis: pull_request_head_changed` and the `later_edit`.
+A revert of an original path is still refused, and so is a result with any
+other hold. Once the merge is recorded, the held-delivery sweep announces the
+result to the delivery playbook again. This applies to a
+`pull_request_head_changed`, `not_mergeable`, `checks_timed_out`,
+`returns_exhausted` or `publish_conflict` hold, even after the pull request
+shows as merged. The playbook replays the recorded merge without a forge
+write. Its `work.complete` completes the task and releases the attempt.
+
 A verified external merge can supersede a queued first publication. Record the
 merge with `result.delivery.merged`, then attest CI on the latest synced main
 with `result.delivery.ancestry`. For the same result and destination, the

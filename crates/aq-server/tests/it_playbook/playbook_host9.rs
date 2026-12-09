@@ -3658,6 +3658,69 @@ mod delivery {
             assert_eq!(status, "conflict");
         }
 
+        /// Case 3b869a7f (task a50895ab): `result.delivery.merged` recorded
+        /// recovery PR #541 for a result held `pull_request_head_changed`.
+        /// Recording marks the task's pull request merged, so no open check
+        /// run could wake the hold and the task stayed held. The recorded
+        /// merge alone announces the result again, with no forge read.
+        #[tokio::test]
+        async fn task_3b869a7f_a_recorded_external_merge_recovers_a_changed_head_hold() {
+            use aq_delivery::{external_merge as merge, retained_publication::Identity};
+            let (h, forge) = harness().await;
+            let hold = aq_delivery::commands::PR_HEAD_HOLD;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, hold).await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let identity = Identity {
+                project_id: h.scope.project_id,
+                repository_id: Uuid::from_u128(1),
+                binding_generation: 1,
+                task_id: task,
+                attempt_id: attempt,
+                report_id: result,
+                revision: oid('f'),
+                head: oid('a'),
+                checkpoint: None,
+            };
+            let merged = merge::Merged {
+                pull_request: 541,
+                url: "https://example.test/pr/541".into(),
+                pull_request_head: oid('e'),
+                merge_sha: oid('d'),
+                base_branch: "main".into(),
+                required_checks: vec!["lint".into()],
+                fit: merge::Fit::AlternateBranch,
+                patches: None,
+            };
+            let mut tx = pool.begin().await.unwrap();
+            merge::record(
+                &mut tx,
+                (&default_target(), &identity),
+                (Uuid::new_v4(), h.f.actor),
+                &merged,
+                h.clock(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let state: String =
+                sqlx::query_scalar("SELECT state FROM delivery_pull_requests WHERE task_id=$1")
+                    .bind(task)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(state, "merged", "no open pull request can wake the hold");
+
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty());
+        }
+
         #[tokio::test]
         async fn a_publication_hold_rejoins_delivery_when_the_forge_contains_the_result() {
             let (h, forge) = harness().await;

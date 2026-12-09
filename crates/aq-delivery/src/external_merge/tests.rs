@@ -307,6 +307,7 @@ async fn judge(
         source_base: Some(base),
         synced_main: main,
         pull_request: pinned,
+        head_changed: false,
     };
     verify(&delivery, &target(), &claim, lineage).await
 }
@@ -521,6 +522,22 @@ impl Updated {
         self.repo.switch("main");
         (head, self.repo.merge("aq/task"))
     }
+    /// PR #566 at `head`, merged by `merge` (the synced main); `held`: the
+    /// result is held `pull_request_head_changed`.
+    async fn judge_held(&self, head: &str, merge: &str, held: bool) -> Verdict {
+        let id = identity(&self.retained);
+        let delivery = Delivery::new(Arc::new(NoGit), forge(Some(merged(566, head, merge))));
+        let claim = Claim {
+            identity: &id,
+            source_base: Some(&self.base),
+            synced_main: Some(merge),
+            pull_request: None,
+            head_changed: held,
+        };
+        verify(&delivery, &target(), &claim, &self.repo)
+            .await
+            .unwrap()
+    }
     async fn judge(&self, head: &str, merge: &str, main: Option<&str>) -> Result<Verdict> {
         let id = identity(&self.retained);
         let forge = forge(Some(merged(22, head, merge)));
@@ -566,6 +583,43 @@ async fn a_change_reverted_on_the_updated_branch_is_refused() {
     let (head, merge) = u.merged(Some(("lib.rs", "three\n")));
     let verdict = u.judge(&head, &merge, Some(&merge)).await.unwrap();
     assert_eq!(reason(verdict), UNVERIFIABLE);
+}
+
+/// Case 90c3ed77 (PR #566): the result is held `pull_request_head_changed`
+/// and its branch edited an original file again before the merge. Proven
+/// ancestry delivers it, with the later edit in the receipt; a revert, an
+/// unmerged head and an unheld result are still refused.
+#[tokio::test]
+async fn task_90c3ed77_a_head_changed_hold_accepts_a_later_edit_of_an_original_path() {
+    let u = Updated::new();
+    let (head, merge) = u.merged(Some(("lib.rs", "three\n")));
+    let verdict = u.judge_held(&head, &merge, false).await;
+    assert_eq!(reason(verdict), UNVERIFIABLE);
+    let Verdict::Merged(m) = u.judge_held(&head, &merge, true).await else {
+        panic!("proven ancestry delivers a head-changed result")
+    };
+    assert_eq!(
+        (m.fit, m.pull_request, m.pull_request_head.as_str()),
+        (Fit::Updated, 566, head.as_str())
+    );
+    let patches = m.patches.unwrap();
+    assert_eq!(patches["basis"], crate::commands::PR_HEAD_HOLD);
+    assert_eq!(patches["later_edit"]["path"], "lib.rs");
+    assert_eq!(patches["source_base"], json!(u.base));
+
+    let u = Updated::new();
+    let (head, merge) = u.merged(Some(("lib.rs", "one\n")));
+    assert_eq!(reason(u.judge_held(&head, &merge, true).await), REVERTED);
+
+    let u = Updated::new();
+    u.repo.switch(&u.base);
+    let wrong = u.repo.on("wrong").write("lib.rs", "deux\n").commit();
+    u.repo.switch("main");
+    let merge = u.repo.merge("wrong");
+    assert_eq!(
+        reason(u.judge_held(&wrong, &merge, true).await),
+        WRONG_CHANGE
+    );
 }
 
 #[tokio::test]

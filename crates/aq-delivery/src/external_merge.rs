@@ -20,6 +20,11 @@
 //! the retained result created that the update only renumbered (renamed to
 //! follow main's newest, its `state_format_version` stamp the only change) is
 //! a surviving change; the receipt names each such renumbering.
+//! For a result held because its pull request head changed
+//! ([`crate::commands::PR_HEAD_HOLD`]), proven commit ancestry is enough when
+//! a later edit of an original path is ambiguous (task a50895ab, case
+//! 90c3ed77): the receipt records the edit as `later_edit`. A revert is still
+//! refused.
 //!
 //! [`record`] stores the merge once per result in `delivery_merge_evidence`,
 //! the same evidence the playbook's own merge records, with an immutable
@@ -74,6 +79,10 @@ pub struct Claim<'a> {
     pub synced_main: Option<&'a str>,
     /// The pull request the caller names; `None`: the one the forge finds.
     pub pull_request: Option<u64>,
+    /// The result is held with [`crate::commands::PR_HEAD_HOLD`]: an
+    /// ambiguous later edit of an original path does not refuse proven
+    /// ancestry.
+    pub head_changed: bool,
 }
 
 /// Commit reads in central aq-git under the result's repository binding.
@@ -345,6 +354,12 @@ async fn survived(
             Ok(patches)
         }
         Survival::Reverted { path } => Err((REVERTED, json!({"path":path}))),
+        // `verify_lineage` proved the retained commit is in the merged head
+        // and the merge is on synced main.
+        Survival::Unverifiable { path, why } if claim.head_changed => Ok(json!({
+            "original_sha256":original.sha256,"later_sha256":later.sha256,
+            "source_base":base,"basis":crate::commands::PR_HEAD_HOLD,
+            "later_edit":{"path":path,"why":why}})),
         Survival::Unverifiable { path, why } => Err((UNVERIFIABLE, json!({"path":path,"why":why}))),
     })
 }

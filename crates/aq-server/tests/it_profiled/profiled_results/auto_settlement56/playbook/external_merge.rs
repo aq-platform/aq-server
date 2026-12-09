@@ -286,6 +286,7 @@ impl Case {
             source_base: Some("base"),
             synced_main: Some(synced),
             pull_request: Some(32),
+            head_changed: false,
         };
         let forge = Forge {
             merged: self.task_pull(head),
@@ -352,6 +353,7 @@ async fn d1bdd28e_records_recovery_pr_555_as_delivery_evidence() {
         source_base: None,
         synced_main: Some("main"),
         pull_request: Some(555),
+        head_changed: false,
     };
     let Verdict::Merged(merged) = merge::verify(&delivery, &c.target, &claim, &repo)
         .await
