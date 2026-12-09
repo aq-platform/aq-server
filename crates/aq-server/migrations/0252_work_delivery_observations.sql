@@ -28,4 +28,4 @@ CREATE INDEX work_playbook_decision ON playbook_host_operations(subject_id,names
 CREATE INDEX work_delivery_run ON playbook_outbox USING gin ((engine_receipt->'runs'))
     WHERE engine_receipt ? 'result_ready';
 
-UPDATE meta SET value='251' WHERE key='state_format_version';
+UPDATE meta SET value='252' WHERE key='state_format_version';
