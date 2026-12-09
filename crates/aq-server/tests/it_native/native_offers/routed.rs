@@ -792,6 +792,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
 #[tokio::test]
 async fn routed_harness_wait_wakes_when_enrolled_node_advertises_harness() {
     let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
     let (pool, node, task) = (&c.env.env.pool, c.env.env.node, c.env.lineage.task_id);
     let expected = vec![roles::HARNESS.to_owned()];
     let route = json!({"c":"standard-high","h":expected,"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
@@ -836,6 +837,40 @@ async fn routed_harness_wait_wakes_when_enrolled_node_advertises_harness() {
         Some(&expected),
         "unrelated inventory leaves the task parked"
     );
+
+    // Enrollment: a new node's first inventory advertises the harness.
+    let enrolled = crate::common::sealed::node(pool).await;
+    sqlx::query("INSERT INTO intelligence_node_snapshots(node_id,boot_id,sequence,revision,snapshot) VALUES($1,$2,1,1,$3)")
+        .bind(enrolled).bind(Uuid::new_v4()).bind(&inventory)
+        .execute(pool).await.unwrap();
+    assert!(
+        parked().await.is_empty(),
+        "a newly enrolled node's matching inventory wakes the task at commit"
+    );
+    // Woken, the task is evaluated again. This node cannot serve it, but the
+    // enrolled node can, so it is not parked again.
+    decisions();
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&c).await;
+    let polled = decisions();
+    assert!(polled.iter().any(|(id, _)| *id == Some(task)), "{polled:?}");
+    assert!(parked().await.is_empty(), "{polled:?}");
+    // Once the enrolled node is revoked no node advertises the harness again.
+    sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
+        .bind(enrolled)
+        .execute(pool)
+        .await
+        .unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert_eq!(parked().await.get(&task), Some(&expected));
+
+    // A capability update of an enrolled node wakes the task and admits it.
     advertise(&inventory).await;
     assert!(
         parked().await.is_empty(),
