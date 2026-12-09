@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: read
+  # ci-scope.py reads the merge queue's run for the pushed commit.
+  actions: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -508,6 +510,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/migration_catalog.py
           python3 scripts/test-ci-scope.py

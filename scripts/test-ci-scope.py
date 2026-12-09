@@ -68,6 +68,24 @@ class Selection(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual(classify(paths), expected)
 
+    def test_main_skips_only_what_a_full_queue_run_passed_on_the_same_commit(self):
+        module = runpy.run_path(SCRIPT)
+        covered, full_only = module["covered"], module["FULL_ONLY"]
+        sha = "a" * 40
+        run = {"head_sha": sha, "event": "merge_group", "conclusion": "success",
+               "path": ".github/workflows/ci.yml"}
+        jobs = [{"name": name, "conclusion": "success"} for name in [*full_only, "tests"]]
+        self.assertTrue(covered(sha, run, jobs))
+        for change in [{"head_sha": "b" * 40}, {"event": "pull_request"}, {"conclusion": "failure"},
+                       {"path": ".github/workflows/other.yml"}]:
+            self.assertFalse(covered(sha, {**run, **change}, jobs))
+        # A scoped queue run skipped suites, so main still runs them all.
+        self.assertFalse(covered(sha, run, [{**jobs[0], "conclusion": "skipped"}, *jobs[1:]]))
+        self.assertFalse(covered(sha, run, jobs[1:]))
+        # Without a token nothing is asked and nothing is skipped.
+        os.environ.pop("GH_TOKEN", None)
+        self.assertFalse(module["queue_covered"](sha))
+
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -77,7 +95,7 @@ class Selection(unittest.TestCase):
                 output = root / ".git/ci-output"
                 output.write_text("")
                 env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
-                           BASE_SHA=base, BASE_BRANCH="main")
+                           BASE_SHA=base, BASE_BRANCH="main", GH_TOKEN="")
                 subprocess.run([sys.executable, SCRIPT], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
                 return output.read_text().splitlines()[0]
             git("init", "-q")
