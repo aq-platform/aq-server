@@ -174,6 +174,16 @@ pub(super) async fn publish(
     if expected_generation as u64 != binding.assignment_generation {
         return Err(refused("assignment generation changed"));
     }
+    if let Some(replacement) = &built.decision.inputs.replacement {
+        super::super::policy_retry::fence(
+            &mut tx,
+            built.spec.task.task_id,
+            replacement.predecessor_attempt_id,
+            binding.assignment_generation,
+            built.policy_retry_pin.as_ref(),
+        )
+        .await?;
+    }
     let m = &built.state.offer.manifest;
     let (project, workspace, task) = (
         m.bindings.project_id,
