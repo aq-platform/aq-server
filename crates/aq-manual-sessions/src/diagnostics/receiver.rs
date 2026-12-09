@@ -20,11 +20,7 @@ impl Receiver {
             .map(|v| v.to_str().map_err(|_| invalid()))
             .transpose()?;
         let version = match version {
-            None | Some("1")
-                if id == "legacy" && !headers.contains_key("x-aq-receiver-features") =>
-            {
-                1
-            }
+            None | Some("1") if id == "legacy" => 1,
             Some("2") => 2,
             _ => return Err(invalid()),
         };
@@ -41,7 +37,10 @@ impl Receiver {
                 {
                     return Err(invalid());
                 }
-                if id == "hosted" || feature == held_slot::KIND {
+                if id == "hosted"
+                    || (version == 2 && feature == held_slot::KIND)
+                    || (id == "legacy" && feature == SLOT_RELEASE)
+                {
                     features.push(feature.to_owned());
                 }
             }
@@ -56,11 +55,11 @@ impl Receiver {
     }
 
     pub(super) fn job_kinds(&self) -> Vec<&str> {
-        if self.version == 1 {
-            vec![SANDBOX_STARTUP]
-        } else {
-            self.features.iter().map(String::as_str).collect()
-        }
+        (self.version == 1)
+            .then_some(SANDBOX_STARTUP)
+            .into_iter()
+            .chain(self.features.iter().map(String::as_str))
+            .collect()
     }
 
     pub(super) async fn record(
@@ -78,7 +77,7 @@ impl Receiver {
         .bind(self.id)
         .bind(now())
         .bind(self.version)
-        .bind(&self.features)
+        .bind(json!(self.features))
         .bind(boot)
         .execute(conn)
         .await?;

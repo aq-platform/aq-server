@@ -164,9 +164,10 @@ the same delivery/receipt contract.
 
 Owners can queue a fixed sandbox startup check from the selected worker's pane.
 `POST /api/worker-diagnostics/{node}` accepts an operation identity and one of
-`sandbox_startup_v1`, `receiver_update_v1` or `service_restart_v1`. A receiver
-update requires the lowercase SHA-256 checksum of a hosted installer in
-`installer_sha256`. The other kinds take no installer checksum.
+`sandbox_startup_v1`, `receiver_update_v1`, `service_restart_v1` or
+`slot_release_v1`. A receiver update requires the lowercase SHA-256 checksum of
+a hosted installer in `installer_sha256`. A slot release requires the number
+of a slot the worker reports as held in `slot`.
 `GET /api/worker-diagnostics` returns the latest job for each node and receiver
 observations keyed by `node_id` and `receiver_id`, with `features` (a JSON array),
 the last poll time `seen_at_ms`, `version` and `held_slot_boot_id`. These routes
@@ -191,21 +192,23 @@ receipt replay.
 | `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
 | `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
 
-Hosted receivers may advertise all three owner job kinds and
+Hosted receivers may advertise all four owner job kinds and
 `held_slot_diagnosis_v1`. The server accepts only `held_slot_diagnosis_v1` as a
-feature for `local_diagnosis` or for a version 2 receiver with no ID. Each job
+feature for `local_diagnosis`. Each scoped job
 requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
 polls. Dispatch binds the operation to the receiver ID. An unclaimed job
 or receipt from another node or receiver returns HTTP 404 on the owner-job
 receipt path. A changed receipt from the assigned receiver returns HTTP 409.
+A malformed receiver advertisement returns HTTP 400.
 The feed exposes the assigned `receiver_id` and preserves the submitted report,
 including distinct `unsupported` and `identity_mismatch` outcomes.
 
 The `legacy` receiver ID in readback covers requests without a receiver ID.
 Version 1 receivers with no capability headers can still run
-`sandbox_startup_v1`. The older version 2 held-slot wire continues to accept
-headerless receipt replays for its claims.
+`sandbox_startup_v1`. A receiver with no ID can advertise `slot_release_v1`,
+or `held_slot_diagnosis_v1` with version 2. Both accept headerless receipt
+replays for claims made with no ID.
 Legacy receivers advertise no installer or restart capability. An operator
 can bootstrap a legacy hosted node by running the hosted installer on the
 machine. The remote deployer needs a fresh hosted receiver that advertises

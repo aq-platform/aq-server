@@ -1796,6 +1796,33 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
     .unwrap();
     tx.commit().await.unwrap();
     let hosted = |features, body| receiver_poll(&worker, &f.credential, "hosted", features, body);
+    let startup = Uuid::new_v4();
+    assert_eq!(
+        call(
+            &admin,
+            &path,
+            Some(json!({"operation_id":startup})),
+            None,
+            true
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let startup_features = "sandbox_startup_v1,held_slot_diagnosis_v1";
+    let (status, job) = hosted(startup_features, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(job["operation_id"], json!(startup));
+    assert_eq!(job["kind"], "sandbox_startup_v1");
+    assert_eq!(
+        hosted(
+            startup_features,
+            json!({"operation_id":startup,"report":{"ok":true}})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let local = |body| {
         receiver_poll(
             &worker,
@@ -1842,7 +1869,9 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
             .await
             .1;
         assert_eq!(feed["jobs"][0]["status"], "queued");
-        assert_eq!(hosted(kind, json!({})).await, (StatusCode::OK, request));
+        let mut job = request;
+        job["slot"] = Value::Null;
+        assert_eq!(hosted(kind, json!({})).await, (StatusCode::OK, job));
         assert_eq!(local(json!({})).await, empty);
         assert_eq!(local(receipt.clone()).await.0, StatusCode::NOT_FOUND);
         assert_eq!(
@@ -1858,7 +1887,10 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
             StatusCode::NOT_FOUND
         );
         assert_eq!(hosted(kind, receipt.clone()).await, empty);
-        assert_eq!(hosted(kind, receipt).await, empty);
+        assert_eq!(
+            hosted("receipt_recovery_v1,receipt_recovery_cached_v1", receipt).await,
+            empty
+        );
         assert_eq!(
             hosted(kind, json!({"operation_id":id,"report":{"ok":true}}))
                 .await

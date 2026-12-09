@@ -421,7 +421,7 @@ async fn receiver_unavailable(
     at: i64,
 ) -> Result<Option<&'static str>> {
     let receiver: Option<(bool, Option<Uuid>)> = sqlx::query_as(
-        "SELECT $4=ANY(features) AS supported, held_slot_boot_id
+        "SELECT features ? $4::text AS supported, held_slot_boot_id
          FROM worker_diagnostic_receivers WHERE node_id=$1 AND seen_at_ms>$2 AND seen_at_ms<=$3
          ORDER BY supported DESC, (held_slot_boot_id IS NOT DISTINCT FROM $5) DESC LIMIT 1",
     )
