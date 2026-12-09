@@ -55,14 +55,33 @@ const DASHBOARD_PAGE: &[QueryParam] = &[
     ),
     opt("cursor", CURSOR),
 ];
-/// agent_access/human.rs `Page`.
-const HUMAN_PAGE: &[QueryParam] = &[
-    opt(
-        "limit",
-        r#"{"type":"integer","minimum":1,"maximum":64,"default":25}"#,
-    ),
+const HUMAN_LIMIT: QueryParam = opt(
+    "limit",
+    r#"{"type":"integer","minimum":1,"maximum":64,"default":25}"#,
+);
+/// agent_access/human.rs `Page`, for knowledge.
+const HUMAN_PAGE: &[QueryParam] = &[HUMAN_LIMIT, opt("cursor", CURSOR), opt("q", TEXT)];
+/// An exact label or a label prefix: Graph's label selector rule.
+const LABEL: &str = r#"{"type":"string","minLength":1,"maxLength":128,"description":"Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters"}"#;
+/// agent_access/human.rs `Page`, for tasks: also an exact label.
+const HUMAN_TASK_PAGE: &[QueryParam] = &[
+    HUMAN_LIMIT,
     opt("cursor", CURSOR),
     opt("q", TEXT),
+    opt("label", LABEL),
+];
+/// aq-human-work label_progress.rs `Query`: exactly one of label and label_prefix.
+const LABEL_PROGRESS: &[QueryParam] = &[
+    opt("label", LABEL),
+    opt("label_prefix", LABEL),
+    opt(
+        "open_only",
+        r#"{"type":"boolean","default":false,"description":"Only groups with a draft or active task"}"#,
+    ),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Groups per read"}"#,
+    ),
 ];
 const PLAYBOOK_LIMIT: QueryParam = opt(
     "limit",
@@ -314,10 +333,12 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
     Some(match path {
         "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
         "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
-        // agent_access/human.rs::tasks, ::knowledge
-        "/api/human/projects/{project}/tasks" | "/api/human/projects/{project}/knowledge" => {
-            HUMAN_PAGE
-        }
+        // agent_access/human.rs::tasks
+        "/api/human/projects/{project}/tasks" => HUMAN_TASK_PAGE,
+        // agent_access/human.rs::knowledge
+        "/api/human/projects/{project}/knowledge" => HUMAN_PAGE,
+        // agent_access/human.rs::label_progress (aq-human-work `label_progress::Query`)
+        "/api/human/work/label-progress" => LABEL_PROGRESS,
         // agent_access/human.rs::task; human/work.rs::summary, ::work
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"

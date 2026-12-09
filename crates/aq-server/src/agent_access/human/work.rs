@@ -416,6 +416,7 @@ pub(super) async fn history(
         kind: format!("history:{id}"),
         limit: HISTORY_LIMIT,
         q: None,
+        label: None,
     };
     let mut query = vec![("limit".to_owned(), HISTORY_LIMIT.to_string())];
     if let Some(token) = q.cursor {

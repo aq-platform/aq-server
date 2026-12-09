@@ -1,0 +1,240 @@
+{
+  "visible_project": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "workspace_id": "00000000-0000-0000-0000-000000000002"
+  },
+  "authorized_workspaces": [
+    "00000000-0000-0000-0000-000000000002"
+  ],
+  "tasks": [
+    {
+      "id": "00000000-0000-0000-0000-0000000a0001",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha: ship first slice",
+      "task_state": "completed",
+      "labels": [
+        "group:alpha",
+        "sp:5"
+      ],
+      "deleted": false,
+      "story_points": 9
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0002",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha: ship second slice",
+      "task_state": "completed",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false,
+      "story_points": 3
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0003",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha: active slice",
+      "task_state": "active",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false,
+      "story_points": 3
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0004",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha: estimated draft",
+      "task_state": "draft",
+      "labels": [
+        "group:alpha",
+        "sp:2"
+      ],
+      "deleted": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0005",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha: unestimated draft",
+      "task_state": "draft",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0006",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha: canceled slice",
+      "task_state": "canceled",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false,
+      "story_points": 8
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0007",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Beta: first",
+      "task_state": "completed",
+      "labels": [
+        "group:beta",
+        "sp:1"
+      ],
+      "deleted": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0008",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Beta: second",
+      "task_state": "completed",
+      "labels": [
+        "group:beta"
+      ],
+      "deleted": false,
+      "story_points": 2
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0009",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Beta: third",
+      "task_state": "completed",
+      "labels": [
+        "group:beta"
+      ],
+      "deleted": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a000a",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Unlabelled task",
+      "task_state": "active",
+      "labels": [],
+      "deleted": false,
+      "story_points": 5
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a000b",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Deleted alpha task",
+      "task_state": "active",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": true,
+      "story_points": 13
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a000c",
+      "workspace_id": "00000000-0000-0000-0000-0000000a0f02",
+      "title": "Alpha task in an unauthorized workspace",
+      "task_state": "active",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false,
+      "story_points": 21
+    }
+  ],
+  "knowledge": [
+    {
+      "id": "00000000-0000-0000-0000-0000000a0101",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha design notes",
+      "content_type": "note",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-0000000a0102",
+      "workspace_id": "00000000-0000-0000-0000-000000000002",
+      "title": "Alpha rollout checklist",
+      "content_type": "note",
+      "labels": [
+        "group:alpha"
+      ],
+      "deleted": false
+    }
+  ],
+  "precedence_cases": [
+    {
+      "labels": [
+        "sp:5"
+      ],
+      "story_points": 9,
+      "expected": 5,
+      "case": "label overrides native"
+    },
+    {
+      "labels": [
+        "sp:5",
+        "sp:5"
+      ],
+      "story_points": 9,
+      "expected": 5,
+      "case": "duplicate label is one distinct estimate"
+    },
+    {
+      "labels": [],
+      "story_points": 3,
+      "expected": 3,
+      "case": "native"
+    },
+    {
+      "labels": [],
+      "story_points": null,
+      "expected": null,
+      "case": "unestimated"
+    },
+    {
+      "labels": [
+        "sp:0",
+        "sp:01",
+        "sp:-1",
+        "sp:1.5",
+        "sp:x"
+      ],
+      "story_points": 3,
+      "expected": 3,
+      "case": "invalid labels are ignored"
+    },
+    {
+      "labels": [
+        "sp:1001"
+      ],
+      "story_points": 3,
+      "expected": 3,
+      "case": "out of range label falls back to native"
+    },
+    {
+      "labels": [
+        "sp:2",
+        "sp:5"
+      ],
+      "story_points": 3,
+      "expected": 3,
+      "case": "conflicting labels fall back to native"
+    },
+    {
+      "labels": [
+        "sp:2",
+        "sp:5"
+      ],
+      "story_points": null,
+      "expected": null,
+      "case": "conflicting labels without native are unestimated"
+    },
+    {
+      "labels": [
+        "sp:2",
+        "sp:1001"
+      ],
+      "story_points": 3,
+      "expected": 3,
+      "case": "a well-formed out of range label still conflicts"
+    }
+  ]
+}

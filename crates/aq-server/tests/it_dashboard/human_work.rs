@@ -23,6 +23,7 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod labels;
 mod offer_waits;
 
 #[derive(Clone, Default)]

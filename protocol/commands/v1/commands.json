@@ -11119,6 +11119,62 @@
     {
       "cli": [
         "task",
+        "label-progress"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "task.label_progress",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:61253bce9f172272305301f7fe2b164d9a4672d965f55f8c343c43db95722561",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label_prefix": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 50,
+                "description": "Groups per read",
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "open_only": {
+                "default": false,
+                "description": "Only groups with a draft or active task",
+                "type": "boolean"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/work/label-progress"
+          }
+        }
+      },
+      "summary": "Task counts, story points, percent complete and documents by label across your projects",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "list"
       ],
       "grant": "task.read",
@@ -11128,13 +11184,19 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:5e03e475376708a8328a289ba1e68d1c6eeb8b503b61074c79ae749a776524e8",
+          "params_digest": "sha256:19f7922e597ed09300b02138b9cbdb31aba62604533db50bda61c83ce4c72792",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
             "properties": {
               "cursor": {
                 "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
               },
@@ -11168,13 +11230,19 @@
         },
         "supervisor": {
           "body": "query",
-          "params_digest": "sha256:5e03e475376708a8328a289ba1e68d1c6eeb8b503b61074c79ae749a776524e8",
+          "params_digest": "sha256:19f7922e597ed09300b02138b9cbdb31aba62604533db50bda61c83ce4c72792",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
             "properties": {
               "cursor": {
                 "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
               },
