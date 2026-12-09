@@ -23,6 +23,7 @@ pub async fn answer(
 pub struct Recorded {
     origin: aq_notifications::policy::Origin,
     decision: Uuid,
+    pub(crate) checkpoint_wake: bool,
 }
 
 impl Recorded {
@@ -173,12 +174,19 @@ async fn record_with_delivery(
         delivery,
     };
     let row = answer.write(tx, recorded).await?;
-    crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
+    let checkpoint_wake = crate::checkpoint_feedback::settle_answered(
+        tx,
+        decision.id,
+        chosen.and_then(|option| option.checkpoint_action),
+        at,
+    )
+    .await?;
     Ok((
         receipt(&row),
         Some(Recorded {
             origin: aq_notifications::policy::Origin::new(operation_id, scope),
             decision: decision.id,
+            checkpoint_wake,
         }),
     ))
 }
