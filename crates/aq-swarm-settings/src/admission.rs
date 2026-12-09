@@ -12,7 +12,7 @@ pub const PROVIDER_REMOVED: &str = "provider_removed";
 pub const UNCLASSIFIED: &str = "swarm_intelligence_class_unavailable";
 /// No enrolled node with a current inventory advertises any harness the task's
 /// route requires, so no slot anywhere can serve it. Recorded as
-/// `no_capable_node:<harness>,<harness>` so readiness can name them.
+/// `no_capable_node:<JSON harness array>` so readiness can name them.
 pub const NO_CAPABLE_NODE: &str = "no_capable_node";
 pub fn is_wait_reason(reason: &str) -> bool {
     matches!(reason, CEILING | UNCLASSIFIED | PROVIDER_REMOVED)
@@ -353,23 +353,7 @@ pub fn no_capable_node(required: &[String], advertised: &[String]) -> Option<Vec
 }
 /// The stored wait reason for [`NO_CAPABLE_NODE`], naming the missing harnesses.
 pub fn no_capable_node_reason(missing: &[String]) -> String {
-    format!("{NO_CAPABLE_NODE}:{}", missing.join(","))
-}
-/// The wait a placement pass records for its task: none once a candidate
-/// resolved; a missing route harness before any capacity ceiling, because no
-/// slot anywhere could serve the task; else the capacity refusal, if any.
-pub fn placement_wait(
-    resolved: bool,
-    no_capable: Option<&[String]>,
-    capacity: Option<&str>,
-) -> Option<String> {
-    if resolved {
-        return None;
-    }
-    match no_capable {
-        Some(missing) => Some(no_capable_node_reason(missing)),
-        None => capacity.map(str::to_owned),
-    }
+    format!("{NO_CAPABLE_NODE}:{}", serde_json::json!(missing))
 }
 /// [`no_capable_node`] against the inventories of enrolled (unrevoked) nodes.
 pub async fn unadvertised(
@@ -446,7 +430,13 @@ pub async fn show_task_wait(
 /// The readiness reason for a stored wait row.
 pub fn wait_reason_view(code: &str, provider: &str, class: &str) -> Value {
     if let Some(missing) = (code.strip_prefix(NO_CAPABLE_NODE)).and_then(|h| h.strip_prefix(':')) {
-        let harnesses: Vec<&str> = missing.split(',').filter(|h| !h.is_empty()).collect();
+        let harnesses: Vec<String> = serde_json::from_str(missing).unwrap_or_else(|_| {
+            missing
+                .split(',')
+                .filter(|h| !h.is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
         let message = format!(
             "No enrolled node advertises the {} harness this task's route requires, so no slot can serve it. AQ will offer the task when a node advertises one.",
             harnesses.join(" or ")
@@ -524,8 +514,7 @@ mod wait_tests {
         let required = names(&["opencode", "antigravity"]);
         let missing = no_capable_node(&required, &names(&["codex", "claude"])).unwrap();
         assert_eq!(missing, names(&["antigravity", "opencode"]));
-        // A full provider cell does not hide that no node can serve the route.
-        let reason = placement_wait(false, Some(&missing), Some(CEILING)).unwrap();
+        let reason = no_capable_node_reason(&missing);
         let view = wait_reason_view(&reason, "openai", "standard-medium");
         assert_eq!(view["code"], NO_CAPABLE_NODE);
         assert_eq!(
@@ -537,13 +526,8 @@ mod wait_tests {
         assert!(!message.contains("slot."), "{message}");
     }
     #[test]
-    fn capable_node_with_full_slots_waits_for_the_ceiling() {
-        let required = names(&["codex"]);
-        let advertised = names(&["codex", "claude"]);
-        assert_eq!(no_capable_node(&required, &advertised), None);
-        let reason = placement_wait(false, None, Some(CEILING)).unwrap();
-        assert_eq!(reason, CEILING);
-        let view = wait_reason_view(&reason, "openai", "standard-medium");
+    fn ceiling_reason_names_the_slot() {
+        let view = wait_reason_view(CEILING, "openai", "standard-medium");
         assert_eq!(view["code"], CEILING);
         assert!(
             view["message"]
@@ -553,14 +537,11 @@ mod wait_tests {
         );
     }
     #[test]
-    fn capable_node_with_a_free_slot_records_no_wait() {
+    fn one_advertised_harness_satisfies_the_route() {
         assert_eq!(
-            no_capable_node(&names(&["codex"]), &names(&["codex"])),
+            no_capable_node(&names(&["codex", "claude"]), &names(&["codex"])),
             None
         );
-        // Placed, or unplaced for a reason that is neither capacity nor capability.
-        assert_eq!(placement_wait(true, None, None), None);
-        assert_eq!(placement_wait(false, None, None), None);
         // A route that requires no harness never reports a missing one.
         assert_eq!(no_capable_node(&[], &[]), None);
     }

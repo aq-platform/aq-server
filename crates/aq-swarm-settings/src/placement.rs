@@ -81,61 +81,72 @@ async fn select_with_capacity(
         }
     }
     capacity.measure(input);
-    let policy = route_policy(input);
-    let required = policy
-        .map(|p| p.required_harnesses.clone())
-        .unwrap_or_default();
-    let mut unavailable = BTreeMap::new();
-    let mut first = None;
-    let mut wait = None;
-    // A candidate the route excludes is refused by the route, not by capacity:
-    // its full cell is no reason for this task to wait.
-    for candidate in launch.candidates.iter().filter(|c| routed(policy, c)) {
-        let cell = Cell {
-            provider: candidate.provider.clone(),
-            intelligence_class: input.project.intelligence_profile.clone(),
-        };
-        if let Some(reason) = capacity.reason(Some(&cell)) {
-            unavailable.insert(cell.provider.clone(), reason);
-            if first.is_none() {
-                first = Some(cell);
-                wait = Some(reason);
-            }
-        }
-    }
-    let mut outcome = rank(launch, input, &unavailable)?;
-    let missing = match outcome.resolved {
-        Some(_) => None,
-        None => admission::unadvertised(&mut tx, &required, input.now_ms as i64).await?,
+    let policy = input
+        .route
+        .as_ref()
+        .and_then(|route| route.balancing.as_ref())
+        .or_else(|| input.balancing.as_ref().map(|snapshot| &snapshot.policy));
+    let required = policy.map_or(&[][..], |policy| policy.required_harnesses.as_slice());
+    let class = &input.project.intelligence_profile;
+    let cell_for = |provider: String| Cell {
+        provider,
+        intelligence_class: class.clone(),
     };
-    let recorded = admission::placement_wait(outcome.resolved.is_some(), missing.as_deref(), wait);
-    if missing.is_some() {
-        // No node anywhere can serve the route, whatever slots are free.
-        first.get_or_insert_with(|| Cell {
-            provider: (launch.candidates.iter().find(|c| routed(policy, c)))
-                .map_or_else(|| "unknown".into(), |c| c.provider.clone()),
-            intelligence_class: input.project.intelligence_profile.clone(),
-        });
-    } else if let (None, Some(reason)) = (&outcome.resolved, wait) {
-        outcome.reason_codes = vec![reason.into()];
-    }
+    let blocked_cells: Vec<_> = launch
+        .candidates
+        .iter()
+        .filter(|c| routed(policy, c))
+        .filter_map(|candidate| {
+            let cell = cell_for(candidate.provider.clone());
+            capacity.reason(Some(&cell)).map(|reason| (cell, reason))
+        })
+        .collect();
+    let unavailable = blocked_cells
+        .iter()
+        .map(|(cell, reason)| (cell.provider.clone(), *reason))
+        .collect();
+    let mut outcome = rank(launch, input, &unavailable)?;
+    let wait = if outcome.resolved.is_none() {
+        if let Some(missing) =
+            admission::unadvertised(&mut tx, required, input.now_ms as i64).await?
+        {
+            outcome.reason_codes = vec![admission::NO_CAPABLE_NODE.into()];
+            Some((
+                cell_for("unknown".into()),
+                admission::no_capable_node_reason(&missing),
+            ))
+        } else {
+            let blocked = blocked_cells.into_iter().find(|(cell, reason)| {
+                // A full cell explains the wait only if the route has an otherwise eligible composition in it.
+                *reason != admission::CEILING
+                    || outcome.traces.iter().any(|trace| {
+                        trace.provider == cell.provider
+                            && trace
+                                .reason_codes
+                                .first()
+                                .is_some_and(|code| code == *reason)
+                    })
+            });
+            blocked.map(|(cell, reason)| {
+                outcome.reason_codes = vec![reason.into()];
+                (cell, reason.into())
+            })
+        }
+    } else {
+        None
+    };
     admission::record_wait(
         &mut tx,
         input.project.lineage.task_id,
-        first.as_ref(),
+        wait.as_ref().map(|(cell, _)| cell),
         input.now_ms as i64,
-        recorded.as_deref(),
+        wait.as_ref().map(|(_, reason)| reason.as_str()),
     )
     .await?;
     tx.commit().await?;
     Ok(outcome)
 }
 
-/// The balancing policy ranking applies: the route's, else the Settings policy.
-fn route_policy(input: &SelectionInputs) -> Option<&aq_selection::BalancingPolicy> {
-    (input.route.as_ref().and_then(|r| r.balancing.as_ref()))
-        .or_else(|| input.balancing.as_ref().map(|s| &s.policy))
-}
 /// Whether the route's required harnesses and providers admit `candidate`.
 fn routed(
     policy: Option<&aq_selection::BalancingPolicy>,

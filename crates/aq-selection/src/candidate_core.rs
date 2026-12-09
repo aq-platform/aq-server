@@ -139,16 +139,13 @@ pub(crate) fn evaluate(
     for candidate in &profile.candidates {
         context.candidate_rows(candidate, &harnesses, &mut rows)?;
     }
-    for row in &mut rows {
-        if row.choice.is_some()
-            && let Some(reason) = unavailable.get(&row.trace.provider)
-        {
-            row.choice = None;
-            row.trace.state = CandidateState::Unavailable;
-            row.trace.reason_codes = vec![(*reason).into()];
-        }
-    }
-    rank(rows, input.route, input.balancing, input.now_ms)
+    rank(
+        rows,
+        input.route,
+        input.balancing,
+        input.now_ms,
+        unavailable,
+    )
 }
 
 impl Evaluation<'_> {

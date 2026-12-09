@@ -1187,9 +1187,9 @@ async fn no_capable_node_is_reported_instead_of_a_slot_wait(x: &Fixture, id: Uui
         .unwrap()
         .expect("no node advertises codex");
     assert_eq!(missing, required);
-    let reason = admission::placement_wait(false, Some(&missing), Some(admission::CEILING));
+    let reason = admission::no_capable_node_reason(&missing);
     sqlx::query("INSERT INTO swarm_waiting(task_id,provider,intelligence_class,reason,observed_at_ms,expires_at_ms) VALUES($1,'openai','standard-high',$2,0,$3) ON CONFLICT(task_id) DO UPDATE SET reason=EXCLUDED.reason,expires_at_ms=EXCLUDED.expires_at_ms")
-        .bind(id).bind(reason.unwrap()).bind(i64::MAX).execute(&pool).await.unwrap();
+        .bind(id).bind(reason).bind(i64::MAX).execute(&pool).await.unwrap();
     let queued = x.work(id).await;
     assert_eq!(queued["readiness"]["state"], "waiting");
     let shown = &queued["readiness"]["reasons"][0];

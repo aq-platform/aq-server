@@ -691,21 +691,79 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
 }
 
 /// A current owner route (`task.route.set` stores `i: any`) limits the harnesses: the
-/// preferred open cell on another harness is not chosen, and with no capacity on the
-/// required harness the task waits instead of taking the alternate.
+/// scheduler uses the routed harness when it has room, waits for its full cell, or
+/// reports that no node advertises the harnesses the route requires.
 #[tokio::test]
 async fn provider_capacity_honors_a_current_owner_harness_route() {
-    let owner = |h: &str| json!({"c":"standard-high","h":[h],"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    use aq_swarm_settings::admission::{CEILING, NO_CAPABLE_NODE};
+
+    let owner = |harnesses: &[&str]| json!({"c":"standard-high","h":harnesses,"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
     let c = two_provider_capacity_case().await;
-    *c.metadata.lock().unwrap() = json!({"aq:route": owner("claude")});
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner(&["claude"])});
     limits(&c, 1, 1).await;
     provider_offer(&c, "anthropic", "model-b").await;
     drop(c);
 
-    let c = two_provider_capacity_case().await;
-    *c.metadata.lock().unwrap() = json!({"aq:route": owner("opencode")});
-    limits(&c, 0, 1).await;
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pool = &c.env.env.pool;
+    let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let capacity = format!("/api/projects/{project}/admission-capacity");
+    let read = async |path: &str| {
+        let (status, body) =
+            crate::common::selection::call(&c.env.env.app, path, None, "owner@localhost").await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+
+    // Occupy the only slot in the Gemini provider/class cell from a separate node.
+    limits(&c, 1, 1).await;
+    let node = crate::common::sealed::node(pool).await;
+    let reservation = Uuid::new_v4();
+    sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,$5,'preparing','Preparing',1,1)")
+        .bind(reservation).bind(c.env.actor).bind(node).bind(project)
+        .bind(json!({"provider":"fixture-a","intelligence_class":"standard-high"}))
+        .execute(pool).await.unwrap();
+
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner(&["opencode", "antigravity"])});
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert_eq!(attempts(&c).await, 0);
+    let missing = read(&work).await;
+    assert_eq!(
+        missing["data"]["readiness"]["state"], "waiting",
+        "{missing}"
+    );
+    let reason = &missing["data"]["readiness"]["reasons"][0];
+    assert_eq!(reason["code"], NO_CAPABLE_NODE);
+    assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
+    assert_eq!(read(&capacity).await["candidate_count"], 0);
+    assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
+
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner(&[roles::HARNESS])});
+    c.request.operation_id = Uuid::new_v4();
     assert_capacity_wait(&c).await;
+    let full = read(&work).await;
+    assert_eq!(full["data"]["readiness"]["reasons"][0]["code"], CEILING);
+    assert!(decisions().contains(&(Some(task), "admission_wait".into())));
+
+    sqlx::query("UPDATE manual_agent_sessions SET status='stopped',stopped_at_ms=2 WHERE id=$1")
+        .bind(reservation)
+        .execute(pool)
+        .await
+        .unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "fixture-a", "model-a").await;
+    let wait: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_waiting WHERE task_id=$1)")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!wait, "placement clears the previous capacity wait");
 }
 
 #[tokio::test]
