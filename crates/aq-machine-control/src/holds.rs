@@ -46,6 +46,9 @@ pub fn phrase(code: &str) -> String {
             "the catalog retry policy's lineage time limit is reached"
         }
         "never_granted_retry_bound_exhausted" => "too many of its offers were never granted",
+        "independent_delivery_pending" => {
+            "an independent delivery decision is completing it through its stopped attempt's claim"
+        }
         "replacement_project_revision_changed" => {
             "the project binding changed beyond which nodes may run it since its last attempt, whose input a retry would reuse (an owner retry with fresh=true starts it again from the project's current source)"
         }

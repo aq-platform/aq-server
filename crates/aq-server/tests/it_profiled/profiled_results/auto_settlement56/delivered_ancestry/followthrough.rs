@@ -77,7 +77,11 @@ async fn task_25a7152b_releases_the_changed_head_hold_after_protected_main_ci() 
     use aq_delivery::commands::PR_HEAD_HOLD;
 
     let held = Box::pin(granted()).await;
-    path_proof::history(&held, path_proof::LaterPath::Edited, false);
+    path_proof::history(
+        &held,
+        path_proof::LaterPath::Edited,
+        path_proof::Evidence::Complete,
+    );
     held.refused(
         held.receipt(Uuid::new_v4(), 0),
         "an original path changed on published main",
@@ -286,13 +290,13 @@ async fn supervisor_reuses_exact_attestation_and_recovers_a_lost_graph_answer() 
     assert_eq!(lookups[0]["idempotency_key"], written["idempotency_key"]);
 }
 
-struct Forge {
-    head: Arc<Mutex<String>>,
-    status_head: Arc<Mutex<String>>,
+pub(super) struct Forge {
+    pub(super) head: Arc<Mutex<String>>,
+    pub(super) status_head: Arc<Mutex<String>>,
     check_reads: Arc<AtomicUsize>,
 }
 
-async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
+pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     use aq_delivery::github::{DeliveryConfig, GitHubAppConfig, Installation};
     use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::LineEnding};
     let source = admitted(&held.env).await;
@@ -715,6 +719,9 @@ impl AdmissionListeners {
             self.http
                 .post(format!("{}/v1/worker/diagnostics", self.worker))
                 .bearer_auth(credential)
+                .header("x-aq-receiver-id", "hosted")
+                .header("x-aq-receiver-version", "2")
+                .header("x-aq-receiver-features", "receiver_update_v1")
                 .json(&body),
         )
         .await
@@ -916,12 +923,15 @@ async fn admission_relief() {
     assert!(!env.holds_task().await);
     assert_eq!(held.decision().await.as_deref(), Some("completed"));
     assert_eq!(held.receipts().await, 1);
-    assert!(
+    let cleared =
         aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .pop()
+            .unwrap();
+    assert_eq!(cleared.project.artifacts_needed, 0);
+    assert_eq!(cleared.server.artifacts_needed, 0);
+    assert!(cleared.candidates.is_empty());
     let saved = ledger(&pool).await;
     let actions: Vec<_> = saved.findings.values().flat_map(|f| &f.actions).collect();
     assert_eq!(actions.len(), 1);

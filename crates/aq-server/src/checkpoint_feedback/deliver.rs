@@ -1,9 +1,12 @@
 //! Durable delivery of queued owner feedback to the project supervisor.
 use crate::{
     AppState,
-    agent_access::{questions::QuestionError, supervisor_conversation::system_message_in},
+    agent_access::{
+        questions::QuestionError,
+        supervisor_conversation::{system_message_in, system_message_with_operation},
+    },
 };
-use aq_wait_engine::question::comment_intent;
+use aq_wait_engine::question::{CheckpointAction, comment_intent};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -11,46 +14,69 @@ use uuid::Uuid;
 const QUOTE_BYTES: usize = 8192;
 const QUESTION_BYTES: usize = 1024;
 
-/// Queued feedback for `decision` has nothing left to decide once the
-/// question is answered, by a comment or by the owner directly.
+/// Queue re-evaluation of the reviewed revision and settle any pending
+/// feedback in the transaction that writes the answer. Returns whether this
+/// answer queued a checkpoint wake.
 pub(crate) async fn settle_answered(
     tx: &mut Transaction<'_, Postgres>,
     decision: Uuid,
+    action: Option<CheckpointAction>,
     at_ms: u64,
-) -> Result<(), QuestionError> {
+) -> Result<bool, QuestionError> {
     let checkpoint = sqlx::query(
-        "SELECT d.project_id,d.task_id,d.decision_revision,c.report_id,c.report_revision
+        "SELECT d.project_id,d.task_id,d.decision_revision,c.report_id,c.report_revision,p.result_id,o.outcome
          FROM question_checkpoints c JOIN question_decisions d USING(decision_id)
+         JOIN result_revision_pins p USING(report_id,report_revision)
+         LEFT JOIN checkpoint_comment_outcomes o ON o.decision_id=d.decision_id AND o.operation_id=d.answer_operation_id
          WHERE c.decision_id=$1 AND d.state='answered'",
     )
     .bind(decision)
     .fetch_optional(&mut **tx)
     .await?;
     let Some(checkpoint) = checkpoint else {
-        return Ok(());
+        return Ok(false);
     };
     let task: Uuid = checkpoint.get("task_id");
     let revision: i64 = checkpoint.get("decision_revision");
     let report: Uuid = checkpoint.get("report_id");
+    let result: Uuid = checkpoint.get("result_id");
     let result_revision: String = checkpoint.get("report_revision");
+    let action = match (action, checkpoint.get::<Option<&str>, _>("outcome")) {
+        (Some(CheckpointAction::Approve), _) | (None, Some("approved")) => "approve",
+        (Some(CheckpointAction::RequestChanges), _) | (None, Some("changes_requested")) => {
+            "request_changes"
+        }
+        (None, _) => "unclassified",
+    };
     let body = format!(
         "Checkpoint answer recorded for task {task}, decision {decision}, revision {revision}. \
-         Reviewed report {report}, revision {result_revision}. Read the recorded answer and current task claim. \
+         Reviewed report {report}, revision {result_revision}, result {result}. Checkpoint action: {action}. \
+         Read the recorded answer and current task claim. \
          Apply the answer to that reviewed revision. Route requested changes to the current holder. \
          If a stopped attempt still holds the task, reconcile its effects and retained source before settlement or continuation."
     );
-    // The caller holds the decision row lock. Replays return the original answer
-    // before this point, and a transaction rollback removes the wake as well.
-    system_message_in(tx, Some(checkpoint.get("project_id")), &body, at_ms)
-        .await
-        .map_err(|_| QuestionError("internal"))?;
-
+    // Match the delivery worker's lock order: feedback rows before the inbox.
     sqlx::query("UPDATE checkpoint_feedback_deliveries SET state='skipped',settled_at_ms=$2 WHERE decision_id=$1 AND state='queued'")
         .bind(decision)
         .bind(i64::try_from(at_ms).unwrap_or(i64::MAX))
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    // The decision row lock serializes answers. The inbox operation names the
+    // committed answer revision independently of the channel's operation ID.
+    let operation = Uuid::new_v5(
+        &decision,
+        format!("checkpoint-answer-wake:{task}:{revision}").as_bytes(),
+    );
+    system_message_with_operation(
+        tx,
+        Some(checkpoint.get("project_id")),
+        &body,
+        at_ms,
+        operation,
+    )
+    .await
+    .map_err(|_| QuestionError("internal"))?;
+    Ok(true)
 }
 
 fn bounded(text: &str, max: usize) -> &str {

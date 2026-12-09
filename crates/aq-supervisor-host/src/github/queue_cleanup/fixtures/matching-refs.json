@@ -1,0 +1,12 @@
+[
+  {
+    "ref": "refs/heads/gh-readonly-queue/main/pr-627-4d01703a020614161d05bfad3bea51d7c10ddd2c",
+    "node_id": "REF_kwDOVdXwCNoAUXJlZnMvaGVhZHMvZ2gtcmVhZG9ubHktcXVldWUvbWFpbi9wci02MjctNGQwMTcwM2EwMjA2MTQxNjFkMDViZmFkM2JlYTUxZDdjMTBkZGQyYw",
+    "url": "https://api.github.com/repos/aq-platform/aq-server/git/refs/heads/gh-readonly-queue/main/pr-627-4d01703a020614161d05bfad3bea51d7c10ddd2c",
+    "object": {
+      "sha": "304f5fb02d0e10806a4c7ef9c5dac5c61fbf927b",
+      "type": "commit",
+      "url": "https://api.github.com/repos/aq-platform/aq-server/git/commits/304f5fb02d0e10806a4c7ef9c5dac5c61fbf927b"
+    }
+  }
+]

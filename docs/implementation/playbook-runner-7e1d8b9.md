@@ -106,6 +106,10 @@ activations answers `NotFound` instead of activating. Reproducer: phase 2
 (`aq-playbook-authoring::complete::rollback`) is not affected: it installs
 the saved artifact before activating it.
 
+Resolved by task c0918eeb: the binding rollback now installs a disposed
+target again from bytes the ledger keeps for every recorded stack entry
+(see `docs/implementation/D9.md`, "Rollback artifacts"). Original note:
+
 Prerequisite before activating this runner where deep binding rollbacks
 matter: either the binding rollback re-installs the target (the artifact
 bytes must then be kept by the server), or `artifact_keep` is made

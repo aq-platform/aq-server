@@ -72,6 +72,23 @@ async fn owner_pass(
 ) -> Result<Json<Value>> {
     let rt = runtime(state)?;
     let actor = ActorPin::observe(state, user).await?;
+    // Worker reports pin the import operation, which is also the receipt ID.
+    // Resolve either ID within the project, then use the canonical transfer ID
+    // for every authority check, lock and staging path.
+    let id = sqlx::query_scalar(
+        "SELECT t.transfer_id FROM source_transfers t
+         JOIN execution_attempts a USING(attempt_id)
+         LEFT JOIN profiled_launches l USING(attempt_id)
+         WHERE (t.transfer_id=$1 OR t.import_operation_id=$1)
+           AND COALESCE(l.launch_manifest#>>'{bindings,project_id}',a.state#>>'{offer,spec,project_id}')=$2::text
+         ORDER BY (t.transfer_id=$1) DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(project.to_string())
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(internal)?
+    .ok_or_else(|| AppError::NotFound("source transfer or import operation not found".into()))?;
     let import = Import {
         state,
         principal: Principal::Owner(&actor, project),

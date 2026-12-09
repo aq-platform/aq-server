@@ -93,7 +93,8 @@ async fn projects(pool: &PgPool, owner: &Owner<'_>) -> Result<Vec<ProjectBinding
         "SELECT COALESCE((SELECT jsonb_agg(p ORDER BY p.id) FROM (
             SELECT project_id AS id, binding->>'graph_workspace_id' AS workspace_id,
                    binding->>'name' AS name, revision, binding->>'graph_adapter_reference' AS graph_adapter
-            FROM project_execution_bindings ORDER BY project_id LIMIT $5
+            FROM project_execution_bindings b WHERE to_jsonb(b)->>'deleted' IS NULL
+            ORDER BY project_id LIMIT $5
          ) p), '[]') FROM users
          WHERE id=$1 AND role='owner' AND email=$2
            AND issuer IS NOT DISTINCT FROM $3 AND subject IS NOT DISTINCT FROM $4",

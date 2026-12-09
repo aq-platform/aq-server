@@ -36,7 +36,7 @@ async fn a_retained_checkpoint_publishes_its_exact_candidate_under_the_forge_lea
     let oid = json!({"algorithm":"sha1","hex":id.head});
     let lease = sha('b');
     let expected = json!({"candidate_id":candidate_id,"target":task_branch(TASK),
-        "expected_old":{"algorithm":"sha1","hex":lease}});
+        "expected_old":{"algorithm":"sha1","hex":lease},"update":"replace"});
     let bad = Arc::new(Mutex::new(false));
     let changed = bad.clone();
     let git = FakeGit::start(move |r| match r["operation"].as_str().unwrap() {

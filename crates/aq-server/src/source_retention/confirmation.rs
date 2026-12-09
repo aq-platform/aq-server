@@ -30,8 +30,10 @@ async fn load_for_report_locked(
             "source receipt is not pinned by the recorded result",
         ));
     }
-    let row = sqlx::query("SELECT transfer_id,node_id,attempt_id,repository_id,artifact_id,manifest,state,receipt,central_receipt FROM source_transfers WHERE import_operation_id=$1 AND attempt_id=$2 FOR SHARE")
-        .bind(operation).bind(report.binding.attempt_id).fetch_optional(&mut **tx).await.map_err(internal)?
+    let row = sqlx::query("SELECT transfer_id,node_id,attempt_id,repository_id,artifact_id,manifest,state,receipt,central_receipt
+         FROM source_transfers WHERE import_operation_id=$1 AND attempt_id=$2 AND node_id=$3 FOR SHARE")
+        .bind(operation).bind(report.binding.attempt_id).bind(report.identity.node_id)
+        .fetch_optional(&mut **tx).await.map_err(internal)?
         .ok_or_else(|| conflict("source owner acknowledgement is unavailable"))?;
     if row.get::<String, _>("state") != "retained" {
         return Err(conflict("source owner acknowledgement is not retained"));
@@ -39,10 +41,16 @@ async fn load_for_report_locked(
     let manifest: TransferManifest =
         serde_json::from_value(row.get("manifest")).map_err(internal)?;
     manifest.validate().map_err(internal)?;
-    let receipt: CentralRetentionReceipt =
-        serde_json::from_value(row.get("receipt")).map_err(internal)?;
+    let missing_receipt = || conflict("source owner acknowledgement is incomplete");
+    let receipt: CentralRetentionReceipt = serde_json::from_value(
+        row.get::<Option<Value>, _>("receipt")
+            .ok_or_else(missing_receipt)?,
+    )
+    .map_err(internal)?;
     receipt.validate().map_err(internal)?;
-    let acknowledgement: Value = row.get("central_receipt");
+    let acknowledgement = row
+        .get::<Option<Value>, _>("central_receipt")
+        .ok_or_else(missing_receipt)?;
     let confirmation = RecordedSourceConfirmation {
         manifest,
         receipt,
@@ -61,11 +69,12 @@ impl RecordedSourceConfirmation {
         source: &SourceAdmission,
     ) -> Result<()> {
         // Check the owner row, public acknowledgement and recorded worker result together.
-        let bound = self.matches_assignment(row, binding) && self.matches_source(source);
-        let retained = self.matches_row(row) && self.matches_receipt(operation);
-        if !bound {
-            return Err(conflict("source receipt does not match the result binding"));
+        if !self.matches_assignment(row, binding) || !self.matches_source(source) {
+            return Err(conflict(
+                "source receipt belongs to another assignment or source",
+            ));
         }
+        let retained = self.matches_row(row) && self.matches_receipt(operation);
         if !retained {
             return Err(AppError::Internal);
         }

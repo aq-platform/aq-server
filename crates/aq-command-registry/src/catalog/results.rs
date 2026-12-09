@@ -73,6 +73,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     read(
+        "result.delivery.independent.show",
+        op::RESULT_READ,
+        TargetRule::Own,
+        "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled), or the recorded decision and its native settlement",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent",
+        &[],
+    ))),
+    owner_write(
+        "result.delivery.independent.accept",
+        "result.delivery.independent.accept",
+        "Decide that independently delivered work on the latest synced protected main fulfills the task a stopped attempt still holds, whatever that attempt's outcome: AQ checks the claim and generation, gates, ancestry and survival of the delivered change, reconciles the attempt's effects, then records the attempt's disposition with the task's guarded Graph completion; the original report and source are kept and no replacement starts",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation","task_version","published_head","delivered_base","delivered_head","commands","acceptance","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this decision; repeat the same request to replay it"},"attempt_id":{"type":"string","format":"uuid","description":"The stopped attempt that holds the task"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's assignment generation, as result.delivery.independent.show and attempt.show read it"},"task_version":{"type":"integer","minimum":1,"description":"The current task version the acceptance was judged at"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The latest synced protected main commit"},"delivered_base":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit the delivered change applies to, a strict ancestor of delivered_head"},"delivered_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit that carries the delivered change, in published_head's history"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}},"description":"CI commands run on exactly published_head"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence keyed by each pinned acceptance criterion ID"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why the delivered work fulfills the task, recorded with your identity"}}}"#,
+        ),
+    ),
+    read(
         "result.publication.show",
         op::RESULT_READ,
         TargetRule::Own,
