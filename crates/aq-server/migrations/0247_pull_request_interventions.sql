@@ -17,4 +17,4 @@ CREATE TABLE pull_request_interventions (
     recorded_at_ms BIGINT NOT NULL CHECK(recorded_at_ms > 0)
 );
 CREATE INDEX pull_request_interventions_tasks ON pull_request_interventions USING GIN(task_ids);
-UPDATE meta SET value='245' WHERE key='state_format_version';
+UPDATE meta SET value='247' WHERE key='state_format_version';

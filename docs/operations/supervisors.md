@@ -486,7 +486,9 @@ merge wait completes as `no_pull_request` for a close or `not_mergeable` with
 Each call to GitHub writes a `command_audit` row (`command: pull_request.close` or
 `pull_request.dequeue`, the supervisor action log for the global supervisor).
 The row holds the reason, the repository and number, the forge's answer and
-the settlement. A forge refusal is recorded too, as `deny` with
+the settlement under `target`. The command layer also writes its own row for
+the call, with the same command and an empty `target`. Select the
+intervention's row with `target ? 'action'`. A forge refusal is recorded too, as `deny` with
 `forge_refused`, `forge_unavailable` or `pull_request_not_found`. A
 successful call also keeps a receipt in `pull_request_interventions`. The
 backing tasks show it in `task.work` under `pull_request_interventions`, their

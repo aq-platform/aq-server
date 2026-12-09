@@ -315,8 +315,10 @@ enabled=true
         self.forge.lock().unwrap().calls.clone()
     }
 
+    /// The intervention's own audit rows. The command layer also audits each
+    /// call under the same command and grant, with an empty target.
     async fn audits(&self, command: &str) -> Vec<Value> {
-        sqlx::query_scalar("SELECT to_jsonb(a) FROM command_audit a WHERE command=$1 AND grant_operation='pull_request.admin' ORDER BY recorded_at_ms,audit_id")
+        sqlx::query_scalar("SELECT to_jsonb(a) FROM command_audit a WHERE command=$1 AND grant_operation='pull_request.admin' AND target ? 'action' ORDER BY recorded_at_ms,audit_id")
             .bind(command)
             .fetch_all(&self.pool)
             .await
@@ -511,7 +513,7 @@ async fn global_supervisor_dequeues_and_a_project_supervisor_or_missing_reason_i
         assert_eq!(history[0]["action"], "dequeue");
         assert_eq!(history[0]["reason"], reason);
         // The global supervisor's action log shows it with the reason.
-        let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin'")
+        let logged: Value = sqlx::query_scalar("SELECT to_jsonb(a) FROM supervisor_actions a WHERE command='pull_request.dequeue' AND grant_operation='pull_request.admin' AND target ? 'action'")
             .fetch_one(&f.pool).await.unwrap();
         assert_eq!(logged["decision"], "allow");
         assert_eq!(logged["target"]["reason"], reason);
