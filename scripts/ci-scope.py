@@ -56,39 +56,48 @@ FULL_ONLY = {"smoke (built images)", "real daemon and standalone synthetic worke
              "distributed recovery failure matrix", "update lifecycle suite"}
 
 
-def covered(sha, run, jobs):
-    """Whether `run`, the merge queue's CI run, passed every suite on exactly `sha`.
+def queue_left(sha, run, jobs):
+    """What `run`, the merge queue's CI run on exactly `sha`, left for the push to main.
 
-    The queue tests the commit that then becomes main, so the push to main has
-    nothing left to test.
+    The queue tests the commit that then becomes main. `set()`: it passed every
+    suite. `FULL_ONLY`: it passed all but those, which it skipped. `None`: it
+    proves neither, so the push runs everything.
     """
-    names = {job["name"] for job in jobs}
-    return ((run["head_sha"], run["event"], run["conclusion"], run["path"].split("@", 1)[0])
-            == (sha, "merge_group", "success", ".github/workflows/ci.yml")
-            and FULL_ONLY <= names and all(job["conclusion"] == "success" for job in jobs))
+    if ((run["head_sha"], run["event"], run["conclusion"], run["path"].split("@", 1)[0])
+            != (sha, "merge_group", "success", ".github/workflows/ci.yml")):
+        return None
+    result = {job["name"]: job["conclusion"] for job in jobs}
+    skipped = {name for name, conclusion in result.items() if conclusion != "success"}
+    if (not FULL_ONLY <= result.keys() or skipped not in (set(), FULL_ONLY)
+            or any(result[name] != "skipped" for name in skipped)):
+        return None
+    return skipped
 
 
-def queue_covered(sha):
-    """Ask GitHub. Any doubt (no token, no run, an API error) means not covered."""
+def queue_run_left(sha):
+    """Ask GitHub. Any doubt (no token, no run, an API error) means run everything."""
     repo = os.environ.get("GITHUB_REPOSITORY")
     if not sha or not repo or not os.environ.get("GH_TOKEN"):
-        return False
+        return None
     try:
         def api(path):
             return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/{path}"]))
         runs = api(f"runs?head_sha={sha}&event=merge_group&status=success&per_page=20")["workflow_runs"]
-        return any(covered(sha, run, api(f"runs/{run['id']}/jobs?per_page=100")["jobs"]) for run in runs)
+        left = [queue_left(sha, run, api(f"runs/{run['id']}/jobs?per_page=100")["jobs"]) for run in runs]
+        return min((jobs for jobs in left if jobs is not None), key=len, default=None)
     except (subprocess.CalledProcessError, OSError, KeyError, ValueError):
-        return False
+        return None
 
 
 def main():
     scope, domains = "full", []
     event = os.environ["GITHUB_EVENT_NAME"]
-    if event == "push" and queue_covered(os.environ.get("GITHUB_SHA")):
-        # Selects no suite, as a documentation change does.
-        print("The merge queue already passed every suite on this commit.")
-        scope = "docs"
+    images = False
+    left = queue_run_left(os.environ.get("GITHUB_SHA")) if event == "push" else None
+    if left is not None:
+        # Selects no Rust suite, as a documentation change does.
+        print("The merge queue passed this commit; left for main:", sorted(left) or "nothing")
+        scope, images = "docs", bool(left)
     if event in ("merge_group", "pull_request"):
         base = os.environ["BASE_SHA"]
         # A queued entry's base can itself include earlier entries.
@@ -104,7 +113,8 @@ def main():
             scope, domains = "full", []
     print(f"CI selection for {event}: {scope} {' '.join(domains)}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"scope={scope}", f"domains={' '.join(domains)}", sep="\n", file=output)
+        print(f"scope={scope}", f"domains={' '.join(domains)}", f"images={str(images).lower()}",
+              sep="\n", file=output)
 
 
 if __name__ == "__main__":
