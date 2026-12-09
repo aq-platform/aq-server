@@ -426,6 +426,63 @@ async fn admitted_automatic_completion_cannot_be_terminally_disposed() {
     }
 }
 
+/// Owner decision 2026-12-09: a stopped attempt nothing can settle does not keep its task
+/// for good. Hold expiry abandons it, also past a publication whose outcome stayed unknown,
+/// which the owner's own command refuses.
+#[tokio::test]
+async fn hold_expiry_releases_a_stopped_attempt_nothing_settles() {
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    let pool = f.db.pool().await;
+    let stopped_at: i64 = sqlx::query_scalar("SELECT (convert_from(receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint FROM profiled_stopped_receipts WHERE attempt_id=$1")
+        .bind(attempt).fetch_one(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_delivery_evidence(attempt_id,source_operation_id,state,evidence,recorded_at_ms) VALUES($1,$2,'indeterminate','{}',$3)")
+        .bind(attempt).bind(Uuid::new_v4()).bind(stopped_at).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        call(&f, attempt, "POST", json!(request()), "owner@localhost")
+            .await
+            .0,
+        409,
+        "the owner's command still refuses an unknown publication"
+    );
+    assert!(
+        disposition::expire(&f.state, f.actor, stopped_at - 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "not yet expired"
+    );
+    assert!(held(&f, attempt).await);
+    assert_eq!(
+        disposition::expire(&f.state, f.actor, stopped_at)
+            .await
+            .unwrap(),
+        [f.selection.lineage.task_id]
+    );
+    assert!(!held(&f, attempt).await);
+    let reason: String = sqlx::query_scalar(
+        "SELECT receipt->>'reason' FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, disposition::HOLD_EXPIRED);
+    assert!(
+        disposition::expire(&f.state, f.actor, stopped_at)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a released attempt is not looked at again"
+    );
+}
+
 /// R6, W83: an operator release of the task's claim (here the owner's disposition of its
 /// stopped attempt) clears the task's hold in the task view and the swarm read alike.
 #[tokio::test]
