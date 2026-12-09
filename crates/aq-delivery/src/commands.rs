@@ -654,13 +654,13 @@ impl Delivery {
         pr: u64,
         guard: MergeGuard<'_>,
     ) -> Step {
-<<<<<<< HEAD
-        if let MergeAttempt::Unconfirmed(step) = self
-            .merge_on_github(scope.target, pr, guard, &mut MergeObservation::default())
-=======
         match self
-            .merge_on_github(scope.target, (scope.operation, pr), guard)
->>>>>>> refs/remotes/central/main
+            .merge_on_github(
+                scope.target,
+                (scope.operation, pr),
+                guard,
+                &mut MergeObservation::default(),
+            )
             .await
         {
             MergeAttempt::Confirmed(_) => {}

@@ -683,6 +683,14 @@ async fn owner_reads_actual_launch_backoff_then_clears_it_without_scheduling() {
         stalled["hold_observation"].get("next_retry_at_ms"),
         Some(&Value::Null)
     );
+
+    // A different attempt holding the task fences the released attempt's stall.
+    sqlx::query("UPDATE execution_attempts SET holds_task=true WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(x.work(x.held()).await.get("hold_observation").is_none());
 }
 
 #[test]

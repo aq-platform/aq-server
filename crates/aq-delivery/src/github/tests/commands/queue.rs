@@ -441,21 +441,23 @@ async fn queue_observation_requires_a_live_entry_on_the_exact_head() {
         &format!("forge-{}", Uuid::new_v4()),
         Utc::now() + Span::hours(1),
     );
-    for (head, live, expected_position) in [
-        (sha('a'), true, Some(3)),
-        (sha('b'), true, None),
-        (sha('a'), false, None),
+    for (head, entry_head, expected_position) in [
+        (sha('a'), Some(sha('a')), Some(3)),
+        (sha('b'), Some(sha('a')), None),
+        (sha('a'), Some(sha('b')), None),
+        (sha('a'), None, None),
     ] {
         mock.reply(200, vec![], pull(7, json!({})));
         let mut look = queue_look(
             true,
-            live.then_some("AWAITING_CHECKS"),
+            entry_head.as_ref().map(|_| "AWAITING_CHECKS"),
             Some(("AddedToMergeQueueEvent", "", AFTER)),
         );
         let pr = &mut look["data"]["repository"]["pullRequest"];
         pr["headRefOid"] = json!(head);
-        if live {
+        if let Some(entry_head) = entry_head {
             pr["mergeQueueEntry"]["position"] = json!(3);
+            pr["mergeQueueEntry"]["headCommit"] = json!({"oid": entry_head});
         }
         mock.reply(200, vec![], look);
         let mut observation = crate::policy::MergeObservation::default();
@@ -466,10 +468,7 @@ async fn queue_observation_requires_a_live_entry_on_the_exact_head() {
                 MergeMethod::Merge,
                 &sha('a'),
                 "main",
-                QueueWait {
-                    since_ms: SINCE_MS,
-                    give_up: false,
-                },
+                recorded(false, None),
                 &mut observation,
             )
             .await
@@ -478,6 +477,47 @@ async fn queue_observation_requires_a_live_entry_on_the_exact_head() {
         assert_eq!(
             observation.queue_entry.and_then(|entry| entry.position),
             expected_position
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_enqueue_reports_position_and_time_from_the_same_entry() {
+    let (app, mock) = app().await;
+    mock.token(
+        &format!("forge-{}", Uuid::new_v4()),
+        Utc::now() + Span::hours(1),
+    );
+    for (entry_head, expected) in [
+        (
+            sha('a'),
+            crate::policy::MergeOutcome::Enqueued {
+                enqueued_at_ms: ENQUEUED_MS,
+            },
+        ),
+        (sha('b'), crate::policy::MergeOutcome::Queued),
+    ] {
+        queued(&mock, None, None);
+        mock.reply(200, vec![], json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+            "state": "QUEUED", "position": 4, "enqueuedAt": ENQUEUED_AT, "headCommit": {"oid": entry_head}
+        }}}}));
+        let mut observation = crate::policy::MergeObservation::default();
+        let outcome = app
+            .merge_observed(
+                &target().github,
+                7,
+                MergeMethod::Merge,
+                &sha('a'),
+                "main",
+                recorded(false, None),
+                &mut observation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            observation.queue_entry.map(|entry| entry.position),
+            (entry_head == sha('a')).then_some(Some(4))
         );
     }
 }

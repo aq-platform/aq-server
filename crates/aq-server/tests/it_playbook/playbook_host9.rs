@@ -4434,7 +4434,10 @@ mod delivery {
             assert_eq!(facts["pull_request"]["state"], "open");
             assert_eq!(
                 *fake.log.lock().unwrap(),
-                [format!("update-branch 7 {}", oid('a'))]
+                [
+                    format!("update-branch 7 {}", oid('a')),
+                    format!("observe {}", aq_delivery::commands::task_branch(task)),
+                ]
             );
         }
 

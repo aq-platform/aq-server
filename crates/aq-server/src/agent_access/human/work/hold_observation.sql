@@ -127,7 +127,9 @@ SELECT h.report_id, h.attempt_id, h.session_id, h.finished_at_ms, h.result_at_ms
         JOIN execution_attempts a ON a.attempt_id=hold.attempt_id AND a.task_id=hold.task_id
         JOIN profiled_authority_hot hot ON hot.attempt_id=a.attempt_id
        WHERE hold.task_id=$2 AND hold.project_id=$1
-         AND (a.attempt_id=h.attempt_id OR NOT a.holds_task)
+         AND (a.attempt_id=h.attempt_id OR
+              NOT a.holds_task AND NOT EXISTS (SELECT 1 FROM execution_attempts current
+                                               WHERE current.task_id=$2 AND current.holds_task))
          AND a.state#>>'{offer,manifest,bindings,project_id}'=$1::uuid::text
          AND hot.state#>>'{stop,kind}' IN ('stopped','not_started')
          AND hold.reason IN ('lineage_retry_budget_exhausted','lineage_cost_budget_exhausted',

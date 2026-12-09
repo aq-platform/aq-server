@@ -432,13 +432,6 @@ impl Delivery {
             return Some(Completion::closed());
         }
         self.accept_head(target, request, initial).await;
-<<<<<<< HEAD
-        if let Some(head) = request.head()
-            && request.matches(initial, &target.default_branch, head)
-        {
-            seen.hold_head = Some(head.to_owned());
-        }
-=======
         // Exact results and recorded refreshes can replay a confirmed merge.
         // An older merged PR cannot carry this result, so skip ancestry checks.
         if initial.state == PullRequestState::Merged && request.pin.is_none() {
@@ -472,7 +465,11 @@ impl Delivery {
         } else {
             None
         };
->>>>>>> refs/remotes/central/main
+        if let Some(head) = request.pin.as_deref()
+            && request.matches(initial, &target.default_branch, head)
+        {
+            seen.hold_head = Some(head.to_owned());
+        }
         if let Break(result) = request.initial(initial, &target.default_branch, seen) {
             return result;
         }

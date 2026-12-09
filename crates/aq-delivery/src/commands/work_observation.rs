@@ -91,7 +91,7 @@ pub(super) async fn merge(
             poll.url = Some(url);
             poll.confirmed = match outcome {
                 MergeAttempt::Confirmed(_) => true,
-                MergeAttempt::Unconfirmed(Step::Retry(_)) => false,
+                MergeAttempt::Enqueued(_) | MergeAttempt::Unconfirmed(Step::Retry(_)) => false,
                 MergeAttempt::Unconfirmed(Step::Done(done)) => {
                     *state != PullRequestState::Open
                         || !matches!(

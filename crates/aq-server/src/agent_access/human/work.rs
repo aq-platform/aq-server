@@ -349,15 +349,13 @@ pub(super) async fn work(
         data["pull_request_interventions"] = json!(items);
     }
     task.add_routing(&mut data, &raw["node"]).await;
-<<<<<<< HEAD
+    if open && let Some(assembly) = aq_machine_control::offer_assembly::current(p, id) {
+        data["readiness"]["offer_assembly"] = json!(assembly);
+    }
     if open
         && let Some(observation) = hold_observation::read(&task, a.actor.id, &data, stamp(&s)).await
     {
         data["hold_observation"] = observation;
-=======
-    if open && let Some(assembly) = aq_machine_control::offer_assembly::current(p, id) {
-        data["readiness"]["offer_assembly"] = json!(assembly);
->>>>>>> refs/remotes/central/main
     }
     finish(&s, &r, a, data).await
 }

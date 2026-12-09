@@ -145,7 +145,7 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
             }}));
         }
     }
-    if supported >= 237 {
+    if supported >= 251 {
         let indexes: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("settlement39_work_observation_catalog.json"))
                 .map_err(|_| corrupt())?;
