@@ -140,12 +140,11 @@ parsers = [{ parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", 
 How the change works:
 
 - **Versioning.** `authorize` prints a `change_id`, which is a digest of the
-  before line, the after line and the qualification record. Keep the
+  before text, the after text and the qualification record. Keep the
   `change_id`, the worker revision and the record's SHA-256 with the host's
-  change log. The catalog is not part of the registry digest, so the change
-  needs a server restart, not a higher `revision`. After the restart the
-  server derives a different source digest. Each running attempt then enrolls
-  the next source generation, and its predecessor is revoked.
+  change log. The catalog is loaded at server startup. After restarting, use
+  fresh attempts so their immutable offers carry the source reference and the
+  worker and server start with the same source generation.
 - **Historical attribution.** The legacy entry stays, so events stamped
   `feadbbde…` still resolve to the same policy. Source generations are
   immutable: `observation_sources` and `observation_source_refusals` rows are
@@ -204,70 +203,58 @@ This finding uses the same no-progress threshold as the stall finding it
 replaces. Check the session's own result or terminal for whether it is still
 working.
 
-## 6. A Codex session with no observation source at all (2026-12-09)
+## 6. Claude and Codex attempts with no observation source
 
-The failure in sections 1 to 5 has an enrolled source and a `parser`
-refusal. Task a4c7e2b9 found a second failure, which happens one step
-earlier. The Codex attempts on node 863c386e report `no_observation_source`,
-and the worker logs `no observation store or catalog entry` at info level.
-The worker logs that line only when the launch's `manifest.modules` has no
-`aq.observation-source/v1/...` module (aq-worker
-`aq_observation_store::node::SourceSpec::of_launch` returns `None`). The
-observation store itself is present: Claude attempts on the same node use it.
-The server appends that module in one place,
-`crates/aq-server/src/profiled_execution/producer/build.rs`. It does so only
-when `accounting.source(provider, harness)` finds an entry for the selected
-pair, and the pair must match exactly. Enrollment
-(`observations::catalog::owner_source`) uses the same lookup. So the
-effective server catalog has no `[[intelligence.accounting.sources]]` entry
-for `provider = "openai"`, `harness = "codex"`. Either the entry is missing,
-or it names another provider or harness string. The case "the entry exists
-and lists another digest" would instead enroll the source and record a
-`parser` refusal. That is section 5's state, not this one.
+The worker registers both harnesses through `claude_docker::observe`. Its
+`no observation store or catalog entry` log can mean either an unavailable
+store or an offer without the `aq.observation-source/v1/…` module. On node
+863c386e, task 6af476c6 verified that the store forwarded the Codex rollout.
+Check the selected offer and the server's effective catalog for each attempt.
 
-How it is surfaced now:
+| Harness | Offer and enrollment lookup | Repository config evidence |
+| --- | --- | --- |
+| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
+| Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical MS1 credential-only example has no accounting source. |
 
-- At startup the server logs a warning for each qualified harness without a
-  source for the pair the worker stamps (`claude`/`anthropic`,
-  `codex`/`openai`), naming that pair.
-- Each launch that carries no observation source logs a warning with the
-  attempt, provider and harness. Both warnings appear in
-  `platform.diagnostics`.
-- `intelligence.registry.show` returns `observation_catalog`: every source's
-  provider, harness and reference, the parser references it authorizes, and
-  the same warnings. A supervisor can compare those digests with the
-  deployed worker's `capabilities.json` without reading the host's
-  `config.toml`.
+Offer assembly uses `observations::catalog::offer_module`. Enrollment uses
+`observations::catalog::owner_source`. Both select a catalog entry by the
+exact provider and harness. An absent or misnamed entry leaves the attempt
+with `observation_source=false` and `no_observation_source`. A source whose
+configured parsers omit the worker's full reference can enroll, then its
+observations are refused with `RefusalReason::Parser`. The server's attempt
+view will show that a source was enrolled.
 
-Deploy steps (operator host):
+The server warns at startup about each qualified harness missing a source
+and at launch about each selected pair missing a source. Admission warns
+with the attempt ID, provider, catalog reference and rejected parser ID,
+version and digest on the first parser refusal for a source generation.
+`intelligence.registry.show` exposes the effective `observation_catalog`.
+The live vault and deployed capability artifact for the `a6855e88…` build
+are needed to confirm the two hosted attempts' effective config and digests.
 
-1. Read `observation_catalog` from `intelligence.registry.show`, or the
-   startup warnings. Confirm that no source has `provider = "openai"` and
-   `harness = "codex"`.
-2. Get the parser reference the deployed worker stamps on Codex records,
-   `{id, version, digest}`. It is in its
-   `crates/aq-observation-engine/artifacts/capabilities.json` (harness
-   `codex`). Then run step 1 of this page with `--manifest` for that worker
-   revision. The hosted worker of task a4c7e2b9 reports a digest that starts
-   `a6855e88`. The repository does not hold that revision, so take the full
-   64-hex value from the worker itself.
-3. Add or fix the `openai`/`codex` source in the host's `config.toml`, as in
-   section 3. Use the example's `reference`
-   (`aq.accounting.source/openai-codex`), or keep the one the host already
-   has, so that the source identity stays stable. List the worker's digest in `parsers` and
-   `category_claim`, next to the entries you keep for historical
-   attribution. Qualify the digest first (section 2).
-4. Restart the server. The catalog is not part of the registry digest, so
-   the restart is what applies the change.
-5. Run one fresh Codex task. Its session must show an observation source
-   (no `no_observation_source`), and the worker must not log the info line.
-   Then check accepted events as in section 4.
+Deploy on the operator host:
 
-The server-side regression tests are in
-`crates/aq-server/tests/it_access/observations/accounting/codex_catalog.rs`.
-The first test runs this repository's example `openai`/`codex` entry through
-the same path as production: the launch module, the source the worker
-derives from it, enrollment, and ingestion of the records a codex-cli
-0.166.0 rollout turn yields. Records under each listed parser are accepted.
-The second test covers the two failures: without the entry nothing is
-enrolled, and with an unlisted digest the source is refused `parser`.
+1. Read `observation_catalog` and run section 1 with the manifest of each
+   deployed worker revision. `check` reports `no_source` for a missing exact
+   pair and `parser_drift` for a missing parser reference. Get the full
+   digest from the deployed worker's
+   `crates/aq-observation-engine/artifacts/capabilities.json`. Use the
+   verified release archive for the worker that emitted it.
+2. Qualify each needed parser with section 2. For a missing source,
+   `authorize` prints the full `[[intelligence.accounting.sources]]` block
+   to append, including the correct provider, layout and parser reference.
+   For an existing source, apply the printed replacement `parsers` line.
+   For rollback, remove the new block or restore the prior line.
+3. Run `check` against the edited config for both harnesses. Restart the
+   server to load that config. Offers already issued keep their manifests.
+4. Start one fresh attempt per harness. Confirm `observation_source=true`
+   in `attempt.activity` and run section 4 for both `--harness codex` and
+   `--harness claude` using accepted events from the respective attempts.
+
+The server regressions in
+`crates/aq-server/tests/it_access/observations/accounting/transcript_catalog.rs`
+use the pinned worker's normalized output for synthetic CLI-shaped transcripts
+in `crates/aq-server/tests/fixtures/observations`. They exercise module
+selection, the authenticated batch route, source enrollment and the
+persisted observations for both harnesses. They also distinguish a missing
+source from a parser refusal.

@@ -171,8 +171,11 @@ spool_dir = "/updater"
 # refused (reason `parser`). Check a release against this table before
 # deploying it, and add a new digest only after qualifying it against the
 # selected CLI: scripts/check-observation-parsers.py and
-# docs/operations/observation-parser-drift.md. The pinned worker 0.5.1 computes
-# Codex digest cc88934723d19e09..., which the entry below does not list yet.
+# docs/operations/observation-parser-drift.md. Use the release manifest for the
+# deployed worker. The checker matches the exact provider and harness, and
+# authorize prints the complete source block if that pair is missing. The
+# pinned worker 0.5.1 computes Codex digest cc88934723d19e09..., which the
+# historical Codex example below does not authorize.
 # The store's own control records (gap, source change, fence) need no entry:
 # they are admitted by kind.
 # No `complete_accounting_evidence`: usage from these parsers is recorded as

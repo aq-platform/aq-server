@@ -1335,7 +1335,7 @@ mod accounting {
     };
     use aq_server::observations::{budget, catalog};
     use std::sync::Arc;
-    mod codex_catalog;
+    mod transcript_catalog;
 
     #[tokio::test]
     async fn configured_but_unenrolled_source_never_stops_or_quarantines() {
