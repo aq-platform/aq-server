@@ -1,6 +1,7 @@
 //! Several store backends behind one catalog, and the unit merge they share.
 use crate::{
-    Backend, Error, Member, Pattern, Read, Receipt, Unit, WriteRequest, field_value, merge_field,
+    Backend, Error, Member, Pattern, Presence, Read, Receipt, Unit, WriteRequest, field_value,
+    merge_field,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -48,6 +49,10 @@ impl Backend for Backends<'_> {
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {
         self.part(member.pattern)?.read(member).await
+    }
+
+    async fn read_presence(&self, member: Member<'_>) -> Result<Option<Presence>, Error> {
+        self.part(member.pattern)?.read_presence(member).await
     }
 
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error> {

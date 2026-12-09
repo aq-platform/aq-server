@@ -143,6 +143,12 @@ pub struct Read {
     pub field_schemas: std::collections::BTreeMap<String, Value>,
 }
 
+pub struct Presence {
+    pub revision: String,
+    pub present: bool,
+    pub state: Value,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Set {
@@ -206,6 +212,10 @@ pub trait Backend: Sync {
     fn patterns(&self) -> &'static [Pattern];
     async fn list(&self, pattern: &Pattern, project: Option<Uuid>) -> Result<Vec<Unit>, Error>;
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error>;
+    /// The public presence and state of a secret unit.
+    async fn read_presence(&self, _member: Member<'_>) -> Result<Option<Presence>, Error> {
+        Err(Error::Internal)
+    }
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error>;
 }
 
@@ -310,6 +320,7 @@ impl<'a> Service<'a> {
                 {
                     continue;
                 }
+<<<<<<< HEAD
                 let base = if project_pattern && scoped.is_none() {
                     "project".into()
                 } else {
@@ -321,6 +332,33 @@ impl<'a> Service<'a> {
                 for unit in backend.list(pattern, scoped).await? {
                     self.list_unit(backend, caller, prefix, depth, pattern, unit, &mut entries)
                         .await?;
+=======
+                if depth == Depth::Fields
+                    && pattern.fields
+                    && pattern.class != Class::Secret
+                    && (under(&key, prefix) || under(prefix, &key))
+                {
+                    let member = Member {
+                        pattern,
+                        id: &unit.id,
+                        key: &key,
+                        field: None,
+                    };
+                    let Some(read) = self.backend.read(member).await? else {
+                        continue;
+                    };
+                    let mut fields = Vec::new();
+                    collect_fields(&key, &read.value, &mut fields);
+                    for (field, value_type) in fields {
+                        if under(&field, prefix)
+                            && let Some(mut entry) = self.entry(caller, pattern, &field, "field")
+                        {
+                            entry["type"] = json!(value_type);
+                            entry["unit"] = json!(key);
+                            entries.push(entry);
+                        }
+                    }
+>>>>>>> refs/remotes/central/main
                 }
             }
         }
@@ -466,9 +504,33 @@ impl<'a> Service<'a> {
         if after.is_some() {
             return Err(Error::Request("after applies to the settings journal."));
         }
+<<<<<<< HEAD
         let (backend, member) = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
         let read = backend
             .read(member)
+=======
+        let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
+        if class == Class::Secret {
+            if member.field.is_some() {
+                return Err(Error::Secret(key.into()));
+            }
+            let read = self
+                .backend
+                .read_presence(member)
+                .await?
+                .ok_or_else(|| Error::Unknown(key.into()))?;
+            return Ok(json!({
+                "key": key, "revision": read.revision, "present": read.present, "state": read.state,
+            }));
+        }
+        let unit = Member {
+            field: None,
+            ..member
+        };
+        let read = self
+            .backend
+            .read(unit)
+>>>>>>> refs/remotes/central/main
             .await?
             .ok_or_else(|| Error::Unknown(key.into()))?;
         let (value, default) = match member.field {
