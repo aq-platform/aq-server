@@ -424,6 +424,78 @@ initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
 
+### Why the proxy token can be read-only
+
+On 2026-12-09 the `aq-github` profile (app `agent-queue-train[bot]`) could
+not close pull request #615 on `aq-platform/aq-server`. `PATCH pulls/615` and
+`POST issues/615/labels` answered 403 `Resource not accessible by integration`,
+with `X-Accepted-Github-Permissions: pull_requests=write` and `issues=write`.
+`GET /repos/aq-platform/aq-server` reported every `permissions` flag false.
+GraphQL `dequeuePullRequest` returned `FORBIDDEN`. The owner confirmed that
+the GitHub App installation has Pull requests read and write.
+
+GitHub rejected the effective access of the credential selected by `aq-github`.
+The proxy reads the file mapped by `github_profiles["aq-github"]` on the fleet
+host and passes the credential to `gh` as `GH_TOKEN`. This path has no token
+minting or permission filtering. The response header identifies the permissions
+accepted by each endpoint. The installation ID, repository selection and
+effective permissions from the profile's provisioning record would distinguish a
+restricted token mint from a profile mapped to a different credential. That
+metadata is unavailable in AQ, and the token stays private on the fleet host.
+
+The AQ commands below use delivery's independently minted App installation
+token. Delivery's mint request limits the token to the target repository and
+inherits the installation's permissions.
+
+### Close or dequeue a pull request
+
+`pull_request.close` and `pull_request.dequeue` are AQ commands, not `gh`
+operations. The owner and the global supervisor can run them. A project
+supervisor is refused: the route names no project, so the owner bridge
+refuses it, and the handler refuses it again. An agent is refused because the
+grant `pull_request.admin` is owner-only. Both commands take `project_id`,
+the pull request `number` in that project's onboarded repository, a
+non-empty `reason` and an `operation_id`:
+
+Send this body to `POST /api/v1/commands/pull_request.close`.
+
+```json
+{"operation_id": "<fresh UUID>",
+ "reason": "duplicate PR of cancelled task 6bb00370 (owner decision 6bb00370-0e5c)",
+ "params": {"project_id": "<project UUID>", "number": 615}}
+```
+
+AQ makes the forge call with its own GitHub App installation token, the one
+delivery uses. The token stays in the server, so the supervisor never sees
+it, and the `gh` proxy profile is not used. `pull_request.close` sends
+`PATCH pulls/N` with `state=closed`. GitHub also takes a closed pull request
+out of the merge queue. `pull_request.dequeue` sends `dequeuePullRequest`
+when the pull request has a queue entry and answers `not_queued` when it has
+none. The pull request stays open; use `pull_request.close` to keep it from
+being queued again.
+
+The answer's `settlement.tasks` lists the tasks whose delivery used the pull
+request. A close updates the pull request state for those tasks to `closed`.
+The running check and merge waits listed in `settlement.operations` become due
+immediately. On its next pass the delivery driver uses the recorded
+intervention to end those waits. The check wait completes as `closed`. The
+merge wait completes as `no_pull_request` for a close or `not_mergeable` with
+`merge_queue_manual_removal` for a dequeue. The playbook holds the result and
+`publication_in_flight` clears. Check with `result.publication.show`.
+
+Each call to GitHub writes a `command_audit` row (`command: pull_request.close` or
+`pull_request.dequeue`, the supervisor action log for the global supervisor).
+The row holds the reason, the repository and number, the forge's answer and
+the settlement under `target`. The command layer also writes its own row for
+the call, with the same command and an empty `target`. Select the
+intervention's row with `target ? 'action'`. A forge refusal is recorded too, as `deny` with
+`forge_refused`, `forge_unavailable` or `pull_request_not_found`. A
+successful call also keeps a receipt in `pull_request_interventions`. The
+backing tasks show it in `task.work` under `pull_request_interventions`, their
+delivery history. The same `operation_id` replays the first answer, and
+reusing it with a different request is refused. A refused call keeps no
+receipt, so retry it with the same ID.
+
 ### Reconcile obsolete merge queue runs
 
 When a queue rebuild leaves old runs waiting for runners, run

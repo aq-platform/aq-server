@@ -395,6 +395,12 @@ pub trait GitHubAdapter: Send + Sync {
         queue: QueueWait,
     ) -> GitHubResult<MergeOutcome>;
     async fn close(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// Take the pull request out of its base branch's merge queue (GraphQL
+    /// `dequeuePullRequest`). `false` when it had no queue entry, so nothing
+    /// was removed.
+    async fn dequeue(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
     async fn branch_head(
         &self,
         _repo: &GitHubRepository,

@@ -331,6 +331,13 @@ pub(super) async fn work(
         "readiness":readiness,"parent":parent,"execution":execution});
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;
+    // Delivery history: owner and global supervisor closes and dequeues of
+    // the pull requests that backed this task's delivery.
+    if let Ok(items) = aq_delivery::pull_request_interventions::task_history(&r.pool, id, 10).await
+        && !items.is_empty()
+    {
+        data["pull_request_interventions"] = json!(items);
+    }
     task.add_routing(&mut data, &raw["node"]).await;
     if open && let Some(assembly) = aq_machine_control::offer_assembly::current(p, id) {
         data["readiness"]["offer_assembly"] = json!(assembly);

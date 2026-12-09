@@ -11,6 +11,52 @@ use chrono::{DateTime, Utc};
 
 const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state enqueuedAt headCommit{oid}}}}";
+const ENTRY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id merged mergeQueueEntry{state}}}}";
+const DEQUEUE: &str =
+    "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{state}}}";
+
+#[derive(Deserialize)]
+struct EntryLook {
+    repository: Option<EntryRepository>,
+}
+#[derive(Deserialize)]
+struct EntryRepository {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<EntryPull>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryPull {
+    id: String,
+    merged: bool,
+    merge_queue_entry: Option<Value>,
+}
+
+/// `dequeuePullRequest` for pull request `number` when it has a queue entry:
+/// `true` when an entry was removed, `false` when it had none.
+pub(super) async fn dequeue(
+    s: &Session<'_>,
+    repo: &GitHubRepository,
+    number: u64,
+) -> GitHubResult<bool> {
+    let variables = json!({"owner": repo.owner, "name": repo.name, "number": number});
+    let look: EntryLook = s.graphql(ENTRY, variables).await?;
+    let pull = look
+        .repository
+        .and_then(|r| r.pull_request)
+        .ok_or(GitHubApiError::NotFound)?;
+    if pull.merged {
+        return Err(GitHubApiError::Invalid {
+            message: "the pull request is already merged".into(),
+        });
+    }
+    if pull.merge_queue_entry.is_none() {
+        return Ok(false);
+    }
+    s.graphql::<Value>(DEQUEUE, json!({"id": pull.id})).await?;
+    Ok(true)
+}
+
 #[derive(Deserialize)]
 struct Look {
     repository: Option<Repository>,

@@ -319,6 +319,18 @@ mod tests {
         assert!(names_only(P, &Method::GET, &path, None));
     }
 
+    /// `pull_request.close` and `.dequeue` are for the owner and the global
+    /// supervisor: their path names no project, so a project supervisor is
+    /// refused even for a pull request of its own project.
+    #[test]
+    fn pull_request_interventions_refuse_every_project_supervisor() {
+        for path in ["/api/pull-requests/close", "/api/pull-requests/dequeue"] {
+            assert!(!names_only(P, &Method::POST, path, None));
+            assert!(!reads_own_project(P, &Method::POST, path));
+            assert!(!super::project_result_delivery(&Method::POST, path));
+        }
+    }
+
     #[test]
     fn project_storage_reads_skip_the_shared_workspace_check() {
         let own = format!("/api/projects/{P}");

@@ -1,6 +1,10 @@
 //! Owner administration commands.
 use super::*;
 
+/// `pull_request.close` and `pull_request.dequeue` params. The route names no
+/// project in its path, so the owner bridge refuses a project supervisor.
+const PULL_REQUEST_INTERVENTION: &str = r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"}}}"#;
+
 pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.exports.orphans",
@@ -31,6 +35,18 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["credential","revision","provider_message"],"properties":{"credential":{"type":"string","minLength":3,"maxLength":1100,"pattern":"@","description":"The credential profile as id@version"},"revision":{"type":"integer","minimum":1},"provider_message":{"type":"string","minLength":1,"maxLength":4096,"description":"The provider's answer or the CLI's error line; only refresh_token_reused and invalid_grant are accepted, and the text is not stored"},"version":{"type":"integer","minimum":0,"description":"The stored version the refusal was seen on; omitted: the newest"}}}"#,
         ),
+    ),
+    owner_write(
+        "pull_request.close",
+        "pull_request.admin",
+        "Close a pull request of the project's onboarded GitHub repository without merging it, with AQ's GitHub App; a close also takes it out of the merge queue. Give a reason: it is kept in the audit log and the receipt. An AQ publication the pull request backs is settled: its running pull request waits complete on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+        post_route("/api/pull-requests/close", &[], PULL_REQUEST_INTERVENTION),
+    ),
+    owner_write(
+        "pull_request.dequeue",
+        "pull_request.admin",
+        "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+        post_route("/api/pull-requests/dequeue", &[], PULL_REQUEST_INTERVENTION),
     ),
     read(
         "performance.delivery.show",

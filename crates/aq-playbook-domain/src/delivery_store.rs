@@ -1094,10 +1094,9 @@ pub async fn held_pr_evidence(db: &mut PgConnection, result: Uuid) -> Result<Opt
 
 /// What a merge operation's recorded queue removal says about who made it.
 /// Only a removal the host proved to be AQ's own (its App took out the entry
-/// this operation recorded it enqueued at its head) reads as AQ's. Any other,
-/// including removals recorded before the host kept enqueue records (the
-/// detail is then the actor's login alone), keeps unknown provenance: an
-/// actor or an elapsed deadline alone is no proof, and no retry follows.
+/// this operation recorded it enqueued at its head) reads as AQ's. An AQ
+/// dequeue command records the operator's intervention. Other manual removals
+/// keep unknown provenance and wait for an owner retry.
 pub fn queue_removal_evidence(note: &str, operation: Uuid) -> Option<String> {
     let (code, detail) = match note.split_once(':') {
         Some((code, detail)) => (code, detail.trim()),
@@ -1119,6 +1118,13 @@ pub fn queue_removal_evidence(note: &str, operation: Uuid) -> Option<String> {
             "AQ's own GitHub App removed the pull request from the merge queue, verified against merge operation {operation}: {}. This is not an owner removal.",
             recorded(detail)
         )),
+        aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL
+            if detail == aq_delivery::pull_request_interventions::DEQUEUE_DETAIL =>
+        {
+            Some(format!(
+                "An owner or global supervisor stopped merge operation {operation} with an AQ dequeue command. AQ waits for an owner retry."
+            ))
+        }
         aq_delivery::commands::MERGE_QUEUE_MANUAL_REMOVAL => Some(format!(
             "GitHub recorded a manual removal from the merge queue for merge operation {operation} ({}). Its provenance is unknown: no durable record proves AQ made it, so it stands as an owner removal and AQ does not enqueue the result again until an owner retries it.",
             recorded(detail)
@@ -1729,6 +1735,12 @@ mod tests {
         let shown = super::queue_removal_evidence(aq, op).unwrap();
         assert!(shown.contains("AQ's own GitHub App") && shown.contains("not an owner removal"));
         assert!(shown.contains("enqueued that head at 4 ms"));
+        let intervention = format!(
+            "merge_queue_manual_removal: {}",
+            aq_delivery::pull_request_interventions::DEQUEUE_DETAIL
+        );
+        let shown = super::queue_removal_evidence(&intervention, op).unwrap();
+        assert!(shown.contains("AQ dequeue command") && shown.contains("waits for an owner retry"));
         assert_eq!(
             super::queue_removal_evidence("merge_group_failed", op),
             None

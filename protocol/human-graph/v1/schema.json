@@ -1337,6 +1337,26 @@
           "completed_without_changes": {
             "const": true,
             "description": "Present on a completed task whose latest confirmed default-policy settlement found no file change (delivery state no_change)."
+          },
+          "pull_request_interventions": {
+            "type": "array",
+            "maxItems": 10,
+            "description": "Present when the owner or the global supervisor closed or dequeued a pull request that backed this task's delivery (pull_request.close, pull_request.dequeue): the newest first.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "operation_id": {"type": "string", "format": "uuid"},
+                "action": {"enum": ["close", "dequeue"]},
+                "repository": {"type": "string"},
+                "number": {"type": "integer", "minimum": 1},
+                "reason": {"type": "string", "minLength": 1},
+                "actor": {"enum": ["owner", "supervisor"]},
+                "recorded_at_ms": {"type": "integer", "minimum": 1},
+                "forge": {"type": "object"}
+              },
+              "required": ["operation_id", "action", "repository", "number", "reason", "actor", "recorded_at_ms", "forge"],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
