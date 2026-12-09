@@ -1,4 +1,5 @@
 //! S1: real command and listener routes over the role store and journal.
+mod values;
 use crate::common::supervisor::supervisor_token;
 use aq_server::{AppState, config::Config, identity::verifier_from_config, test_support::TestDb};
 use axum::{

@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const KINDS: [(&str, Kind); 3] = [
+pub(crate) const KINDS: [(&str, Kind); 3] = [
     ("roles", Kind::Role),
     ("intelligence-profiles", Kind::Intelligence),
     ("execution-profiles", Kind::Execution),
