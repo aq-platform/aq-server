@@ -251,7 +251,9 @@ impl SourceFailure {
             }
             Self::ObservationExpired => "The source observation expired before it could be used.",
             Self::InvalidObservation => "The source observation is inconsistent.",
-            Self::ExportUnavailable => "The source export could not be verified yet.",
+            Self::ExportUnavailable => {
+                "The source export could not be verified yet. AQ rechecks source automatically; task.retry requests a fresh check before the first attempt. Inspect source.exports.show for pending exports or holds, and reconcile a listed operation if needed."
+            }
             Self::ExportMismatch => "The retained source export failed verification.",
         }
     }
@@ -610,6 +612,20 @@ mod tests {
         };
         assert_eq!(missing.shown(1)["code"], "platform_text_missing");
         assert!(missing.message().contains("environment `lab`"));
+    }
+
+    #[test]
+    fn a206_saved_source_refusal_remains_readable_and_names_recovery() {
+        let saved = serde_json::json!({"code":"source_observation","reason":"export_unavailable"});
+        let refusal: OfferRefusal = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&refusal).unwrap(), saved);
+        let shown = refusal.shown(1_796_767_763_130);
+        assert_eq!(shown["recorded_at_ms"], 1_796_767_763_130i64);
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains("task.retry"));
+        assert!(message.contains("source.exports.show"));
+        assert!(message.contains("automatically"));
+        assert!(message.len() <= 512, "human-graph message bound: {message}");
     }
 
     #[test]

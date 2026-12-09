@@ -646,6 +646,16 @@ async fn execute(
                         return Ok(override_confirmed(task));
                     }
                 }
+                if super::offer_waits::refresh_source(
+                    state,
+                    p.project_id,
+                    task,
+                    Some(p.operation_id),
+                )
+                .await?
+                {
+                    return Ok(override_confirmed(task));
+                }
                 return Ok(Outcome::refused("task_has_no_attempt"));
             }
         };

@@ -1,5 +1,6 @@
 //! Fixed public Git observations for a configured project source policy.
 //! These facts are proposals until retained and fenced with the actual offer.
+pub(crate) mod reobserve;
 use super::config::ProjectPolicyRecord;
 use crate::{
     AppState, agent_access::scheduling::TaskContext, error::AppError,

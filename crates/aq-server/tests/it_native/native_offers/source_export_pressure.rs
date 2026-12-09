@@ -222,3 +222,159 @@ async fn refused_export_does_not_leave_an_unattached_source_observation() {
     assert!(reached, "fixture must refuse a real export reservation");
     assert_eq!(observations().await.unwrap(), before);
 }
+
+// a206 had execution=null and this exact source refusal since 2026-12-08
+// 22:09:23Z. Retry used to return task_has_no_attempt even with no export
+// operation for source.export.reconcile to target.
+const A206_HELD_AT: i64 = 1_796_767_763_130;
+
+async fn source_hold(c: &Case, recorded: i64) {
+    sqlx::query("INSERT INTO task_offer_refusals(task_id,project_id,refusal,recorded_at_ms) VALUES($1,$2,$3,$4)")
+        .bind(c.env.lineage.task_id).bind(c.env.lineage.project_id)
+        .bind(json!({"code":"source_observation","reason":"export_unavailable"}))
+        .bind(recorded).execute(&c.env.env.pool).await.unwrap();
+}
+
+async fn no_export_pressure(c: &Case) -> Value {
+    let path = format!("/api/projects/{}/source-exports", c.env.lineage.project_id);
+    let (status, shown) = owner(c, "GET", &path).await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["holds"], json!([]));
+    assert_eq!(shown["operations"], json!([]));
+    assert_eq!(shown["source_exports"]["pending_rows"], 0);
+    assert_eq!(shown["staging"]["held"], false);
+    shown
+}
+
+#[tokio::test]
+async fn a206_source_hold_is_reobserved_without_a_worker_or_export_operation() {
+    use aq_server::agent_access::human::offer_waits::Sweep;
+    let c = setup().await;
+    source_hold(&c, A206_HELD_AT).await;
+    let task = c.env.lineage.task_id;
+    let work = super::holds::full_work(&c, task).await;
+    assert!(work["execution"].is_null(), "{work}");
+    assert_eq!(work["readiness"]["state"], "held", "{work}");
+    let before = no_export_pressure(&c).await;
+    Sweep::default().tick(&c.env.env.state).await.unwrap();
+    assert!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, task)
+            .await
+            .is_none()
+    );
+    assert_eq!(super::holds::work(&c, task).await["state"], "ready");
+    let after = no_export_pressure(&c).await;
+    assert_eq!(before["source_exports"], after["source_exports"]);
+    assert_eq!(before["staging"], after["staging"]);
+}
+
+#[tokio::test]
+async fn a206_retry_reobserves_a_first_attempt_hold_and_replays_its_operation() {
+    let mut c = setup().await;
+    super::holds::owner_actions(&mut c).await;
+    let task = c.env.lineage.task_id;
+    let (_, refused) = super::holds::retry_with(&c, Uuid::new_v4(), None, false).await;
+    assert_eq!(
+        refused["data"]["reason"], "task_has_no_attempt",
+        "{refused}"
+    );
+    // Explicit retry works even before the recurring 30-second interval.
+    source_hold(&c, (c.env.env.state.clock)().timestamp_millis()).await;
+    let operation = Uuid::new_v4();
+    let (status, first) = super::holds::retry_with(&c, operation, None, false).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["data"]["disposition"], "confirmed", "{first}");
+    assert!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, task)
+            .await
+            .is_none()
+    );
+    // Replaying the operation cannot erase a new hold or run another probe.
+    source_hold(&c, (c.env.env.state.clock)().timestamp_millis()).await;
+    let (status, replay) = super::holds::retry_with(&c, operation, None, false).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(first["data"], replay["data"]);
+    assert!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, task)
+            .await
+            .is_some()
+    );
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+    no_export_pressure(&c).await;
+}
+
+#[tokio::test]
+async fn source_reobservation_records_failure_and_waits_between_automatic_probes() {
+    use aq_server::agent_access::human::offer_waits::Sweep;
+    let mut c = setup().await;
+    let task = c.env.lineage.task_id;
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    source_hold(&c, now - 30_000).await;
+    let runtime = c.env.env.state.source_retention.take();
+    let mut sweep = Sweep::default();
+    sweep.tick(&c.env.env.state).await.unwrap();
+    let reason = aq_role_settings::refusals::shown(&c.env.env.pool, task)
+        .await
+        .unwrap();
+    assert_eq!(reason["reason"], "git_service_unavailable");
+    assert_eq!(reason["recorded_at_ms"], now);
+    c.env.env.state.source_retention = runtime;
+    // Recovery is not probed again until due; no real sleeps are needed.
+    sweep.tick(&c.env.env.state).await.unwrap();
+    sweep.tick(&c.env.env.state).await.unwrap();
+    assert_eq!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, task).await,
+        Some(reason)
+    );
+    c.env
+        .env
+        .time
+        .fetch_add(30_000, std::sync::atomic::Ordering::SeqCst);
+    sweep.tick(&c.env.env.state).await.unwrap();
+    sweep.tick(&c.env.env.state).await.unwrap();
+    assert!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, task)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn source_retry_receipt_failure_rolls_back_the_observation_change() {
+    let mut c = setup().await;
+    super::holds::owner_actions(&mut c).await;
+    let task = c.env.lineage.task_id;
+    source_hold(&c, A206_HELD_AT).await;
+    let before = aq_role_settings::refusals::shown(&c.env.env.pool, task).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_source_retry_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture retry receipt failure'; END $$;
+         CREATE TRIGGER refuse_source_retry_receipt BEFORE UPDATE ON dashboard_operations
+         FOR EACH ROW WHEN (NEW.kind='task.retry' AND NEW.disposition='confirmed')
+         EXECUTE FUNCTION refuse_source_retry_receipt()",
+    )
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+    let operation = Uuid::new_v4();
+    let (status, response) = super::holds::retry_with(&c, operation, None, false).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["data"]["disposition"], "unknown", "{response}");
+    assert_eq!(
+        aq_role_settings::refusals::shown(&c.env.env.pool, task).await,
+        before
+    );
+    let disposition: String =
+        sqlx::query_scalar("SELECT disposition FROM dashboard_operations WHERE operation_id=$1")
+            .bind(operation)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(disposition, "unknown");
+}

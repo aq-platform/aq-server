@@ -14,7 +14,9 @@ pub struct Execution {
 /// `task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`
 /// the task instead starts from the project's current pinned source under the current binding,
 /// a first attempt rather than a replacement; only for a task held by
-/// `replacement_project_revision_changed`.
+/// `replacement_project_revision_changed`. Without an attempt, the default retry
+/// rechecks a saved source-observation refusal and confirms that check; readiness
+/// reports any remaining source failure. Operation replay uses the action journal.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRetry {

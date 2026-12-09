@@ -324,6 +324,18 @@ ends. Reuse the existing operation ID if its action is still `reconcile`.
 After verification, check the task's readiness and look for a worker start or
 another admission constraint.
 
+If that read reports no pending exports or holds, the task's saved observation
+may be stale. Pre-attempt source observations are rechecked automatically once
+30 seconds old, in batches of eight tasks per housekeeping sweep. Each task's
+probe is bounded to three seconds. A successful read of the configured source
+clears the saved refusal so normal admission can verify and reserve its export;
+a failed read records a specific source failure and a new observation time.
+With no attempt, `task.retry` (default `fresh=false`) requests the same check
+immediately, using `project_id`, `task_id`, the current `expected_version` and
+an `operation_id`. Reuse that operation ID to retrieve its recorded outcome.
+A confirmed retry means the check ran; inspect readiness for any remaining
+source failure. This check neither exports bytes nor releases reservations.
+
 A Git journal that is missing is reported as `not_journaled`. That alone is
 never a reason to release the export. While a live owner exports a source, the
 Server does not reserve another export of the same project, repository,

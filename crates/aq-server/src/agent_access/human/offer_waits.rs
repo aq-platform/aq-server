@@ -196,6 +196,95 @@ pub(super) async fn refresh(
     Ok(())
 }
 
+/// Refresh one pre-attempt source refusal, including for an explicit owner retry.
+/// The compare-and-swap preserves any newer refusal recorded by an offer.
+pub(super) async fn refresh_source(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+    operation: Option<Uuid>,
+) -> Result<bool> {
+    use aq_role_settings::refusals::SourceFailure;
+    if !crate::role_settings::tables(state) {
+        return Ok(false);
+    }
+    let pool = &state.store.pool;
+    let now = (state.clock)().timestamp_millis();
+    let row: Option<(Value, i64)> = sqlx::query_as(
+        "SELECT refusal,recorded_at_ms FROM task_offer_refusals r
+         WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='source_observation'
+         AND ($3 OR recorded_at_ms<=$4-30000)
+         AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=r.task_id AND a.holds_task)",
+    )
+    .bind(task)
+    .bind(project)
+    .bind(operation.is_some())
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+    .map_err(crate::error::db)?;
+    let Some((previous, recorded)) = row else {
+        return Ok(false);
+    };
+    let probe = crate::profiled_execution::source::reobserve::check(state, project);
+    let checked = tokio::time::timeout(Duration::from_secs(3), Box::pin(probe)).await;
+    let reason = match checked {
+        Ok(Ok(())) => None,
+        Ok(Err(AppError::SourceObservation(reason))) => Some(reason),
+        Ok(Err(_)) => Some(SourceFailure::SourceDatabase),
+        Err(_) => Some(SourceFailure::GitReadBusy),
+    };
+    let mut tx = pool.begin().await.map_err(crate::error::db)?;
+    // Save an explicit retry's receipt with the observation change. If the
+    // process stops before actions::finish, replay must not check source again
+    // or turn a successful refresh into task_has_no_attempt.
+    use crate::dashboard_api::actions;
+    let receipt = if let Some(operation) = operation {
+        let original: sqlx::types::Json<actions::Operation> = sqlx::query_scalar(
+            "SELECT response FROM dashboard_operations WHERE operation_id=$1 FOR UPDATE",
+        )
+        .bind(operation)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+        if !original.disposition.unresolved() {
+            return Ok(true);
+        }
+        let outcome = actions::Outcome::confirmed(
+            vec![],
+            vec![actions::existing::entity("task", task, None)],
+        );
+        Some(
+            original
+                .with_outcome(
+                    outcome,
+                    (state.clock)().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    aq_machine_control::holds::valid_code,
+                )
+                .ok_or(AppError::Internal)?,
+        )
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let next = json!(OfferRefusal::SourceObservation { reason });
+        sqlx::query("UPDATE task_offer_refusals SET refusal=$5,recorded_at_ms=$6 WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
+            .bind(task).bind(project).bind(previous).bind(recorded).bind(next).bind(now)
+            .execute(&mut *tx).await.map_err(crate::error::db)?;
+    } else {
+        sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
+            .bind(task).bind(project).bind(previous).bind(recorded)
+            .execute(&mut *tx).await.map_err(crate::error::db)?;
+    }
+    if let Some(receipt) = receipt {
+        sqlx::query("UPDATE dashboard_operations SET response=$2,disposition='confirmed',updated_at=GREATEST(updated_at,$3) WHERE operation_id=$1")
+            .bind(receipt.operation_id).bind(json!(receipt)).bind((state.clock)())
+            .execute(&mut *tx).await.map_err(crate::error::db)?;
+    }
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(true)
+}
+
 /// Bounded startup and recurring backfill, independent of worker availability.
 #[derive(Default)]
 pub struct Sweep {
@@ -208,7 +297,7 @@ impl Sweep {
         }
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT task_id,project_id FROM task_offer_refusals
-             WHERE refusal->>'code'='delivery_ancestry_wait' AND ($1::uuid IS NULL OR task_id>$1)
+             WHERE refusal->>'code' IN ('delivery_ancestry_wait','source_observation') AND ($1::uuid IS NULL OR task_id>$1)
              ORDER BY task_id LIMIT 8",
         )
         .bind(self.after)
@@ -221,6 +310,9 @@ impl Sweep {
         for (task, project) in rows {
             self.after = Some(task);
             let checked = async {
+                if refresh_source(state, project, task, None).await? {
+                    return Ok(());
+                }
                 let record = crate::project_bindings::current(state, project).await?;
                 let raw = context(state, record.binding.graph_workspace_id, task).await?;
                 refresh(state, &record.binding, task, &raw).await
