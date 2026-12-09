@@ -31,6 +31,7 @@ mod notification_store;
 mod performance;
 mod session_inspection;
 mod supervisor_conversation;
+mod supervisor_settings;
 mod supervisor_turns;
 mod terminal_output_poll;
 mod terminal_store;

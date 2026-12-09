@@ -10,6 +10,7 @@ default = ["supervisor_full_access"]
 supervisor_full_access = ["dep:tower", "dep:aq-delivery", "aq-command-registry/supervisor_full_access"]
 
 [dependencies]
+aq-settings = { path = "../aq-settings" }
 axum.workspace = true
 chrono.workspace = true
 serde.workspace = true

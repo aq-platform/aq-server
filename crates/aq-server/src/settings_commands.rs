@@ -125,7 +125,7 @@ async fn supervisor_actor(
     let caller = principal
         .project_id
         .map_or(Caller::GlobalSupervisor, Caller::ProjectSupervisor);
-    let on_behalf_of = if write && principal.project_id.is_none() {
+    let on_behalf_of = if write {
         match aq_supervisor_control::read::owner(&mut tx, principal.actor_id).await {
             Ok(owner) => Some(owner.id),
             Err(error) if error.0 == axum::http::StatusCode::FORBIDDEN => None,
@@ -154,13 +154,18 @@ async fn run(
         .ok()
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
-    let service = Service::new(
+    let roles = aq_role_settings::settings_backend::RoleStore::new(
         pool,
-        aq_role_settings::settings_backend::RoleStore::new(
-            pool,
-            crate::project_bindings::role_references,
-        ),
+        crate::project_bindings::role_references,
     );
+    let bindings = crate::project_bindings::settings::Bindings(state);
+    let delivery =
+        crate::dashboard_api::performance::outcomes::settings::command::DeliveryReporting(pool);
+    let slots = aq_manual_sessions::ManualSlots(pool);
+    let supervisors = aq_supervisor_control::ProjectSupervisor(pool);
+    let backends: [&dyn aq_settings::Backend; 5] =
+        [&roles, &bindings, &delivery, &slots, &supervisors];
+    let service = Service::new(pool, &backends);
     let response = match request {
         Ok(request) => {
             request
@@ -197,7 +202,12 @@ async fn run(
     grant_check::audit(state, &entry).await;
     match response {
         Ok(value) => {
-            if command == transport::SET && value["replayed"] == false {
+            if command == transport::SET
+                && value["replayed"] == false
+                && value["unit"]
+                    .as_str()
+                    .is_some_and(|unit| unit.starts_with("global."))
+            {
                 crate::routing::author(state).await;
                 // The same playbook authoring an owner route save starts.
                 if let Some(path) = value["unit"]

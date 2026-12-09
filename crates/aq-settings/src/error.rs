@@ -105,7 +105,23 @@ impl Error {
                 json!({"problems": problems})
             }
             Self::Conflict(operation_id) => json!({"operation_id": operation_id}),
-            Self::ReadOnly(key) => json!({"key": key}),
+            Self::ReadOnly(key) => {
+                let mut details = json!({"key": key});
+                if key.starts_with("project.") {
+                    let control = match key.splitn(3, '.').nth(2) {
+                        Some("binding.enabled" | "state.enabled") => Some("project.disable"),
+                        Some(path) if crate::under(path, "state.paused") || path == "state" => {
+                            Some("project.pause")
+                        }
+                        Some("supervisor") => Some("supervisor.set"),
+                        _ => None,
+                    };
+                    if let Some(control) = control {
+                        details["use"] = json!(control);
+                    }
+                }
+                details
+            }
             Self::Request(_) | Self::Internal => json!({}),
         }
     }

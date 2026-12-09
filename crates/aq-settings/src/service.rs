@@ -33,11 +33,14 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    /// The key of the unit with `id` (empty for a single unit).
-    pub fn unit_key(&self, id: &str) -> String {
-        match self.shape {
-            Shape::Unit => self.key.to_owned(),
-            Shape::Collection => format!("{}.{id}", self.key),
+    pub fn project_scoped(&self) -> bool {
+        self.key.starts_with("project.<id>.")
+    }
+
+    pub fn base(&self, project: Option<Uuid>) -> String {
+        match project {
+            Some(project) => self.key.replacen("<id>", &project.to_string(), 1),
+            None => self.key.into(),
         }
     }
 }
@@ -46,6 +49,7 @@ impl Pattern {
 #[derive(Clone, Copy)]
 pub struct Member<'a> {
     pub pattern: &'static Pattern,
+    pub project: Option<Uuid>,
     /// The collection member's ID; empty for a single unit.
     pub id: &'a str,
     /// The unit key.
@@ -56,18 +60,27 @@ pub struct Member<'a> {
 
 /// Resolve `key` to its unit and field. `None` when no pattern has it.
 pub fn resolve<'k>(patterns: &'static [Pattern], key: &'k str) -> Option<Member<'k>> {
+    let project = Key::parse(key)?.project();
     patterns.iter().find_map(|pattern| {
-        let rest = key.strip_prefix(pattern.key)?;
+        if pattern.project_scoped() != project.is_some() {
+            return None;
+        }
+        let (path, base) = match pattern.key.strip_prefix("project.<id>.") {
+            Some(base) => (key.splitn(3, '.').nth(2)?, base),
+            None => (key, pattern.key),
+        };
+        let rest = path.strip_prefix(base)?;
+        let base_len = key.len() - rest.len();
         let (unit_len, id, field) = match pattern.shape {
-            Shape::Unit if rest.is_empty() => (pattern.key.len(), "", None),
-            Shape::Unit => (pattern.key.len(), "", Some(rest.strip_prefix('.')?)),
+            Shape::Unit if rest.is_empty() => (base_len, "", None),
+            Shape::Unit => (base_len, "", Some(rest.strip_prefix('.')?)),
             Shape::Collection => {
                 let rest = rest.strip_prefix('.')?;
                 let (id, field) = match rest.split_once('.') {
                     Some((id, field)) => (id, Some(field)),
                     None => (rest, None),
                 };
-                (pattern.key.len() + 1 + id.len(), id, field)
+                (base_len + 1 + id.len(), id, field)
             }
         };
         if (pattern.shape == Shape::Collection && id.is_empty())
@@ -77,6 +90,7 @@ pub fn resolve<'k>(patterns: &'static [Pattern], key: &'k str) -> Option<Member<
         }
         Some(Member {
             pattern,
+            project,
             id,
             key: &key[..unit_len],
             field,
@@ -86,22 +100,47 @@ pub fn resolve<'k>(patterns: &'static [Pattern], key: &'k str) -> Option<Member<
 
 /// The value at a dot-separated field path of an object value.
 pub fn field_value<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
-    path.split('.')
-        .try_fold(value, |value, part| value.as_object()?.get(part))
+    path.split('.').try_fold(value, |value, part| {
+        value
+            .as_object()?
+            .get(crate::decode_segment(part)?.as_str())
+    })
 }
 
 pub struct Unit {
-    pub id: String,
-    pub revision: String,
+    pub key: String,
+    /// Collections have no revision.
+    pub revision: Option<String>,
 }
 
+impl Unit {
+    pub fn new(key: String, revision: impl ToString) -> Self {
+        Self {
+            key,
+            revision: Some(revision.to_string()),
+        }
+    }
+
+    pub fn collection(key: String) -> Self {
+        Self {
+            key,
+            revision: None,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Read {
     pub revision: String,
     pub value: Value,
     /// The value used when nothing is stored, when the backend has one.
     pub default: Option<Value>,
+    pub effective: Option<Value>,
+    pub inherited_from: Option<String>,
     pub parsed: Option<Value>,
     pub problem: Option<String>,
+    /// Schemas for specific fields, including fields whose value is absent.
+    pub field_schemas: std::collections::BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -121,13 +160,51 @@ pub struct WriteRequest<'a> {
     pub now_ms: i64,
 }
 
+impl WriteRequest<'_> {
+    pub fn expected_revision(&self) -> Result<i64, Error> {
+        self.set
+            .expected_revision
+            .parse::<i64>()
+            .ok()
+            .filter(|revision| {
+                (0..i64::MAX).contains(revision)
+                    && revision.to_string() == self.set.expected_revision
+            })
+            .ok_or(Error::Request(
+                "expected_revision must be a decimal revision string.",
+            ))
+    }
+
+    pub fn fence(&self, current: i64) -> Result<(), Error> {
+        if self.expected_revision()? != current {
+            return Err(Error::Stale {
+                key: self.set.key.clone(),
+                unit: self.member.key.into(),
+                current_revision: current.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn receipt(&self, revision: i64, replayed: bool) -> Receipt {
+        Receipt {
+            key: self.set.key.clone(),
+            unit: self.member.key.into(),
+            previous_revision: self.set.expected_revision.clone(),
+            revision: revision.to_string(),
+            replayed,
+            digest: None,
+        }
+    }
+}
+
 /// The backend owns validation and the transaction containing the fence, replay
 /// check, write and journal insert. List returns unit metadata without values;
 /// read returns the whole unit, whatever field the member names.
 #[async_trait]
 pub trait Backend: Sync {
     fn patterns(&self) -> &'static [Pattern];
-    async fn list(&self, pattern: &Pattern) -> Result<Vec<Unit>, Error>;
+    async fn list(&self, pattern: &Pattern, project: Option<Uuid>) -> Result<Vec<Unit>, Error>;
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error>;
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error>;
 }
@@ -150,33 +227,46 @@ pub struct List {
     pub limit: Option<usize>,
 }
 
-pub struct Service<'a, B> {
-    backend: B,
+pub struct Service<'a> {
+    backends: &'a [&'a dyn Backend],
     pool: &'a PgPool,
 }
 
-impl<'a, B: Backend> Service<'a, B> {
-    pub fn new(pool: &'a PgPool, backend: B) -> Self {
-        Self { pool, backend }
+impl<'a> Service<'a> {
+    pub fn new(pool: &'a PgPool, backends: &'a [&'a dyn Backend]) -> Self {
+        Self { pool, backends }
     }
 
-    fn member<'k>(&self, key: &'k str) -> Option<Member<'k>> {
-        resolve(self.backend.patterns(), key)
+    fn member<'k>(&self, key: &'k str) -> Option<(&dyn Backend, Member<'k>)> {
+        self.backends
+            .iter()
+            .find_map(|&backend| resolve(backend.patterns(), key).map(|member| (backend, member)))
     }
 
-    /// The class of any key: its unit's, unless the field is owner-write.
     fn class(&self, key: &str) -> Class {
         if key == JOURNAL_KEY {
             Class::ReadOnly
         } else {
-            let unit = self.member(key).map_or(Class::Global, |m| m.pattern.class);
-            field_class(key, unit, None)
+            let class = self.member(key).map_or_else(
+                || {
+                    if key.starts_with("project.") {
+                        Class::Project
+                    } else {
+                        Class::Global
+                    }
+                },
+                |(_, member)| member.pattern.class,
+            );
+            field_class(key, class, None)
         }
     }
 
     fn entry(&self, caller: Caller, pattern: &Pattern, key: &str, kind: &str) -> Option<Value> {
         let class = field_class(key, pattern.class, None);
-        let access = class.access(&Key::parse(key)?, caller);
+        let access = crate::scope::setting_access(class, &Key::parse(key)?, caller);
+        if !access.read {
+            return None;
+        }
         let mut entry = json!({
             "key": key, "kind": kind, "class": class, "access": access,
             "type": pattern.value_type, "summary": pattern.summary,
@@ -194,66 +284,114 @@ impl<'a, B: Backend> Service<'a, B> {
         prefix: &str,
         depth: Depth,
     ) -> Result<Vec<Value>, Error> {
-        // No project backend yet. Read metadata only for authorized collections.
-        if matches!(caller, Caller::ProjectSupervisor(_)) {
-            return Ok(Vec::new());
-        }
+        let scoped = match caller {
+            Caller::ProjectSupervisor(project) => {
+                let own = format!("project.{project}");
+                if !(under(prefix, &own) || under(&own, prefix)) {
+                    return Ok(Vec::new());
+                }
+                Some(project)
+            }
+            _ => Key::parse(prefix).and_then(|key| key.project()),
+        };
         let mut entries = Vec::new();
-        if under(JOURNAL_KEY, prefix) {
+        if scoped.is_none() && under(JOURNAL_KEY, prefix) {
             entries.push(json!({
                 "key": JOURNAL_KEY, "kind": "unit", "type": "array", "class": Class::ReadOnly,
                 "summary": "Applied settings changes", "revision": journal::revision(self.pool).await?,
                 "access": {"read": true, "write": false},
             }));
         }
-        for pattern in self.backend.patterns() {
-            if !(under(pattern.key, prefix) || under(prefix, pattern.key)) {
-                continue;
-            }
-            if pattern.shape == Shape::Collection && under(pattern.key, prefix) {
-                let mut collection = self
-                    .entry(caller, pattern, pattern.key, "collection")
-                    .ok_or(Error::Internal)?;
-                collection["access"]["write"] = json!(false);
-                entries.push(collection);
-            }
-            for unit in self.backend.list(pattern).await? {
-                let key = pattern.unit_key(&unit.id);
-                if under(&key, prefix)
-                    && let Some(mut entry) = self.entry(caller, pattern, &key, "unit")
+        for &backend in self.backends {
+            for pattern in backend.patterns() {
+                let project_pattern = pattern.project_scoped();
+                if (scoped.is_some() && !project_pattern)
+                    || (project_pattern && under(prefix, "global"))
                 {
-                    entry["revision"] = json!(unit.revision);
-                    entries.push(entry);
+                    continue;
                 }
-                if depth == Depth::Fields
-                    && pattern.fields
-                    && (under(&key, prefix) || under(prefix, &key))
-                {
-                    let member = Member {
-                        pattern,
-                        id: &unit.id,
-                        key: &key,
-                        field: None,
-                    };
-                    let Some(read) = self.backend.read(member).await? else {
-                        continue;
-                    };
-                    let mut fields = Vec::new();
-                    collect_fields(&key, &read.value, &mut fields);
-                    for (field, value_type) in fields {
-                        if under(&field, prefix)
-                            && let Some(mut entry) = self.entry(caller, pattern, &field, "field")
-                        {
-                            entry["type"] = json!(value_type);
-                            entry["unit"] = json!(key);
-                            entries.push(entry);
-                        }
-                    }
+                let base = if project_pattern && scoped.is_none() {
+                    "project".into()
+                } else {
+                    pattern.base(scoped)
+                };
+                if !(under(&base, prefix) || under(prefix, &base)) {
+                    continue;
+                }
+                for unit in backend.list(pattern, scoped).await? {
+                    self.list_unit(backend, caller, prefix, depth, pattern, unit, &mut entries)
+                        .await?;
                 }
             }
         }
         entries.sort_unstable_by(|a, b| entry_key(a).cmp(entry_key(b)));
         Ok(entries)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_unit(
+        &self,
+        backend: &dyn Backend,
+        caller: Caller,
+        prefix: &str,
+        depth: Depth,
+        pattern: &Pattern,
+        unit: Unit,
+        entries: &mut Vec<Value>,
+    ) -> Result<(), Error> {
+        let key = &unit.key;
+        let collection = unit.revision.is_none();
+        let kind = if collection { "collection" } else { "unit" };
+        let Some(mut entry) = self.entry(caller, pattern, key, kind) else {
+            return Ok(());
+        };
+        if under(key, prefix) {
+            if let Some(revision) = unit.revision {
+                entry["revision"] = json!(revision);
+            } else {
+                entry["access"]["write"] = json!(false);
+            }
+            entries.push(entry);
+        }
+        if collection
+            || depth != Depth::Fields
+            || !pattern.fields
+            || !(under(key, prefix) || under(prefix, key))
+        {
+            return Ok(());
+        }
+        let member = resolve(backend.patterns(), key).ok_or(Error::Internal)?;
+        let Some(read) = backend.read(member).await? else {
+            return Ok(());
+        };
+        let mut fields = Vec::new();
+        collect_fields(key, &read.value, &mut fields);
+        for path in read.field_schemas.keys() {
+            if field_value(&read.value, path).is_none() {
+                fields.push((format!("{key}.{path}"), "nullable"));
+            }
+        }
+        for (field, value_type) in fields {
+            if under(&field, prefix)
+                && let Some(mut entry) = self.entry(caller, pattern, &field, "field")
+            {
+                let path = &field[key.len() + 1..];
+                entry["type"] = json!(
+                    read.field_schemas
+                        .get(path)
+                        .and_then(|schema| schema["type"]
+                            .as_str()
+                            .or_else(|| schema["type"][0].as_str()))
+                        .unwrap_or(value_type)
+                );
+                if let Some(schema) = read.field_schemas.get(path) {
+                    entry["schema"] = schema.clone();
+                }
+                entry["unit"] = json!(key);
+                entries.push(entry);
+            }
+        }
+        Ok(())
     }
 
     pub async fn list(&self, caller: Caller, query: &List) -> Result<Value, Error> {
@@ -294,11 +432,14 @@ impl<'a, B: Backend> Service<'a, B> {
 
     fn authorized<'k>(&self, caller: Caller, text: &'k str, write: bool) -> Result<Key<'k>, Error> {
         let class = self.class(text);
-        if matches!(caller, Caller::ProjectSupervisor(_)) {
+        let parsed = Key::parse(text);
+        if let Caller::ProjectSupervisor(project) = caller
+            && parsed.as_ref().and_then(Key::project) != Some(project)
+        {
             return Err(Error::forbidden(text, class));
         }
-        let key = Key::parse(text).ok_or_else(|| Error::Unknown(text.into()))?;
-        let access = class.access(&key, caller);
+        let key = parsed.ok_or_else(|| Error::Unknown(text.into()))?;
+        let access = crate::scope::setting_access(class, &key, caller);
         if write {
             match class {
                 Class::Secret => return Err(Error::Secret(text.into())),
@@ -315,7 +456,7 @@ impl<'a, B: Backend> Service<'a, B> {
     pub async fn get(&self, caller: Caller, key: &str, after: Option<i64>) -> Result<Value, Error> {
         let parsed_key = self.authorized(caller, key, false)?;
         let class = self.class(key);
-        let access = class.access(&parsed_key, caller);
+        let access = crate::scope::setting_access(class, &parsed_key, caller);
         if key == JOURNAL_KEY {
             if after.is_some_and(|cursor| cursor <= 0) {
                 return Err(Error::Request("after must be a journal entry cursor."));
@@ -325,14 +466,9 @@ impl<'a, B: Backend> Service<'a, B> {
         if after.is_some() {
             return Err(Error::Request("after applies to the settings journal."));
         }
-        let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
-        let unit = Member {
-            field: None,
-            ..member
-        };
-        let read = self
-            .backend
-            .read(unit)
+        let (backend, member) = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
+        let read = backend
+            .read(member)
             .await?
             .ok_or_else(|| Error::Unknown(key.into()))?;
         let (value, default) = match member.field {
@@ -340,6 +476,7 @@ impl<'a, B: Backend> Service<'a, B> {
             Some(path) => (
                 field_value(&read.value, path)
                     .cloned()
+                    .or_else(|| read.field_schemas.contains_key(path).then_some(Value::Null))
                     .ok_or_else(|| Error::Unknown(key.into()))?,
                 read.default
                     .as_ref()
@@ -354,7 +491,18 @@ impl<'a, B: Backend> Service<'a, B> {
         if let Some(default) = default {
             answer["default"] = default;
         }
+        if let Some(path) = member.field
+            && let Some(schema) = read.field_schemas.get(path)
+        {
+            answer["schema"] = schema.clone();
+        }
         if member.field.is_none() {
+            if let Some(effective) = read.effective {
+                answer["effective"] = effective;
+            }
+            if let Some(inherited_from) = read.inherited_from {
+                answer["inherited_from"] = json!(inherited_from);
+            }
             if let Some(parsed) = read.parsed {
                 answer["parsed"] = parsed;
             }
@@ -367,7 +515,7 @@ impl<'a, B: Backend> Service<'a, B> {
 
     pub async fn set(&self, actor: Actor, set: &Set, now_ms: i64) -> Result<Receipt, Error> {
         self.authorized(actor.caller, &set.key, true)?;
-        if actor.caller == Caller::GlobalSupervisor && actor.on_behalf_of.is_none() {
+        if actor.caller != Caller::Owner && actor.on_behalf_of.is_none() {
             return Err(Error::Forbidden {
                 key: set.key.clone(),
                 class: self.class(&set.key),
@@ -384,10 +532,10 @@ impl<'a, B: Backend> Service<'a, B> {
         {
             return Err(Error::Request("reason must be between 1 and 1024 bytes."));
         }
-        let member = self
+        let (backend, member) = self
             .member(&set.key)
             .ok_or_else(|| Error::Unknown(set.key.clone()))?;
-        self.backend
+        backend
             .write(WriteRequest {
                 member,
                 set,
@@ -398,7 +546,14 @@ impl<'a, B: Backend> Service<'a, B> {
     }
 
     pub async fn nearest(&self, caller: Caller, text: &str) -> Result<Value, Error> {
-        let entries = self.entries(caller, "", Depth::Units).await?;
+        let project_prefix = Key::parse(text)
+            .and_then(|key| key.project())
+            .map(|project| format!("project.{project}"));
+        let entries = if let Some(prefix) = &project_prefix {
+            self.entries(caller, prefix, Depth::Fields).await?
+        } else {
+            self.entries(caller, "", Depth::Units).await?
+        };
         let mut prefix = text;
         loop {
             let children: Vec<_> = entries
@@ -424,7 +579,7 @@ pub fn collect_fields(key: &str, value: &Value, fields: &mut Vec<(String, &'stat
         return;
     };
     for (name, value) in object {
-        let field = format!("{key}.{name}");
+        let field = format!("{key}.{}", crate::encode_segment(name));
         if Key::parse(&field).is_none() {
             continue;
         }

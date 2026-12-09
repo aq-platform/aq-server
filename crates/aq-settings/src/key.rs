@@ -39,6 +39,10 @@ pub fn under(key: &str, prefix: &str) -> bool {
 }
 
 fn valid_segment(segment: &str) -> bool {
+    decode_segment(segment).is_some()
+}
+
+pub fn decode_segment(segment: &str) -> Option<String> {
     let mut decoded = Vec::new();
     let mut bytes = segment.bytes();
     while let Some(byte) = bytes.next() {
@@ -47,16 +51,33 @@ fn valid_segment(segment: &str) -> bool {
                 let digit = |b: u8| (b as char).to_digit(16).map(|v| v as u8);
                 match (bytes.next().and_then(digit), bytes.next().and_then(digit)) {
                     (Some(high), Some(low)) => decoded.push(high * 16 + low),
-                    _ => return false,
+                    _ => return None,
                 }
             }
             b'a'..=b'z' | b'0'..=b'9' => decoded.push(byte),
             b'-' | b'_' if !decoded.is_empty() => decoded.push(byte),
-            _ => return false,
+            _ => return None,
         }
         if decoded.len() > 128 {
-            return false;
+            return None;
         }
     }
-    std::str::from_utf8(&decoded).is_ok_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    let decoded = String::from_utf8(decoded).ok()?;
+    (!decoded.is_empty() && !decoded.chars().any(char::is_control)).then_some(decoded)
+}
+
+pub fn encode_segment(segment: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::new();
+    for (index, byte) in segment.bytes().enumerate() {
+        if byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || (index != 0 && matches!(byte, b'-' | b'_'))
+        {
+            encoded.push(char::from(byte));
+        } else {
+            write!(&mut encoded, "%{byte:02X}").expect("encode setting segment");
+        }
+    }
+    encoded
 }

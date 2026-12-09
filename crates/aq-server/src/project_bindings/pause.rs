@@ -159,7 +159,7 @@ async fn set(
     if id.is_nil() || op.is_nil() {
         return Err(bad("invalid project mutation identity"));
     }
-    if let Some(receipt) = existing_receipt(state, actor, op, digest).await? {
+    if let Some(receipt) = existing_receipt(&state.store.pool, actor, op, digest).await? {
         return Ok(receipt);
     }
     let mut tx = state.store.pool.begin().await.map_err(db)?;
