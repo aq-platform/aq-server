@@ -214,20 +214,15 @@ async fn recovery_gate(
     report: Uuid,
     require_head_hold: bool,
 ) -> Result<()> {
-    use aq_admission::outcome::ReviewRequirement;
-
-    let (current, human): (bool, bool) = sqlx::query_as(
+    let current: bool = sqlx::query_scalar(
         "SELECT a.holds_task AND hot.state#>>'{stop,kind}'='stopped'
            AND hot.state->'revoked'='false'::jsonb AND hot.state->>'cancellation_id' IS NULL
            AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=a.attempt_id)
-           AND NOT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=a.task_id),
-           EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
-                  WHERE s.report_id=$2 AND d.state='pending')
+           AND NOT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=a.task_id)
          FROM execution_attempts a JOIN profiled_authority_hot hot USING(attempt_id)
          WHERE a.attempt_id=$1",
     )
     .bind(r.report.binding.attempt_id)
-    .bind(report)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
@@ -236,7 +231,7 @@ async fn recovery_gate(
             "the stopped attempt no longer holds an eligible task",
         ));
     }
-    if human || r.outcome.review == ReviewRequirement::HumanOwner {
+    if requires_human_review(tx, r).await? {
         return Err(refused("an explicit human decision is required"));
     }
     match delivery_decision(tx, report)

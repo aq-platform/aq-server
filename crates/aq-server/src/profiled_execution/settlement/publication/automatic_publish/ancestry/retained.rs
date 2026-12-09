@@ -264,7 +264,7 @@ async fn basis(
     })
 }
 
-async fn publication_row(
+pub(super) async fn publication_row(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
     source: Uuid,

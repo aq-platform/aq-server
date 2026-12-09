@@ -74,6 +74,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     NotFound(String),
+    /// A supervisor's change to this owner-write key (its full settings key).
+    #[error("only the owner may change {0}")]
+    Forbidden(String),
     #[error("database")]
     Database(#[from] sqlx::Error),
     #[error("invalid stored role settings")]
@@ -223,6 +226,9 @@ pub struct Writer<'a> {
     pool: &'a sqlx::PgPool,
     actor: Uuid,
     now_ms: i64,
+    /// A supervisor acts for `actor`: a change to an owner-write field
+    /// (`aq_settings::OWNER_WRITE_KEYS`) is refused with [`Error::Forbidden`].
+    supervisor: bool,
 }
 impl<'a> Writer<'a> {
     pub fn new(pool: &'a sqlx::PgPool, actor: Uuid, now_ms: i64) -> Self {
@@ -230,7 +236,13 @@ impl<'a> Writer<'a> {
             pool,
             actor,
             now_ms,
+            supervisor: false,
         }
+    }
+    /// The change comes from a supervisor acting as the owner `actor`.
+    pub fn for_supervisor(mut self) -> Self {
+        self.supervisor = true;
+        self
     }
     pub fn edit(self, expected_revision: i64, operation_id: Uuid) -> Edit<'a> {
         Edit {

@@ -22,6 +22,7 @@ pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
+mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
@@ -37,8 +38,8 @@ pub use host::{
 
 use crate::github::GitHubApiError;
 use crate::policy::{
-    ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequestState, QueueWait,
+    CheckProgress, ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeObservation,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequestState, QueueWait,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -100,6 +101,8 @@ pub struct PullRequestObserved {
     /// The pull request head `checks_state` was evaluated on, when this
     /// command evaluated checks (`work.read` `pull_request.checks_head`).
     pub checks_head: Option<String>,
+    hold_head: Option<String>,
+    required_progress: Option<CheckProgress>,
     /// The redacted log tail of the failed checks on the head that was
     /// checked, when the forge gave one.
     pub checks_log: Option<CheckLog>,
@@ -578,6 +581,8 @@ impl Delivery {
                         checks_state: "none",
                         checks_failed: vec![],
                         checks_head: None,
+                        hold_head: None,
+                        required_progress: None,
                         checks_log: None,
                     },
                 )
@@ -594,6 +599,8 @@ impl Delivery {
                 checks_state: "none",
                 checks_failed: vec![],
                 checks_head: None,
+                hold_head: None,
+                required_progress: None,
                 checks_log: None,
             }),
             Err(GitHubApiError::Invalid { .. }) => {
@@ -648,7 +655,12 @@ impl Delivery {
         guard: MergeGuard<'_>,
     ) -> Step {
         match self
-            .merge_on_github(scope.target, (scope.operation, pr), guard)
+            .merge_on_github(
+                scope.target,
+                (scope.operation, pr),
+                guard,
+                &mut MergeObservation::default(),
+            )
             .await
         {
             MergeAttempt::Confirmed(_) => {}
@@ -667,6 +679,7 @@ impl Delivery {
         target: &DeliveryTarget,
         (operation, pr): (Uuid, u64),
         guard: MergeGuard<'_>,
+        observation: &mut MergeObservation,
     ) -> MergeAttempt {
         let MergeGuard {
             method,
@@ -678,13 +691,14 @@ impl Delivery {
         let done = |completion| MergeAttempt::Unconfirmed(Step::Done(completion));
         let merged = self
             .github
-            .merge(
+            .merge_observed(
                 &target.github,
                 pr,
                 method,
                 expected_head,
                 &target.default_branch,
                 queue,
+                observation,
             )
             .await;
         match merged {
@@ -777,6 +791,8 @@ impl Delivery {
                 .map(|n| n.chars().take(NAME_BYTES).collect())
                 .collect(),
             checks_head: Some(head.to_owned()),
+            hold_head: None,
+            required_progress: None,
             checks_log: log.map(|tail| CheckLog {
                 head: head.to_owned(),
                 tail,
@@ -824,6 +840,8 @@ impl Delivery {
                 checks_state: "passed",
                 checks_failed: vec![],
                 checks_head: None,
+                hold_head: None,
+                required_progress: None,
                 checks_log: None,
             }),
         )
@@ -867,6 +885,8 @@ impl Delivery {
                 checks_state: "none",
                 checks_failed: vec![],
                 checks_head: None,
+                hold_head: None,
+                required_progress: None,
                 checks_log: None,
             }),
         )
