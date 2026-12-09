@@ -453,6 +453,24 @@ pub async fn reload_in(
     if aq_admission::Digest::of(&read_source(path).await?) != file_digest {
         return Err(ReloadError::SourceNotNewer);
     }
+    sqlx::query(
+        "INSERT INTO credential_login_validations
+         (credential_identity,credential_revision,base_digest,validated_at_ms)
+         VALUES($1,$2,$3,$4)
+         ON CONFLICT (credential_identity) DO UPDATE
+         SET credential_revision=excluded.credential_revision,base_digest=excluded.base_digest,
+             validated_at_ms=excluded.validated_at_ms
+         WHERE credential_login_validations.credential_revision < excluded.credential_revision
+            OR (credential_login_validations.credential_revision = excluded.credential_revision
+                AND credential_login_validations.validated_at_ms < excluded.validated_at_ms)",
+    )
+    .bind(credential)
+    .bind(revision as i64)
+    .bind(base)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await
+    .map_err(Error::from)?;
     match decision {
         Decision::Unchanged => Ok(Report {
             status: Status::Unchanged,

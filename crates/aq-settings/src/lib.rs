@@ -14,7 +14,7 @@ pub use key::{Key, under};
 pub use merge::{authorize_changes, changed_fields, merge_field};
 pub use scope::{Access, Actor, Caller, Class, OWNER_WRITE_KEYS, field_class};
 pub use service::{
-    Backend, Depth, List, Member, Pattern, Read, Service, Set, Shape, Unit, WriteRequest,
+    Backend, Depth, List, Member, Pattern, Presence, Read, Service, Set, Shape, Unit, WriteRequest,
     collect_fields, field_value, resolve,
 };
 
