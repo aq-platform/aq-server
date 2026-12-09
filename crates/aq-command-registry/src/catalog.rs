@@ -128,6 +128,7 @@ pub fn catalog() -> Vec<CommandSpec> {
     .concat();
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
+    commands.extend(operations::receipt_recoveries());
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {
