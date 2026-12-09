@@ -32,6 +32,7 @@ pub mod publication_evidence;
 pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
+pub mod result_guard;
 pub mod result_patch;
 pub mod result_work;
 pub mod retained_publication;

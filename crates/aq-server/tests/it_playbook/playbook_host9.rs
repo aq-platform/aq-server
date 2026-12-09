@@ -3169,6 +3169,7 @@ mod delivery {
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
+            owner_draft: Mutex<bool>,
             previous_pr: Mutex<Option<PullRequest>>,
             comparisons: Mutex<usize>,
             mergeability: Mutex<Mergeability>,
@@ -3291,6 +3292,10 @@ mod delivery {
         }
         #[async_trait::async_trait]
         impl GitHubAdapter for Fake {
+            async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
+                Ok(*self.owner_draft.lock().unwrap())
+            }
+
             async fn open_or_find(
                 &self,
                 _: &GitHubRepository,
@@ -3533,6 +3538,7 @@ mod delivery {
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
+                owner_draft: Mutex::default(),
                 previous_pr: Mutex::default(),
                 comparisons: Mutex::default(),
                 mergeability: Mutex::new(Mergeability::Clean),

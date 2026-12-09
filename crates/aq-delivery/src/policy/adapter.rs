@@ -304,6 +304,14 @@ pub trait GitHubAdapter: Send + Sync {
     }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// Whether the branch backs an open draft PR in this repository.
+    async fn branch_has_draft(
+        &self,
+        _repo: &GitHubRepository,
+        _head_branch: &str,
+    ) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Read a numbered PR and its merge metadata. Both branches must belong
     /// to this repository. Missing PRs and PRs from forks return `None`.
     async fn delivery_pull_request(
