@@ -195,9 +195,12 @@ async fn poll(
         .get("x-aq-receiver-features")
         .and_then(|v| v.to_str().ok())
         .map(|v| v.split(',').map(|f| f.trim().to_owned()).collect());
-    let kinds = features
-        .clone()
-        .unwrap_or_else(|| LEGACY_KINDS.map(String::from).to_vec());
+    // Receivers from before the list was complete name nothing, or only held-slot diagnosis,
+    // and run the older jobs all the same.
+    let mut kinds = features.unwrap_or_default();
+    if kinds.iter().all(|k| k == "held_slot_diagnosis_v1") {
+        kinds.extend(LEGACY_KINDS.map(String::from));
+    }
     let hold_receipt = req
         .report
         .as_ref()
