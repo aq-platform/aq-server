@@ -65,6 +65,36 @@ pub async fn assess_task_in(
     Ok(assessment)
 }
 
+/// The hold of a task whose independent delivery decision has a Graph
+/// completion prepared or possibly dispatched.
+pub const INDEPENDENT_DELIVERY_PENDING: &str = "independent_delivery_pending";
+const INDEPENDENT_DELIVERY_FORMAT: u32 = 248;
+
+async fn independent_delivery_pending(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<bool, AppError> {
+    // Poll also serves frozen historical stores. Only the migration that
+    // introduced the decision can create an independent delivery hold.
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if version.parse::<u32>().map_err(internal)? < INDEPENDENT_DELIVERY_FORMAT {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM independent_delivery_decisions d
+         JOIN profiled_auto_settlements s USING(report_id,attempt_id)
+         WHERE d.task_id=$1 AND s.disposition IN ('prepared','possible'))",
+    )
+    .bind(task)
+    .fetch_one(conn)
+    .await
+    .map_err(internal)
+}
+
 async fn assess_on(
     conn: &mut sqlx::PgConnection,
     task: Uuid,
@@ -72,6 +102,11 @@ async fn assess_on(
     decide: fn(&[Prior], &Limits, u64) -> Assessment,
     fresh: bool,
 ) -> Result<Assessment, AppError> {
+    // Task 98fd1031: an independent delivery decision is completing the task
+    // through its holder's claim; no replacement may start meanwhile.
+    if independent_delivery_pending(conn, task).await? {
+        return Ok(Assessment::Blocked(INDEPENDENT_DELIVERY_PENDING));
+    }
     // H3 rung 5: a quarantined lineage is never replaced until an owner acts.
     if sql::lineage_quarantined(conn, task)
         .await
@@ -276,6 +311,10 @@ pub(crate) async fn release_with_policy_input(
     sql::lock_release(&mut tx, task, replacement.predecessor)
         .await
         .map_err(db)?;
+    // A poll can have selected this replacement before the decision was recorded.
+    if independent_delivery_pending(&mut tx, task).await? {
+        return Err(AppError::Conflict(INDEPENDENT_DELIVERY_PENDING.into()));
+    }
     if let Some(required) = pending_publication_owner(&mut tx, replacement.predecessor).await?
         && owner_operation != Some(required)
     {

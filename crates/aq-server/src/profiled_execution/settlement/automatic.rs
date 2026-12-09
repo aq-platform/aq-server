@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 pub(super) mod deliverable;
 pub(super) mod failed_checkpoint;
+pub(crate) mod independent;
 pub(super) mod publication_retry;
 pub(super) mod rebase;
 pub(super) mod reviewed_revision;
@@ -104,6 +105,14 @@ async fn settle_after_record_at(
 ) -> Result<Option<AutoSettlement>> {
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
+    // An independent delivery decision owns its frozen completion (the sweep
+    // drives it here after a restart), with or without a Git grant.
+    if independent::recorded(&mut tx, report_id).await?.is_some() {
+        tx.rollback().await.map_err(db)?;
+        return Box::pin(independent::drive(state, report_id))
+            .await
+            .map(Some);
+    }
     if super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
         return Ok(None);
     }
@@ -857,6 +866,13 @@ async fn prepare_locked(
     let graph = graph_identity(rt, task.workspace_id)?;
     let op = Uuid::new_v4();
     let reason = match evidence["reviewed_revision"].as_str() {
+        None if evidence["independent_delivery"].is_string() => format!(
+            "Independently verified delivery {} fulfills the task held by result {}",
+            evidence["independent_delivery"]
+                .as_str()
+                .unwrap_or_default(),
+            r.report.report_id
+        ),
         Some(review) if evidence["review_kind"] == "fast_forward_overlap" => format!(
             "Reviewed fast-forward overlap {review} fulfills the task of result {}",
             r.report.report_id
@@ -931,7 +947,8 @@ async fn dispatch(
         // Older default-policy intents may have crossed the Graph boundary
         // before the effect check existed. Look for their receipt first.
         // Authoritative absence allows a resend only with current owner facts.
-        if row.get::<Value, _>("evidence")["decided_by"] != "playbook" {
+        let decided_by = row.get::<Value, _>("evidence")["decided_by"].clone();
+        if decided_by != "playbook" {
             let r = results::load_locked(state, &mut tx, report_id).await?;
             let current = graph_completion::lock_row(&mut tx, report_id)
                 .await
@@ -942,7 +959,10 @@ async fn dispatch(
             {
                 return status(&current);
             }
-            let reason = if crate::source_retention::first_confirmed_locked(&mut tx, &r)
+            let reason = if decided_by == independent::DECIDED_BY {
+                independent::send_fences(state, &mut tx, &r).await?;
+                None
+            } else if crate::source_retention::first_confirmed_locked(&mut tx, &r)
                 .await?
                 .is_none()
             {
@@ -1047,6 +1067,11 @@ async fn confirm_dispatch_locked(
         graph_completion::confirm(tx, report_id, current.get("attempt_id"), time, receipt)
             .await
             .map_err(db)?;
+        // An independent delivery ends the original result's delivery hold in
+        // the same transaction as the task's completion and claim release.
+        if current.get::<Value, _>("evidence")["independent_delivery"].is_string() {
+            independent::confirmed_locked(tx, report_id, time).await?;
+        }
     }
     Ok(())
 }
@@ -1173,6 +1198,14 @@ pub(super) async fn complete_at(
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
     let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, review.is_none()).await?;
+    // The playbook replays an independent decision's frozen completion; it
+    // never holds or prepares another one for the original result.
+    if independent::recorded(&mut tx, report_id).await?.is_some() {
+        tx.rollback().await.map_err(db)?;
+        return Ok(settled(
+            &Box::pin(independent::drive(state, report_id)).await?,
+        ));
+    }
     let fenced = fenced
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
@@ -1321,6 +1354,7 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
     if reviewed_revision::receipt(&mut tx, report_id)
         .await?
         .is_some()
+        || independent::recorded(&mut tx, report_id).await?.is_some()
     {
         return Ok(Settled::Stale);
     }

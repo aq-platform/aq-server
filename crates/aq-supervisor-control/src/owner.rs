@@ -156,7 +156,7 @@ fn project_result_delivery(method: &Method, path: &str) -> bool {
             "revisions",
             _,
             "delivery",
-            "overlap",
+            "overlap" | "independent",
         ] => matches!(*method, Method::GET | Method::POST),
         _ => false,
     }

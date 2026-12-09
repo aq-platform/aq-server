@@ -516,6 +516,39 @@ settlement owner checks the original request's receipt before any repeat.
 Repeating the same acceptance request preserves the review and Graph
 operation identity.
 
+## Decide an independently delivered task whose stopped attempt still holds it
+
+Use this when a stopped attempt, often a failed one, still holds its task,
+the work was recovered and merged through another change, and the original
+attempt cannot certify success (task 98fd1031). Call
+`result.delivery.independent.show` with the exact report ID and revision of
+the attempt's current report. It names the attempt, its assignment
+generation, the current task version, the latest synced protected main, the
+pinned acceptance criteria and whether the attempt's effects are reconciled.
+It refuses a live attempt, another holder, an owner hold, a pending owner
+decision or retry, a checkpoint, a publication in progress and a result that
+already has another delivery or settlement.
+
+Run CI on exactly the named main commit, and judge every criterion against
+the current task. Then call `result.delivery.independent.accept` with those
+identities, a fresh `operation_id`, `published_head` (the synced main),
+`delivered_base` and `delivered_head` (the delivered change, which must be in
+main's history and not reverted by later edits), the passing `commands`,
+`acceptance` keyed by criterion ID and a `reason`. AQ also verifies required
+checks on that exact commit through GitHub branch protection or an authenticated
+host CI watcher for an AQ-managed repository. A supervisor cannot decide a
+task whose policy requires the owner's review. AQ confirms the original
+source retention and reconciles the attempt's effects before recording a decision.
+
+The accepted decision records the attempt's disposition
+(`superseded_by_independent_delivery`) together with the task's guarded Graph
+completion. The attempt keeps its claim until the Graph receipt releases it,
+so no replacement starts in between, and dependents then wait only for the
+delivered head in their base. The original report, its outcome and its
+source are kept unchanged. Repeating the same request replays the decision.
+The completion sweep and the playbook drive a pending completion with the
+same payload.
+
 ## Evidence and release prerequisites
 
 The source-only sandbox authenticated the exact result/retained commit above;

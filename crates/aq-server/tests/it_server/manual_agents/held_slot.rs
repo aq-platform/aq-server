@@ -347,7 +347,7 @@ fn held_slot_commands_match_the_registry_contract() {
     ))
     .unwrap();
     let registry = aq_server::commands::document();
-    for name in [REQUEST, SHOW] {
+    for name in [REQUEST, SHOW, "worker.slot.release"] {
         let command = |doc: &Value| {
             doc["commands"]
                 .as_array()
@@ -359,4 +359,106 @@ fn held_slot_commands_match_the_registry_contract() {
         };
         assert_eq!(command(&published), command(&registry));
     }
+}
+
+#[tokio::test]
+async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
+    let (f, _, _source_dir) = common::source_exports::setup().await;
+    let pool = f.db.pool().await;
+    let node = f.node.node_id;
+    let boot = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO delegated_node_boots(node_id,boot_id,registration) VALUES($1,$2,'{}')",
+    )
+    .bind(node)
+    .bind(boot)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    let mut report: aq_swarm::machine::MachineReport = serde_json::from_str(include_str!(
+        "../../../../../protocol/worker-machine/v1/fixtures/report-linux.json"
+    ))
+    .unwrap();
+    report.observed_at_ms = now;
+    report.sandbox_admission = None;
+    // The server knows no attempt for this slot: only the worker's report counts.
+    report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        node_id: node,
+        boot_id: boot,
+        observed_at_ms: now,
+        unavailable: vec![aq_dashboard_contract::UnavailableSlot {
+            slot: 3,
+            code: "recovery_exhausted".into(),
+            since_ms: now - 5_000,
+        }],
+    });
+    aq_swarm::machine::record(&pool, node, &report, now)
+        .await
+        .unwrap();
+
+    // The bridge runs the owner's command for a supervisor.
+    let worker = aq_server::build_worker_router_with_owner_app(
+        f.state.clone(),
+        aq_server::build_admin_router(f.state.clone()),
+    );
+    let project = supervisor_token(&f.state, &pool, Some(f.selection.lineage.project_id)).await;
+    let global = supervisor_token(&f.state, &pool, None).await;
+    let id = Uuid::new_v4();
+    let order =
+        |slot| json!({"operation_id":id,"node_id":node,"kind":"slot_release_v1","slot":slot});
+    let release = |token, body| supervised(&worker, token, "worker.slot.release", body);
+    // Workers serve every project: a project supervisor escalates to the global one.
+    assert_ne!(release(&project, order(3)).await.0, StatusCode::OK);
+    assert_eq!(release(&global, order(2)).await.0, StatusCode::CONFLICT);
+    assert_eq!(release(&global, order(3)).await.0, StatusCode::OK);
+    assert_eq!(release(&global, order(3)).await.0, StatusCode::OK);
+
+    // A receiver that does not name the job is never handed it.
+    assert_eq!(
+        compatible_poll(&worker, &f.credential).await["operation_id"],
+        Value::Null
+    );
+    let poll = worker
+        .clone()
+        .oneshot(
+            Request::post(POLL)
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .header("X-AQ-Receiver-Features", "slot_release_v1")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let job: Value =
+        serde_json::from_slice(&poll.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (&job["operation_id"], &job["kind"], &job["slot"]),
+        (&json!(id), &json!("slot_release_v1"), &json!(3))
+    );
+    let done = json!({"ok":true,"phase":"slot_release","details":{"slot":3,"hold_code":"recovery_exhausted"}});
+    let receipt = json!({"operation_id":id,"report":done});
+    assert_eq!(
+        call(&worker, POLL, Some(receipt), Some(&f.credential), false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (job, features): (Value, Value) = sqlx::query_as(
+        "SELECT to_jsonb(j),r.features FROM worker_diagnostic_jobs j JOIN worker_diagnostic_receivers r USING(node_id) WHERE j.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (&job["status"], &job["result"]),
+        (&json!("completed"), &done)
+    );
+    // What either of the node's receivers named: the deployer reads this.
+    assert_eq!(
+        features,
+        json!(["held_slot_diagnosis_v1", "slot_release_v1"])
+    );
 }

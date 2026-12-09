@@ -290,13 +290,13 @@ async fn supervisor_reuses_exact_attestation_and_recovers_a_lost_graph_answer() 
     assert_eq!(lookups[0]["idempotency_key"], written["idempotency_key"]);
 }
 
-struct Forge {
-    head: Arc<Mutex<String>>,
-    status_head: Arc<Mutex<String>>,
+pub(super) struct Forge {
+    pub(super) head: Arc<Mutex<String>>,
+    pub(super) status_head: Arc<Mutex<String>>,
     check_reads: Arc<AtomicUsize>,
 }
 
-async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
+pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     use aq_delivery::github::{DeliveryConfig, GitHubAppConfig, Installation};
     use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::LineEnding};
     let source = admitted(&held.env).await;
