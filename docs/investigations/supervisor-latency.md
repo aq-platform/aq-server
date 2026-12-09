@@ -458,3 +458,80 @@ passes here. Runtime telemetry checks were unavailable; Rust builds, database
 tests, Clippy, formatting and migration checks were not run for these evidence
 and documentation changes. Git inspection remains unavailable without `.git`;
 no commit or push was attempted.
+
+## Measurement follow-up: 2026-12-09, post-merge recheck
+
+Task `87730f89-2a0b-4ef7-814b-909813d65b32`, content revision 12, attempt
+`df0806a1-a854-57ab-9bdd-76dbe15c4e83`. Delivery merged current main into this
+branch after the previous result's hold expired. This section rechecks the
+retained evidence and the wake-fix source on the merged tree. It adds no
+samples and does not repeat the parent task's proposals.
+
+### Evidence availability, unchanged
+
+At 19:48–19:50 UTC, `aq whoami` and `aq commands` still listed no
+`session.events`, `session.usage`, `platform.diagnostics` or deployment read
+for this worker. `aq message inbox --json` returned no messages
+(`has_more: false`). Scoped searches found no new evidence for `supervisor
+latency`, `2d7f4b91`, `session.usage`, `digest suppression` or `owner message
+first supervisor post`. The only export is still knowledge record
+`5b640412-8191-451a-99ec-a3c7cddeb5cc`.
+`python3 docs/investigations/supervisor-latency-summary.py` reproduces the
+2026-12-09 table unchanged: 81 rows, 72 pairs; global p50/p95 22.462 s /
+1542.098 s; project 46.492 s / 393.257 s.
+
+### Correction: `2d7f4b91` is a task, not a commit
+
+`aq knowledge search 'supervisor wake'` returned task
+`2d7f4b91-8a3e-4c56-b0e1-9f8a7c6d5e42`, “Supervisor mail notifier replays
+stale inbox cursors as new messages”. Its state is `completed`, revision 7,
+verification `unverified`. Its criteria end with “Verified against a running
+supervisor in which a re-read inbox produces no further notice.” So the
+earlier sections' “commit `2d7f4b91`” and the exporter's failed commit lookup
+used the wrong kind of identifier. Task `ca5f8831-8694-45ca-84ad-a78b3b26f509`
+(owner mail waiting behind the input throttle; unchanged digests counting as
+wakes) is also `completed` and `unverified`. Neither task's retained result
+appears in `aq result review list` (10 items, `complete: true`), so this
+worker cannot read their merged revision. Neither the deployed server nor the
+fleet is shown to contain either fix. The open question is now “is the
+revision that completed tasks 2d7f4b91 and ca5f8831 deployed on the server
+and fleet?”, which still needs a deployment read.
+
+### Source on the merged tree
+
+The merged tree changes one source observation above. `pointer` and its test
+`pointers_name_mail_without_pasting_its_body_or_sender_text` are gone.
+`crates/aq-supervisor-host/src/session/deliver.rs` now pastes mail **inline**
+as bounded JSON (`INLINE_PREFIX`, 4096-byte terminal line). It reads owner
+mail first, and gives byte continuations (`body_read`) and page continuations
+(`inbox_read`) only when the bound requires them. The “body-less wake pointer”
+recommendation is therefore implemented in source, not yet shown deployed.
+Owner and central-supervisor mail bypass the throttle (`unthrottled`, lines
+70–75); system mail and digests still wait. The packed-cursor journal and
+digest finding-set suppression are unchanged from the earlier description.
+
+Focused tests on the merged tree (Rust unit tests; no database needed):
+
+| Command | Outcome |
+| --- | --- |
+| `cargo test -p aq-supervisor-host --lib --locked -- session::deliver` | 9 passed, 0 failed. Includes `recovery_prefers_an_input_journal_over_a_stale_checkpoint`, `owner_and_central_mail_skip_the_throttle_but_system_mail_waits`, `short_owner_mail_eliminates_body_read_round_trips`, `terminal_bound_keeps_unrepresented_mail_queued_and_cursors_independent`, `mixed_batches_spend_the_shared_budget_on_owner_mail_first` |
+| `cargo test -p aq-playbook-domain --lib --locked -- supervisor_digest` | 28 passed, 0 failed. Includes `an_unchanged_finding_set_gives_no_delivery` |
+
+Both ran with `CARGO_TARGET_DIR=/tmp/aq-target`. These tests verify source
+behaviour only. They are not production observations of restart/adoption
+replay suppression or unchanged-digest suppression. Those two items remain
+**unverified in production** for both scopes. Component attribution, p50/p95
+for each component, and cache/context metrics also remain unmeasured, for the
+reasons given in the previous follow-up.
+
+### Remaining evidence needed
+
+1. A deployment read showing that the server and supervisor-fleet revisions
+   contain the results of tasks 2d7f4b91 and ca5f8831.
+2. An authorized, correlated `session.events`/`session.usage` export for the
+   global supervisor `ea5785f9-3da2-4bf4-8f64-e9558147b2f3` and at least one
+   project supervisor. It must cover a restart/adoption and two due digest
+   intervals with unchanged findings.
+
+This worker's grants cannot produce either. No production behaviour, setting,
+deployment or task state was changed.
