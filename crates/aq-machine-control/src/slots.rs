@@ -4,12 +4,18 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+pub const HELD_SLOT_DIAGNOSIS_FORMAT: u32 = 243;
+
 pub async fn available(conn: &mut PgConnection) -> Result<bool, Error> {
+    Ok(schema_version(conn).await? >= 135)
+}
+
+pub async fn schema_version(conn: &mut PgConnection) -> Result<u32, Error> {
     let version: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
             .fetch_one(conn)
             .await?;
-    Ok(version.parse::<u32>().unwrap_or(0) >= 135)
+    Ok(version.parse().unwrap_or(0))
 }
 
 pub async fn count(conn: &mut PgConnection, node: Uuid) -> Result<u32, Error> {
@@ -279,9 +285,16 @@ pub async fn validate(conn: &mut PgConnection, supported: u32) -> Result<(), Err
         include_str!("../../aq-server/migrations/0185_node_allocation_and_compute_release.sql");
     let hibernation =
         include_str!("../../aq-server/migrations/0230_hibernation_compute_release.sql");
+    let available_diagnosis =
+        include_str!("../../aq-server/migrations/0243_available_slot_diagnostics.sql");
     let current = if supported >= 185 { allocation } else { slots };
-    // Format 230 adds the parked stopped predecessor to the compute proof.
-    let proof = if supported >= 230 { hibernation } else { slots };
+    let proof = if supported >= HELD_SLOT_DIAGNOSIS_FORMAT {
+        available_diagnosis
+    } else if supported >= 230 {
+        hibernation
+    } else {
+        slots
+    };
     let mut functions = vec![
         ("initialize_node_slots", current),
         ("native_attempt_holds_compute", proof),
@@ -294,6 +307,19 @@ pub async fn validate(conn: &mut PgConnection, supported: u32) -> Result<(), Err
     if supported >= 230 {
         functions.push(("hibernation_parked_stopped", hibernation));
         functions.push(("hibernation_compute_refresh", hibernation));
+    }
+    if supported >= HELD_SLOT_DIAGNOSIS_FORMAT {
+        functions.push(("held_slot_compute_blockers", available_diagnosis));
+        let refresh: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger
+             WHERE tgrelid=to_regclass('held_slot_stop_proofs') AND tgname='held_slot_compute_refresh'
+               AND tgenabled='O' AND tgtype=5 AND tgfoid=to_regprocedure('execution_attempt_compute_refresh()'))",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if !refresh {
+            return Err(Error::Invalid("held-slot compute refresh missing"));
+        }
     }
     for (name, source) in functions {
         let expected = source
