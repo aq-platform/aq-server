@@ -196,6 +196,22 @@ async fn execute_as(
     identity: crate::subscription::Identity,
     deadline: Option<Duration>,
 ) -> Result<Reply> {
+    let mut reply = execute_raw(binary, args, token, identity, deadline).await?;
+    reply.stdout = aq_server::platform_diagnostics::scrub(&reply.stdout);
+    Ok(reply)
+}
+
+/// Like [`execute_as`], but stdout only loses the selected token. The generic
+/// credential scrubber works on lines of text and cuts or rewrites parts of a
+/// line, which corrupts JSON (a one-line body, or a string holding escaped
+/// source code). Callers that parse stdout use this and must not show it.
+async fn execute_raw(
+    binary: &Path,
+    args: &[String],
+    token: &str,
+    identity: crate::subscription::Identity,
+    deadline: Option<Duration>,
+) -> Result<Reply> {
     let home = Path::new("/tmp").join(format!("aq-gh-{}", Uuid::new_v4()));
     std::fs::create_dir(&home)?;
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
@@ -263,7 +279,7 @@ async fn execute_as(
         let (stderr, rest_requests) = rest_usage::extract(&String::from_utf8_lossy(&stderr));
         let _ = rest_usage::REQUESTS.try_with(|count| count.set(count.get() + rest_requests));
         Ok(Reply {
-            stdout: scrub(&String::from_utf8_lossy(&stdout), token),
+            stdout: String::from_utf8_lossy(&stdout).replace(token, "[REDACTED]"),
             stderr: scrub(&stderr, token),
             code: status.code().unwrap_or(1),
         })
