@@ -532,13 +532,18 @@ async fn refused_successor(
     // Spec 0011 §4: a route this node cannot serve skips a first attempt for the poll; so does
     // a routed task no candidate resolves for (a refused poll took the node out of service).
     let unresolved = decision.inputs.route.is_some() && decision.outcome.resolved.is_none();
-    let unservable = successor.is_none() && (unservable_route(decision).is_some() || unresolved);
+    let route_refusal = unservable_route(decision);
+    let unservable = successor.is_none() && (route_refusal.is_some() || unresolved);
     if unservable {
         tracing::warn!(task_id = %decision.inputs.project.lineage.task_id, reasons = ?decision.outcome.reason_codes, "no candidate serves this routed task on the polling node; skipped");
     }
-    let waiting = aq_swarm_settings::admission::is_wait(&decision.outcome.reason_codes);
-    if waiting || unservable {
-        let reason = match unservable_route(decision) {
+    use aq_swarm_settings::admission;
+    let codes = &decision.outcome.reason_codes;
+    let no_capable_node = codes.iter().any(|code| code == admission::NO_CAPABLE_NODE);
+    let waiting = admission::is_wait(codes);
+    if no_capable_node || waiting || unservable {
+        let reason = match route_refusal {
+            _ if no_capable_node => "route_all_excluded",
             Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
             Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
             None if waiting => "admission_wait",

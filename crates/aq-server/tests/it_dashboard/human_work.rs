@@ -1127,6 +1127,7 @@ async fn work_read_reports_waiting_then_routed() {
             "provider_intent":"any","source":"owner","policy_digest":null}})
     );
     swarm_ceiling_holds_a_routed_task_until_it_expires(&x, id).await;
+    no_capable_node_is_reported_instead_of_a_slot_wait(&x, id).await;
 }
 
 /// Records an owner route for `node` and serves the node with it.
@@ -1172,6 +1173,37 @@ async fn swarm_ceiling_holds_a_routed_task_until_it_expires(x: &Fixture, id: Uui
         .await
         .unwrap();
     assert_eq!(x.work(id).await["readiness"]["state"], "ready");
+}
+
+/// No node in this fixture advertises the routed harness: readiness names it,
+/// and the swarm counts do not show the task as waiting for a slot.
+async fn no_capable_node_is_reported_instead_of_a_slot_wait(x: &Fixture, id: Uuid) {
+    use aq_swarm_settings::admission;
+    let pool = x.pool().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let required = vec!["codex".to_string()];
+    let missing = admission::unadvertised(&mut conn, &required, 1)
+        .await
+        .unwrap()
+        .expect("no node advertises codex");
+    assert_eq!(missing, required);
+    let reason = admission::no_capable_node_reason(&missing);
+    sqlx::query("INSERT INTO swarm_waiting(task_id,provider,intelligence_class,reason,observed_at_ms,expires_at_ms) VALUES($1,'openai','standard-high',$2,0,$3) ON CONFLICT(task_id) DO UPDATE SET reason=EXCLUDED.reason,expires_at_ms=EXCLUDED.expires_at_ms")
+        .bind(id).bind(reason).bind(i64::MAX).execute(&pool).await.unwrap();
+    let queued = x.work(id).await;
+    assert_eq!(queued["readiness"]["state"], "waiting");
+    let shown = &queued["readiness"]["reasons"][0];
+    assert_eq!(shown["code"], admission::NO_CAPABLE_NODE);
+    assert_eq!(shown["harnesses"], json!(["codex"]));
+    assert!(shown["message"].as_str().unwrap().contains("codex harness"));
+    let counts = admission::counts_at(&mut conn, 0).await.unwrap();
+    let cell =
+        |c: &&admission::Count| c.provider == "openai" && c.intelligence_class == "standard-high";
+    assert!(
+        counts.iter().filter(cell).all(|c| c.waiting == 0),
+        "{counts:?}"
+    );
+    admission::clear_waiting(&mut conn, id).await.unwrap();
 }
 
 #[tokio::test]
