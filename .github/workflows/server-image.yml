@@ -1,31 +1,39 @@
 name: server-image
 
-# Builds the server image the live aq-ms1 stack runs on every merge to main
-# and publishes it to GHCR by digest as ghcr.io/aq-platform/aq-server:sha-<sha>.
-# `:main` moves to it only while that commit is still main's head, so an older
-# build that finishes late never replaces a newer one. On the host,
-# scripts/ms1-deploy.py follows `:main` (docs/operations/ms1-automated-deploy.md).
+# Builds the MS1 server and supervisor base in parallel on protected main
+# pushes. After checking both digests, publish the server's SHA tag and sign
+# the supervisor's SHA-specific pairing receipt. The server's `:main` moves only
+# while the verified pair's commit is still main's head.
 # Tagged, signed releases for the updater stay in release.yml.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
     paths:
       - scripts/ms1-deploy.py
       - scripts/test-ms1-deploy.py
+      - scripts/ms1-release-images.py
+      - scripts/test-ms1-release-images.py
+      - scripts/ms1-release.py
+      - scripts/test-ms1-release.py
+      - Dockerfile.supervisor-fleet
+      - Dockerfile
+      - Dockerfile.supervisor-host
       - .github/workflows/server-image.yml
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: server-image-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Let an active main build publish its immutable tag while newer merges queue.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  IMAGE: ghcr.io/aq-platform/aq-server
+  SERVER_REPO: ghcr.io/aq-platform/aq-server
+  SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
   # The compile-time epic flags aq-ms1 runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
   CARGO_FEATURES: project_environments,supervisor_full_access
@@ -39,26 +47,37 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require branch protection on production builds
+        if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !github.ref_protected
+        run: |
+          echo '::error::The production image workflow requires protected main'
+          exit 1
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Run the deploy script's tests
+      - name: Test release image verification and the deploy script
         run: |
+          python3 scripts/test-ms1-release.py
+          python3 scripts/test-ms1-release-images.py
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
           PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/test-ms1-deploy.py
 
   image:
-    name: build and publish
-    if: github.event_name != 'pull_request'
+    name: build server image
+    if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected
     needs: deploy-script
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.server.outputs.digest }}
+      state_format: ${{ steps.meta.outputs.state_format }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       # The same label sources as release.yml.
@@ -88,14 +107,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Build and push the server image
+      - name: Build the server image and push by digest
         id: server
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
           target: server
-          push: true
+          platforms: linux/amd64
+          outputs: type=image,name=${{ env.SERVER_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
           provenance: false
           sbom: false
           build-args: |
@@ -106,36 +126,140 @@ jobs:
             CARGO_PROFILE=${{ env.CARGO_PROFILE }}
             CARGO_FEATURES=${{ env.CARGO_FEATURES }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
 
-      - name: Check the pushed labels and move :main if this is still main's head
+  supervisor:
+    name: build supervisor base image
+    if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: deploy-script
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.supervisor.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build the supervisor base image and push by digest
+        id: supervisor
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.supervisor-host
+          platforms: linux/amd64
+          outputs: type=image,name=${{ env.SUPERVISOR_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          provenance: false
+          sbom: false
+          build-args: |
+            AQ_SOURCE_REVISION=${{ github.sha }}
+            CARGO_PROFILE=${{ env.CARGO_PROFILE }}
+            CARGO_FEATURES=${{ env.CARGO_FEATURES }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+  publish:
+    name: build and publish
+    # Release verification requires push provenance; manual runs only check builds.
+    if: github.repository == 'aq-platform/aq-server' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: [image, supervisor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.3
+
+      - name: Exercise the exact release images
+        env:
+          SERVER_DIGEST: ${{ needs.image.outputs.digest }}
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+        run: |
+          python3 -I scripts/ms1-release.py check-image server "$SERVER_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
+          python3 -I scripts/ms1-release.py check-image supervisor "$SUPERVISOR_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
+
+      - name: Verify the supervisor after fleet composition
+        shell: bash
+        env:
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+        run: |
+          base="$SUPERVISOR_REPO@$SUPERVISOR_DIGEST"
+          base_id=$(docker image inspect --format '{{.Id}}' "$base")
+          context=$(mktemp -d "$RUNNER_TEMP/ms1-fleet.XXXXXX")
+          # Use a fixture for the host-owned Claude executable. Its version
+          # matches the version check in Dockerfile.supervisor-fleet.
+          printf '%s\n' '#!/bin/sh' "echo '2.1.318 (Claude Code)'" > "$context/claude"
+          checksum=$(sha256sum "$context/claude" | cut -d ' ' -f 1)
+          printf '{"/opt/claude/claude":"%s"}\n' "$checksum" > "$RUNNER_TEMP/ms1-native-fixture.json"
+          docker buildx build --load --progress=plain --network=none --provenance=false \
+            --file Dockerfile.supervisor-fleet --tag ms1-supervisor-fleet-smoke:local \
+            --build-arg "SUPERVISOR_BASE_IMAGE=$base" --build-arg "CLAUDE_NATIVE_SHA256=$checksum" "$context"
+          fleet_id=$(docker image inspect --format '{{.Id}}' ms1-supervisor-fleet-smoke:local)
+          python3 -I scripts/ms1-release.py verify-fleet "$base_id" "$fleet_id" "$RUNNER_TEMP/ms1-native-fixture.json"
+
+      - name: Verify both digests and publish the SHA-specific receipt
+        shell: bash
+        env:
+          SERVER_DIGEST: ${{ needs.image.outputs.digest }}
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+          STATE_FORMAT: ${{ needs.image.outputs.state_format }}
+        run: |
+          python3 scripts/ms1-release-images.py publish --commit "$GITHUB_SHA" --features "$CARGO_FEATURES" \
+            --server-digest "$SERVER_DIGEST" --supervisor-digest "$SUPERVISOR_DIGEST" \
+            --state-format "$STATE_FORMAT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the verified digests for host deployment
+        env:
+          SERVER_DIGEST: ${{ needs.image.outputs.digest }}
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+        run: python3 -I scripts/ms1-release.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/ms1-release.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ms1-release.json
+          if-no-files-found: error
+
+      - name: Expose the uploaded image digests as text
+        run: |
+          receipt=$(cat "$RUNNER_TEMP/ms1-release.json")
+          printf '::notice title=MS1 release image digests::%s\n' "$receipt"
+
+      - name: Move :main if this is still main's head
         env:
           GH_TOKEN: ${{ github.token }}
-          DIGEST: ${{ steps.server.outputs.digest }}
-          STATE_FORMAT: ${{ steps.meta.outputs.state_format }}
+          SERVER_DIGEST: ${{ needs.image.outputs.digest }}
         run: |
-          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::unexpected image digest '$DIGEST'"
-            exit 1
-          fi
-          image=$IMAGE@$DIGEST
-          docker pull --quiet "$image" >/dev/null
-          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
-          state=$(docker image inspect --format '{{index .Config.Labels "io.agent-q.state-format"}}' "$image")
-          if [ "$revision" != "$GITHUB_SHA" ] || [ "$state" != "$STATE_FORMAT" ]; then
-            echo "::error::$image is labelled revision=$revision state-format=$state"
-            exit 1
-          fi
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [ "$head" = "$GITHUB_SHA" ]; then
-            docker buildx imagetools create --prefer-index=false -t "$IMAGE:main" "$image"
+            docker buildx imagetools create --prefer-index=false -t "$SERVER_REPO:main" "$SERVER_REPO@$SERVER_DIGEST"
           else
             echo "main is at $head, not $GITHUB_SHA: :main is left alone"
           fi
-          {
-            echo "### aq-server $GITHUB_SHA"
-            echo '```'
-            echo "$image"
-            echo "state format $state"
-            echo '```'
-          } >>"$GITHUB_STEP_SUMMARY"

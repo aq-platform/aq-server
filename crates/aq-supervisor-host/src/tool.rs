@@ -39,9 +39,50 @@ pub async fn run(args: &[String]) -> Result<()> {
     let (output, succeeded) = execute(name, argument, &bytes).await?;
     serde_json::to_writer(std::io::stdout(), &output)?;
     println!();
-    ensure!(succeeded, "AQ refused the supervisor command");
+    if !succeeded {
+        return Err(Refused::of(name, &output).into());
+    }
     Ok(())
 }
+
+/// AQ answered a tool command with a refusal. Its text names only the
+/// command and AQ's refusal code, so `main` may print it: an agent sees
+/// `AQ refused task.history: owner_only` instead of a generic failure.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub command: String,
+    pub code: String,
+}
+
+impl Refused {
+    /// The refusal code of a command reply (`code`, else `error`), kept only
+    /// when it is a short identifier.
+    pub fn of(command: &str, reply: &Value) -> Self {
+        let code = ["code", "error"]
+            .iter()
+            .filter_map(|key| reply[*key].as_str())
+            .find(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                    })
+            })
+            .unwrap_or("unrecognized_refusal");
+        Self {
+            command: command.to_owned(),
+            code: code.to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AQ refused {}: {}", self.command, self.code)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 131_072;
 
@@ -221,6 +262,68 @@ fn describe(command: &Value) -> Result<Value> {
 fn describe_settings(help: &mut Value, name: &str) {
     use serde_json::json;
 
+    match name {
+        "settings.list" => {
+            help["example_request"] = json!({"params": {"prefix": "global"}});
+            return;
+        }
+        "settings.get" => {
+            help["request_schema"]["required"] = json!(["params"]);
+            help["example_request"] =
+                json!({"params": {"key": "global.intelligence.profiles.standard-high"}});
+            return;
+        }
+        "settings.set" => {
+            let request = &mut help["request_schema"];
+            let params = &mut request["properties"]["params"];
+            params["required"] = json!(["key", "value", "expected_revision"]);
+            let properties = params["properties"]
+                .as_object_mut()
+                .expect("settings params");
+            properties.remove("operation_id");
+            properties.remove("reason");
+            request["required"] = json!(["operation_id", "params"]);
+
+            let markdown = include_str!("../../aq-profiles/defaults/intelligence/standard-high.md");
+            let example = |operation_id, key, value, expected_revision| {
+                json!({
+                    "operation_id": operation_id, "reason": "Update the model used for ordinary work",
+                    "params": {"key": key, "value": value, "expected_revision": expected_revision},
+                })
+            };
+            let replace = example(
+                "550e8400-e29b-41d4-a716-446655440001",
+                "global.intelligence.profiles.standard-high",
+                json!(markdown),
+                "412",
+            );
+            let field = example(
+                "550e8400-e29b-41d4-a716-446655440002",
+                "global.supervisor_limits.digest_interval_ms",
+                json!(600000),
+                "377",
+            );
+            let create = example(
+                "550e8400-e29b-41d4-a716-446655440003",
+                "global.intelligence.profiles.standard-pilot",
+                json!(markdown.replace("id: standard-high", "id: standard-pilot")),
+                "0",
+            );
+            help["example_request"] = replace.clone();
+            help["examples"] =
+                json!({"replace_document": replace, "set_field": field, "create_document": create});
+            help["instructions"] = json!(concat!(
+                "Call settings.list first to discover available keys. Read the key with settings.get ",
+                "and echo its revision as the string expected_revision. Use revision 0 to create a ",
+                "collection member, and use null to delete one. Set a field by its full key when the ",
+                "catalog lists it. Put operation_id and the optional reason at the top level. ",
+                "Reuse the operation ID and identical request to recover the original receipt."
+            ));
+            return;
+        }
+        _ => {}
+    }
+
     let show = name.replace(".set", ".show");
     let request = &mut help["request_schema"];
     if name.ends_with(".show") {
@@ -350,6 +453,33 @@ fn describe_subject(
 mod tests {
     use super::*;
     #[test]
+    fn a_refused_history_read_names_its_code_not_a_generic_failure() {
+        let reply = serde_json::json!({"code":"owner_only","message":"owner route"});
+        let refused = Refused::of("task.route.history", &reply);
+        assert_eq!(
+            refused.to_string(),
+            "AQ refused task.route.history: owner_only"
+        );
+        let bridge = serde_json::json!({"error":"manual_session_refused","message":"Project supervisor can act only on its own project"});
+        assert_eq!(
+            Refused::of("task.history", &bridge).to_string(),
+            "AQ refused task.history: manual_session_refused"
+        );
+        // Free text is never printed: it could carry placement.
+        let text = serde_json::json!({"error":"/srv/secret path"});
+        assert_eq!(
+            Refused::of("task.history", &text).code,
+            "unrecognized_refusal"
+        );
+        let error: anyhow::Error = refused.into();
+        assert!(error.downcast_ref::<Refused>().is_some());
+        assert!(
+            !error
+                .to_string()
+                .contains("retained state requires inspection")
+        );
+    }
+    #[test]
     fn mutation_help_supplies_the_payload_and_a_valid_command_envelope() {
         let help = describe(&serde_json::json!({"name":"task.create","kind":"mutation"})).unwrap();
         assert_eq!(
@@ -472,13 +602,24 @@ mod tests {
             .map(|command| command.name)
             .filter(|name| name.starts_with("settings."))
             .collect();
-        assert!(names.len() >= 24, "{names:?}");
+        assert!(names.len() >= 27, "{names:?}");
         for name in names {
-            let help = describe(&json!({"name":name,"kind":"mutation"})).unwrap();
+            let help = describe(&json!({"name":name})).unwrap();
             let params = &help["request_schema"]["properties"]["params"];
             assert_eq!(params["type"], "object", "{name}");
             assert!(help["example_request"]["params"].is_object(), "{name}");
-            if name.ends_with(".set") {
+            if matches!(name, "settings.list" | "settings.get" | "settings.set") {
+                let schema = &help["request_schema"];
+                assert!(
+                    aq_agent_api::check(schema, schema, &help["example_request"]),
+                    "{name}"
+                );
+                if name == "settings.set" {
+                    for example in help["examples"].as_object().unwrap().values() {
+                        assert!(aq_agent_api::check(schema, schema, example), "{example}");
+                    }
+                }
+            } else if name.ends_with(".set") {
                 let required = params["required"].as_array().unwrap();
                 assert!(required.contains(&json!("expected_revision")), "{name}");
                 assert!(!required.contains(&json!("operation_id")), "{name}");

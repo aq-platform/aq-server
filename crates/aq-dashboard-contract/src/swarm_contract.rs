@@ -295,6 +295,10 @@ pub struct AdmissionCapacity {
     pub project: AdmissionBudget,
     pub server: AdmissionBudget,
     pub recent_unattached: i64,
+    /// First millisecond when all currently recent unattached charges have expired.
+    /// Live attempt and offer-stage pins can still keep those artifacts charged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_unattached_expires_at_ms: Option<i64>,
     pub live_offer_stage: i64,
     pub shared_between_attempts: i64,
     pub candidate_count: i64,

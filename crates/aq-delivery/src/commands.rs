@@ -11,20 +11,24 @@
 //! it again with the same operation id, which aq-git and GitHub both treat as
 //! the same operation. Time is a parameter (`now_ms`), never read here.
 mod checks;
+mod head_ancestry;
 
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
 pub use checks::{CheckRequest, Refreshed};
+pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+mod retired;
+pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
 pub use git::{
-    GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit, TASK_BRANCH_PREFIX,
-    TRY_PREFIX, object_id,
+    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
+    TASK_BRANCH_PREFIX, TRY_PREFIX, object_id,
 };
 pub use host::{
     Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,
@@ -122,6 +126,8 @@ pub struct Completion {
     /// What failed, in words, retained after the diagnostic (`<diagnostic>: <detail>`).
     /// Only on completions whose diagnostic no query matches exactly.
     pub detail: Option<String>,
+    /// Ancestry of the pull request head whose required checks passed.
+    pub head_evidence: Option<Box<HeadEvidence>>,
 }
 impl Completion {
     pub fn new(outcome: &'static str, output: Value) -> Self {
@@ -131,6 +137,7 @@ impl Completion {
             pull_request: None,
             diagnostic: None,
             detail: None,
+            head_evidence: None,
         }
     }
     fn behind_base() -> Self {
@@ -141,6 +148,12 @@ impl Completion {
     }
     pub fn refused(reason: &'static str) -> Self {
         Self::new("refused", json!({"reason": reason}))
+    }
+    fn pull_request_validation_failed() -> Self {
+        Self {
+            diagnostic: Some("pull_request_validation_failed"),
+            ..Self::refused("unreachable")
+        }
     }
     /// The one completion of a wait or a close that has nothing to wait for or close.
     pub fn closed() -> Self {
@@ -178,6 +191,51 @@ pub enum Step {
 enum MergeAttempt {
     Confirmed(String),
     Unconfirmed(Step),
+    /// Enqueued in the merge queue at the expected head, at GitHub's
+    /// `enqueuedAt` (ms): the operation keeps it, then looks again.
+    Enqueued(i64),
+}
+
+/// The diagnostic of a merge the queue took out by a `manual` removal that
+/// no evidence attributes to AQ: an owner's removal, held until an owner acts.
+pub const MERGE_QUEUE_MANUAL_REMOVAL: &str = "merge_queue_manual_removal";
+/// The diagnostic of a `manual` removal proven to be AQ's own: AQ's App took
+/// out the entry this operation recorded it enqueued at its expected head.
+pub const MERGE_QUEUE_AQ_REMOVAL: &str = "merge_queue_aq_removal";
+
+/// The retained evidence of a manual queue removal (`<diagnostic>: <detail>`).
+fn queue_removal(
+    operation: Uuid,
+    pr: u64,
+    head: &str,
+    removal: crate::policy::QueueRemoval,
+) -> Completion {
+    use crate::policy::RemovalProvenance;
+    let actor = removal.actor.as_deref().unwrap_or("unknown");
+    let id = removal
+        .actor_id
+        .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+    let mut detail = format!(
+        "actor {actor} (GitHub user {id}) removed pull request #{pr} at head {head} at {} ms (GitHub clock), merge operation {operation};",
+        removal.removed_at_ms
+    );
+    let diagnostic = match removal.provenance {
+        RemovalProvenance::AqOperation { enqueued_at_ms } => {
+            detail.push_str(&format!(
+                " provenance AQ: this operation enqueued that head at {enqueued_at_ms} ms (GitHub clock) and AQ's App removed it"
+            ));
+            MERGE_QUEUE_AQ_REMOVAL
+        }
+        RemovalProvenance::Unknown => {
+            detail.push_str(" provenance unknown: no AQ action of this operation is proven");
+            MERGE_QUEUE_MANUAL_REMOVAL
+        }
+    };
+    Completion {
+        diagnostic: Some(diagnostic),
+        detail: Some(detail),
+        ..Completion::new("not_mergeable", json!({}))
+    }
 }
 
 /// The task branch and the idempotency key for one operation on it.
@@ -200,6 +258,9 @@ pub struct OpenPullRequest<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub known_pr: Option<u64>,
+    /// Finished pull requests of the task branch's earlier results, which a
+    /// new result's pull request never reuses ([`Delivery::retired_pull_request`]).
+    pub retired: &'a [u64],
 }
 #[derive(Clone, Copy)]
 pub struct MergeGuard<'a> {
@@ -240,6 +301,8 @@ fn failure_diagnostic(failure: &git::GitFailure) -> &'static str {
 
 impl Delivery {
     /// Exact original aq-git journal, bounded to structured diagnostics. Never resends publish.
+    /// aq-git's own `operation_not_found` answer is `absent`: it holds no journal of that
+    /// operation. Any other failed read stays `unavailable`.
     pub async fn inspect_publication(
         &self,
         target: &DeliveryTarget,
@@ -248,8 +311,67 @@ impl Delivery {
         old: Option<&str>,
         source: &str,
     ) -> Value {
-        self.git.inspect_publication(operation,&target.git,&task_branch(task),old,source).await
-            .unwrap_or_else(|_| json!({"state":"unavailable","required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."}))
+        self.inspect_publication_from(
+            TaskOperation::new(operation, target, task),
+            old,
+            source,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn inspect_publication_from(
+        &self,
+        branch: TaskOperation<'_>,
+        old: Option<&str>,
+        head: &str,
+        candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Value {
+        let TaskOperation {
+            operation,
+            target,
+            task,
+        } = branch;
+        let reference = task_branch(task);
+        let result = match candidate {
+            Some(candidate) => {
+                self.git
+                    .inspect_checkpoint_publication(
+                        operation,
+                        &target.git,
+                        &reference,
+                        old,
+                        candidate,
+                    )
+                    .await
+            }
+            None => {
+                self.git
+                    .inspect_publication(operation, &target.git, &reference, old, head)
+                    .await
+            }
+        };
+        match result {
+            Ok(journal) => journal,
+            Err(failure) if failure.code == "operation_not_found" => {
+                json!({"state":"absent","operation_id":operation,
+                "required_action":"aq-git holds no journal of this operation. It does not prove any other operation of the result never pushed."})
+            }
+            Err(failure) => {
+                json!({"state":"unavailable","failure":failure_diagnostic(&failure),"required_action":"Operator must inspect the original aq-git operation; absence of this read is not proof of absence of a push."})
+            }
+        }
+    }
+
+    pub(crate) async fn prepare_checkpoint(
+        &self,
+        target: &DeliveryTarget,
+        candidate: CheckpointCandidate<'_>,
+        handle: Uuid,
+    ) -> Result<(), GitFailure> {
+        self.git
+            .prepare_checkpoint(candidate.id, &target.git, candidate.head, handle)
+            .await
     }
     /// Reconcile only pending dispatched/indeterminate records of the bound original journal.
     pub async fn reconcile_publication(
@@ -359,21 +481,41 @@ impl Delivery {
         expected_old: Option<&str>,
         expected_source: Option<&str>,
     ) -> Step {
+        self.branch_publish_from(branch, expected_old, expected_source, None)
+            .await
+    }
+
+    pub(crate) async fn branch_publish_from(
+        &self,
+        branch: TaskOperation<'_>,
+        expected_old: Option<&str>,
+        expected_source: Option<&str>,
+        candidate: Option<CheckpointCandidate<'_>>,
+    ) -> Step {
         let TaskOperation {
             operation,
             target,
             task,
         } = branch;
-        let published = self
-            .git
-            .publish_ref(
-                operation,
-                &target.git,
-                &task_branch(task),
-                expected_old,
-                expected_source,
-            )
-            .await;
+        let reference = task_branch(task);
+        let published = match candidate {
+            Some(candidate) => {
+                self.git
+                    .publish_checkpoint(operation, &target.git, &reference, expected_old, candidate)
+                    .await
+            }
+            None => {
+                self.git
+                    .publish_ref(
+                        operation,
+                        &target.git,
+                        &reference,
+                        expected_old,
+                        expected_source,
+                    )
+                    .await
+            }
+        };
         let step = match published {
             Ok(RefPublication::Published { head }) => {
                 return Step::Done(Completion::new("published", json!({"head": head})));
@@ -389,13 +531,9 @@ impl Delivery {
         // push may have landed before its answer was lost or its lease moved. Observe the
         // forge and recover that receipt instead of refusing, and never push again.
         if let Some(source) = expected_source
-            && let Ok(Some(observed)) = self
-                .github
-                .branch_head(&target.github, &task_branch(task))
-                .await
-            && observed == source
+            && let Some(receipt) = self.observe_publication(target, task, source).await
         {
-            return Step::Done(Completion::new("published", json!({"head": observed})));
+            return Step::Done(Self::observed_publication_completion(source, &receipt));
         }
         Step::Done(step)
     }
@@ -412,17 +550,19 @@ impl Delivery {
             title,
             body,
             known_pr,
+            retired,
         } = request;
+        // Older frozen requests may still name a retired PR as the cached PR.
+        let known_pr = known_pr.filter(|number| !retired.contains(number));
         let opened = match known_pr {
             Some(pr) => self.github.pull_request(&target.github, pr).await,
             None => {
                 self.github
-                    .open_or_find(
+                    .open_or_find_after(
                         &target.github,
-                        short(&task_branch(task)),
-                        &target.default_branch,
-                        title,
-                        body,
+                        (short(&task_branch(task)), &target.default_branch),
+                        (title, body),
+                        retired,
                     )
                     .await
             }
@@ -456,8 +596,16 @@ impl Delivery {
                 checks_head: None,
                 checks_log: None,
             }),
-            // GitHub answers 422 when the head branch is not there.
-            Err(GitHubApiError::Invalid { .. }) => Completion::refused("not_published"),
+            Err(GitHubApiError::Invalid { .. }) => {
+                // GitHub also uses 422 for other validation failures.
+                if known_pr.is_none()
+                    && matches!(self.observe_task_branch(target, task).await, Ok(None))
+                {
+                    Completion::refused("not_published")
+                } else {
+                    Completion::pull_request_validation_failed()
+                }
+            }
             Err(_) => Completion::refused("unreachable"),
         })
     }
@@ -499,9 +647,15 @@ impl Delivery {
         pr: u64,
         guard: MergeGuard<'_>,
     ) -> Step {
-        if let MergeAttempt::Unconfirmed(step) = self.merge_on_github(scope.target, pr, guard).await
+        match self
+            .merge_on_github(scope.target, (scope.operation, pr), guard)
+            .await
         {
-            return step;
+            MergeAttempt::Confirmed(_) => {}
+            MergeAttempt::Unconfirmed(step) => return step,
+            MergeAttempt::Enqueued(_) => {
+                return Step::Retry("enqueued in the merge queue".into());
+            }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
         self.finish_merge(scope, pr, (central, guard.expected_head))
@@ -511,7 +665,7 @@ impl Delivery {
     async fn merge_on_github(
         &self,
         target: &DeliveryTarget,
-        pr: u64,
+        (operation, pr): (Uuid, u64),
         guard: MergeGuard<'_>,
     ) -> MergeAttempt {
         let MergeGuard {
@@ -544,12 +698,16 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::QueueRemovedManually { removal }) => {
+                done(queue_removal(operation, pr, expected_head, removal))
+            }
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }
             Ok(MergeOutcome::Queued) => {
                 MergeAttempt::Unconfirmed(Step::Retry("in the merge queue".into()))
             }
+            Ok(MergeOutcome::Enqueued { enqueued_at_ms }) => MergeAttempt::Enqueued(enqueued_at_ms),
             // Live 2026-11-30 (museum #92): refused only while required
             // checks ran is no reason to hold the result. The request's
             // merge wait bounds this; past it the adapter says NotMergeable.

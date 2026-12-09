@@ -16,10 +16,36 @@ tokio::task_local! {
     /// The approving owner while a bridged request runs. Owner checks that
     /// see only headers (manual agents, supervisor controls) read it.
     pub static DELEGATED_OWNER: ReadOwner;
+    static OWNER_CREDENTIAL_DIGEST: String;
 }
 
+/// Recheck the precise supervisor lease inside a handler's final write
+/// transaction after the bridge dropped the admission locks for I/O.
+pub async fn fence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at_ms: u64,
+) -> Result<Option<ReadOwner>, aq_manual_sessions::Error> {
+    let Some(admitted) = crate::read::acting_supervisor() else {
+        return Ok(None);
+    };
+    let revoked =
+        || aq_manual_sessions::Error(StatusCode::UNAUTHORIZED, "Supervisor owner lease changed");
+    let digest = OWNER_CREDENTIAL_DIGEST
+        .try_with(Clone::clone)
+        .map_err(|_| revoked())?;
+    let current = crate::session::authenticate_digest(tx, &digest, "owner", at_ms)
+        .await?
+        .ok_or_else(revoked)?;
+    if current.actor_id != admitted.actor_id || current.project_id != admitted.project_id {
+        return Err(revoked());
+    }
+    crate::read::owner(tx, current.actor_id).await.map(Some)
+}
+
+mod activity;
 mod attempts;
 mod questions;
+mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
@@ -59,16 +85,29 @@ async fn project_body(
         .await
         .map_err(IntoResponse::into_response)?;
     let refusal = || {
-        aq_manual_sessions::Error(
+        crate::read::Refused(
             StatusCode::FORBIDDEN,
             "Project supervisor can act only on its own project",
         )
         .into_response()
     };
+    if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
+        return Err(aq_manual_sessions::Error(
+            StatusCode::FORBIDDEN,
+            "Project supervisors cannot operate hand-started sessions",
+        )
+        .into_response());
+    }
+    if sessions::authorize(pool, project, method, uri.path()).await? {
+        return Ok(body);
+    }
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
-    if attempts::authorize(pool, project, method, uri.path()).await? {
+    if attempts::authorize(pool, project, method, uri.path()).await?
+        || attempts::authorize_routes(pool, project, method, uri.path()).await?
+        || activity::authorize(pool, project, method, uri.path()).await?
+    {
         return Ok(body);
     }
     if !names_only(project, method, uri.path(), json.as_ref()) {
@@ -76,13 +115,16 @@ async fn project_body(
     }
     // Graph actions require an exclusive workspace. These routes bind their
     // data directly to the project.
-    if !reads_own_project(project, method, uri.path()) && !publication_recovery(method, uri.path())
+    if !reads_own_project(project, method, uri.path())
+        && !project_result_delivery(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
             .fetch_one(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
         if !owned {
             return Err(refusal());
         }
@@ -90,28 +132,43 @@ async fn project_body(
     Ok(body)
 }
 
-fn publication_recovery(method: &Method, path: &str) -> bool {
-    method == Method::POST
-        && matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            [
-                "",
-                "api",
-                "projects",
-                _,
-                "results",
-                _,
-                "revisions",
-                _,
-                "publication",
-                "reconcile" | "redispatch"
-            ]
-        )
+fn project_result_delivery(method: &Method, path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "publication",
+            "reconcile" | "redispatch",
+        ] => method == Method::POST,
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "delivery",
+            "overlap" | "independent",
+        ] => matches!(*method, Method::GET | Method::POST),
+        _ => false,
+    }
 }
 
-/// These reads are scoped by a project key in AQ storage.
+/// These reads are scoped by a project key in AQ storage. `attempt.activity`
+/// selects attempts by their launch's project, as `attempt.cancel` does.
 fn reads_own_project(project: uuid::Uuid, method: &Method, path: &str) -> bool {
-    if let Some(binding) = path.strip_suffix("/admission-capacity") {
+    if let Some(binding) = path
+        .strip_suffix("/admission-capacity")
+        .or_else(|| path.strip_suffix("/attempt-activity"))
+    {
         return reads_own_binding(project, method, binding);
     }
     reads_own_binding(project, method, path)
@@ -148,6 +205,10 @@ pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option
     let segments: Vec<&str> = path.split('/').collect();
     // project.set could repoint the binding at another project's workspace.
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
+        return false;
+    }
+    // project.delete is for the owner and the global supervisor only.
+    if method == Method::POST && matches!(segments[..], ["", "api", "projects", _, "delete"]) {
         return false;
     }
     // An unparsable id still counts as named, so it can only refuse.
@@ -189,7 +250,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         async move {
             let permit = match auth(request.headers().clone()).await {
                 Ok(p) => p,
-                Err(e) => return e.into_response(),
+                Err(e) => return crate::read::Refused::from(e).into_response(),
             };
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);
@@ -224,11 +285,14 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
             forwarded.extensions_mut().insert(permit.supervisor);
-            let response: Response = DELEGATED_OWNER
+            let response: Response = OWNER_CREDENTIAL_DIGEST
                 .scope(
-                    permit.owner,
-                    crate::read::DELEGATED_SUPERVISOR
-                        .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    permit.credential_digest,
+                    DELEGATED_OWNER.scope(
+                        permit.owner,
+                        crate::read::DELEGATED_SUPERVISOR
+                            .scope(permit.supervisor, owner_app.oneshot(forwarded)),
+                    ),
                 )
                 .await
                 .unwrap_or_else(|never| match never {});
@@ -255,6 +319,18 @@ mod tests {
         assert!(names_only(P, &Method::GET, &path, None));
     }
 
+    /// `pull_request.close` and `.dequeue` are for the owner and the global
+    /// supervisor: their path names no project, so a project supervisor is
+    /// refused even for a pull request of its own project.
+    #[test]
+    fn pull_request_interventions_refuse_every_project_supervisor() {
+        for path in ["/api/pull-requests/close", "/api/pull-requests/dequeue"] {
+            assert!(!names_only(P, &Method::POST, path, None));
+            assert!(!reads_own_project(P, &Method::POST, path));
+            assert!(!super::project_result_delivery(&Method::POST, path));
+        }
+    }
+
     #[test]
     fn project_storage_reads_skip_the_shared_workspace_check() {
         let own = format!("/api/projects/{P}");
@@ -269,6 +345,15 @@ mod tests {
             &Method::GET,
             &format!("{own}/admission-capacity")
         ));
+        for suffix in ["admission-capacity", "attempt-activity"] {
+            let read = format!("{own}/{suffix}");
+            assert!(names_only(P, &Method::GET, &read, None), "{read}");
+            assert!(reads_own_project(P, &Method::GET, &read), "{read}");
+            let other = format!("/api/projects/{Q}/{suffix}");
+            assert!(!names_only(P, &Method::GET, &other, None), "{other}");
+            assert!(!reads_own_project(P, &Method::GET, &other), "{other}");
+            assert!(!reads_own_project(P, &Method::POST, &read), "{read}");
+        }
         assert!(!reads_own_project(P, &Method::POST, &own));
         assert!(!reads_own_project(
             P,
@@ -311,6 +396,23 @@ mod tests {
                 assert!(!names_only(P, &method, &path, None), "{method} {path}");
             }
         }
+    }
+
+    /// `project.delete` is the owner's and the global supervisor's: a project
+    /// supervisor deletes no project, not even its own.
+    #[test]
+    fn project_supervisors_cannot_delete_a_project() {
+        for target in [P, Q] {
+            let path = format!("/api/projects/{target}/delete");
+            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
+        }
+        // Its own project's other mutations stay as they were.
+        assert!(names_only(
+            P,
+            &Method::POST,
+            &format!("/api/projects/{P}/disable"),
+            None
+        ));
     }
 
     /// `server.restart` and `server.deploy` name no project: only the owner and

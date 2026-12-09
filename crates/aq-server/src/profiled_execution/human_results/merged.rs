@@ -1,8 +1,8 @@
 //! `result.delivery.merged` (task d5ea8d9f): an owner's or project
 //! supervisor's report that a Git-granted retained result's pull request was
-//! opened and merged outside delivery. The server finds the task branch's
-//! merged pull request on the forge itself, verifies it against the exact
-//! retained identity ([`aq_delivery::external_merge::verify`]) and records
+//! opened and merged outside delivery. The server reads the task branch's
+//! merged pull request or a named recovery pull request on the forge, verifies
+//! it against the exact retained identity ([`aq_delivery::external_merge::verify`]) and records
 //! the merge once per result under the same fences as settlement. It pushes,
 //! merges, settles and approves nothing: the delivery playbook replays its
 //! publication, pull request, checks and merge against the recorded merge and
@@ -10,6 +10,7 @@
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use crate::profiled_execution::results::RecordedResult;
+use crate::profiled_execution::settlement::publication::ancestry::unbound;
 use aq_delivery::{
     commands::{DeliveryTarget, GitTarget},
     external_merge::{self, CentralLineage, Claim, Verdict},
@@ -146,6 +147,100 @@ async fn record(
     Ok(Json(answer(&q, receipt)))
 }
 
+/// For an expired delivery hold: record the merge of the task branch's own
+/// pull request for `report`, in the owner `actor`'s name, and end the hold,
+/// so the delivery playbook replays against the merge and completes the task.
+/// Unlike [`record`] it does not prove the retained change survived
+/// ([`external_merge::task_branch_merge`]). `false`: no such merged pull
+/// request, the result is not eligible, or a merge is already recorded for it
+/// (the playbook held it again, so the task goes back to an agent).
+pub(crate) async fn record_task_branch_merge(
+    s: &AppState,
+    report: Uuid,
+    actor: Uuid,
+) -> Result<bool> {
+    let pool = &s.store.pool;
+    let named: Option<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid,r.report_digest,
+         (l.execution_spec#>>'{source,repository_id}')::uuid
+         FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id)
+         WHERE r.report_id=$1",
+    )
+    .bind(report)
+    .fetch_optional(pool)
+    .await
+    .map_err(db)?;
+    let Some((project, revision, repository)) = named else {
+        return Ok(false);
+    };
+    // A result without a Git grant or a pushed head has no task branch pull request.
+    let Ok(id) =
+        aq_delivery::retained_publication::identity(pool, project, report, &revision, repository)
+            .await
+    else {
+        return Ok(false);
+    };
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$1)",
+    )
+    .bind(report)
+    .fetch_one(pool)
+    .await
+    .map_err(db)?;
+    if recorded {
+        return Ok(false);
+    }
+    let operations = ServerDelivery::new(s.clone());
+    let target = operations
+        .target(project)
+        .await
+        .map_err(|_| AppError::Busy)?;
+    let Some(target) = target.filter(|t| {
+        t.git
+            == (GitTarget {
+                repository_id: id.repository_id,
+                binding_generation: id.binding_generation,
+            })
+    }) else {
+        return Ok(false);
+    };
+    let delivery = operations.commands().await.ok_or(AppError::Busy)?;
+    let merged = match external_merge::task_branch_merge(&delivery, &target, &id)
+        .await
+        .map_err(error)?
+    {
+        Verdict::Merged(merged) => merged,
+        Verdict::Refused { .. } => return Ok(false),
+    };
+    let mut tx = pool.begin().await.map_err(db)?;
+    match eligible(s, &mut tx, &id).await {
+        Ok(_) => {}
+        Err(AppError::Conflict(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    aq_profiled_state::result_reads::lock_settlement(&mut tx, report)
+        .await
+        .map_err(db)?;
+    ActorPin::current_locked(s, &mut tx, actor).await?;
+    let now = (s.clock)().timestamp_millis();
+    let operation = Uuid::new_v5(&report, b"aq.hold-expired.task-branch-merge");
+    external_merge::record(&mut tx, (&target, &id), (operation, actor), &merged, now)
+        .await
+        .map_err(error)?;
+    sqlx::query(
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'",
+    )
+    .bind(report)
+    .bind(id.task_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    tracing::info!(%report, task = %id.task_id, pull_request = merged.pull_request,
+        merge = %merged.merge_sha, "expired delivery hold: the task's merged pull request is recorded");
+    Ok(true)
+}
+
 fn answer(q: &Report, receipt: Value) -> Value {
     let replayed = receipt["operation_id"] != json!(q.operation_id);
     json!({"operation_id":q.operation_id,"verdict":"recorded","replayed_from":
@@ -161,32 +256,45 @@ pub(super) async fn eligible(
     id: &Identity,
 ) -> Result<(Option<String>, RecordedResult)> {
     let r = crate::profiled_execution::results::load_locked(s, tx, id.report_id).await?;
-    if r.spec.lifecycle.project_id != id.project_id
-        || r.receipt.report_digest.as_str() != id.revision
-        || !r.is_current_report_head
-        || r.report.binding.attempt_id != id.attempt_id
-    {
-        return Err(refused(
-            "not the exact current report, attempt and assignment generation",
-        ));
+    if r.spec.lifecycle.project_id != id.project_id {
+        return Err(refused("the report is not a result of this project"));
+    }
+    if let Some(why) = unbound(&r, &id.revision, id.attempt_id, None) {
+        return Err(refused(&why));
     }
     if !crate::profiled_execution::has_delivery_grant(&mut **tx, id.attempt_id).await? {
         return Err(refused(
             "the attempt has no delivery grant; use result.delivery.ancestry",
         ));
     }
-    let held: Option<bool> = sqlx::query_scalar(
-        "SELECT a.holds_task AND ah.state#>>'{stop,kind}'='stopped'
-           AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
+    eligible_attempt(tx, id).await.map(|reason| (reason, r))
+}
+
+pub(super) async fn eligible_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    id: &Identity,
+) -> Result<Option<String>> {
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+           WHEN a.holds_task IS NOT TRUE THEN 'the attempt no longer holds its task'
+           WHEN (ah.state#>>'{stop,kind}') IS DISTINCT FROM 'stopped'
+             THEN 'the attempt has no confirmed stop'
+           WHEN ah.state->'revoked'='true'::jsonb THEN 'the attempt authority was revoked'
+           WHEN (ah.state->'revoked') IS DISTINCT FROM 'false'::jsonb
+             THEN 'the authority record has no valid revocation state'
+           WHEN ah.state->>'cancellation_id' IS NOT NULL
+             THEN 'the attempt has a cancellation request'
+         END
          FROM execution_attempts a JOIN profiled_authority_hot ah USING(attempt_id)
          WHERE a.attempt_id=$1",
     )
     .bind(id.attempt_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(db)?;
-    if held != Some(true) {
-        return Err(refused("the attempt no longer holds its task"));
+    .map_err(db)?
+    .ok_or_else(|| refused("the attempt or its authority record is missing"))?;
+    if let Some(reason) = refusal {
+        return Err(refused(&reason));
     }
     let decision: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
@@ -195,19 +303,21 @@ pub(super) async fn eligible(
             .await
             .map_err(db)?;
     match decision {
-        None => Ok((None, r)),
-        Some((decision, reason)) if decision == "held" => Ok((reason, r)),
+        None => Ok(None),
+        Some((decision, reason)) if decision == "held" => Ok(reason),
         Some(_) => Err(refused("the result already has a delivery decision")),
     }
 }
 
+/// The caller names the result's exact attempt and assignment generation; the
+/// refusal names which one differs, with the expected and the supplied value.
 fn assignment(result: &RecordedResult, report: &Report) -> Result<()> {
-    if result.report.binding.attempt_id != report.attempt_id
-        || result.report.binding.assignment_generation != report.assignment_generation
-    {
-        return Err(refused("not the exact current assignment"));
+    let revision = result.receipt.report_digest.as_str();
+    let generation = Some(report.assignment_generation);
+    match unbound(result, revision, report.attempt_id, generation) {
+        Some(why) => Err(refused(&why)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Reads under the result lock, released before any forge or Git read.

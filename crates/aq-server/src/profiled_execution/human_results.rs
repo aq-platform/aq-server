@@ -4,7 +4,10 @@ use crate::{AppState, authz::RequireOwner, error::AppError, results_feedback::de
 use crate::{profiled_execution::settlement::actor::ActorPin, store::User};
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     routing::get,
 };
 use std::sync::Arc;
@@ -12,8 +15,11 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod ancestry;
 mod correction;
+mod independent;
+pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
+pub(crate) use merged::record_task_branch_merge;
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -32,6 +38,17 @@ pub fn unavailable_reason(error: &AppError) -> &'static str {
     }
 }
 use crate::error::db;
+/// How long a listing visits reports before it returns a shorter page. With
+/// one more report's lock wait (1 s) and the final fence it stays well inside
+/// the 4 s read bound of [`bounded`].
+const LIST_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+/// When a listing stops waiting for the report it is loading. One report's
+/// load waits on several rows, each wait bounded only by the 1 s lock
+/// timeout, so it alone can outlast the 4 s bound of [`bounded`], which
+/// would drop the whole page as `identity_unavailable` (task 6a2d9e41). The
+/// report is named unavailable instead and the page ends there; the final
+/// fence (1 s lock wait) still fits in the bound.
+const LOAD_DEADLINE: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Validated keyset discovery. UUID order is stable; it is not chronological Latest.
 pub async fn read(
     state: &AppState,
@@ -87,9 +104,10 @@ async fn read_inner(
 ) -> Result<ResultPage> {
     use aq_profiled_state::result_reads as sql;
     let limit = page.limit.unwrap_or(sql::DEFAULT_LIMIT);
-    if !sql::query_is_valid(limit, page.project_id, page.after, exact) {
-        return Err(AppError::BadRequest("invalid result metadata query".into()));
+    if let Some(reason) = sql::query_error(limit, page.project_id, page.after, exact) {
+        return Err(AppError::BadRequest(reason.into()));
     }
+    let started = tokio::time::Instant::now();
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sql::bound_waits(&mut tx).await.map_err(db)?;
     if let Some(actor) = owner_check
@@ -108,9 +126,17 @@ async fn read_inner(
         };
         sql::page_ids(&mut tx, query).await.map_err(db)?
     };
-    let more = ids.len() > limit as usize;
+    let mut more = ids.len() > limit as usize;
+    let mut abandoned = false;
     let mut found = Collector::new(page.profile, page.project_id, exact.map(|(_, r)| r));
-    for id in ids.into_iter().take(limit as usize) {
+    for (index, id) in ids.into_iter().take(limit as usize).enumerate() {
+        // A listing that has spent its budget (reports waiting on common
+        // locks) ends here and continues after the last report visited, so
+        // the caller gets a shorter page instead of the read's timeout.
+        if index > 0 && exact.is_none() && started.elapsed() >= LIST_BUDGET {
+            more = true;
+            break;
+        }
         if let (Some(project), Some(_)) = (page.project_id, exact)
             && !sql::in_project(&mut tx, id, project).await.map_err(db)?
         {
@@ -121,7 +147,20 @@ async fn read_inner(
         // is reported in its place; an exact read still fails as a whole.
         let isolate = exact.is_none();
         sql::savepoint(&mut tx, isolate).await.map_err(db)?;
-        let loaded = super::results::load_locked(state, &mut tx, id).await;
+        let load = super::results::load_locked(state, &mut tx, id);
+        let loaded = if isolate {
+            let Ok(loaded) = tokio::time::timeout_at(started + LOAD_DEADLINE, load).await else {
+                // The load was dropped mid-statement: the transaction is
+                // not used again, and the page continues after this report.
+                found.unavailable(id, unavailable_reason(&AppError::Busy));
+                more = true;
+                abandoned = true;
+                break;
+            };
+            loaded
+        } else {
+            load.await
+        };
         sql::settle(&mut tx, isolate, loaded.is_ok())
             .await
             .map_err(db)?;
@@ -155,6 +194,18 @@ async fn read_inner(
         u64::try_from((state.clock)().timestamp_millis()).map_err(|_| AppError::Internal)?;
     // B1 takes common Node/attempt locks. Acquire human identity only afterward,
     // and retain the user SHARE lock through commit; never user -> common owner.
+    if abandoned {
+        // Dropping rolls back the abandoned transaction; the reports read in
+        // it were validated under its locks. The identity is fenced anew.
+        drop(tx);
+        tx = state.store.pool.begin().await.map_err(db)?;
+        sql::bound_waits(&mut tx).await.map_err(db)?;
+        if let Some(actor) = owner_check
+            && !sql::is_owner(&mut tx, actor).await.map_err(db)?
+        {
+            return Err(AppError::Forbidden("result metadata requires Owner".into()));
+        }
+    }
     if let Some(pin) = pin {
         pin.fence(&mut tx).await?;
     }
@@ -168,6 +219,7 @@ pub fn routes() -> Router<AppState> {
         .merge(ancestry::routes())
         .merge(merged::routes())
         .merge(correction::routes())
+        .merge(independent::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))
@@ -192,20 +244,35 @@ async fn bounded(
     .map_err(|_| AppError::IdentityUnavailable("result read unavailable".into()))??;
     Ok(([("cache-control", "no-store")], Json(value)).into_response())
 }
+/// A malformed query is a typed `bad_request` that names the accepted forms,
+/// not axum's plain-text rejection.
+fn page(query: std::result::Result<Query<Page>, QueryRejection>) -> Result<Page> {
+    query.map(|Query(page)| page).map_err(|_| {
+        AppError::BadRequest(
+            "invalid result query: profile is recorded_legacy_native_only or recorded_native_v2, project_id is a project UUID, after is a report UUID (the next_after of the previous page), limit is an integer from 1 to 25".into(),
+        )
+    })
+}
 async fn list(
     State(state): State<AppState>,
     RequireOwner(user): RequireOwner,
-    Query(page): Query<Page>,
+    query: std::result::Result<Query<Page>, QueryRejection>,
     Extension(budget): Extension<Arc<Semaphore>>,
 ) -> Result<axum::response::Response> {
-    bounded(&state, user, page, None, budget).await
+    bounded(&state, user, page(query)?, None, budget).await
 }
 async fn detail(
     State(state): State<AppState>,
     RequireOwner(user): RequireOwner,
-    Path((id, revision)): Path<(Uuid, String)>,
-    Query(page): Query<Page>,
+    path: std::result::Result<Path<(Uuid, String)>, PathRejection>,
+    query: std::result::Result<Query<Page>, QueryRejection>,
     Extension(budget): Extension<Arc<Semaphore>>,
 ) -> Result<axum::response::Response> {
-    bounded(&state, user, page, Some((id, &revision)), budget).await
+    let Path((id, revision)) = path.map_err(|_| {
+        AppError::BadRequest(format!(
+            "result_id must be a report UUID; {}",
+            aq_profiled_state::result_reads::REVISION_FORM
+        ))
+    })?;
+    bounded(&state, user, page(query)?, Some((id, &revision)), budget).await
 }

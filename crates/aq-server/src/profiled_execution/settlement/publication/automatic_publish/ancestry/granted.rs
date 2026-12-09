@@ -3,16 +3,21 @@
 //! example when the owner merges the pull request while the delivery playbook
 //! could not dispatch. The owner or project supervisor attests CI on that exact
 //! synced main SHA; the server checks ancestry and that the change survives
-//! there, as for a result without a grant, and records the delivery once in
+//! there, as for a result without a grant. For a changed PR head hold, strict
+//! commit ancestry is sufficient even if the paths changed after integration.
+//! The server records the delivery once in
 //! `delivery_ancestry_receipts`. The result then settles as the delivery
 //! playbook settles a merged result: its `work.complete` settlement completes
 //! the task and releases the claim on a validated Graph receipt, and the
 //! result's delivery decision becomes `completed`. Nothing is pushed or
 //! forced, and no human phase is approved. A publication operation still in
-//! flight (running, or a queued or authorized dispatch not yet sent) keeps the
-//! refusal: the playbook owns that result until its operation finishes.
+//! flight keeps the refusal. An unissued first retry can be superseded by the
+//! exact external merge under the publication lock. The ancestry receipt
+//! permanently links both records when the change and exact-head CI are verified.
 use super::*;
-use aq_delivery::external_merge::Exact;
+use aq_delivery::{
+    commands::PR_HEAD_HOLD, external_merge::Exact, retained_publication::PUBLICATION_HOLD,
+};
 use aq_playbook_domain::delivery_decisions::{self as decisions, Decision, Settled};
 
 mod squash;
@@ -23,7 +28,7 @@ pub const PUBLICATION_IN_FLIGHT: &str = "publication_in_flight";
 enum Freeze {
     /// An earlier observation recorded the delivery: settle only.
     Recorded(Value),
-    Pending(Granted),
+    Pending(Box<Granted>),
 }
 struct Granted {
     task: Uuid,
@@ -31,6 +36,13 @@ struct Granted {
     git: GitTarget,
     sync: MainSync,
     exact_merge: Option<Exact>,
+    head_held: bool,
+}
+
+impl Granted {
+    fn patch_base(&self) -> Option<&str> {
+        (!self.head_held).then_some(self.base.as_str())
+    }
 }
 
 pub(super) async fn observe(
@@ -42,7 +54,7 @@ pub(super) async fn observe(
     let delivery = match freeze(state, subject, o).await? {
         Freeze::Recorded(delivery) => delivery,
         Freeze::Pending(frozen) => {
-            let verdict = verify(state, &frozen.base, &frozen.git, o).await?;
+            let verdict = verify(state, frozen.patch_base(), &frozen.git, o).await?;
             let (verdict, integration) = squash::when_needed(state, &frozen, o, verdict).await?;
             match verdict {
                 Verdict::Delivered { patches } => {
@@ -56,13 +68,7 @@ pub(super) async fn observe(
             }
         }
     };
-    let settlement = settle(
-        state,
-        subject.report,
-        actor,
-        delivery["kind"] == squash::KIND,
-    )
-    .await?;
+    let settlement = settle(state, subject.report, actor, &delivery).await?;
     Ok(
         json!({"operation_id":o.operation_id,"verdict":"delivered","reason":null,
         "delivery":delivery,"settlement":settlement}),
@@ -76,6 +82,16 @@ async fn recorded(
     report: Uuid,
     o: &Observation,
 ) -> Result<Option<Value>> {
+    let no_grant: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_delivery_landings WHERE operation_id=$1)",
+    )
+    .bind(o.operation_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if no_grant {
+        return Err(refused("operation ID already used"));
+    }
     let used: Option<Uuid> = sqlx::query_scalar(
         "SELECT report_id FROM delivery_ancestry_receipts WHERE operation_id=$1",
     )
@@ -187,11 +203,16 @@ fn recovering() -> bool {
         .is_ok()
 }
 
-#[cfg(feature = "supervisor_full_access")]
+#[cfg(not(feature = "supervisor_full_access"))]
+fn recovering() -> bool {
+    false
+}
+
 async fn recovery_gate(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     r: &results::RecordedResult,
     report: Uuid,
+    require_head_hold: bool,
 ) -> Result<()> {
     use aq_admission::outcome::ReviewRequirement;
 
@@ -218,23 +239,31 @@ async fn recovery_gate(
     if human || r.outcome.review == ReviewRequirement::HumanOwner {
         return Err(refused("an explicit human decision is required"));
     }
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$1
-                        AND (decision,reason) IS DISTINCT FROM ('held','publication_stuck'))",
-    )
-    .bind(report)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
-    if blocked {
-        return Err(refused(
+    match delivery_decision(tx, report)
+        .await?
+        .as_ref()
+        .map(|(decision, reason)| (decision.as_str(), reason.as_deref()))
+    {
+        Some(("held", Some(PR_HEAD_HOLD))) => Ok(()),
+        _ if require_head_hold => Err(refused("the pull request head hold changed")),
+        None | Some(("held", Some(PUBLICATION_HOLD))) => Ok(()),
+        _ => Err(refused(
             "the result already has a delivery decision or hold",
-        ));
+        )),
     }
-    Ok(())
 }
 
-#[cfg(feature = "supervisor_full_access")]
+async fn delivery_decision(
+    tx: &mut sqlx::PgConnection,
+    report: Uuid,
+) -> Result<Option<(String, Option<String>)>> {
+    sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+        .bind(report)
+        .fetch_optional(tx)
+        .await
+        .map_err(db)
+}
+
 pub(crate) async fn fence_recovery_settlement(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -242,15 +271,17 @@ pub(crate) async fn fence_recovery_settlement(
     actor: &ActorPin,
 ) -> Result<()> {
     let report = r.report.report_id;
-    recovery_gate(tx, r, report).await?;
-    let scope = locked_scope(state, tx, r, r.spec.source.project_id).await?;
-    let reference: String = sqlx::query_scalar(
-        "SELECT evidence->>'reference' FROM delivery_ancestry_receipts WHERE report_id=$1",
+    let (reference, head_hold): (String, bool) = sqlx::query_as(
+        "SELECT evidence->>'reference', COALESCE(evidence->>'ancestry_basis'=$2,false)
+         FROM delivery_ancestry_receipts WHERE report_id=$1",
     )
     .bind(report)
+    .bind(PR_HEAD_HOLD)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
+    recovery_gate(tx, r, report, head_hold).await?;
+    let scope = locked_scope(state, tx, r, r.spec.source.project_id).await?;
     if scope.reference != reference {
         return Err(refused("repository binding or delivery target changed"));
     }
@@ -260,25 +291,20 @@ pub(crate) async fn fence_recovery_settlement(
 async fn freeze(state: &AppState, s: &Subject<'_>, o: &Observation) -> Result<Freeze> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let r = results::load_locked(state, &mut tx, s.report).await?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
+    bound(&r, s, o)?;
     if let Some(delivery) = recorded(&mut tx, s.report, o).await? {
         tx.rollback().await.map_err(db)?;
         return Ok(Freeze::Recorded(delivery));
     }
-    #[cfg(feature = "supervisor_full_access")]
     if recovering() {
-        recovery_gate(&mut tx, &r, s.report).await?;
+        recovery_gate(&mut tx, &r, s.report, false).await?;
     }
     let frozen = freeze_pending(state, &mut tx, &r, s, &o.original_head).await?;
     if frozen.sync.head != o.published_head {
         return Err(refused(PUBLISHED_HEAD_CHANGED));
     }
     tx.rollback().await.map_err(db)?;
-    Ok(Freeze::Pending(frozen))
+    Ok(Freeze::Pending(Box::new(frozen)))
 }
 
 async fn freeze_pending(
@@ -288,10 +314,11 @@ async fn freeze_pending(
     s: &Subject<'_>,
     head: &str,
 ) -> Result<Granted> {
-    let decided = decisions::decision(tx, s.report)
-        .await
-        .map_err(|_| unavailable())?;
-    if matches!(decided.as_deref(), Some("completed" | "returned")) {
+    let decided = delivery_decision(tx, s.report).await?;
+    let decided = decided
+        .as_ref()
+        .map(|(decision, reason)| (decision.as_str(), reason.as_deref()));
+    if matches!(decided, Some(("completed" | "returned", _))) {
         return Err(refused("the result already has a final delivery decision"));
     }
     let task = r.spec.task.task_id;
@@ -307,9 +334,10 @@ async fn freeze_pending(
     let base = aq_machine_control::lineage_base(tx, task, &r.spec.source.resolved_object.hex)
         .await?
         .ok_or_else(|| refused("lineage history unknown"))?;
-    let exact_merge = squash::exact_merge(state, tx, &scope, r, s, head).await?;
+    let exact_merge = squash::exact_merge(state, tx, &scope, s).await?;
     Ok(Granted {
         exact_merge,
+        head_held: decided == Some(("held", Some(PR_HEAD_HOLD))),
         task,
         base,
         git: GitTarget {
@@ -325,14 +353,23 @@ async fn current_scope(
     r: &results::RecordedResult,
     project: Uuid,
 ) -> Result<Scope> {
+    let binding = crate::project_bindings::current(state, project)
+        .await?
+        .binding;
+    scope_for(state, r, project, binding).await
+}
+
+async fn scope_for(
+    state: &AppState,
+    r: &results::RecordedResult,
+    project: Uuid,
+    binding: crate::project_bindings::domain::ProjectBinding,
+) -> Result<Scope> {
     let admitted = &r.spec.source;
     let identity = (
         admitted.repository_id,
         admitted.repository_binding_generation,
     );
-    let binding = crate::project_bindings::current(state, project)
-        .await?
-        .binding;
     if !binding.enabled
         || (binding.repository_id, binding.repository_binding_generation) != identity
         || binding.graph_workspace_id != r.spec.task.workspace_id
@@ -356,18 +393,16 @@ async fn current_scope(
     Ok(Scope::new(project, identity.0, identity.1, &target))
 }
 
-async fn locked_scope(
+pub(super) async fn locked_scope(
     state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     r: &results::RecordedResult,
     project: Uuid,
 ) -> Result<Scope> {
-    sqlx::query("SELECT 1 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE")
-        .bind(project)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
-    current_scope(state, r, project).await
+    let binding = crate::project_bindings::current_locked(tx, project)
+        .await?
+        .binding;
+    scope_for(state, r, project, binding).await
 }
 
 #[cfg(feature = "supervisor_full_access")]
@@ -386,12 +421,8 @@ pub(crate) async fn recovery_candidate(
         published_head: String::new(),
         commands: Vec::new(),
     };
-    if !bound(&r, s, &observation) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
-    recovery_gate(&mut tx, &r, s.report).await?;
+    bound(&r, s, &observation)?;
+    recovery_gate(&mut tx, &r, s.report, false).await?;
     let receipt: Option<Value> =
         sqlx::query_scalar("SELECT evidence FROM delivery_ancestry_receipts WHERE report_id=$1")
             .bind(s.report)
@@ -416,9 +447,9 @@ pub(crate) async fn recovery_candidate(
     let frozen = freeze_pending(state, &mut tx, &r, s, &observation.original_head).await?;
     tx.rollback().await.map_err(db)?;
     observation.published_head.clone_from(&frozen.sync.head);
-    // The same ancestry and patch checks that the route runs before recording.
+    // The same Git checks that the route runs before recording.
     // Here they determine whether it is worth collecting CI for this result.
-    let verdict = verify_change(state, &frozen.base, &frozen.git, &observation).await?;
+    let verdict = verify_change(state, frozen.patch_base(), &frozen.git, &observation).await?;
     match squash::when_needed(state, &frozen, &observation, verdict)
         .await?
         .0
@@ -445,27 +476,22 @@ async fn record(
     aq_profiled_state::result_reads::lock_settlement(&mut tx, s.report)
         .await
         .map_err(db)?;
-    if !bound(&r, s, o) {
-        return Err(refused(
-            "not the exact current report, attempt and generation",
-        ));
-    }
-    #[cfg(feature = "supervisor_full_access")]
-    if recovering() {
-        recovery_gate(&mut tx, &r, s.report).await?;
-    }
+    bound(&r, s, o)?;
+    lock_operation(&mut tx, o.operation_id).await?;
     if let Some(delivery) = recorded(&mut tx, s.report, o).await? {
         tx.rollback().await.map_err(db)?;
         return Ok(delivery);
+    }
+    let head_hold = f.head_held && integration.is_none();
+    if recovering() || head_hold {
+        recovery_gate(&mut tx, &r, s.report, head_hold).await?;
     }
     if locked_scope(state, &mut tx, &r, s.project).await? != f.sync.scope() {
         return Err(refused("repository binding or delivery target changed"));
     }
     let superseded = fences(state, &f.sync.scope(), &mut tx, &r, s, &o.original_head).await?;
     let kind = if integration.is_some() {
-        if squash::exact_merge(state, &mut tx, &f.sync.scope(), &r, s, &o.original_head).await?
-            != f.exact_merge
-        {
+        if squash::exact_merge(state, &mut tx, &f.sync.scope(), s).await? != f.exact_merge {
             return Err(refused("the exact external merge changed"));
         }
         crate::profiled_execution::settlement::require_squash_eligible(&mut tx, &r).await?;
@@ -483,6 +509,9 @@ async fn record(
         "source_base":f.base,"published_head":o.published_head,"reference":f.sync.reference,
         "main_sync":{"retention_handle":f.sync.retention_handle,"synced_at_ms":f.sync.synced_at_ms},
         "commands":o.commands,"patches":patches});
+    if head_hold {
+        evidence["ancestry_basis"] = json!(PR_HEAD_HOLD);
+    }
     if let Some(proof) = integration {
         evidence["integration"] = proof;
     }
@@ -501,13 +530,16 @@ async fn record(
 /// The delivery playbook's settlement of a merged result: `work.complete`'s
 /// settlement, then the `completed` delivery decision once it confirmed.
 /// Idempotent per result; a pending Graph answer is replayed by the next call.
-async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin, squash: bool) -> Result<Value> {
+async fn settle(
+    state: &AppState,
+    report: Uuid,
+    actor: &ActorPin,
+    delivery: &Value,
+) -> Result<Value> {
     use crate::profiled_execution::settlement::automatic;
 
-    #[cfg(feature = "supervisor_full_access")]
-    let recovery = recovering().then_some(_actor);
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let recovery = None;
+    let recovery = (recovering() || delivery["ancestry_basis"] == PR_HEAD_HOLD).then_some(actor);
+    let squash = delivery["kind"] == squash::KIND;
     let settled = automatic::complete_at(state, report, None, recovery, None, squash).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     if settled == Settled::Completed {
@@ -533,5 +565,18 @@ async fn settle(state: &AppState, report: Uuid, _actor: &ActorPin, squash: bool)
         .await
         .map_err(|_| unavailable())?;
     tx.commit().await.map_err(db)?;
+    if settled == Settled::Completed {
+        // The delivered attempt's retention and effects settle too (task
+        // b5e1c7a3). Best effort: a failure changes no settlement, and a
+        // replay of the same observation records them again.
+        match automatic::record_delivered_facts(state, report).await {
+            Ok(facts) if facts.changed => tracing::info!(%report,
+                source_retained = facts.source_retained,
+                effects_quiescent = facts.effects_quiescent,
+                "delivered attempt facts recorded"),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%report, ?error, "delivered attempt facts deferred"),
+        }
+    }
     Ok(json!({"settled":settled,"decision":decided}))
 }

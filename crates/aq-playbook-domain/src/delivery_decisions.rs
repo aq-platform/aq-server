@@ -55,6 +55,12 @@ pub trait DeliverySettlement: Send + Sync {
     async fn complete(&self, result: Uuid) -> Result<Settled>;
     /// Refuses `result` for rework with the playbook's `reason` code.
     async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled>;
+    /// For an expired hold: whether the task's own pull request was merged
+    /// outside delivery and that merge is now recorded for `result` in
+    /// `owner`'s name, with the hold removed, so the playbook completes it.
+    async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Rotate through admitted decisions, including final receipts for which the
@@ -66,6 +72,9 @@ pub struct Recovery(Mutex<RecoveryCursor>);
 struct RecoveryCursor {
     ledger: String,
     engine: Option<String>,
+    /// Where the engine's recovery queue continues (its dispatched and
+    /// unknown operations, task 5d1e2f30).
+    queue: Option<String>,
 }
 
 impl Recovery {
@@ -85,13 +94,19 @@ impl Recovery {
                 aq_playbook_host::Request::ReconcileDelivery {
                     intents,
                     scan_after: cursor.engine,
+                    queue_after: cursor.queue,
                     now_ms,
                 },
                 deadline,
             )
             .await?;
         let engine = serde_json::from_value(page["next_after"].clone())?;
-        *self.0.lock().map_err(|_| Error::Unknown)? = RecoveryCursor { ledger, engine };
+        let queue = serde_json::from_value(page["queue_next"].clone())?;
+        *self.0.lock().map_err(|_| Error::Unknown)? = RecoveryCursor {
+            ledger,
+            engine,
+            queue,
+        };
         // A routing run retired for a command that was never started leaves
         // its task unrouted: ask about the task again (bounded per version).
         let retired: Vec<Uuid> = (page["retired_tasks"].as_array().into_iter().flatten())
@@ -172,6 +187,65 @@ pub async fn settle(
         tx.commit().await?;
     }
     Ok(answer)
+}
+
+/// The reason of the return that ends an expired hold.
+pub const HOLD_EXPIRED: &str = "hold_expired";
+
+/// No hold is kept for good. The oldest hold that has lasted `after_ms` ends. If the task's
+/// pull request was merged outside delivery, that merge is recorded and the playbook
+/// completes the task. Otherwise the task returns to an agent on its branch with current
+/// main merged in, told to test again. One per call. A result that can go neither way now
+/// is looked at again after another `after_ms`. Returns the task whose hold ended.
+pub async fn expire_hold(
+    port: &dyn DeliverySettlement,
+    pool: &PgPool,
+    owner: Uuid,
+    now_ms: i64,
+    after_ms: i64,
+) -> Result<Option<Uuid>> {
+    let held: Option<(Uuid, Uuid)> = sqlx::query_as(
+        // A result whose attempt no longer holds the task has nothing to send back.
+        "SELECT d.task_id,d.result_id FROM delivery_decisions d \
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND NOT EXISTS(\
+             SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
+             WHERE r.report_id=d.result_id AND NOT a.holds_task) \
+         ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
+    )
+    .bind(now_ms.saturating_sub(after_ms))
+    .fetch_optional(pool)
+    .await?;
+    let Some((task, result)) = held else {
+        return Ok(None);
+    };
+    let ended = match port.merged_elsewhere(result, owner).await {
+        Ok(true) => return Ok(Some(task)),
+        Ok(false) => {
+            let input = json!({"reason": HOLD_EXPIRED, "update_from_main": true});
+            settle(
+                port,
+                pool,
+                || Ok(now_ms),
+                "work.return",
+                &input,
+                (task, result),
+            )
+            .await
+        }
+        // An unreadable forge must not send merged work back to an agent.
+        Err(error) => Err(error),
+    };
+    if matches!(&ended, Ok(answer) if answer.outcome == "returned") {
+        return Ok(Some(task));
+    }
+    sqlx::query(
+        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'",
+    )
+    .bind(result)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    ended.map(|_| None)
 }
 
 /// The task and result a decision command names.

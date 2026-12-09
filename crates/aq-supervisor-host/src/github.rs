@@ -1,5 +1,8 @@
 //! GitHub CLI proxy. Only the isolated GitHub child receives the selected token.
 //! The native agent receives redacted output and never inherits GH_TOKEN.
+mod queue_cleanup;
+mod rest_usage;
+
 use crate::{credentials::SecretFile, service::ServiceConfig};
 use anyhow::{Result, ensure};
 use aq_responses_transport::RetainedUpstreamCredential;
@@ -7,7 +10,7 @@ use aq_role_settings::supervisor::SupervisorLimits;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Row};
-use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio};
+use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -50,6 +53,7 @@ fn permitted(args: &[String]) -> bool {
                 | "search"
                 | "status"
                 | "ruleset"
+                | "queue-cleanup"
         )
     ) || (args.len() == 2 && args[0] == "auth" && args[1] == "status")
 }
@@ -86,6 +90,19 @@ pub async fn start(config: ServiceConfig, pool: PgPool) -> Result<Broker> {
 }
 
 async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool) -> Result<Reply> {
+    rest_usage::REQUESTS
+        .scope(
+            std::cell::Cell::new(0),
+            request_measured(stream, config, pool),
+        )
+        .await
+}
+
+async fn request_measured(
+    stream: &mut UnixStream,
+    config: &ServiceConfig,
+    pool: &PgPool,
+) -> Result<Reply> {
     let mut bytes = Vec::new();
     (&mut *stream).take(65537).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() <= 65536, "GitHub request too large");
@@ -112,6 +129,8 @@ async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool)
         .unwrap_or("");
     let available = !token.is_empty();
     let allowed = enabled && available && permitted(&args);
+    let cleanup = args.first().is_some_and(|arg| arg == "queue-cleanup");
+    let actor = row.get::<Uuid, _>("actor_id");
     // Keep one audit identity from intent through completion, even if execution fails.
     let id = Uuid::new_v4();
     let argv: Vec<_> = args
@@ -126,7 +145,7 @@ async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool)
         .collect();
     let target = json!({"argv":argv,"exit_code":null});
     sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,project_id,command,target,decision,reason_code,request_id) VALUES($1,$2,'supervisor',$3,$4,'gh',$5,$6,$7,$1)")
-        .bind(id).bind(chrono::Utc::now().timestamp_millis()).bind(row.get::<Uuid,_>("actor_id"))
+        .bind(id).bind(chrono::Utc::now().timestamp_millis()).bind(actor)
         .bind(project).bind(target).bind(if allowed { "allow" } else { "deny" })
         .bind(if allowed { None } else { Some("github_access_refused") }).execute(pool).await?;
     let reply = if !enabled {
@@ -138,7 +157,9 @@ async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool)
     } else if !available {
         Reply { stdout: String::new(), stderr: "Selected GitHub credential profile is unavailable; ask the owner to check its installation.\n".into(), code: 1 }
     } else if !allowed {
-        Reply { stdout: String::new(), stderr: "This gh operation is unavailable through the supervisor proxy. Use auth status, api, repo, pr, issue, run, workflow, release, search, status or ruleset.\n".into(), code: 1 }
+        Reply { stdout: String::new(), stderr: "This gh operation is unavailable through the supervisor proxy. Use auth status, api, repo, pr, issue, run, workflow, release, search, status, ruleset or queue-cleanup.\n".into(), code: 1 }
+    } else if cleanup {
+        queue_cleanup::run(&args, token, pool, actor, project).await
     } else {
         execute(Path::new("/usr/local/libexec/gh"), &args, token)
             .await
@@ -148,8 +169,15 @@ async fn request(stream: &mut UnixStream, config: &ServiceConfig, pool: &PgPool)
                 code: 1,
             })
     };
-    sqlx::query("UPDATE command_audit SET target=target || jsonb_build_object('exit_code',$2::integer) WHERE audit_id=$1")
-        .bind(id).bind(reply.code).execute(pool).await?;
+    let mut result = json!({"exit_code":reply.code,"rest_requests":rest_usage::REQUESTS.with(std::cell::Cell::get)});
+    if cleanup && reply.code != 0 {
+        result["cleanup_error"] = json!(reply.stderr.trim());
+    }
+    sqlx::query("UPDATE command_audit SET target=target || $2::jsonb WHERE audit_id=$1")
+        .bind(id)
+        .bind(result)
+        .execute(pool)
+        .await?;
     Ok(reply)
 }
 
@@ -158,13 +186,31 @@ const GITHUB_IDENTITY: crate::subscription::Identity = crate::subscription::Iden
     ..crate::subscription::Identity::NATIVE
 };
 async fn execute(binary: &Path, args: &[String], token: &str) -> Result<Reply> {
-    execute_as(binary, args, token, GITHUB_IDENTITY).await
+    let args = rest_usage::poll_args(args);
+    execute_as(binary, &args, token, GITHUB_IDENTITY, None).await
 }
 async fn execute_as(
     binary: &Path,
     args: &[String],
     token: &str,
     identity: crate::subscription::Identity,
+    deadline: Option<Duration>,
+) -> Result<Reply> {
+    let mut reply = execute_raw(binary, args, token, identity, deadline).await?;
+    reply.stdout = aq_server::platform_diagnostics::scrub(&reply.stdout);
+    Ok(reply)
+}
+
+/// Like [`execute_as`], but stdout only loses the selected token. The generic
+/// credential scrubber works on lines of text and cuts or rewrites parts of a
+/// line, which corrupts JSON (a one-line body, or a string holding escaped
+/// source code). Callers that parse stdout use this and must not show it.
+async fn execute_raw(
+    binary: &Path,
+    args: &[String],
+    token: &str,
+    identity: crate::subscription::Identity,
+    deadline: Option<Duration>,
 ) -> Result<Reply> {
     let home = Path::new("/tmp").join(format!("aq-gh-{}", Uuid::new_v4()));
     std::fs::create_dir(&home)?;
@@ -172,7 +218,7 @@ async fn execute_as(
     if identity.drop_privileges {
         std::os::unix::fs::chown(&home, Some(identity.run_as), Some(identity.run_as))?;
     }
-    let result = async {
+    let run = async {
         let mut command = tokio::process::Command::new(binary);
         command
             .args(args)
@@ -181,6 +227,7 @@ async fn execute_as(
             .env("GH_CONFIG_DIR", &home)
             .env("GH_TOKEN", token)
             .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_DEBUG", "api")
             .env("GH_BROWSER", "/bin/false")
             .env("GH_PAGER", "cat")
             .env("PATH", "/usr/bin:/bin")
@@ -229,13 +276,20 @@ async fn execute_as(
         }
         reads?;
         let status = child.wait().await?;
+        let (stderr, rest_requests) = rest_usage::extract(&String::from_utf8_lossy(&stderr));
+        let _ = rest_usage::REQUESTS.try_with(|count| count.set(count.get() + rest_requests));
         Ok(Reply {
-            stdout: scrub(&String::from_utf8_lossy(&stdout), token),
-            stderr: scrub(&String::from_utf8_lossy(&stderr), token),
+            stdout: String::from_utf8_lossy(&stdout).replace(token, "[REDACTED]"),
+            stderr: scrub(&stderr, token),
             code: status.code().unwrap_or(1),
         })
-    }
-    .await;
+    };
+    let result = match deadline {
+        Some(duration) => tokio::time::timeout(duration, run)
+            .await
+            .unwrap_or_else(|error| Err(error.into())),
+        None => run.await,
+    };
     let _ = std::fs::remove_dir_all(home);
     result
 }
@@ -343,6 +397,7 @@ case "$1" in auth|repo) exit 0;; *) exit 7;; esac
                 &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
                 &token,
                 crate::subscription::Identity::current(),
+                None,
             )
             .await
             .unwrap();
@@ -359,12 +414,42 @@ case "$1" in auth|repo) exit 0;; *) exit 7;; esac
                 &binary,
                 &[],
                 &token,
-                crate::subscription::Identity::current()
+                crate::subscription::Identity::current(),
+                None,
             )
             .await
             .is_err()
         );
     }
+    #[tokio::test]
+    async fn execution_counts_rest_exchanges_and_strips_http_traces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("gh");
+        std::fs::write(&binary, r#"#!/bin/sh
+[ "$GH_DEBUG" = api ] || exit 94
+printf 'result\n'
+printf '* Request at now\n> GET /repos/a/b HTTP/1.1\nprivate body\n* Request took 1ms\nnormal error\n' >&2
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        rest_usage::REQUESTS
+            .scope(std::cell::Cell::new(0), async {
+                let reply = execute_as(
+                    &binary,
+                    &[],
+                    &Uuid::new_v4().to_string(),
+                    crate::subscription::Identity::current(),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply.code, 0);
+                assert_eq!(reply.stdout, "result\n");
+                assert_eq!(reply.stderr, "normal error\n");
+                assert_eq!(rest_usage::REQUESTS.with(std::cell::Cell::get), 1);
+            })
+            .await;
+    }
+
     #[test]
     fn opt_in_and_scope() {
         let mut limits = SupervisorLimits::default();

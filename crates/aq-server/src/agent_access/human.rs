@@ -5,7 +5,9 @@ pub(crate) use commands::action::TaskCreate;
 mod cursor;
 pub(crate) mod enqueue;
 pub(crate) mod graph_actions;
+pub mod offer_waits;
 mod overview;
+mod source_waits;
 pub(crate) mod task_execution;
 pub mod task_termination;
 mod work;
@@ -629,7 +631,7 @@ async fn context_at(s: &AppState, w: Uuid, id: Uuid, depth: u32, dir: &str) -> R
     }
     Ok(raw)
 }
-async fn context(s: &AppState, w: Uuid, id: Uuid) -> Result<Value> {
+pub(crate) async fn context(s: &AppState, w: Uuid, id: Uuid) -> Result<Value> {
     context_at(s, w, id, 1, "both").await
 }
 

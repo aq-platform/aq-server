@@ -28,6 +28,9 @@ use aq_server::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "handoff/workspace_requests.rs"]
+mod workspace_requests;
+
 async fn auth(c: &Case) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     let bearer = format!("Bearer {}", c.env.env.credential);
@@ -36,7 +39,7 @@ async fn auth(c: &Case) -> AuthenticatedNode {
         .await
         .unwrap()
 }
-async fn granted(c: &mut Case, offer: &NativeOffer) -> InitialGrantDelivery {
+pub(super) async fn granted(c: &mut Case, offer: &NativeOffer) -> InitialGrantDelivery {
     let (_, _, request, _) = native_offer::prepare_request(c, offer).await;
     let auth = auth(c).await;
     initial_grant::prepare(&c.env.env.state, &auth, &request, Uuid::new_v4())
@@ -60,6 +63,45 @@ async fn run_and_hand_off(
     checkpoint: &str,
     expanded: bool,
 ) {
+    let completion = if expanded {
+        Completion::WorkspaceExpansion
+    } else {
+        Completion::Handoff
+    };
+    record_stopped_result(c, grant, checkpoint, completion).await;
+    let state = &c.env.env.state;
+    let task = c.env.lineage.task_id;
+    let now = (state.clock)().timestamp_millis() as u64;
+    let assessed = replacement::assess_task(state, task, now).await.unwrap();
+    let Assessment::Replace(r) = assessed else {
+        panic!("the handed-off attempt is replaceable: {assessed:?}");
+    };
+    assert_eq!(r.exempt_attempts, 1, "an owner stop is not charged");
+    replacement::release(state, task, &r).await.unwrap();
+}
+
+/// A completed retained result whose local publication lost a sibling race.
+pub(super) async fn unpublished(c: &mut Case, offer: &NativeOffer, checkpoint: &str) -> Uuid {
+    let grant = granted(c, offer).await;
+    record_stopped_result(c, &grant, checkpoint, Completion::Unpublished).await
+}
+
+pub(super) async fn failed_with_push(c: &mut Case, offer: &NativeOffer, checkpoint: &str) -> Uuid {
+    let grant = granted(c, offer).await;
+    record_stopped_result(c, &grant, checkpoint, Completion::PolicyHold).await
+}
+
+enum Completion {
+    Handoff,
+    WorkspaceExpansion,
+    Unpublished,
+    PolicyHold,
+}
+
+pub(super) async fn start(
+    c: &Case,
+    grant: &InitialGrantDelivery,
+) -> aq_admission::started::Request {
     let state = &c.env.env.state;
     let auth = auth(c).await;
     let g = &grant.original;
@@ -87,6 +129,21 @@ async fn run_and_hand_off(
     intent.manifest_digest = start.binding.launch_manifest_digest.clone();
     start.observation_digest = start.observation.digest().unwrap();
     started::record(state, &auth, &start).await.unwrap();
+    start
+}
+
+async fn record_stopped_result(
+    c: &Case,
+    grant: &InitialGrantDelivery,
+    checkpoint: &str,
+    completion: Completion,
+) -> Uuid {
+    let expanded = matches!(completion, Completion::WorkspaceExpansion);
+    let handoff = matches!(completion, Completion::Handoff);
+    let failed = matches!(completion, Completion::PolicyHold);
+    let state = &c.env.env.state;
+    let auth = auth(c).await;
+    let start = start(c, grant).await;
     if expanded {
         sqlx::query("INSERT INTO task_workspace_services(home_project_id,task_id,service,requested_attempt_id) VALUES($1,$2,'postgres',$3)")
             .bind(c.env.lineage.project_id)
@@ -95,7 +152,7 @@ async fn run_and_hand_off(
             .execute(&c.env.env.pool).await.unwrap();
     }
     let mut stop = native_started::stop_request(&start);
-    if expanded {
+    if !handoff {
         stop.evidence.reason = aq_admission::transport::StopReason::Completed;
     }
     // The legacy stop and result owners need host stop evidence: the synthetic
@@ -143,27 +200,55 @@ async fn run_and_hand_off(
     let aq_session_protocol::SessionIdentity::Remote { node_id, .. } = binding.session else {
         unreachable!()
     };
-    let source = retain_checkpoint(c, binding, checkpoint).await;
-    if !expanded {
-        sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now())")
+    let report_id = Uuid::new_v4();
+    let source_receipt_ids = if failed {
+        use aq_delivery::{
+            commands::{SocketGit, task_branch},
+            git_grant::{self, Pushed, PushedRef},
+        };
+        let socket = &state.source_retention.as_ref().unwrap().config.git_socket;
+        git_grant::confirm_pushed(
+            pool,
+            &SocketGit::new(socket),
+            (node_id, binding.attempt_id, report_id),
+            &Pushed::At(PushedRef {
+                reference: task_branch(c.env.lineage.task_id),
+                head: checkpoint.into(),
+            }),
+        )
+        .await
+        .unwrap();
+        vec![]
+    } else {
+        vec![retain_checkpoint(c, binding, checkpoint).await]
+    };
+    if handoff {
+        sqlx::query("INSERT INTO attempt_handoffs(attempt_id,node_id,reason,requested_at) VALUES($1,$2,'owner_stop',now()) ON CONFLICT(attempt_id) DO NOTHING")
             .bind(binding.attempt_id).bind(node_id).execute(pool).await.unwrap();
     }
     let report = ResultReport {
         schema_version: 1,
         operation_id: Uuid::new_v4(),
-        report_id: Uuid::new_v4(),
+        report_id,
         identity: c.request.identity.clone(),
         binding: binding.clone(),
         supersedes: None,
-        outcome: if expanded {
-            ProcessOutcome::Success
-        } else {
+        outcome: if handoff || failed {
             ProcessOutcome::Failed
+        } else {
+            ProcessOutcome::Success
         },
         stop: stop.evidence,
-        source_receipt_ids: vec![source],
+        source_receipt_ids,
         pending_effect_ids: vec![],
-        conclusion: Label::new("Handoff (owner stop): step1 and step2 saved").unwrap(),
+        conclusion: Label::new(if matches!(completion, Completion::Unpublished) {
+            "Completed work retained after publication refusal"
+        } else if failed {
+            "Stopped with a partial implementation"
+        } else {
+            "Handoff (owner stop): step1 and step2 saved"
+        })
+        .unwrap(),
     };
     results::record(state, &auth, &report).await.unwrap();
     if expanded {
@@ -181,6 +266,9 @@ async fn run_and_hand_off(
         assert_eq!(reason, "workspace_expansion_requested");
     }
     registered(native).await;
+    if failed {
+        return report.report_id;
+    }
 
     // Synthetic retained and quiescent owner facts; the actual stop is kept.
     let mut tx = pool.begin().await.unwrap();
@@ -209,14 +297,7 @@ async fn run_and_hand_off(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let task = c.env.lineage.task_id;
-    let now = (state.clock)().timestamp_millis() as u64;
-    let assessed = replacement::assess_task(state, task, now).await.unwrap();
-    let Assessment::Replace(r) = assessed else {
-        panic!("the handed-off attempt is replaceable: {assessed:?}");
-    };
-    assert_eq!(r.exempt_attempts, 1, "an owner stop is not charged");
-    replacement::release(state, task, &r).await.unwrap();
+    report.report_id
 }
 
 pub(super) async fn retain_checkpoint(

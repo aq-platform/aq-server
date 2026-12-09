@@ -1,6 +1,6 @@
 use super::*;
 
-fn prepared_credentials(input: &mut SelectionInputs) {
+pub(super) fn prepared_credentials(input: &mut SelectionInputs) {
     let delivery = DeliveryCapability {
         adapter: artifact("qualified-private-delivery-adapter"),
         version: 1,

@@ -1476,6 +1476,7 @@ mod accounting {
     ) {
         let choice = &f.selection.choice;
         let credential = aq_selection::AuthorizedCredential {
+            kind: Default::default(),
             allowed_backends: aq_selection::default_allowed_backends(),
             profile: choice.credential_profile.clone(),
             provider: choice.provider.clone(),

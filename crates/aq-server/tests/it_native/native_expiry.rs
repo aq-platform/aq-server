@@ -118,6 +118,12 @@ async fn configured_runtime_closes_offline_offer_and_obeys_shutdown() {
     let attempt = case.request.acceptance.binding.attempt_id;
     let pool = case.f.db.pool().await;
     case.f.time.fetch_add(30000, Ordering::SeqCst);
+    // Keep readiness reads pending until after both expiry and shutdown have finished.
+    let mut locked = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE task_offer_refusals IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locked)
+        .await
+        .unwrap();
     let (stop, receiver) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(expiry::run(case.f.state.clone(), receiver));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -132,6 +138,7 @@ async fn configured_runtime_closes_offline_offer_and_obeys_shutdown() {
         .await
         .unwrap()
         .unwrap();
+    locked.rollback().await.unwrap();
 }
 
 #[tokio::test]

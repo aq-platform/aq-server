@@ -1,6 +1,6 @@
 use super::{
-    RECOVERY, Recovery, Result, admission, ancestry,
-    observe::{self, Pending},
+    RECOVERY, Recovery, Result, admission,
+    observe::{self, Pending, Prepared, REVIEW_COMMAND},
 };
 use crate::{AppState, profiled_execution::settlement::publication::ancestry as delivery_ancestry};
 use aq_command_registry::{CommandRequest, Principal};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 const PROJECT_COMMANDS: &[&str] = &[
     "result.publication.reconcile",
     "result.delivery.ancestry",
+    REVIEW_COMMAND,
     "task.retry",
 ];
 const GLOBAL_COMMANDS: &[&str] = &["result.publication.redispatch"];
@@ -28,8 +29,8 @@ const PLAYBOOK_COMMANDS: &[&str] = &["playbook.event.retry", "playbook.driver.re
 /// The same owner approval and scope as the supervisor owner bridge. Shared
 /// Graph workspaces and installation-wide playbook control require global scope.
 pub(super) struct Authority {
-    actor_id: Uuid,
-    can_write: bool,
+    pub(super) actor_id: Uuid,
+    pub(super) can_write: bool,
 }
 
 pub(super) async fn authorities(pool: &PgPool) -> Result<BTreeMap<Actor, Authority>> {
@@ -116,7 +117,7 @@ async fn request(
     command: &str,
     id: Uuid,
     version: u64,
-    granted_ancestry: Option<&Value>,
+    ancestry_params: Option<&Value>,
 ) -> Result<Option<CommandRequest>> {
     let (project, report, revision, repository) =
         (row.project, row.report, &row.revision, row.repository);
@@ -132,18 +133,14 @@ async fn request(
         "playbook.event.retry" if row.held_event.is_some() => json!({"event_id":row.held_event}),
         "playbook.driver.recover" => json!({}),
         "task.retry" => {
-            let fresh = row.settlement_hold.as_deref() == Some("delivery_unpublished");
+            let fresh = row.can_integrate;
             if !fresh && !observe::terminal_publication_refusal(state, row.report).await? {
                 return Ok(None);
             }
             json!({"project_id":project,"task_id":row.task,"expected_version":version.to_string(),"fresh":fresh})
         }
-        "result.delivery.ancestry" if row.git_granted => match granted_ancestry {
+        "result.delivery.ancestry" => match ancestry_params {
             Some(params) => params.clone(),
-            None => return Ok(None),
-        },
-        "result.delivery.ancestry" => match ancestry::evidence(state, row).await? {
-            Some(params) => params,
             None => return Ok(None),
         },
         _ => return Ok(None),
@@ -162,12 +159,38 @@ fn refused(reason: &str) -> Outcome {
     }
 }
 
+/// Polls `future` as a task of its own, so an owner route called in process
+/// starts at the bottom of a worker stack instead of on top of the sweep, its
+/// lock transaction and timeouts (task 53ef2c08: the stacked frames overflowed
+/// the 2 MiB worker stack). Dropping the returned future aborts the task, as
+/// dropping `future` would cancel it; a panic resumes here as before.
+async fn on_own_task<F>(future: F) -> Result<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(tokio::spawn(future));
+    match (&mut task.0).await {
+        Ok(output) => Ok(output),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => Err(anyhow::anyhow!("recovery command task ended: {error}")),
+        },
+    }
+}
+
 pub(super) async fn run(
     state: &AppState,
     router: &Router,
     effect: &Effect,
     active: bool,
-    granted_ancestry: &BTreeMap<Uuid, Value>,
+    prepared: &Prepared,
 ) -> Result<Outcome> {
     let Effect::Run {
         id,
@@ -194,13 +217,17 @@ pub(super) async fn run(
     else {
         return Ok(refused("supervisor authority unavailable"));
     };
+    if command == REVIEW_COMMAND {
+        return request_review(state, effect, active, prepared).await;
+    }
     let frozen: Option<(Uuid, Uuid, Option<Uuid>, sqlx::types::Json<CommandRequest>)> = sqlx::query_as(
         "SELECT owner_id,attempt_id,publication_operation_id,request FROM supervisor_followthrough_commands WHERE operation_id=$1",
     ).bind(id).fetch_optional(pool).await?;
     let current = observe::pending(pool, Some(*subject))
         .await?
         .pop()
-        .filter(|row| row.project == *project && row.task == *task);
+        .filter(|row| row.project == *project && row.task == *task)
+        .filter(|row| !row.head_held() || command == "result.delivery.ancestry");
     let (payload, attempt, dispatch) = if let Some((
         owner,
         attempt,
@@ -221,7 +248,9 @@ pub(super) async fn run(
                USING (report_id,attempt_id)
              WHERE x.report_id=$1 AND x.attempt_id=$2 AND s.disposition='confirmed'
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=x.report_id
-                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')))",
+                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')
+                            AND ((d.decision,d.reason) IS DISTINCT FROM ('held','pull_request_head_changed')
+                                 OR x.evidence->>'ancestry_basis' IS DISTINCT FROM 'pull_request_head_changed')))",
         ).bind(subject).bind(attempt).fetch_one(pool).await?;
         if !finalize_ancestry && (current.is_none() || (!active && !replay_ancestry)) {
             // The observation changed after journaling. Check receipts retained by
@@ -230,8 +259,12 @@ pub(super) async fn run(
                 "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE operation_id=$1)
                  OR EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE operation_id=$1)
                  OR EXISTS(SELECT 1 FROM owner_task_retry_intents WHERE operation_id=$1 AND released_at IS NOT NULL)
-                 OR EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$2
-                       AND state='published' AND evidence->>'operation_id'=$1::uuid::text)
+                 OR ($4 AND EXISTS(SELECT 1 FROM profiled_auto_settlements s
+                     WHERE s.report_id=$3 AND s.attempt_id=$2 AND s.disposition='confirmed'
+                       AND (s.evidence#>'{delivery,landing}' IS NOT NULL
+                            OR EXISTS(SELECT 1 FROM profiled_delivery_evidence p
+                                      WHERE p.attempt_id=s.attempt_id AND p.state='published'
+                                        AND p.evidence->>'operation_id'=$1::uuid::text))))
                  OR ($4 AND EXISTS(
                      SELECT 1 FROM delivery_ancestry_receipts x JOIN profiled_auto_settlements s
                        USING (report_id, attempt_id)
@@ -288,11 +321,11 @@ pub(super) async fn run(
             command,
             *id,
             version,
-            granted_ancestry.get(subject),
+            prepared.ancestry.get(subject),
         )
         .await?
         else {
-            if command == "result.delivery.ancestry" && row.git_granted {
+            if command == "result.delivery.ancestry" {
                 return Ok(Outcome::Superseded {
                     reason: "the current protected delivery evidence changed".into(),
                 });
@@ -339,13 +372,11 @@ pub(super) async fn run(
         attempt,
         publication: dispatch,
     };
-    let reply = RECOVERY
-        .scope(
-            recovery,
-            aq_supervisor_control::owner::DELEGATED_OWNER
-                .scope(user, router.clone().oneshot(request)),
-        )
-        .await?;
+    let reply = on_own_task(RECOVERY.scope(
+        recovery,
+        aq_supervisor_control::owner::DELEGATED_OWNER.scope(user, router.clone().oneshot(request)),
+    ))
+    .await??;
     let status = reply.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(reply.into_body(), 65_536).await?).unwrap_or_default();
@@ -360,12 +391,50 @@ pub(super) async fn run(
             None => anyhow::bail!("ancestry delivery omitted its settlement outcome"),
         }
     }
+    if status.is_success() && command == "result.delivery.ancestry" {
+        if body["verdict"] == "held" {
+            return Ok(refused(
+                body["reason"]
+                    .as_str()
+                    .unwrap_or("delivery proof was refused"),
+            ));
+        }
+        return match body["settlement"]["disposition"].as_str() {
+            Some("confirmed") => Ok(Outcome::Done),
+            Some("prepared" | "possible") => {
+                anyhow::bail!("ancestry settlement is awaiting a Graph receipt")
+            }
+            Some("held" | "rework_required")
+                if body["landing"].get("source_operation_id").is_some()
+                    && body["settlement"]["evidence"]["delivery"]["landing"].is_null()
+                    && matches!(
+                        body["settlement"]["reason"].as_str(),
+                        Some(
+                            "delivery_evidence_missing"
+                                | "delivery_indeterminate"
+                                | "delivery_unpublished"
+                                | "required_check_evidence_missing"
+                        )
+                    ) =>
+            {
+                Ok(Outcome::Superseded {
+                    reason: "the verified landing is no longer current for settlement".into(),
+                })
+            }
+            _ => Ok(refused(
+                body["settlement"]["reason"]
+                    .as_str()
+                    .unwrap_or("the result did not settle"),
+            )),
+        };
+    }
     if status == StatusCode::CONFLICT
         && command == "result.delivery.ancestry"
         && let Some(message) = body["message"].as_str()
         && [
             delivery_ancestry::PUBLISHED_HEAD_CHANGED,
             delivery_ancestry::SYNC_CHANGED,
+            delivery_ancestry::LANDING_CHANGED,
             delivery_ancestry::PUBLICATION_IN_FLIGHT,
         ]
         .iter()
@@ -395,12 +464,7 @@ pub(super) async fn run(
             Some("rejected" | "conflict" | "refused")
         )
     {
-        return Ok(refused(
-            body["reason"]
-                .as_str()
-                .or_else(|| body["message"].as_str())
-                .unwrap_or_else(|| status.canonical_reason().unwrap_or("command refused")),
-        ));
+        return Ok(refused(&refusal_reason(status, &body)));
     }
     if command == "playbook.driver.recover" {
         return driver_recovery_outcome(&body);
@@ -408,9 +472,121 @@ pub(super) async fn run(
     Ok(Outcome::Done)
 }
 
+/// The review path (task 27bbf312): acceptance needs a reviewer's evidence
+/// for every pinned criterion and listed later edit, so the follow-through
+/// never calls the accept route itself. It hands the acting supervisor the
+/// verified integration and the exact next commands in its inbox; the
+/// supervisor reviews and accepts through `result.delivery.correction.show`
+/// and `.accept`, whose route keeps every gate. A crash after the inbox
+/// commit and before the ledger settles can repeat the request once.
+async fn request_review(
+    state: &AppState,
+    effect: &Effect,
+    active: bool,
+    prepared: &Prepared,
+) -> Result<Outcome> {
+    let Effect::Run {
+        actor,
+        project,
+        task,
+        subject,
+        ..
+    } = effect
+    else {
+        unreachable!("command effect")
+    };
+    let current = observe::pending(&state.store.pool, Some(*subject))
+        .await?
+        .pop()
+        .filter(|row| row.project == *project && row.task == *task && active);
+    let Some(row) = current else {
+        return Ok(refused("result is no longer current"));
+    };
+    let Some(found) = prepared.reviews.get(subject) else {
+        return Ok(Outcome::Superseded {
+            reason: "the alternate integration evidence changed".into(),
+        });
+    };
+    let body = review_body(&row, found);
+    let mut end = body.len().min(16_384);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let inbox = match actor {
+        Actor::ProjectSupervisor(project) => Some(*project),
+        _ => None,
+    };
+    let now = u64::try_from((state.clock)().timestamp_millis())?;
+    let mut tx = state.store.pool.begin().await?;
+    crate::agent_access::messaging::global::system_message_in(&mut tx, inbox, &body[..end], now)
+        .await
+        .map_err(super::app_error)?;
+    tx.commit().await?;
+    Ok(Outcome::Done)
+}
+
+fn review_body(row: &Pending, found: &Value) -> String {
+    let i = &found["integration"];
+    let listed = i["later_edits"]["state"] == "review_required";
+    format!(
+        "review requested: {}. Do not resubmit result.delivery.ancestry for this result. \
+         Run result.delivery.correction.show with project_id {}, report_id {}, revision {}, repository_id {}; \
+         judge the reviewed patch (the original change) and the correction patch (every later edit on synced main) against each pinned criterion{}; \
+         run applicable CI on main {}; then call result.delivery.correction.accept with review_digest {}, evidence keyed by criterion ID{}, the commands and exit codes, and a fresh operation ID kept for a pending settlement retry. \
+         Escalate a pending owner decision through its existing flow. Evidence: {}",
+        observe::review_summary(found),
+        row.project,
+        row.report,
+        row.revision,
+        row.repository,
+        if listed {
+            " and each later edit listed for review"
+        } else {
+            ""
+        },
+        i["main_head"].as_str().unwrap_or_default(),
+        found["review_digest"].as_str().unwrap_or_default(),
+        if listed {
+            ", later_edits evidence keyed by each listed path"
+        } else {
+            ""
+        },
+        i,
+    )
+}
+
+/// The refusal a route answered: its reason or message, else its typed code
+/// (`{"code":"playbook_runtime_fenced",...}`), with the status.
+fn refusal_reason(status: StatusCode, body: &Value) -> String {
+    let typed = ["reason", "message", "code", "error"]
+        .iter()
+        .find_map(|key| body[*key].as_str());
+    match typed {
+        Some(reason) => reason.to_owned(),
+        None => format!(
+            "{} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("command refused")
+        ),
+    }
+}
+
+/// `reconciled` counts the operations recovery moved on (task 5d1e2f30); a
+/// receipt that moved none is refused with the first reason it gives.
 fn driver_recovery_outcome(body: &Value) -> Result<Outcome> {
     match body["reconciled"].as_u64() {
-        Some(0) => Ok(refused("the driver found no operations to reconcile")),
+        Some(0) => {
+            let first = &body["unresolved"][0];
+            Ok(refused(&match first["reason"].as_str() {
+                Some(reason) => format!(
+                    "the driver advanced no operation: {} {} is {}: {reason}",
+                    first["command"].as_str().unwrap_or("operation"),
+                    first["operation"].as_str().unwrap_or_default(),
+                    first["status"].as_str().unwrap_or("unresolved"),
+                ),
+                None => "the driver found no operations to reconcile".into(),
+            }))
+        }
         Some(_) => Ok(Outcome::Done),
         None => anyhow::bail!("driver recovery receipt omitted its count"),
     }
@@ -431,5 +607,26 @@ mod tests {
             Outcome::Done
         );
         assert!(driver_recovery_outcome(&json!({})).is_err());
+        let stuck = json!({"reconciled":0,"attempted":1,"unresolved":[{
+            "operation":"intent-1","command":"branch.publish","status":"unknown",
+            "reason":"operation expired"}]});
+        let Outcome::Refused { reason } = driver_recovery_outcome(&stuck).unwrap() else {
+            panic!("an attempt that moved nothing is refused");
+        };
+        assert!(reason.contains("branch.publish intent-1 is unknown: operation expired"));
+    }
+
+    #[test]
+    fn a_typed_driver_refusal_keeps_its_code() {
+        let fenced =
+            json!({"code":"playbook_runtime_fenced","disposition":"refused","retryable":false});
+        assert_eq!(
+            refusal_reason(StatusCode::CONFLICT, &fenced),
+            "playbook_runtime_fenced"
+        );
+        assert_eq!(
+            refusal_reason(StatusCode::NOT_FOUND, &json!({})),
+            "404 Not Found"
+        );
     }
 }

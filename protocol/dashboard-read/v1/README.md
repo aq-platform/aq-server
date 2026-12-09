@@ -153,10 +153,42 @@ fell in that window (`samples_15m` is 0). Samples are stored at most once per
 5 s per node. `agent_max` is the sum of the node slot
 totals, and absent when any total is unknown.
 
+Owner deployment automation reads `GET /api/v1/swarm/allocations`. Its
+all-authorized envelope contains `data.owner_availability` and
+`data.machines[]`, with each machine's `id`, `control`, and `nodes[]`.
+Each node has `node_id`, `boot_id`, `health`, `last_seen_at`,
+`worker_version`, `capability_observed_at`, `slot_availability`,
+`allocation`, and `fresh_until`. Allocation schema version 1 counts
+unreleased compute claims and every non-stopped manual session, including
+pending sessions. The journal can also contain worker-local recovery holds.
+Use evidence only while the envelope and target node are fresh and the
+journal confirms the node's current boot. A null allocation means evidence
+is unavailable for that node. HTTP 503 means the snapshot could not be read
+in full. A worker replacement must defer for missing or expired evidence,
+active claims, manual sessions, or local recovery holds.
+The server tracing target `aq_server::swarm_read=debug` records the stages
+of both reads, with elapsed milliseconds and the stage outcome.
+
+Live allocations: each node's optional `allocation` reports `schema_version: 1`,
+`compute_claims`, `manual_sessions` and `observed_at` (UTC). Missing allocation
+means unknown; an observed zero is authoritative. Compute claims count every
+attempt still holding compute, including legacy and unbound claims, and exclude
+released compute even while result settlement continues. Manual sessions count
+all sessions without a stop time, **including pending sessions**. Rollout callers
+must treat either nonzero count as busy; pending sessions do not yet consume a
+scheduler slot. The counts are node-wide even under a project scope.
+
+`slots.occupied` and `slots.idle` retain scheduling semantics: occupied slots
+are the union of server claims and fresh worker unavailable-slot reports.
+A compute claim may overlap a recovery hold on the same slot. Thus ten local
+holds can have zero allocations (recovery only), or one compute claim (busy),
+with the same occupied count. Unbound or legacy claims block the whole node.
+
 Slot-holding attempts (additive, 2026-11-17): a node's `agents` lists every
-attempt that holds a slot on it, not only the running ones, so the rows of a
-node equal its `slots.occupied` (both count `execution_attempts.holds_task`).
-They differ only when more than 128 attempts hold a slot (the 128 most recent
+attempt that holds a slot on it, not only the running ones. Agent rows and
+`slots.occupied` can differ due to local holds, manual sessions, released compute,
+and unbound claims.
+They also differ when more than 128 attempts hold a slot (the 128 most recent
 are listed and `coverage.reason` says so) or under a project scope, which lists
 that project's attempts while `slots` stay node-wide. Each row carries `phase`:
 `starting` (offered, preparing or granted; the agent has not started), `running`
@@ -195,8 +227,21 @@ stop and claim state, recorded protected delivery evidence, and current hold
 references. The supervisor can advance a stopped Git-granted result through
 ancestry settlement when the existing protected delivery checks pass. Worker
 polls still decide when a new offer fits.
-`project.admission.capacity` returns this view for one project, or null when
-neither admission artifact cap holds it.
+`project.admission.capacity` always returns this numeric view for one project.
+When neither admission artifact cap holds it, both budgets have zero
+`artifacts_needed` and `bytes_needed`, and the candidate list is empty. A poll's
+previous `project_history_capacity_hold` decision can outlive that pressure;
+the next poll evaluates the current usage. That reason also covers other history
+caps; this view reports admission artifacts only.
+
+`recent_unattached` counts uploads with no launch link, for ten minutes from
+their creation (inclusive at the ten-minute boundary). When nonzero,
+`recent_unattached_expires_at_ms` gives the first millisecond when all those
+current uploads age out. Reads and task completion do not restart the window.
+Artifacts linked only to settled attempts stop counting immediately; any live
+attempt or unexpired open offer stage keeps its pins charged independently.
+These are accounting rules: bytes and retention receipts are not deleted or
+released, and preserved or owner-held artifacts retain their existing protection.
 `history_rate_limited` is unused: no server sends it since the offer and worker report
 rate limits were removed on 2026-11-13. It stays in the schema for compatibility.
 `tasks_held` (R6, `waiting.reasons` only) says a project has tasks that a server-side hold
@@ -239,8 +284,12 @@ current identity, state, project and limit for five minutes; any change returns
 graph `task_title` (null when the graph is unavailable to the read), the exact
 question, `asked_at_ms` and `expires_at_ms`. `answer`, `answered_at_ms` and
 `delivery` are null while pending and all set once answered; `delivery` is
-`{kind: wait}` when the answer woke the waiting attempt, or
-`{kind: task_mail, message_id}` when it was queued for the continuation.
+`{kind: wait}` when the answer woke the waiting attempt,
+`{kind: task_mail, message_id}` when it was queued for the continuation, or
+`{kind: technical_handoff, project_id, task_id, comment_id, revision,
+source_comment_id, source_revision, sha256}` when the supervisor reconciler
+delivered a verified evidence comment. The project, task, comment and revision
+identify the receiving thread and its receipt.
 `questions.answer@1` is enabled with `dashboard.actions` and names the
 dashboard-actions-1 kind `question.answer`. Fixtures:
 `question-inbox-{open,closed}.json` and `question-detail.json`.
@@ -304,3 +353,58 @@ An entry with `dismissible: true` may be cleared with
 (owner only). The [published dismissal contract](../../../docs/api/attention-dismissal.md)
 describes revision conflicts, stable replay responses, protected review gates,
 and persistence. The former `/attention/dismissals` mutation is no longer exposed.
+
+## Supervisor activity
+
+`GET /api/supervisors/{conversation_id}/activity` (command `supervisor.activity`,
+grant `dashboard.read`, served by aq-supervisor-control `activity.rs`) returns
+`SupervisorActivity` (`api_version` `supervisor-activity-1`, fixture
+`supervisor-activity.json`): what the global supervisor or one project
+supervisor is doing now, for the owner chat. The owner reads every
+conversation. Through the owner bridge (`/v1/supervisor/owner/…`) the global
+supervisor reads every conversation, and a project supervisor reads only its
+own project's conversation: the global conversation and another project's are
+403, an unknown conversation 404. Conversation IDs come from `GET /api/supervisors`.
+
+| Field | Meaning |
+| --- | --- |
+| `scope` | `{kind: global_supervisor \| project_supervisor, conversation_id, project_id}`; `project_id` is null for the global supervisor |
+| `session_instance_id` | the current supervisor session instance; null with no session. A new instance is a restart: drop earlier activity |
+| `phase` | the session phase the controller recorded (`starting`, `running`, `restarting`, `stopping`, `stopped`, `crashlooping`), or null |
+| `activity` | `reading`, `thinking`, `running_tool`, `working`, `idle`, `disconnected` or `unknown` |
+| `tool_name` | only with `running_tool`, and only a name on the server allowlist (registered command names and the `gh` proxy); otherwise null |
+| `observed_at_ms` | the time of the observation backing `activity` |
+| `freshness`, `fresh_until_ms` | `fresh` until the heartbeat plus `heartbeat_stale_ms` (Settings `supervisor`, default 120 s); then `stale`; `disconnected` past twice that |
+| `source` | `native_event`, `heartbeat` (controller phase and idle observation) or `inferred` (a command the server recorded) |
+| `recent_actions` | at most 10 commands the supervisor issued, newest first: `{command_name, at_ms, outcome: ok \| refused \| failed}` |
+
+Rules, first match wins:
+
+1. No session, a disabled supervisor, or phase `stopping`, `stopped` or
+   `crashlooping`: `disconnected`. A heartbeat older than twice
+   `heartbeat_stale_ms`: `disconnected`; older than `heartbeat_stale_ms`:
+   `unknown` with `stale`.
+2. Phase `starting` or `restarting`: `working` (heartbeat).
+3. The newest observation after the last idle heartbeat and within
+   `heartbeat_stale_ms`: a native event (`thinking`, `running_tool`, `idle`,
+   else `working`), a committed input read/post, or a recorded command.
+   A successful nonempty `message.inbox`, `message.body`, or explicit `read`
+   acknowledgement within 15 s is `reading`; a committed supervisor post is
+   `idle` until the next heartbeat. An unfinished `gh` call is `running_tool`;
+   any other command is `working`. Input observations and posts must be from the
+   current session. Admission audit records alone never imply consumption or
+   a successful post. Empty/failed reads and delivery-only acknowledgements
+   do not refresh the consumption observation. Migration 0238 adds one nullable
+   timestamp on the session row, written in the same transaction as input reads.
+4. Otherwise the heartbeat: `idle` when the controller observed the CLI idle
+   (`observed_at_ms` is when it went idle), else `working`.
+
+No feed records native session events for supervisors yet, so `thinking` and
+`source: native_event` are not produced today; the projection never infers
+them. AQ commands record no completion, so only the `gh` proxy (which records
+its exit code) can show `running_tool`. `recent_actions` reuses the
+`supervisor.inspect` action rows and keeps only the name (null when not on the
+allowlist), the time and the outcome: `refused` for an authorization refusal,
+`failed` for a recorded non-zero exit, otherwise `ok` (admitted, no failure
+reported). The read never returns terminal content, notes, command arguments,
+targets, request or operation IDs, or message text, and it is not progress.

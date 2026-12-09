@@ -11,6 +11,7 @@ pub(super) fn rank(
     route: Option<&RouteLimits>,
     snapshot: Option<&BalancingSnapshot>,
     now: u64,
+    unavailable: &std::collections::BTreeMap<String, &'static str>,
 ) -> Result<CoreOutcome> {
     let default = BalancingPolicy::default();
     let policy = route
@@ -49,12 +50,17 @@ pub(super) fn rank(
             row.trace.state = CandidateState::PolicyDenied;
             row.trace.reason_codes = vec!["route_excludes_required_composition".into()];
         }
+        let busy = trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0);
+        let refusal = unavailable
+            .get(&row.trace.provider)
+            .copied()
+            .or(busy.then_some("swarm_concurrency_limit_reached"));
         if row.choice.is_some()
-            && (trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0))
+            && let Some(reason) = refusal
         {
             row.choice = None;
             row.trace.state = CandidateState::Unavailable;
-            row.trace.reason_codes = vec!["swarm_concurrency_limit_reached".into()];
+            row.trace.reason_codes = vec![reason.into()];
         }
         row.trace.balancing = Some(trace);
     }

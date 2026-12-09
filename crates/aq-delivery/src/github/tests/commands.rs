@@ -14,6 +14,7 @@ mod fixture;
 use fixture::*;
 mod branches;
 mod checks;
+mod descendant_heads;
 mod frozen;
 mod logs;
 mod merges;
@@ -22,6 +23,7 @@ mod queue;
 mod recovery;
 mod refresh;
 mod repair;
+mod retired;
 
 async fn open(delivery: &Delivery) -> Completion {
     done(
@@ -33,6 +35,7 @@ async fn open(delivery: &Delivery) -> Completion {
                     title: "Task",
                     body: "Report",
                     known_pr: None,
+                    retired: &[],
                 },
             )
             .await,
@@ -69,11 +72,28 @@ async fn pull_request_open_finds_or_opens_and_refuses_an_unpublished_branch() {
     // The branch is not on GitHub: 422.
     mock.reply(200, vec![], json!([]));
     mock.reply(422, vec![], json!({"message": "Validation Failed"}));
+    mock.reply(200, vec![], json!([])); // No PR appeared.
+    mock.reply(200, vec![], json!([])); // The exact branch is absent.
     let c = open(&delivery).await;
     assert_eq!(
         (c.outcome, c.output),
         ("refused", json!({"reason": "not_published"}))
     );
+    // A validation failure on a published branch has its own diagnostic.
+    mock.reply(200, vec![], json!([]));
+    mock.reply(422, vec![], json!({"message": "Validation Failed"}));
+    mock.reply(200, vec![], json!([]));
+    mock.reply(
+        200,
+        vec![],
+        json!([{
+            "ref": task_branch(TASK), "object": {"type": "commit", "sha": sha('a')}
+        }]),
+    );
+    let c = open(&delivery).await;
+    assert_eq!(c.output, json!({"reason": "unreachable"}));
+    assert_eq!(c.diagnostic, Some("pull_request_validation_failed"));
+    assert!(git.operations().is_empty());
     // GitHub does not answer.
     mock.reply(503, vec![], json!({"message": "down"}));
     let c = open(&delivery).await;

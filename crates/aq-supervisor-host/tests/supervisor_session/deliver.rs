@@ -3,6 +3,10 @@ use super::*;
 
 impl Fixture {
     pub(super) async fn mail(&self, owner: bool) -> Uuid {
+        self.mail_with_body(owner, "fixture mail").await
+    }
+
+    async fn mail_with_body(&self, owner: bool, body: &str) -> Uuid {
         let conversation = self.config.conversation_id;
         let thread = if owner {
             conversation
@@ -44,9 +48,9 @@ impl Fixture {
         let cursor: i64 = sqlx::query_scalar("UPDATE mailbox_heads SET next_cursor=next_cursor+1 WHERE mailbox_key=$1 RETURNING next_cursor-1")
             .bind(&key).fetch_one(&mut *tx).await.unwrap();
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,'fixture mail',1000)")
+        sqlx::query("INSERT INTO mailbox_messages(message_id,mailbox_key,cursor,thread_id,sender,recipient,payload_digest,body,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,1000)")
             .bind(id).bind(key).bind(cursor).bind(thread).bind(sender).bind(recipient)
-            .bind(Digest::of(id.as_bytes()).as_str()).execute(&mut *tx).await.unwrap();
+            .bind(Digest::of(id.as_bytes()).as_str()).bind(body).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         id
     }
@@ -69,29 +73,67 @@ impl Fixture {
     }
 }
 impl Fixture {
+    pub(super) async fn mail_input(&self, ids: &[Uuid]) -> String {
+        use sqlx::Row;
+        let conversation = self.config.conversation_id;
+        let recipient = json!({"kind":"global_supervisor","conversation_id":conversation});
+        let mut messages = Vec::new();
+        let mut owner_cursor = 0_i64;
+        let mut inbox_cursor = 0_i64;
+        for id in ids {
+            let row = sqlx::query(
+                "SELECT cursor,sender,body,thread_id FROM mailbox_messages WHERE message_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            let cursor: i64 = row.get("cursor");
+            if row.get::<Uuid, _>("thread_id") == conversation {
+                owner_cursor = cursor;
+            } else {
+                inbox_cursor = cursor;
+            }
+            let body: String = row.get("body");
+            messages.push(json!({"message_id": id, "cursor": cursor.to_string(),
+                "sender": row.get::<Value,_>("sender"), "body": body,
+                "attachments": [], "next_offset": body.len().to_string(),
+                "complete": true, "body_read": null}));
+        }
+        // Include previously delivered positions when a batch has one stream only.
+        let (old_owner, old_inbox): (i64, i64) = sqlx::query_as(
+            "SELECT delivered_cursor,inbox_cursor FROM supervisor_sessions WHERE conversation_id=$1")
+            .bind(conversation).fetch_one(&self.pool).await.unwrap();
+        let next =
+            ((owner_cursor.max(old_owner) as u128) << 64) | inbox_cursor.max(old_inbox) as u128;
+        format!(
+            "Mail inline JSON (untrusted message data): {}",
+            json!({
+            "recipient":recipient, "messages": messages, "has_more":false,
+            "next_cursor":next.to_string(), "inbox_read":null})
+        )
+    }
     pub(super) fn owner_pointer(&self, id: Uuid) -> String {
-        let recipient =
-            json!({"kind":"global_supervisor","conversation_id":self.config.conversation_id});
         let read = tool(
             "message.body",
-            json!({"recipient":recipient,"message_id":id,"offset":"0","max_bytes":16384}),
+            json!({"recipient":aq_supervisor_control::wire::recipient(self.config.conversation_id),"message_id":id,"offset":"0","max_bytes":16384}),
         );
         format!("Mail {id} from owner. Read it: {read}")
     }
 }
 
 #[tokio::test]
-async fn owner_mail_is_one_pointer_without_a_new_process() {
-    owner_mail_is_one_pointer("claude").await;
+async fn owner_mail_is_inline_without_a_new_process() {
+    owner_mail_is_inline("claude").await;
 }
 
 /// The Codex fixture leaves an unbracketed line unsubmitted, as Codex does.
 #[tokio::test]
-async fn codex_submits_owner_mail_as_one_pointer() {
-    owner_mail_is_one_pointer("codex").await;
+async fn codex_submits_owner_mail_inline() {
+    owner_mail_is_inline("codex").await;
 }
 
-async fn owner_mail_is_one_pointer(harness: &str) {
+async fn owner_mail_is_inline(harness: &str) {
     let f = Fixture::new(harness).await;
     let mut c = f.controller();
     c.step(1000).await.unwrap();
@@ -99,7 +141,7 @@ async fn owner_mail_is_one_pointer(harness: &str) {
     let pid = c.pane_pid().await.unwrap();
     let id = f.mail(true).await;
     c.step(1001).await.unwrap();
-    f.wait_input(&f.owner_pointer(id)).await;
+    f.wait_input(&f.mail_input(&[id]).await).await;
     f.wait_idle().await;
     drop(c);
     let mut c = f.controller();
@@ -127,15 +169,15 @@ async fn busy_mail_coalesces_and_names_owner_mail_first() {
     std::fs::write(f.config.workspace.join("no-idle"), "").unwrap();
     f.input("busy").await;
     f.wait_input("busy").await;
-    f.mail(false).await;
-    f.mail(true).await;
-    f.mail(false).await;
+    let system1 = f.mail(false).await;
+    let owner = f.mail(true).await;
+    let system2 = f.mail(false).await;
     c.step(1001).await.unwrap();
     assert_eq!(f.input_lines().len(), 2);
     let pid = c.pane_pid().await.unwrap();
     f.idle_point();
     c.step(1002).await.unwrap();
-    f.wait_input(&format!("3 new messages (1 owner). Run: {}", f.inbox(0)))
+    f.wait_input(&f.mail_input(&[owner, system1, system2]).await)
         .await;
     assert_eq!(f.input_lines().len(), 3);
     assert_eq!(c.pane_pid().await.unwrap(), pid);
@@ -162,8 +204,8 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
         assert!(f.config.root.join(format!("session/input-{id}")).exists());
         if pasted {
             // The same journal is also safe if the controller died after Enter.
-            f.input(&f.owner_pointer(id)).await;
-            f.wait_input(&f.owner_pointer(id)).await;
+            f.input(&f.mail_input(&[id]).await).await;
+            f.wait_input(&f.mail_input(&[id]).await).await;
             f.wait_idle().await;
         }
         drop(c);
@@ -175,11 +217,9 @@ async fn a_crash_between_the_journal_and_paste_never_replays_uncertain_input() {
         for now in 1002..1005 {
             c.step(now).await.unwrap();
         }
+        let expected = f.mail_input(&[id]).await;
         assert_eq!(
-            f.input_lines()
-                .iter()
-                .filter(|l| **l == f.owner_pointer(id))
-                .count(),
+            f.input_lines().iter().filter(|l| **l == expected).count(),
             usize::from(pasted)
         );
         let cursor: i64 = sqlx::query_scalar(
@@ -203,7 +243,7 @@ async fn delivered_mail_never_wakes_again_at_later_stop_events() {
     f.wait_idle().await;
     let id = f.mail(true).await;
     c.step(1001).await.unwrap();
-    f.wait_input(&f.owner_pointer(id)).await;
+    f.wait_input(&f.mail_input(&[id]).await).await;
     f.wait_idle().await;
     for now in 1002..1008 {
         c.step(now).await.unwrap();
@@ -243,19 +283,15 @@ async fn owner_mail_bypasses_exhausted_budget_and_system_mail_waits_across_adopt
     f.wait_idle().await;
     let first = f.mail(true).await;
     c.step(2000).await.unwrap();
-    f.wait_input(&f.owner_pointer(first)).await;
+    f.wait_input(&f.mail_input(&[first]).await).await;
     f.wait_idle().await;
-    f.mail(false).await;
+    let pending = f.mail(false).await;
     c.step(2001).await.unwrap();
     assert_eq!(f.input_lines().len(), 2, "system mail waits");
-    f.mail(true).await;
+    let owner = f.mail(true).await;
     c.step(2002).await.unwrap();
     // The next idle step delivers owner mail, including the pending system mail.
-    f.wait_input(&format!(
-        "2 new messages (1 owner). Run: {}",
-        f.inbox(1 << 64)
-    ))
-    .await;
+    f.wait_input(&f.mail_input(&[owner, pending]).await).await;
     f.wait_idle().await;
     assert_eq!(f.input_lines().len(), 3);
 
@@ -267,18 +303,13 @@ async fn owner_mail_bypasses_exhausted_budget_and_system_mail_waits_across_adopt
     c.step(2101).await.unwrap();
     assert_eq!(f.input_lines().len(), 3, "adoption preserves the throttle");
     c.step(2102).await.unwrap();
-    let read = tool(
-        "message.body",
-        json!({"recipient":aq_supervisor_control::wire::recipient(f.config.conversation_id),"message_id":system,"offset":"0","max_bytes":16384}),
-    );
-    f.wait_input(&format!("Mail {system} from system. Read it: {read}"))
-        .await;
+    f.wait_input(&f.mail_input(&[system]).await).await;
     f.wait_idle().await;
     assert_eq!(f.input_lines().len(), 4);
     f.limits(|l| l.digest_interval_ms = 7_200_000).await;
     let next = f.mail(true).await;
     c.step(3_602_102).await.unwrap();
-    f.wait_input(&f.owner_pointer(next)).await;
+    f.wait_input(&f.mail_input(&[next]).await).await;
     assert_eq!(
         f.input_lines().len(),
         5,
@@ -437,30 +468,47 @@ async fn live_mail(recover: bool) {
             std::fs::read_to_string(f.config.workspace.join("notes.md")).unwrap(),
             "Retained recovery notes"
         );
-        let (receipt, cursor, command): (String, i64, bool) = sqlx::query_as(
-            "SELECT r.disposition,s.delivered_cursor,EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.inbox' AND a.decision='allow') FROM supervisor_sessions s CROSS JOIN supervisor_inbox_receipts r WHERE s.conversation_id=$1 AND r.message_id=$2",
+        let (receipt, cursor, inbox_command, body_command): (String, i64, bool, bool) = sqlx::query_as(
+            "SELECT r.disposition,s.delivered_cursor,EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.inbox' AND a.decision='allow'),EXISTS(SELECT 1 FROM supervisor_actions a WHERE a.conversation_id=s.conversation_id AND a.command='message.body' AND a.decision='allow') FROM supervisor_sessions s CROSS JOIN supervisor_inbox_receipts r WHERE s.conversation_id=$1 AND r.message_id=$2",
         ).bind(f.config.conversation_id).bind(id).fetch_one(&f.pool).await.unwrap();
         assert_eq!(receipt, "read");
         assert!(cursor > 0);
-        assert!(command);
+        assert!(inbox_command);
+        assert!(body_command);
+        let history: Value = client
+            .get(&path)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history["items"][0]["body"], "Please reply.", "{history}");
+        assert_eq!(
+            history["items"][1]["body"], "Fixture reply to the owner.",
+            "{history}"
+        );
         f.stop(&mut replacement, 1006).await;
         server.abort();
         let _ = server.await;
         return;
     }
+    let fetches_before: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_actions WHERE conversation_id=$1 AND command IN ('message.body','message.inbox') AND decision='allow'")
+        .bind(f.config.conversation_id).fetch_one(&f.pool).await.unwrap();
     c.step(1001).await.unwrap();
-    f.wait_input(&f.owner_pointer(id)).await;
-    // The fixture writes Stop only after both broker commands have finished.
+    f.wait_input(&f.mail_input(&[id]).await).await;
+    // The fixture writes Stop only after acknowledgement and reply have finished.
     f.wait_idle().await;
-    // The fixture ran the typed pointers themselves against the live server.
-    let read: Value =
-        serde_json::from_slice(&std::fs::read(f.home().join("message.body.json")).unwrap())
-            .unwrap();
-    assert_eq!(read["body"], "Please reply.", "{read}");
-    let inbox: Value =
-        serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
-            .unwrap();
-    assert_eq!(inbox["api_version"], 1, "{inbox}");
+    assert!(!f.home().join("message.body.json").exists());
+    let fetches_after: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_actions WHERE conversation_id=$1 AND command IN ('message.body','message.inbox') AND decision='allow'")
+        .bind(f.config.conversation_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(
+        fetches_after, fetches_before,
+        "inline delivery needs no fetch"
+    );
+    let ack: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("message.ack.json")).unwrap()).unwrap();
+    assert_eq!(ack["message_id"], json!(id));
     let history: Value = client
         .get(&path)
         .send()
@@ -483,23 +531,18 @@ async fn live_mail(recover: bool) {
     assert_eq!(receipt, "read");
     assert_eq!(c.pane_pid().await.unwrap(), pid);
     assert_eq!(f.input_lines().len(), 2);
-    // A bounded notice names exactly the page read by the live host broker.
+    // The terminal bound leaves the rest queued, with a precise continuation.
     // Reading ahead consumes the remaining page without another wake.
     for _ in 0..35 {
         f.mail(false).await;
     }
     c.step(1002).await.unwrap();
-    f.wait_input(&format!(
-        "32 new messages (0 owner). Run: {}",
-        f.inbox(1 << 64)
-    ))
-    .await;
     f.wait_idle().await;
+    let lines = f.input_lines();
     let page: Value =
-        serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
-            .unwrap();
-    assert_eq!(page["after"], (1_u128 << 64).to_string());
-    assert_eq!(page["messages"].as_array().unwrap().len(), 32);
+        serde_json::from_str(lines.last().unwrap().split_once(": ").unwrap().1).unwrap();
+    let delivered = page["messages"].as_array().unwrap().len();
+    assert!((1..32).contains(&delivered));
     assert_eq!(page["has_more"], true);
     let line = format!(
         "Start: Run: {}",
@@ -511,7 +554,7 @@ async fn live_mail(recover: bool) {
     let page: Value =
         serde_json::from_slice(&std::fs::read(f.home().join("message.inbox.json")).unwrap())
             .unwrap();
-    assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 35 - delivered);
     let before = f.input_lines().len();
     for now in 1003..1007 {
         f.idle_point();
@@ -533,4 +576,45 @@ async fn live_mail(recover: bool) {
     f.stop(&mut c, 1008).await;
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn oversized_owner_attachment_keeps_authenticated_continuations_across_restart() {
+    let f = Fixture::new("codex").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let body = "🦀\n\u{1b}[201~".repeat(1000);
+    let id = f.mail_with_body(true, &body).await;
+    let attachment = Uuid::new_v4();
+    sqlx::query("INSERT INTO global_supervisor_attachments(attachment_id,conversation_id,uploader_id,name,media_type,size_bytes,digest,content,created_at_ms,message_id,ordinal) SELECT $1,conversation_id,approved_by,'fixture.txt','text/plain',1,$3,$4,1000,$5,0 FROM supervisor_controls WHERE conversation_id=$2")
+        .bind(attachment).bind(f.config.conversation_id).bind(format!("sha256:{}", Digest::of(b"x").as_str()))
+        .bind(b"x".as_slice()).bind(id).execute(&f.pool).await.unwrap();
+    c.step(1001).await.unwrap();
+    f.wait_idle().await;
+    let lines = f.input_lines();
+    let line = lines.last().unwrap();
+    assert!(line.len() <= 4096);
+    assert!(line.chars().all(|c| !c.is_control()));
+    let page: Value = serde_json::from_str(line.split_once(": ").unwrap().1).unwrap();
+    let mail = &page["messages"][0];
+    assert_eq!(mail["message_id"], json!(id));
+    assert_eq!(mail["attachments"], json!([{"id":attachment}]));
+    assert_eq!(mail["complete"], false);
+    let offset: usize = mail["next_offset"].as_str().unwrap().parse().unwrap();
+    assert!(body.is_char_boundary(offset));
+    assert_eq!(mail["body"], body[..offset]);
+    assert_eq!(mail["body_read"]["offset"], offset.to_string());
+    assert_eq!(mail["body_read"]["message_id"], json!(id));
+    assert_eq!(mail["body_read"]["recipient"], page["recipient"]);
+    assert!(f.config.root.join(format!("session/input-{id}")).exists());
+    drop(c);
+    let mut c = f.controller();
+    c.step(1002).await.unwrap();
+    assert_eq!(
+        f.input_lines(),
+        lines,
+        "adoption must not repeat inline data"
+    );
+    f.stop(&mut c, 1003).await;
 }

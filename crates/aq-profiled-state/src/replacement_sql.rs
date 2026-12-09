@@ -244,14 +244,43 @@ pub async fn predecessor_project_revision<'e>(
 /// server-owned (no worker text, no input). `None` when `attempt` is not a profiled attempt.
 /// `blockers` names each fact that keeps this attempt from being replaced
 /// ([`crate::replacement::blockers`]); `in_history` is false for an attempt B4 does not count
-/// (never granted, or left out by an owner's fresh start).
+/// (never granted, or left out by an owner's fresh start). `assignment_generation` is the
+/// generation of the attempt's launch binding: the value an owner or supervisor names in
+/// `result.delivery.ancestry` and `result.delivery.merged` for this attempt's result.
+/// `slot_recovery_candidate` is an inventory observation for an unreleased cancelling claim.
 pub async fn inspect(
     conn: &mut sqlx::PgConnection,
     attempt: uuid::Uuid,
     now: u64,
 ) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    let Some(mut view) = inspect_replacement(conn, attempt, now).await? else {
+        return Ok(None);
+    };
+    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 243;
+    if format(conn).await? >= PHASE_PREPARE_FAILURE_FORMAT
+        && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT failure FROM profiled_phase_prepare_failures WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_optional(conn)
+        .await?
+    {
+        view["last_phase_prepare_failure"] = failure;
+    }
+    Ok(Some(view))
+}
+
+async fn inspect_replacement(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
     use sqlx::Row;
-    let Some(row) = sqlx::query("SELECT a.task_id,a.holds_task,h.state FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'")
+    let Some(row) = sqlx::query(concat!(
+        "SELECT a.task_id,a.holds_task,h.state,",
+        aq_machine_control::current_lineage_sql!(generation "a"),
+        " AS assignment_generation FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1 AND a.kind='profiled_v1'"
+    ))
         .bind(attempt).fetch_optional(&mut *conn).await?
     else {
         return Ok(None);
@@ -268,19 +297,95 @@ pub async fn inspect(
     } else {
         Vec::new()
     };
-    let facts = prior.as_ref().map(|p| {
+    let facts = prior.map(|mut p| {
+        if !p.holds_task && settlements.iter().any(|s| s["disposition"] == "confirmed") {
+            // The completion owner released the claim, so there is no
+            // replacement release row. This projection never authorizes B4.
+            p.released = true;
+            p.completion = Some("confirmed".into());
+        }
         serde_json::json!({"released": p.released, "accepted": p.accepted, "rejected": p.rejected,
             "needs_reconciliation": p.needs_reconciliation, "cancelled_settled": p.cancelled_settled,
             "completion": p.completion, "exempt": p.exempt, "forgiven": p.forgiven,
             "proven_nonstart": p.proven_nonstart(),
-            "blockers": crate::replacement::blockers(p, now)})
+            "blockers": crate::replacement::blockers(&p, now)})
     });
-    Ok(Some(serde_json::json!({
+    let holds_task: bool = row.get("holds_task");
+    let mut view = serde_json::json!({
         "kind": "profiled_v1", "attempt_id": attempt, "task_id": task,
-        "holds_task": row.get::<bool, _>("holds_task"), "status": hot["status"],
+        "holds_task": holds_task, "status": hot["status"],
+        "assignment_generation": row.get::<Option<i64>, _>("assignment_generation"),
         "execution_deadline_ms": hot["execution_deadline_ms"], "stop": hot["stop"],
-        "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
+        "retention": hot["retention"], "effects": hot["effects"], "in_history": facts.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,
+    });
+    if holds_task
+        && hot["status"] == "cancelling"
+        && let Some(candidate) = slot_recovery_candidate(conn, attempt, now).await?
+    {
+        view["slot_recovery_candidate"] = candidate;
+    }
+    Ok(Some(view))
+}
+
+async fn slot_recovery_candidate(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
+    use sqlx::Row;
+
+    if !aq_machine_control::allocation::present(conn).await? {
+        return Ok(None);
+    }
+    let Some(row) = sqlx::query(
+        "SELECT a.node_id,a.offer_id,s.slot,l.launch_binding
+         FROM execution_attempts a JOIN execution_attempt_slots s USING(attempt_id,node_id)
+         JOIN profiled_launches l USING(attempt_id)
+         JOIN nodes n ON n.id=a.node_id
+         WHERE a.attempt_id=$1 AND n.revoked_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM execution_attempt_compute c
+                           WHERE c.attempt_id=a.attempt_id AND c.released)",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let binding: serde_json::Value = row.get("launch_binding");
+    let (Some(assignment_boot), Some(assignment_generation)) = (
+        binding["session"]["boot_id"]
+            .as_str()
+            .and_then(|id| id.parse::<uuid::Uuid>().ok()),
+        binding["assignment_generation"].as_u64(),
+    ) else {
+        return Ok(None);
+    };
+    let node: uuid::Uuid = row.get("node_id");
+    let slot = row.get::<i32, _>("slot") as u32;
+    let availability = latest(conn, node, now).await?;
+    let Some(report) = availability.report.filter(|report| {
+        availability.state == SlotAvailabilityState::Fresh
+            && report
+                .unavailable
+                .iter()
+                .all(|unavailable| unavailable.slot != slot)
+    }) else {
+        return Ok(None);
+    };
+    // A current-boot report can prompt exact-attempt diagnosis even after a reboot.
+    // Only the separate stop-evidence path can release compute or allow replacement.
+    Ok(Some(serde_json::json!({
+        "reason": "slot_not_reported_held",
+        "node_id": node,
+        "offer_id": row.get::<uuid::Uuid, _>("offer_id"),
+        "slot": slot,
+        "assignment_boot_id": assignment_boot,
+        "assignment_generation": assignment_generation,
+        "report_boot_id": report.boot_id,
+        "report_age_ms": availability.age_ms,
     })))
 }
 

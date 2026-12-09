@@ -72,6 +72,19 @@ async fn refresh_slots(
         let slots = aq_machine_control::slots::view_at(conn, node.node.id, now)
             .await
             .map_err(db)?;
+        node.allocation = slots
+            .allocation
+            .map(|counts| -> sqlx::Result<_> {
+                Ok(aq_dashboard_contract::SwarmAllocation {
+                    schema_version: 1,
+                    compute_claims: counts.compute_claims,
+                    manual_sessions: counts.manual_sessions,
+                    observed_at: crate::timestamp(now).map_err(|_| {
+                        sqlx::Error::Protocol("allocation timestamp unavailable".into())
+                    })?,
+                })
+            })
+            .transpose()?;
         node.slots.availability = slots.availability;
         node.slots.total = Some(slots.total);
         node.slots.occupied = slots.occupied;
