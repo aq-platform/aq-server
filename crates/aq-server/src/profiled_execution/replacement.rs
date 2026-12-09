@@ -68,7 +68,7 @@ pub async fn assess_task_in(
 /// The hold of a task whose independent delivery decision has a Graph
 /// completion prepared or possibly dispatched.
 pub const INDEPENDENT_DELIVERY_PENDING: &str = "independent_delivery_pending";
-const INDEPENDENT_DELIVERY_FORMAT: u32 = 247;
+const INDEPENDENT_DELIVERY_FORMAT: u32 = 248;
 
 async fn independent_delivery_pending(
     conn: &mut sqlx::PgConnection,
