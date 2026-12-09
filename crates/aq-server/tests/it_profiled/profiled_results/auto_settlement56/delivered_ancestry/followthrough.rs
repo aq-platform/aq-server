@@ -77,7 +77,11 @@ async fn task_25a7152b_releases_the_changed_head_hold_after_protected_main_ci() 
     use aq_delivery::commands::PR_HEAD_HOLD;
 
     let held = Box::pin(granted()).await;
-    path_proof::history(&held, path_proof::LaterPath::Edited, false);
+    path_proof::history(
+        &held,
+        path_proof::LaterPath::Edited,
+        path_proof::Evidence::Complete,
+    );
     held.refused(
         held.receipt(Uuid::new_v4(), 0),
         "an original path changed on published main",
