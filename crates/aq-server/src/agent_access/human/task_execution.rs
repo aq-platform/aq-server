@@ -631,6 +631,12 @@ async fn execute(
             }
 
             replacement::Assessment::Fresh => {
+                let binding = crate::project_bindings::current(state, p.project_id).await?;
+                if super::source_waits::refresh(state, &binding.binding, task, Some(p.operation_id))
+                    .await?
+                {
+                    return Ok(override_confirmed(task));
+                }
                 // Abandonment ends the old lineage. Retry acknowledges the fresh
                 // start without releasing anything or manufacturing an attempt.
                 if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
@@ -645,16 +651,6 @@ async fn execute(
                     if abandoned {
                         return Ok(override_confirmed(task));
                     }
-                }
-                if super::offer_waits::refresh_source(
-                    state,
-                    p.project_id,
-                    task,
-                    Some(p.operation_id),
-                )
-                .await?
-                {
-                    return Ok(override_confirmed(task));
                 }
                 return Ok(Outcome::refused("task_has_no_attempt"));
             }

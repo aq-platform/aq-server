@@ -1,6 +1,5 @@
 //! Fixed public Git observations for a configured project source policy.
 //! These facts are proposals until retained and fenced with the actual offer.
-pub(crate) mod reobserve;
 use super::config::ProjectPolicyRecord;
 use crate::{
     AppState, agent_access::scheduling::TaskContext, error::AppError,
@@ -67,6 +66,78 @@ pub async fn observe(
     Observer::new(state, project, policy)
         .observe(None, enrolled, None)
         .await
+}
+
+/// Readiness recovery only: check the configured source again without allocating
+/// an export or granting admission. Publication still observes its exact base.
+pub(crate) async fn reobserve_readiness(
+    state: &AppState,
+    binding: &crate::project_bindings::domain::ProjectBinding,
+) -> Result<(), AppError> {
+    let _permit = source_permit().await?;
+    let runtime = state
+        .source_retention
+        .as_ref()
+        .ok_or(Failure(SourceFailure::GitServiceUnavailable))?;
+    let policy = state
+        .config
+        .profiled_execution
+        .as_ref()
+        .ok_or(Failure(SourceFailure::PolicyChanged))?
+        .project_policy_record(binding.project_id)
+        .map_err(|_| Failure(SourceFailure::PolicyChanged))?;
+    if !binding.enabled || !policy.enabled {
+        return Err(Failure(SourceFailure::BindingUnverified));
+    }
+    let repository = Repository {
+        id: binding.repository_id,
+        generation: binding.repository_binding_generation,
+    };
+    let (hex, handle) = match &policy.source {
+        SourceSelection::Immutable { object } if object.format == ObjectFormat::Sha1 => {
+            (object.hex.clone(), policy.retention_handle)
+        }
+        SourceSelection::Immutable { .. } => return Err(Failure(SourceFailure::CommitMismatch)),
+        SourceSelection::NamedRef { reference } => {
+            let scope = aq_delivery::main_sync::Scope::new(
+                binding.project_id,
+                repository.id,
+                repository.generation,
+                reference.as_str(),
+            );
+            let follower = aq_delivery::main_sync::MainFollower::new(
+                &state.store.pool,
+                &runtime.config.git_socket,
+                || (state.clock)().timestamp_millis().max(0) as u64,
+            );
+            let sync = follower.current(&scope).await.map_err(git_error)?;
+            (sync.head, sync.retention_handle)
+        }
+    };
+    let inspected = read(
+        state,
+        repository,
+        "inspect",
+        json!({"oid":{"algorithm":"sha1","hex":hex}}),
+    )
+    .await?;
+    if !aq_delivery::source_checks::commit_matches(&inspected, &hex) {
+        return Err(Failure(SourceFailure::CommitMismatch));
+    }
+    let retained = read(
+        state,
+        repository,
+        "retention.inspect",
+        json!({"handle_id":handle,"limit":1}),
+    )
+    .await?;
+    if !aq_delivery::source_checks::retention_holds(&retained, handle, repository, &hex) {
+        return Err(Failure(SourceFailure::RetainedObjectMismatch));
+    }
+    if runtime.bulk().available_permits() == 0 {
+        return Err(Failure(SourceFailure::ExportCapacityBusy));
+    }
+    Ok(())
 }
 
 pub(super) async fn require_base(

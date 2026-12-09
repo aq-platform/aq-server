@@ -202,6 +202,7 @@ pub enum SourceFailure {
     ObservationExpired,
     InvalidObservation,
     ExportUnavailable,
+    ExportCapacityBusy,
     ExportMismatch,
 }
 
@@ -224,6 +225,7 @@ impl SourceFailure {
             Self::ObservationExpired => "source_observation_expired",
             Self::InvalidObservation => "source_observation_invalid",
             Self::ExportUnavailable => "source_export_unavailable",
+            Self::ExportCapacityBusy => "source_export_capacity_busy",
             Self::ExportMismatch => "source_export_mismatch",
         }
     }
@@ -252,7 +254,10 @@ impl SourceFailure {
             Self::ObservationExpired => "The source observation expired before it could be used.",
             Self::InvalidObservation => "The source observation is inconsistent.",
             Self::ExportUnavailable => {
-                "The source export could not be verified yet. AQ rechecks source automatically; task.retry requests a fresh check before the first attempt. Inspect source.exports.show for pending exports or holds, and reconcile a listed operation if needed."
+                "The source export could not be verified. AQ rechecks this task automatically. Use task.retry for an immediate check or source.exports.show to inspect pending operations."
+            }
+            Self::ExportCapacityBusy => {
+                "All source export slots are busy. No new reservation was made; AQ rechecks this task automatically."
             }
             Self::ExportMismatch => "The retained source export failed verification.",
         }
@@ -612,6 +617,25 @@ mod tests {
         };
         assert_eq!(missing.shown(1)["code"], "platform_text_missing");
         assert!(missing.message().contains("environment `lab`"));
+    }
+
+    #[test]
+    fn source_capacity_is_specific_and_legacy_export_failures_remain_readable() {
+        use super::SourceFailure;
+        let legacy: OfferRefusal = serde_json::from_value(serde_json::json!({
+            "code":"source_observation", "reason":"export_unavailable"
+        }))
+        .unwrap();
+        assert!(legacy.message().contains("source.exports.show"));
+        let busy = OfferRefusal::SourceObservation {
+            reason: SourceFailure::ExportCapacityBusy,
+        };
+        assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
+        assert!(busy.message().contains("No new reservation"));
+        assert_eq!(
+            SourceFailure::ExportCapacityBusy.code(),
+            "source_export_capacity_busy"
+        );
     }
 
     #[test]
