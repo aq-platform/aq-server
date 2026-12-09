@@ -865,15 +865,7 @@ async fn offers(
             else {
                 continue;
             };
-            let ready = on_heap(|| {
-                graph.scheduling_ready_for_project(
-                    &record.binding,
-                    8,
-                    None,
-                    state.clock.as_ref(),
-                    &state.store.pool,
-                )
-            });
+            let ready = on_heap(|| graph.scheduling_ready_for_project(&record, 8, None, state));
             if let Ok(ready) = ready.await {
                 for task in ready.items {
                     diagnostics.record(Some(task.revision.task_id), reason);
@@ -926,16 +918,9 @@ async fn offers(
                 // global digest can explain which work this node cannot run.
                 // A diagnostic read failure must not block other projects.
                 if diagnostics.capture.is_some()
-                    && let Ok(ready) = on_heap(|| {
-                        graph.scheduling_ready_for_project(
-                            &record.binding,
-                            8,
-                            None,
-                            state.clock.as_ref(),
-                            &state.store.pool,
-                        )
-                    })
-                    .await
+                    && let Ok(ready) =
+                        on_heap(|| graph.scheduling_ready_for_project(&record, 8, None, state))
+                            .await
                 {
                     for task in ready.items {
                         diagnostics.record(Some(task.revision.task_id), "project_node_ineligible");
@@ -951,13 +936,7 @@ async fn offers(
                 .unwrap_or_else(|| rotation::get(policy.project_id));
             for _ in 0..2 {
                 let read = on_heap(|| {
-                    graph.scheduling_ready_for_project(
-                        &record.binding,
-                        8,
-                        cursor.as_deref(),
-                        state.clock.as_ref(),
-                        &state.store.pool,
-                    )
+                    graph.scheduling_ready_for_project(&record, 8, cursor.as_deref(), state)
                 })
                 .await;
                 let mut ready = match read {
@@ -1085,6 +1064,7 @@ async fn offers(
                             }
                         }
                         if let Assessment::Blocked(reason) = a {
+                            use crate::agent_access::human::task_execution::recovery_notice;
                             holds::selection_hold(
                                 pool,
                                 seen,
@@ -1096,6 +1076,18 @@ async fn offers(
                                 at,
                             )
                             .await;
+                            if recovery_notice::available(state)
+                                && let Err(error) = recovery_notice::track(
+                                    pool,
+                                    (project, revision),
+                                    &[task],
+                                    reason,
+                                    at.timestamp_millis(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(%task, ?error, "attempt recovery tracking deferred");
+                            }
                         } else if placement == Some(&Placement::Reroute) {
                             let attempt = a.replacement().map(|r| (r.predecessor, seen));
                             let r = crate::routing::reroute(state, project, items, task, attempt);

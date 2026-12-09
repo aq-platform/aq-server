@@ -154,6 +154,11 @@ pub async fn check_graph_completion(
     Ok(())
 }
 
+/// Check one due recovery without entering the worker offer path.
+pub async fn check_attempt_recovery(state: &AppState) -> Result<(), AppError> {
+    crate::agent_access::human::task_execution::recovery_notice::deliver(state).await
+}
+
 /// Central-only housekeeping. No new scheduler, external service, or worker
 /// connection is required. Shutdown can cancel an uncertain close; its atomic
 /// owner receipt, not this cursor, remains authoritative on the next startup.
@@ -194,9 +199,8 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 tracing::debug!(?error, "owner task retry check deferred");
             }
         }
-        if retry_checks && (tick_count == 1 || tick_count.is_multiple_of(30)) {
-            let recovery =
-                crate::agent_access::human::task_execution::recovery_notice::deliver(&state);
+        if (retry_checks || profiled) && (tick_count == 1 || tick_count.is_multiple_of(3)) {
+            let recovery = check_attempt_recovery(&state);
             if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), recovery).await {
                 tracing::warn!(?error, "held attempt recovery handoff deferred");
             }

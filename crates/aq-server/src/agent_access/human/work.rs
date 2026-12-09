@@ -268,6 +268,12 @@ pub(super) async fn work(
         _ => None,
     };
     let now_ms = (s.clock)().timestamp_millis();
+    let supervised_recovery_available = super::task_execution::recovery_notice::available(&s);
+    let supervised = if open && supervised_recovery_available {
+        super::task_execution::recovery_notice::readiness(&r.pool, p, id, now_ms).await?
+    } else {
+        None
+    };
     let launch_overdue = match (&hold, open) {
         (Some(h), true) => aq_human_work::launch_overdue_wait(&r.pool, h, now_ms).await,
         _ => None,
@@ -294,7 +300,14 @@ pub(super) async fn work(
         .chain(offer_hold)
         .chain(graph_wait)
         .chain(aq_human_work::launch_retry_wait(&r.pool, id, (s.clock)().timestamp_millis()).await)
-        .chain(aq_human_work::owner_retry_wait(&r.pool, p, id).await);
+        .chain(
+            aq_human_work::owner_retry_wait(&r.pool, p, id)
+                .await
+                .filter(|reason| {
+                    !supervised_recovery_available
+                        || reason["code"] != "owner_retry_evidence_wait_expired"
+                }),
+        );
     let (hierarchy, complete) = match (open, &summary) {
         // Graph's verdict covers the hierarchy rules too.
         (true, Some(summary)) if summary.ready => (Vec::new(), true),
@@ -317,6 +330,9 @@ pub(super) async fn work(
     );
     if let Some(summary) = &summary {
         readiness["blocker_counts"] = summary.counts();
+    }
+    if let Some(supervised) = supervised {
+        readiness["recovery"] = supervised;
     }
     aq_swarm_settings::admission::show_task_wait(
         &mut readiness,
