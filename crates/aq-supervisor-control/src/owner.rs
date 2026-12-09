@@ -207,6 +207,10 @@ pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
         return false;
     }
+    // project.delete is for the owner and the global supervisor only.
+    if method == Method::POST && matches!(segments[..], ["", "api", "projects", _, "delete"]) {
+        return false;
+    }
     // An unparsable id still counts as named, so it can only refuse.
     let mut named: Vec<Option<uuid::Uuid>> = segments
         .windows(2)
@@ -392,6 +396,23 @@ mod tests {
                 assert!(!names_only(P, &method, &path, None), "{method} {path}");
             }
         }
+    }
+
+    /// `project.delete` is the owner's and the global supervisor's: a project
+    /// supervisor deletes no project, not even its own.
+    #[test]
+    fn project_supervisors_cannot_delete_a_project() {
+        for target in [P, Q] {
+            let path = format!("/api/projects/{target}/delete");
+            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
+        }
+        // Its own project's other mutations stay as they were.
+        assert!(names_only(
+            P,
+            &Method::POST,
+            &format!("/api/projects/{P}/disable"),
+            None
+        ));
     }
 
     /// `server.restart` and `server.deploy` name no project: only the owner and
