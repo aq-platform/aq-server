@@ -4,6 +4,8 @@ use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+mod recovery;
+
 const REQUEST: &str = "worker.hold_diagnosis.request";
 const SHOW: &str = "worker.hold_diagnosis.show";
 const POLL: &str = "/v1/worker/diagnostics";
@@ -239,6 +241,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let verified = read(&supervisor, show.clone()).await;
     assert_eq!(verified.0, StatusCode::OK, "{}", verified.1);
     assert_eq!(verified.1["status"], "completed");
+    recovery::exercise(&worker, &f.credential, &supervisor, &outside, &target).await;
     assert_eq!(verified.1["result"]["diagnosis"], diagnosis);
     assert_eq!(receipt(ack.clone()).await.0, StatusCode::OK);
     assert_eq!(read(&global, show.clone()).await, verified);
@@ -368,6 +371,15 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     )
     .await;
     assert_eq!(denied.1["reason"], "slot_not_reported_held");
+    recovery::after_release(
+        &worker,
+        &f.credential,
+        &supervisor,
+        &target,
+        &pool,
+        &mut report,
+    )
+    .await;
     let hot =
         json!(aq_server::execution::authority::hot::HotState::from_compat(&f.profiled).unwrap());
     sqlx::query("INSERT INTO profiled_authority_hot(attempt_id,state,record_revision,authority_revision,grant_revision) VALUES($1,$2,1,1,0)")
@@ -417,6 +429,7 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
             .await
             .unwrap();
     assert!(held);
+    recovery::archived(&worker, &f.credential, &supervisor, &target, &pool).await;
 }
 
 #[test]
@@ -426,7 +439,12 @@ fn held_slot_commands_match_the_registry_contract() {
     ))
     .unwrap();
     let registry = aq_server::commands::document();
-    for name in [REQUEST, SHOW] {
+    for name in [
+        REQUEST,
+        SHOW,
+        "worker.receipt_recovery.request",
+        "worker.receipt_recovery.show",
+    ] {
         let command = |doc: &Value| {
             doc["commands"]
                 .as_array()

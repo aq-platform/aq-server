@@ -15,17 +15,23 @@ const CLOCK_SKEW_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Target {
-    machine_id: String,
-    node_id: Uuid,
-    boot_id: Uuid,
-    slot: u32,
-    expected_attempt_id: Uuid,
-    expected_generation: u64,
+pub(super) struct Target {
+    pub(super) machine_id: String,
+    pub(super) node_id: Uuid,
+    pub(super) boot_id: Uuid,
+    pub(super) slot: u32,
+    pub(super) expected_attempt_id: Uuid,
+    pub(super) expected_generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Diagnosis,
+    ReceiptRecovery,
 }
 
 impl Target {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         aq_machine_control::valid_machine_key(&self.machine_id)
             && !self.node_id.is_nil()
             && !self.boot_id.is_nil()
@@ -36,7 +42,7 @@ impl Target {
 
     /// Project scope comes from the immutable launch, including the slot's
     /// stored assignment. The supervisor never supplies a project claim.
-    async fn project(&self, conn: &mut PgConnection) -> Result<Option<Uuid>> {
+    pub(super) async fn project(&self, conn: &mut PgConnection) -> Result<Option<Uuid>> {
         Ok(sqlx::query_scalar::<_, Option<Uuid>>(
             "SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid
              FROM profiled_launches l JOIN execution_attempt_slots s USING(attempt_id)
@@ -55,11 +61,12 @@ impl Target {
         .flatten())
     }
 
-    async fn current_hold(
+    pub(super) async fn current_hold(
         &self,
         conn: &mut PgConnection,
         expected_boot: Option<Uuid>,
         at: i64,
+        purpose: Purpose,
     ) -> Result<Hold> {
         if let Err(error) = crate::logins::live(conn, self.node_id).await {
             return if error.0 == StatusCode::FORBIDDEN {
@@ -87,6 +94,23 @@ impl Target {
         let Some(report) = observation.report.filter(|r| r.boot_id == boot) else {
             return Ok(Hold::Missing("fresh_slot_report_missing"));
         };
+        // A stopped assignment can still own its task after its physical slot
+        // has been reused. The worker verifies the original sealed journal.
+        if purpose == Purpose::ReceiptRecovery {
+            let archived: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM execution_attempts a
+                 JOIN profiled_stopped_receipts s USING(attempt_id,node_id)
+                 JOIN execution_attempt_compute c USING(attempt_id,node_id)
+                 WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.holds_task AND c.released)",
+            )
+            .bind(self.expected_attempt_id)
+            .bind(self.node_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if archived {
+                return Ok(Hold::Present { boot, since: None });
+            }
+        }
         let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
             if self.boot_id != boot {
                 return Ok(Hold::Missing("stale_boot"));
@@ -165,7 +189,7 @@ pub struct Request {
     target: Target,
 }
 
-enum Hold {
+pub(super) enum Hold {
     Present { boot: Uuid, since: Option<i64> },
     Missing(&'static str),
 }
@@ -223,7 +247,7 @@ impl Job {
         Ok(
             match self
                 .target
-                .current_hold(conn, self.receiver_boot, at)
+                .current_hold(conn, self.receiver_boot, at, Purpose::Diagnosis)
                 .await?
             {
                 Hold::Present { since, .. } if since == self.hold_since => None,
@@ -268,7 +292,7 @@ impl Job {
     }
 }
 
-fn require_project(scope: Option<Uuid>, project: Option<Uuid>) -> Result<()> {
+pub(super) fn require_project(scope: Option<Uuid>, project: Option<Uuid>) -> Result<()> {
     if scope.is_some() && scope != project {
         return Err(Error(
             StatusCode::FORBIDDEN,
@@ -309,7 +333,7 @@ pub async fn request(
         Err(error) => return Err(error),
     }
     let legacy: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1 UNION ALL SELECT 1 FROM worker_receipt_recoveries WHERE operation_id=$1)")
             .bind(req.operation_id)
             .fetch_one(&mut *conn)
             .await?;
@@ -330,13 +354,15 @@ pub async fn request(
     let hold = if project.is_none() {
         Hold::Missing("assignment_mismatch")
     } else {
-        req.target.current_hold(conn, None, at).await?
+        req.target
+            .current_hold(conn, None, at, Purpose::Diagnosis)
+            .await?
     };
     let (receiver_boot, hold_since, reason) = match hold {
         Hold::Present { boot, since } => (
             Some(boot),
             since,
-            receiver_unavailable(conn, node, boot, at).await?,
+            receiver_unavailable(conn, node, boot, at, KIND).await?,
         ),
         Hold::Missing(reason) => (None, None, Some(reason)),
     };
@@ -388,17 +414,18 @@ pub async fn request(
         .await
 }
 
-async fn receiver_unavailable(
+pub(super) async fn receiver_unavailable(
     conn: &mut PgConnection,
     node: Uuid,
     boot: Uuid,
     at: i64,
+    kind: &str,
 ) -> Result<Option<&'static str>> {
     let receiver: Option<(i64, bool, Option<Uuid>)> = sqlx::query_as(
         "SELECT seen_at_ms, $5=ANY(features), held_slot_boot_id FROM worker_diagnostic_receivers WHERE node_id=$1
          ORDER BY (seen_at_ms > $2 AND seen_at_ms <= $3 AND $5=ANY(features) AND held_slot_boot_id IS NOT DISTINCT FROM $4) DESC, seen_at_ms DESC LIMIT 1",
     )
-    .bind(node).bind(at - WINDOW_MS).bind(at).bind(boot).bind(KIND)
+    .bind(node).bind(at - WINDOW_MS).bind(at).bind(boot).bind(kind)
     .fetch_optional(conn)
     .await?;
     Ok(match receiver {

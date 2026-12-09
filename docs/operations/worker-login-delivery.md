@@ -174,7 +174,7 @@ carry the same enrollment and three headers. `X-AQ-Receiver-ID` identifies
 `X-AQ-Receiver-Features` lists supported job kinds separated by commas. Each
 entry in `receivers` includes its own `receiver_id`, `features` and `seen_at_ms`.
 An installer job waits in the queue until a hosted receiver advertises
-`receiver_update_v1`. A local receiver may claim held-slot diagnostics only.
+`receiver_update_v1`. A local receiver may claim held-slot diagnosis and, when explicitly advertised, receipt recovery.
 A headerless legacy receiver can poll for a sandbox startup check and finish a
 previously dispatched legacy job. A receipt for another receiver's job gets 404.
 
@@ -233,3 +233,11 @@ generation. Acknowledgements use the existing envelope with phase
 `held_slot_diagnosis`. Readback is limited to the worker's enumerated codes and
 typed IDs, timestamps, receipt digest and journal flags. Diagnosis leaves the
 slot and node allocation unchanged.
+
+### Recover sealed receipts for a held attempt
+
+A supervisor with the enqueue scope can use `worker.receipt_recovery.request` with the diagnosed target, an operation UUID and a reason. The server checks project ownership against the historical launch, checks for a current worker hold or a recorded stop with released compute and a retained task claim, and dispatches only to an enrolled receiver advertising `receipt_recovery_v1`. The reason is kept in the server audit. The worker resolves its own local profile and handles the exact attempt through its sealed journal.
+
+Read `worker.receipt_recovery.show` with the same operation UUID to see the replayed items, release, delivery handoff or refusal. Repeat the same request after a lost response. A reported handoff is checked against the current central report and its delivery facts. A successful recovery also requires positive compute release. Task completion and decisions continue through their ordinary settlement paths.
+
+If the hold clears after dispatch and the acknowledgment is lost, a receiver advertising `receipt_recovery_cached_v1` can return its saved report for the same operation. It performs no further replay. The receiver has five minutes from first dispatch to redeliver through polling.

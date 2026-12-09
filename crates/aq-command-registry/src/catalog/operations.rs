@@ -308,3 +308,28 @@ pub(super) fn held_slot_diagnostics() -> [CommandSpec; 2] {
     ));
     [request, show]
 }
+
+pub(super) fn receipt_recoveries() -> [CommandSpec; 2] {
+    let mut request = mutation(
+        "worker.receipt_recovery.request",
+        "enqueue",
+        TargetRule::Own,
+        "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
+    );
+    request.supervisor = Some(post_route(
+        "/v1/supervisor/receipt-recoveries",
+        &[],
+        r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","target"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":512},"operation_id":{"type":"string","format":"uuid"},"target":{"type":"object","additionalProperties":false,"required":["machine_id","node_id","boot_id","slot","expected_attempt_id","expected_generation"],"properties":{"machine_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"},"node_id":{"type":"string","format":"uuid"},"boot_id":{"type":"string","format":"uuid"},"slot":{"type":"integer","minimum":1,"maximum":1024},"expected_attempt_id":{"type":"string","format":"uuid"},"expected_generation":{"type":"integer","minimum":1}}}}}"#,
+    ));
+    let mut show = read(
+        "worker.receipt_recovery.show",
+        "graph.read",
+        TargetRule::Own,
+        "Read the verified outcome or blocker for a supervised receipt recovery",
+    );
+    show.supervisor = Some(Route::get(
+        "/v1/supervisor/receipt-recoveries/{operation_id}",
+        &[],
+    ));
+    [request, show]
+}

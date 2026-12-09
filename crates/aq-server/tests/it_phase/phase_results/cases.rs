@@ -551,3 +551,5 @@ async fn head_failure_rolls_back_report_and_exact_retry_records_once() {
         .unwrap();
     assert!(invariant(&f).await["held"].as_bool().unwrap());
 }
+
+include!("receipt_recovery.rs");
