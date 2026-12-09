@@ -161,7 +161,7 @@ impl GraphPeer {
 }
 
 impl GraphRecovery {
-    /// Completes the served task when the write expects its current version.
+    /// Updates the served task when the write expects its current version.
     fn compare_and_set(&self, body: &Value, committed: &Value) -> (axum::http::StatusCode, Value) {
         let mut context = self.context.lock().unwrap();
         let node = &mut context["node"];
@@ -171,11 +171,14 @@ impl GraphRecovery {
                 json!({"error":"version_conflict"}),
             );
         }
-        node["task_state"] = json!("completed");
+        node["task_state"] = body["operations"][0]["patch"]["task_state"].clone();
         node["version"] = json!(node["version"].as_u64().unwrap() + 1);
         node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
         self.has_receipt.store(true, Ordering::SeqCst);
         let reply = json!({"change_set_id":committed["change_set_id"],"results":[node.clone()]});
+        if node["task_state"] == "active" {
+            *self.active.lock().unwrap() = node.clone();
+        }
         (axum::http::StatusCode::OK, reply)
     }
 
@@ -186,5 +189,11 @@ impl GraphRecovery {
         let node = &mut context["node"];
         edit(node);
         node["version"] = json!(node["version"].as_u64().unwrap() + 1);
+    }
+
+    pub(super) fn set_task(&self, edit: impl FnOnce(&mut Value)) {
+        let mut context = self.context.lock().unwrap();
+        edit(&mut context["node"]);
+        *self.active.lock().unwrap() = context["node"].clone();
     }
 }

@@ -19,9 +19,12 @@ pub enum Undeliverable {
     /// The reported process outcome is not `success`.
     ProcessOutcome,
     /// The task expects a source change and the result has no source
-    /// receipt: no `source_receipt_ids` and no push of its task ref that
-    /// the server confirmed (spec 0016 section 5.2).
+    /// claim or confirmed push of its task ref.
     NoSourceReceipt,
+    /// The report names source receipts that the server could not confirm.
+    SourceNotRetained,
+    EffectsUnknown,
+    DeliveryMissing,
 }
 
 impl Undeliverable {
@@ -30,7 +33,17 @@ impl Undeliverable {
         match self {
             Self::ProcessOutcome => "process_outcome_not_success",
             Self::NoSourceReceipt => "no_source_receipt",
+            Self::SourceNotRetained => "source_not_retained",
+            Self::EffectsUnknown => "effects_unknown",
+            Self::DeliveryMissing => "delivery_evidence_missing",
         }
+    }
+
+    pub fn awaits_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::SourceNotRetained | Self::EffectsUnknown | Self::DeliveryMissing
+        )
     }
 }
 
@@ -39,10 +52,9 @@ impl Undeliverable {
 pub struct ResultEvidence {
     /// The process outcome is `success`.
     pub success: bool,
-    /// The number of `source_receipt_ids` the report names.
-    pub source_receipts: usize,
-    /// The server confirmed a push of the attempt's task ref at a head.
-    pub pushed: bool,
+    /// The server confirmed the exact result's pushed ref or bundle import.
+    pub source_retained: bool,
+    pub claims_source: bool,
     /// The task's outcome contract expects a source change.
     pub expects_source: bool,
 }
@@ -52,8 +64,12 @@ pub fn deliverable(e: ResultEvidence) -> std::result::Result<(), Undeliverable> 
     if !e.success {
         return Err(Undeliverable::ProcessOutcome);
     }
-    if e.expects_source && e.source_receipts == 0 && !e.pushed {
-        return Err(Undeliverable::NoSourceReceipt);
+    if e.expects_source && !e.source_retained {
+        return Err(if e.claims_source {
+            Undeliverable::SourceNotRetained
+        } else {
+            Undeliverable::NoSourceReceipt
+        });
     }
     Ok(())
 }
@@ -133,8 +149,8 @@ mod tests {
     fn evidence() -> ResultEvidence {
         ResultEvidence {
             success: true,
-            source_receipts: 0,
-            pushed: true,
+            source_retained: true,
+            claims_source: false,
             expects_source: true,
         }
     }
@@ -143,30 +159,30 @@ mod tests {
     fn only_a_successful_sourced_result_is_deliverable() {
         assert_eq!(deliverable(evidence()), Ok(()));
         let receipts = ResultEvidence {
-            pushed: false,
-            source_receipts: 1,
+            source_retained: false,
+            claims_source: true,
             ..evidence()
         };
-        assert_eq!(deliverable(receipts), Ok(()));
+        assert_eq!(deliverable(receipts), Err(Undeliverable::SourceNotRetained));
         let failed = ResultEvidence {
             success: false,
             ..evidence()
         };
         assert_eq!(deliverable(failed), Err(Undeliverable::ProcessOutcome));
         let unsourced = ResultEvidence {
-            pushed: false,
+            source_retained: false,
             ..evidence()
         };
         assert_eq!(deliverable(unsourced), Err(Undeliverable::NoSourceReceipt));
         // The incident: failed, no receipts, nothing pushed. The outcome is named first.
         let incident = ResultEvidence {
             success: false,
-            pushed: false,
+            source_retained: false,
             ..evidence()
         };
         assert_eq!(deliverable(incident), Err(Undeliverable::ProcessOutcome));
         let no_source_expected = ResultEvidence {
-            pushed: false,
+            source_retained: false,
             expects_source: false,
             ..evidence()
         };
@@ -179,6 +195,9 @@ mod tests {
             NOT_DELIVERABLE,
             Undeliverable::ProcessOutcome.as_str(),
             Undeliverable::NoSourceReceipt.as_str(),
+            Undeliverable::SourceNotRetained.as_str(),
+            Undeliverable::EffectsUnknown.as_str(),
+            Undeliverable::DeliveryMissing.as_str(),
         ] {
             assert!((1..=64).contains(&reason.len()), "{reason}");
         }

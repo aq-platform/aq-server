@@ -60,6 +60,124 @@ async fn artifact_usage_counts_live_links_and_pending_rows_only() {
 }
 
 #[tokio::test]
+async fn admission_release_and_unattached_expiry_clear_pressure_without_deleting_retention() {
+    let db = aq_server::test_support::TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let project = Uuid::new_v4();
+    let mut tx = sealed::replica(&pool).await;
+    let released = sealed::attempt(&mut tx, true, Some("finished")).await;
+    let owner_held = sealed::attempt(&mut tx, true, Some("finished")).await;
+    // Even an old artifact stays charged while its owner holds the attempt.
+    let preserved = sealed::artifact(&mut tx, project, NOW - 700_000).await;
+    sealed::link_artifact(&mut tx, owner_held, preserved).await;
+    let linked = sealed::artifact(&mut tx, project, NOW).await;
+    sealed::link_artifact(&mut tx, released, linked).await;
+    // Unattached uploads from offer assembly age from creation, not release.
+    for _ in 0..447 {
+        sealed::artifact(&mut tx, project, NOW).await;
+    }
+    tx.commit().await.unwrap();
+
+    for (at, charged, needed, recent) in [
+        (NOW, 449, 1, 447),
+        (NOW + 1, 448, 0, 447),
+        (NOW + 600_000, 448, 0, 447),
+        (NOW + 600_001, 1, 0, 0),
+    ] {
+        if at == NOW + 1 {
+            let mut tx = sealed::replica(&pool).await;
+            sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+                .bind(released)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let cap =
+            aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], at, true)
+                .await
+                .unwrap()
+                .pop()
+                .expect("capacity must stay numeric after the last hold clears");
+        assert_eq!(cap.project.charged_artifacts, charged, "at {at}");
+        assert_eq!(cap.project.artifacts_needed, needed, "at {at}");
+        assert_eq!(cap.recent_unattached, recent, "at {at}");
+        assert_eq!(
+            cap.recent_unattached_expires_at_ms,
+            (recent > 0).then_some(NOW + 600_001)
+        );
+        let usage = sealed::usage(&pool, "admission_artifacts", Some(project), at, None).await;
+        assert_eq!((cap.server.charged_artifacts, charged), (usage.0, usage.2));
+        let held = aq_history_caps::holds(
+            &mut pool.acquire().await.unwrap(),
+            &[],
+            &[project],
+            aq_history_caps::Snapshot::new(at as u64, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(held.is_empty(), needed == 0);
+        if needed == 0 {
+            assert_eq!(cap.candidate_count, 0);
+            assert!(cap.candidates.is_empty());
+        }
+    }
+    let retained: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),min(retain_until_ms-created_at_ms) FROM admission_artifacts WHERE owner_key=$1",
+    )
+    .bind(project.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, (449, 86_400_000));
+}
+
+#[tokio::test]
+async fn admission_capacity_under_another_history_hold_returns_zero_budgets_instead_of_null() {
+    let db = aq_server::test_support::TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let project = Uuid::new_v4();
+    // The poll's project_history_capacity_hold also covers source-export caps.
+    // No admission artifacts are charged, so this used to return no row/null.
+    let mut tx = sealed::replica(&pool).await;
+    for _ in 0..16 {
+        sealed::export(&mut tx, project, "pending", 1_048_577).await;
+    }
+    tx.commit().await.unwrap();
+    let held = aq_history_caps::holds(
+        &mut pool.acquire().await.unwrap(),
+        &[],
+        &[project],
+        aq_history_caps::Snapshot::new(NOW as u64, None),
+    )
+    .await
+    .unwrap();
+    assert!(held.iter().any(|hold| hold.kind == "source_exports"));
+    assert!(held.iter().all(|hold| hold.kind != "admission_artifacts"));
+    let rows = aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], NOW, true)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let cap = serde_json::to_value(&rows[0]).unwrap();
+    assert_eq!(cap["project_id"], serde_json::json!(project));
+    for scope in ["project", "server"] {
+        for field in [
+            "charged_artifacts",
+            "charged_bytes",
+            "artifacts_needed",
+            "bytes_needed",
+        ] {
+            assert_eq!(cap[scope][field], 0);
+        }
+    }
+    assert_eq!(cap["recent_unattached"], 0);
+    assert_eq!(cap["candidate_count"], 0);
+    assert_eq!(cap["candidates"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn admission_diagnostic_counts_only_last_pins_in_the_cap_snapshot() {
     let db = aq_server::test_support::TestDb::create().await;
     let _store = db.store().await;

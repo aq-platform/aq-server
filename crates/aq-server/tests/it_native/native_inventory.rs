@@ -200,6 +200,7 @@ async fn configure_native_inventory(
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: AuthorizedCredential {
+                    kind: Default::default(),
                     profile: choice.credential_profile.clone(),
                     provider: choice.provider.clone(),
                     account_reference: choice.account_reference.clone(),

@@ -204,30 +204,71 @@ impl DeliveryRuns<'_> {
             None
         };
         let waits = |wanted: &str| limits.filter(|_| name == wanted);
+        let target = if matches!(
+            name,
+            "branch.publish"
+                | "pull_request.merge"
+                | "pull_request.await_checks"
+                | "pull_request.close"
+                | aq_playbook_host::RENUMBER_MIGRATIONS
+        ) {
+            self.operations.target(subject.project).await?
+        } else {
+            None
+        };
+        let head = latest.map_or("", |record| record.head.as_str());
+        // Task 5e6ef613: an earlier result's finished pull request is retired
+        // when the publication is frozen, read from the forge.
+        let retired = match (name, task, &target) {
+            ("branch.publish", Some(task), Some(target)) => {
+                match self.operations.commands().await {
+                    Some(commands) => {
+                        delivery::retirement(self.pool, &commands, target, task, head)
+                            .await
+                            .map_err(delivery_error)?
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        // The owner's rule for an expired hold: the returned task's next result
+        // replaces whatever the pull request branch holds by then.
+        let overwrite = match (name, task, &target, &retired) {
+            ("branch.publish", Some(task), Some(target), None)
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT COALESCE((SELECT reason=$2 FROM delivery_decisions WHERE task_id=$1 \
+                     AND decision='returned' ORDER BY decided_at_ms DESC LIMIT 1),false)",
+                )
+                .bind(task)
+                .bind(crate::delivery_decisions::HOLD_EXPIRED)
+                .fetch_one(self.pool)
+                .await? =>
+            {
+                match self.operations.commands().await {
+                    Some(commands) => commands.observe_task_branch(target, task).await.ok(),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         let accepting = Accepting {
             command: name,
             project: subject.project,
             task,
-            head: latest.map_or("", |record| record.head.as_str()),
+            head,
             subject: crate::host_values::subject(&subject.id, 0),
             text,
             longest_check_wait_ms: waits("pull_request.await_checks")
                 .map(|l| l.longest_check_wait_ms),
+            pr_head_owner_id: limits.and_then(|l| l.pr_head_owner_id),
             check_log_bytes: limits.map(|l| l.check_log_bytes),
             longest_merge_queue_wait_ms: waits("pull_request.merge")
                 .map(|l| l.longest_merge_queue_wait_ms),
-            target: if matches!(
-                name,
-                "branch.publish"
-                    | "pull_request.merge"
-                    | "pull_request.await_checks"
-                    | aq_playbook_host::RENUMBER_MIGRATIONS
-            ) {
-                self.operations.target(subject.project).await?
-            } else {
-                None
-            },
+            target,
             result_ids: origin.map(|event| (event.attempt_id, event.result_id)),
+            retired,
+            overwrite,
         };
         let mut request = match delivery::frozen_request(self.pool, accepting, input, now()?)
             .await
@@ -332,6 +373,14 @@ impl DeliveryRuns<'_> {
             .as_str()
             .and_then(|p| Uuid::parse_str(p).ok())
             .ok_or(Error::Unknown)?;
+        if let Some(number) = request["pull_request"].as_u64()
+            && let Some(completion) = aq_delivery::pull_request_interventions::complete_wait(
+                db, project, number, operation, command,
+            )
+            .await?
+        {
+            return Ok(Some(completion));
+        }
         let target = self.operations.target(project).await?;
         let commands = self.operations.commands().await;
         let now = now()?;
@@ -376,7 +425,7 @@ impl DeliveryRuns<'_> {
             }
         }
 
-        delivery::run_step(
+        let completion = delivery::run_step(
             self.pool,
             db,
             delivery::DeliveryRuntime {
@@ -387,7 +436,42 @@ impl DeliveryRuns<'_> {
             now,
         )
         .await
-        .map_err(delivery_error)
+        .map_err(delivery_error)?;
+        if completion
+            .as_ref()
+            .is_some_and(|c| c.diagnostic == Some(delivery::PR_HEAD_HOLD))
+            && let Ok(origin) =
+                serde_json::from_value::<ResultReady>(request["result_ready"].clone())
+        {
+            let held = delivery_decisions::record(
+                db,
+                &delivery_decisions::Decision {
+                    task: origin.task_id,
+                    result: origin.result_id,
+                    decision: "held",
+                    reason: Some(delivery::PR_HEAD_HOLD),
+                    detail: None,
+                    update_from_main: None,
+                },
+                now,
+            )
+            .await?;
+            if !held {
+                // A replay can encounter another head change while recovering
+                // an earlier delivery hold. Preserve unrelated owner holds.
+                sqlx::query(
+                    "UPDATE delivery_decisions SET reason=$2,decided_at_ms=$3
+                     WHERE result_id=$1 AND decision='held'
+                     AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out')",
+                )
+                .bind(origin.result_id)
+                .bind(delivery::PR_HEAD_HOLD)
+                .bind(now)
+                .execute(&mut **db)
+                .await?;
+            }
+        }
+        Ok(completion)
     }
 }
 

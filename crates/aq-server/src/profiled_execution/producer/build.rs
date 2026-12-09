@@ -43,6 +43,7 @@ pub struct Built {
     pub workspace: crate::task_workspace_resume::Scope,
     /// Spec 0016 §5.2: recorded with the attempt and served by `/v1/git/grants`.
     pub git: Option<aq_delivery::git_grant::GitGrant>,
+    pub policy_retry_pin: Option<Digest>,
 }
 fn scope(p: &aq_session_api::Permission) -> Result<wire::Scope, AppError> {
     Ok(wire::Scope {
@@ -318,7 +319,38 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     );
     // The persisted grant and the review requirement are published together.
     let git = if enrolled {
+        #[cfg(feature = "research_loops")]
+        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
+            .and_then(|base| base.pushed_from)
+        {
+            let retention = state
+                .source_retention
+                .as_ref()
+                .ok_or_else(|| refused("source retention unavailable"))?;
+            let current = aq_delivery::git_grant::base_task_ref_matches(
+                &retention.config.git_socket,
+                &source.admission,
+                base_task,
+            )
+            .await;
+            if !matches!(current, Ok(true)) {
+                return Err(refused("research base task ref unavailable or moved"));
+            }
+        }
         Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
+    } else {
+        None
+    };
+    let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
+        if git
+            .as_ref()
+            .is_some_and(|grant| !input.accepts_checkout(grant.lease.as_deref(), &grant.base))
+        {
+            return Err(AppError::Conflict(
+                super::super::policy_retry::MISMATCH.into(),
+            ));
+        }
+        Some(pin.clone())
     } else {
         None
     };
@@ -368,6 +400,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         role: &compiled.role,
         task: compiled.projection.artifact.id.as_str(),
         thread: compiled.thread_identity.as_deref(),
+        retry_evidence: if policy_retry_pin.is_some() {
+            super::super::policy_retry::PROVENANCE
+        } else {
+            "aq.previous-delivery-check"
+        },
     };
     let startup = on_heap(|| {
         startup::retain(
@@ -716,10 +753,16 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         required_capabilities: required_caps,
     };
     let time = now(state)?;
+    if !super::super::source::binding_current_at(&decision.project, time) {
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::BindingExpired,
+        ));
+    }
     let deadline = [
         time.checked_add(30000)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
+        decision.project.binding_observation.expires_at_ms,
         selected.expires_at_ms,
         ready.stamp.expires_at_ms,
         context.stamp.expires_at_ms,
@@ -811,6 +854,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         supports_git_author,
         workspace: workspace.clone(),
         git,
+        policy_retry_pin,
     })
 }
 

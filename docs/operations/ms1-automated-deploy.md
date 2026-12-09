@@ -5,7 +5,7 @@ reaches the live single-host stack without anyone running a command:
 
 | Repository | On merge to main (GitHub Actions) | On the host (systemd user timer) |
 | --- | --- | --- |
-| aq-server | `server-image.yml` pushes `ghcr.io/aq-platform/aq-server:sha-<sha>` and moves `:main` | `aq-ms1-deploy.timer` runs `ms1-deploy.py apply` |
+| aq-server | `server-image.yml` publishes the [verified server and supervisor base pair](ms1-supervisor-base.md) and moves the server's `:main` | `aq-ms1-deploy.timer` runs `ms1-deploy.py apply` |
 | aq-worker | `worker-image.yml` pushes `ghcr.io/aq-platform/aq-worker:sha-<sha>` and moves `:main` | `aq-ms1-worker-deploy.timer` runs `ms1-worker-deploy.py apply` |
 
 `:main` moves only while the built commit is still main's head, so a late,
@@ -43,6 +43,10 @@ in-flight step that the next run finishes or rolls back, and a hard stop
 1. Pull `[deploy] image`, pin its registry digest, read its revision and
    state-format labels. Refuse a state-format downgrade, and refuse when the
    rendered Compose config would change anything but image fields.
+   Read `/api/v1/swarm/allocations` before pausing admission and again just
+   before recreating the server. Missing or expired evidence for an online
+   worker defers the rollout with exit 75. Install a server version with this
+   endpoint before switching to a helper that requires it.
 2. Turn the owner's availability off (only if it is on): no new launches.
    Running agents keep running on their workers.
 3. Wait up to `quiet_timeout_secs` until no supervisor is mid-turn. Otherwise
@@ -54,6 +58,12 @@ in-flight step that the next run finishes or rolls back, and a hard stop
 6. Wait up to `ready_timeout_secs` for `aq-server readiness` to report the
    image's revision and state format with `database: ok`, and for
    `dependency-readiness` to report `ready`. Migrations run in this window.
+   With `[deploy] playbook_namespace` set, also wait the same time for
+   `aq playbook status` to name that installation playbook namespace with
+   `automatic_driver_state` `active`. A 503 `playbooks_unavailable` (its
+   message names the refused namespace, the project binding revision and the
+   remedy), another namespace or a driver that never becomes active fails the
+   release. Rollback readiness does not wait for the driver.
 7. Wait up to `reconnect_timeout_secs` for every worker node that was online to
    report again. One sleeping machine only logs a warning; none at all is a
    failure.
@@ -66,7 +76,11 @@ readiness, restore availability. If that fails, availability stays off,
 `state.json` holds `needs_operator`, and every later run refuses until `ack`.
 
 **Workers** (`ms1-worker-deploy.py apply`), one machine at a time, for every
-machine with a hosted receiver seen in the last `receiver_fresh_secs`:
+machine with a hosted receiver seen in the last `receiver_fresh_secs`. Before a
+new worker revision rolls out, run `scripts/check-observation-parsers.py check`
+against that revision and the server's `config.toml`: a parser digest the
+accounting catalog does not list makes the server refuse every session's
+observations ([observation-parser-drift.md](observation-parser-drift.md)).
 
 1. Publish once per revision: copy `/usr/local/bin/aq-worker` out of the image,
    require `--version` to end in `+<revision>`, and run that revision's
@@ -96,8 +110,9 @@ only with a full install, which stays an operator action.
 ## Owner prerequisites
 
 - **GHCR packages.** The first push of each workflow creates
-  `ghcr.io/aq-platform/aq-server` and `ghcr.io/aq-platform/aq-worker`,
-  private and linked to their repository. If Settings → Actions → General
+  `ghcr.io/aq-platform/aq-server`, `ghcr.io/aq-platform/aq-supervisor-host`
+  and `ghcr.io/aq-platform/aq-worker`, private and linked to their repository.
+  If Settings → Actions → General
   restricts workflow permissions, allow the jobs' `packages: write`.
 - **A read-only registry login for the host.** Docker's `desktop.exe`
   credential store fails outside an interactive session (a `docker buildx
@@ -139,7 +154,8 @@ gh run list -R aq-platform/aq-server -w server-image.yml -L 3
 gh run list -R aq-platform/aq-worker -w worker-image.yml -L 3
 ```
 Check: the run for the merge commit is green and its summary names the
-digest. Rollback: none; fix the workflow and re-run it (`gh workflow run`).
+digest. A failed server image job can be rerun from the original protected
+push run (`gh run rerun RUN_ID --failed`).
 
 **A3. Registry login for the timers** (the owner types the token).
 ```sh
@@ -217,6 +233,7 @@ poll_secs = 5
 backups_keep = 5
 command_timeout_secs = 120
 backup_timeout_secs = 1800      # pg_dump, pg_restore, docker pull
+playbook_namespace = "<[playbooks.namespace] namespace_id of the installation routing namespace>"
 
 [compose]
 project_name = "aq-ms1"

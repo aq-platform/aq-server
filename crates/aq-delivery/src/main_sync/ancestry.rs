@@ -58,10 +58,13 @@ impl From<&Scope> for GitTarget {
     }
 }
 
-/// Durable same-repository merges required by the task's current Graph context.
+/// Same-repository deliveries and pushed heads required by the task's Graph context.
+/// Loading collects proof obligations; source selection must verify them against
+/// its exact base with `dependent_on` or `verify_or_refresh` before admission.
 pub struct OfferAncestry {
     repository: GitTarget,
     merges: Vec<(Uuid, String)>,
+    unreceipted: Vec<(Uuid, String)>,
 }
 
 impl OfferAncestry {
@@ -71,8 +74,18 @@ impl OfferAncestry {
         task: Uuid,
         context: &Value,
     ) -> std::result::Result<Self, Wait> {
+        Self::load_with_landing_check(pool, repository, task, context, true).await
+    }
+
+    pub async fn load_with_landing_check(
+        pool: &PgPool,
+        repository: GitTarget,
+        task: Uuid,
+        context: &Value,
+        check_landing: bool,
+    ) -> std::result::Result<Self, Wait> {
         let blockers = completed_blockers(task, context)?;
-        Self::of_completed(pool, repository, task, blockers).await
+        Self::of_completed_with_landing_check(pool, repository, task, blockers, check_landing).await
     }
 
     /// The merges required by `blockers`, every one of them a completed direct
@@ -85,22 +98,40 @@ impl OfferAncestry {
         task: Uuid,
         blockers: Vec<Uuid>,
     ) -> std::result::Result<Self, Wait> {
-        let merges = if blockers.is_empty() {
-            Vec::new()
-        } else {
-            if limits(pool)
+        Self::of_completed_with_landing_check(pool, repository, task, blockers, true).await
+    }
+
+    /// Even when a caller supplies a base directly, completed blockers and
+    /// any recorded merge ancestry still apply.
+    pub async fn of_completed_with_landing_check(
+        pool: &PgPool,
+        repository: GitTarget,
+        task: Uuid,
+        blockers: Vec<Uuid>,
+        check_landing: bool,
+    ) -> std::result::Result<Self, Wait> {
+        // A completed Graph task can have been merged outside AQ, including
+        // through supervisor task.complete. Keep its pushed head as a proof
+        // obligation instead of requiring a manually recorded delivery receipt.
+        let unreceipted = if check_landing
+            && !blockers.is_empty()
+            && limits(pool)
                 .await
                 .map_err(sync_failed)?
                 .require_landed_results
-                && let Some(prerequisite) = undelivered(pool, &blockers, &repository)
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(%task, %error, "reading prerequisite delivery failed");
-                        Wait::MergeEvidenceUnavailable
-                    })?
-            {
-                return Err(Wait::PrerequisiteNotDelivered { prerequisite });
-            }
+        {
+            unreceipted(pool, &blockers, &repository)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%task, %error, "reading prerequisite delivery failed");
+                    Wait::MergeEvidenceUnavailable
+                })?
+        } else {
+            Vec::new()
+        };
+        let merges = if blockers.is_empty() {
+            Vec::new()
+        } else {
             // An ancestry proof requires its original head. A squash proof
             // relies on the merge SHA already in delivery_merge_evidence.
             sqlx::query_as(
@@ -112,7 +143,18 @@ impl OfferAncestry {
                  UNION SELECT d.task_id,d.merge_sha FROM reviewed_revision_deliveries d \
                  JOIN profiled_auto_settlements s USING(report_id) \
                  WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
-                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) m \
+                   AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text \
+                 UNION SELECT d.task_id,d.delivered_head FROM independent_delivery_decisions d \
+                 JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                 WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
+                   AND s.disposition='confirmed' AND s.evidence->>'independent_delivery'=d.operation_id::text \
+                 UNION SELECT a.task_id,d.original_head FROM profiled_delivery_landings d \
+                 JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                 JOIN execution_attempts a USING(attempt_id) \
+                 WHERE a.task_id=ANY($1) AND d.evidence#>>'{main_sync,repository_id}'=$2 \
+                   AND (d.evidence#>>'{main_sync,binding_generation}')::bigint=$3 \
+                   AND s.disposition='confirmed' \
+                   AND s.evidence#>>'{delivery,landing,operation_id}'=d.operation_id::text) m \
                  ORDER BY task_id, merge_sha",
             )
             .bind(blockers)
@@ -126,7 +168,11 @@ impl OfferAncestry {
                 Wait::MergeEvidenceUnavailable
             })?
         };
-        Ok(Self { repository, merges })
+        Ok(Self {
+            repository,
+            merges,
+            unreceipted,
+        })
     }
 
     /// Preserve the selected base when its ancestry is sufficient. A moving
@@ -165,23 +211,48 @@ impl OfferAncestry {
         Ok(head)
     }
 
+    /// The first completed blocker still needing a Git proof of delivery.
+    pub fn pending_delivery(&self) -> Option<Wait> {
+        self.unreceipted
+            .first()
+            .map(|(prerequisite, _)| Wait::PrerequisiteNotDelivered {
+                prerequisite: *prerequisite,
+            })
+    }
+
+    /// Reconcile old receipt-based waits using the same exact-base ancestry
+    /// proof as admission. Failure keeps the prerequisite-specific wait.
+    async fn check_unreceipted(&self, socket: &Path, base: &str) -> std::result::Result<(), Wait> {
+        check(socket, &self.repository, base, &self.unreceipted)
+            .await
+            .map_err(|wait| match wait {
+                Wait::MergeMissingFromBase { prerequisite, .. }
+                | Wait::AncestryUnavailable { prerequisite, .. } => {
+                    Wait::PrerequisiteNotDelivered { prerequisite }
+                }
+                other => other,
+            })
+    }
+
     async fn check(&self, socket: &Path, base: &str) -> std::result::Result<(), Wait> {
+        self.check_unreceipted(socket, base).await?;
         check(socket, &self.repository, base, &self.merges).await
     }
 }
 
-/// The first of `blockers` that pushed a result for `repository` (spec 0016
-/// section 5.2) with no recorded merge into that repository. A blocker without
-/// a pushed result, or one that only published its offered base with no earlier
+/// Heads of `blockers` that pushed a result for `repository` (spec 0016
+/// section 5.2) with no recorded merge into that repository. Use the latest
+/// changed pushed result; older attempts may be superseded by a rebased PR.
+/// A blocker without a pushed result, or one that only published its base with no earlier
 /// changes on the leased branch, has no code to land. A delivery recorded
 /// from observed ancestry (`delivery_ancestry_receipts`) has landed.
-async fn undelivered(
+async fn unreceipted(
     pool: &PgPool,
     blockers: &[Uuid],
     repository: &GitTarget,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT a.task_id FROM delivery_pushed_results p \
+) -> sqlx::Result<Vec<(Uuid, String)>> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (a.task_id) a.task_id,p.head FROM delivery_pushed_results p \
          JOIN execution_attempts a ON a.attempt_id=p.attempt_id \
          JOIN delivery_git_grants g ON g.attempt_id=p.attempt_id \
          WHERE a.task_id=ANY($1) AND g.repository_id=$2 AND p.head IS NOT NULL \
@@ -194,19 +265,24 @@ async fn undelivered(
                            JOIN profiled_auto_settlements s USING(report_id) \
                            WHERE d.task_id=a.task_id AND d.repository_id=$2 AND d.binding_generation=$4 \
                            AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) \
-         ORDER BY a.task_id LIMIT 1",
+           AND NOT EXISTS (SELECT 1 FROM independent_delivery_decisions d \
+                           JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                           WHERE d.task_id=a.task_id AND d.repository_id=$2 AND d.binding_generation=$4 \
+                           AND s.disposition='confirmed' AND s.evidence->>'independent_delivery'=d.operation_id::text) \
+         ORDER BY a.task_id,p.created_at DESC,p.report_id DESC",
     )
     .bind(blockers)
     .bind(repository.repository_id)
     .bind(repository.repository_id.to_string())
     .bind(i64::try_from(repository.binding_generation).unwrap_or_default())
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
 }
 
 fn sync_failed(error: DeliveryError) -> Wait {
-    tracing::warn!(%error, "retaining main for an offer failed");
-    Wait::MainSyncUnavailable
+    Wait::MainSyncFailed {
+        failure: super::source_failure(&error),
+    }
 }
 
 fn completed_blockers(task: Uuid, context: &Value) -> std::result::Result<Vec<Uuid>, Wait> {
@@ -349,3 +425,6 @@ async fn contains(
         .map(|ancestry| ancestry.contains)
         .map_err(|_| DeliveryError::Transport)
 }
+
+#[cfg(test)]
+mod tests;

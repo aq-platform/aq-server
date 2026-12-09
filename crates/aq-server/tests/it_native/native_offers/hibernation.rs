@@ -109,7 +109,10 @@ async fn command(c: &Case, name: &str, body: Value) -> (StatusCode, Value) {
 
 /// Accept through the route (in `prepare_request`), then prepare and receive
 /// the initial grant through `/v1/worker/profiled/prepare`.
-async fn granted(c: &mut Case, offer: &NativeOffer) -> (InitialGrantDelivery, Arc<AtomicI64>) {
+pub(super) async fn granted(
+    c: &mut Case,
+    offer: &NativeOffer,
+) -> (InitialGrantDelivery, Arc<AtomicI64>) {
     let (_, plan, request, clock) = native_offer::prepare_request(c, offer).await;
     let nonce = Uuid::new_v4();
     let response = aq_server::build_worker_router(c.env.env.state.clone())
@@ -136,7 +139,10 @@ async fn granted(c: &mut Case, offer: &NativeOffer) -> (InitialGrantDelivery, Ar
 }
 
 /// The actual Started owner for the granted predecessor.
-async fn start(c: &Case, grant: &InitialGrantDelivery) -> aq_admission::started::Request {
+pub(super) async fn start(
+    c: &Case,
+    grant: &InitialGrantDelivery,
+) -> aq_admission::started::Request {
     let state = &c.env.env.state;
     let g = &grant.original;
     let mut start: aq_admission::started::Request = serde_json::from_str(include_str!(
@@ -346,6 +352,28 @@ async fn retain(c: &Case, attempt: Uuid, role: &str, bytes: &[u8]) -> lc::Retent
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let done: Value = serde_json::from_slice(&body).unwrap();
     serde_json::from_value(done["receipt"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn ordinary_native_admission_has_no_continuation() {
+    let (mut c, offer) = native_offer::published().await;
+    let _grant = granted(&mut c, &offer).await;
+    let digest = aq_session_protocol::canonical_digest(&offer.offered.offer).unwrap();
+    let (status, body) = worker(
+        &c,
+        Request::post("/v1/worker/lifecycle/continuation/lookup"),
+        serde_json::to_vec(&json!({
+            "successor": offer.offered.lifecycle_binding,
+            "fresh_offer_digest": digest,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"continuation_id": null})
+    );
 }
 
 async fn parked() -> Parked {
@@ -641,7 +669,24 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
 
     let (grant, _) = granted(&mut p.c, &successor).await;
     assert_eq!(grant.original.grant.binding.attempt_id, next);
-    let request = json!({"continuation_id":p.continuation(),
+    let offer_digest = aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap();
+    let lookup = |binding: lc::Binding| {
+        let body = json!({"successor":binding,"fresh_offer_digest":offer_digest}).to_string();
+        worker(
+            &p.c,
+            Request::post("/v1/worker/lifecycle/continuation/lookup"),
+            body.into_bytes(),
+        )
+    };
+    let mut foreign = successor.offered.lifecycle_binding.clone();
+    foreign.task_id = Uuid::new_v4();
+    assert_eq!(lookup(foreign).await.0, 409);
+    let (status, body) = lookup(successor.offered.lifecycle_binding.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let found: aq_lifecycle_api::server::ContinuationIdentity =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(found.continuation_id, Some(p.continuation()));
+    let request = json!({"continuation_id":found.continuation_id.unwrap(),
         "successor":successor.offered.lifecycle_binding,
         "fresh_offer_digest":aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap()});
     let attach = || async {
@@ -745,4 +790,101 @@ async fn retained_and_quiescent(p: &Parked) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn technical_handoff_resolves_the_wait_of_an_offered_task() {
+    use aq_server::{build_admin_router, stall::followthrough};
+    use aq_task_comments::{Author, Thread};
+    use sha2::{Digest, Sha256};
+
+    // The ordinary native poll offers this task with an empty prerequisite
+    // set. It registers an actual wait after the launch is started.
+    let (mut c, offer) = native_offer::published().await;
+    let (grant, clock) = granted(&mut c, &offer).await;
+    start(&c, &grant).await;
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    let project = c.env.lineage.project_id;
+    let task = c.env.lineage.task_id;
+    let partner = c.second_task;
+    let node = c.request.identity.node_id;
+    let attempt = offer.offered.offer.binding.attempt_id;
+    crate::common::supervisor::supervisor_token(state, pool, Some(project)).await;
+
+    let comment = Uuid::new_v4();
+    let evidence = r#"{"fixture_version":1,"slots":[]}"#;
+    let digest = hex::encode(Sha256::digest(evidence.as_bytes()));
+    let text = format!(
+        "AQ technical handoff v1\n{}",
+        json!({
+            "transfer":{"kind":"from_partner","partner":{"project_id":project,"task_id":partner}},
+            "comment_id":comment,"revision":1,
+        })
+    );
+    let submission = questions::Submission::new(Uuid::new_v4(), &text);
+    let asked = questions::ask(state, node, attempt, submission)
+        .await
+        .unwrap();
+    assert_eq!(
+        questions::ask(state, node, attempt, submission)
+            .await
+            .unwrap(),
+        asked
+    );
+    let decision: Uuid = serde_json::from_value(asked["decision_id"].clone()).unwrap();
+    let wait: Uuid = serde_json::from_value(asked["wait_id"].clone()).unwrap();
+    let admin = build_admin_router(state.clone());
+    followthrough::sweep(state, &admin).await.unwrap();
+    let pending = questions::show(state, node, attempt, decision)
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+
+    let publication = format!(
+        "AQ technical evidence v1\n{}",
+        json!({
+            "recipient":{"project_id":project,"task_id":task},"evidence":evidence,"sha256":digest,
+        })
+    );
+    aq_task_comments::add(
+        pool,
+        comment,
+        Thread {
+            project_id: project,
+            task_id: partner,
+        },
+        &Author::Owner {
+            user_id: c.env.actor,
+        },
+        &publication,
+        (state.clock)(),
+    )
+    .await
+    .unwrap();
+    followthrough::sweep(state, &admin).await.unwrap();
+    let answer = questions::show(state, node, attempt, decision)
+        .await
+        .unwrap();
+    assert_eq!(answer["state"], "answered");
+    let receipt = &answer["technical_handoff"];
+    assert_eq!(receipt["task_id"], json!(task));
+    assert_eq!(receipt["source_comment_id"], json!(comment));
+    assert_eq!(receipt["sha256"], digest);
+
+    let due: i64 = sqlx::query_scalar("SELECT next_due_ms FROM agent_waits WHERE wait_id=$1")
+        .bind(wait)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    clock.fetch_max(due, Ordering::SeqCst);
+    waits::reconcile_due(state, 64).await.unwrap();
+    let outcome: String =
+        sqlx::query_scalar("SELECT kind FROM agent_wait_outcomes WHERE wait_id=$1")
+            .bind(wait)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(outcome, "satisfied");
+    println!("Offered task {task} resumed wait {wait} with receipt {receipt}");
 }

@@ -42,7 +42,9 @@ pub struct DeliveryLimits {
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-    /// How long AQ waits before it offers a result again after a definitive
+    /// How long a delivery hold lasts: then the task returns to an agent on
+    /// its branch with current main merged in, told to test again. Also how
+    /// long AQ waits before it offers a result again after a definitive
     /// publication rejection, unless the result's facts change.
     #[serde(default = "hold_followup_interval_ms")]
     pub hold_followup_interval_ms: u64,
@@ -62,6 +64,10 @@ pub struct DeliveryLimits {
     /// lifts the hold). Settings stored before this field existed read as the default.
     #[serde(default = "publication_refusal_limit")]
     pub publication_refusal_limit: u64,
+    /// GitHub user ID whose verified commits may advance a published PR.
+    /// Unset allows only merges of the protected base.
+    #[serde(default)]
+    pub pr_head_owner_id: Option<u64>,
 }
 fn require_landed_results() -> bool {
     true
@@ -98,12 +104,22 @@ impl Default for DeliveryLimits {
             longest_merge_queue_wait_ms: longest_merge_queue_wait_ms(),
             github_poll_interval_ms: github_poll_interval_ms(),
             publication_refusal_limit: publication_refusal_limit(),
+            pr_head_owner_id: None,
         }
     }
 }
 impl DeliveryLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
+        if self
+            .pr_head_owner_id
+            .is_some_and(|id| id == 0 || id > i64::MAX as u64)
+        {
+            return Err(
+                "pr_head_owner_id must be a positive GitHub user ID in the signed 64-bit range"
+                    .into(),
+            );
+        }
         let fields: [(&str, u64, u64, u64); 11] = [
             (
                 "main_sync_interval_ms",
@@ -185,25 +201,26 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 4] = [
+const KEPT_WHEN_ABSENT: [&str; 5] = [
     "hold_followup_interval_ms",
     "longest_merge_queue_wait_ms",
     "github_poll_interval_ms",
     "publication_refusal_limit",
+    "pr_head_owner_id",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryLimitsChange {
     limits: DeliveryLimits,
     /// [`KEPT_WHEN_ABSENT`] by index: whether the request left it out.
-    kept: [bool; 4],
+    kept: [bool; KEPT_WHEN_ABSENT.len()],
 }
 
 impl DeliveryLimitsChange {
     pub(crate) fn replace(limits: DeliveryLimits) -> Self {
         Self {
             limits,
-            kept: [false; 4],
+            kept: [false; KEPT_WHEN_ABSENT.len()],
         }
     }
 
@@ -228,6 +245,9 @@ impl DeliveryLimitsChange {
         }
         if self.kept[3] {
             limits.publication_refusal_limit = stored.publication_refusal_limit;
+        }
+        if self.kept[4] {
+            limits.pr_head_owner_id = stored.pr_head_owner_id;
         }
         limits
     }

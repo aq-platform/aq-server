@@ -90,6 +90,38 @@ pub trait GitPort: Send + Sync {
         Err(GitFailure::protocol())
     }
 
+    async fn prepare_checkpoint(
+        &self,
+        _operation: Uuid,
+        _repo: &GitTarget,
+        _head: &str,
+        _handle: Uuid,
+    ) -> Result<(), GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
+    async fn publish_checkpoint(
+        &self,
+        _operation: Uuid,
+        _repo: &GitTarget,
+        _reference: &str,
+        _old: Option<&str>,
+        _candidate: CheckpointCandidate<'_>,
+    ) -> Result<RefPublication, GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
+    async fn inspect_checkpoint_publication(
+        &self,
+        _operation: Uuid,
+        _repo: &GitTarget,
+        _reference: &str,
+        _old: Option<&str>,
+        _candidate: CheckpointCandidate<'_>,
+    ) -> Result<Value, GitFailure> {
+        Err(GitFailure::protocol())
+    }
+
     /// Observe/fetch an indeterminate publisher under its journal generation; never push.
     async fn reconcile_publication(
         &self,
@@ -139,6 +171,12 @@ pub trait GitPort: Send + Sync {
     ) -> Result<RefDeletion, GitFailure>;
 }
 
+#[derive(Clone, Copy)]
+pub struct CheckpointCandidate<'a> {
+    pub id: Uuid,
+    pub head: &'a str,
+}
+
 /// A hex object id as aq-git writes it: 40 or 64 lowercase hex digits.
 pub fn object_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
@@ -167,6 +205,51 @@ pub struct SocketGit {
     deadline: Duration,
 }
 impl SocketGit {
+    /// Pin an exact local commit. An empty candidate retains its base without
+    /// merging or fetching a ref from the remote.
+    #[cfg(feature = "research_loops")]
+    pub async fn retain_commit(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain source")
+            .await
+    }
+
+    async fn retain_exact(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+        handle: Option<Uuid>,
+        message: &str,
+    ) -> Result<(), GitFailure> {
+        let base = sha1(head)?;
+        let sources: Vec<_> = handle
+            .into_iter()
+            .map(|handle| json!({"oid":base,"retention_handle":handle}))
+            .collect();
+        let params = json!({
+            "base": base, "sources": sources,
+            "commit": {"name":"AQ", "email":"aq@example.invalid", "message":message}
+        });
+        let result = self
+            .call((operation, "candidate.create"), repo, params)
+            .await?;
+        let id = json!(operation);
+        if result["state"] != "ready"
+            || result["candidate"] != base
+            || result["clean_prefix"] != base
+            || result["candidate_id"] != id
+            || result["retention_handle"] != id
+        {
+            return Err(GitFailure::protocol());
+        }
+        Ok(())
+    }
+
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -335,15 +418,14 @@ impl RefPublication {
         Ok(RefPublication::Published { head })
     }
 }
-#[async_trait::async_trait]
-impl GitPort for SocketGit {
-    async fn inspect_publication(
+impl SocketGit {
+    async fn inspect_publisher(
         &self,
         operation: Uuid,
         repo: &GitTarget,
         reference: &str,
         old: Option<&str>,
-        source: &str,
+        (source, candidate): (&str, Option<Uuid>),
     ) -> Result<Value, GitFailure> {
         let result = self
             .call(
@@ -354,18 +436,33 @@ impl GitPort for SocketGit {
             .await?;
         let payload = &result["payload"];
         let params = &payload["params"];
+        let source_oid = sha1(source)?;
+        let source_matches = match candidate {
+            Some(id) => {
+                params["candidate_id"] == json!(id)
+                    && params.get("source_ref").is_none()
+                    && params.get("expected_source").is_none()
+                    && params
+                        .get("update")
+                        .is_none_or(|v| old.is_some() && v == "replace")
+            }
+            None => {
+                params.get("candidate_id").is_none()
+                    && params["source_ref"] == reference
+                    && params["expected_source"] == source_oid
+                    && params
+                        .get("update")
+                        .is_none_or(|v| old.is_some() && v == "replace")
+            }
+        };
         if result["version"] != 1
             || result["id"] != operation.to_string()
             || payload["operation"] != "publish"
             || payload["repository_id"] != repo.repository_id.to_string()
             || payload["expected_binding_generation"] != repo.binding_generation
-            || params["source_ref"] != reference
+            || !source_matches
             || params["target"] != reference
             || params.get("force").is_some()
-            || params
-                .get("update")
-                .is_some_and(|v| old.is_none() || v != "replace")
-            || params["expected_source"] != sha1(source)?
             || params["expected_old"]
                 != sha1(old.unwrap_or("0000000000000000000000000000000000000000"))?
         {
@@ -384,10 +481,17 @@ impl GitPort for SocketGit {
             _ => return Err(GitFailure::protocol()),
         };
         // Unknown historical/future phases stay unrecorded rather than exposing text.
+        // `intent` is aq-git's durable pre-dispatch phase: the push was not yet sent.
         let phase = result["phase"].as_str().filter(|s| {
             matches!(
                 *s,
-                "queued" | "prepared" | "dispatched" | "indeterminate" | "terminal" | "complete"
+                "intent"
+                    | "queued"
+                    | "prepared"
+                    | "dispatched"
+                    | "indeterminate"
+                    | "terminal"
+                    | "complete"
             )
         });
         let reply = &result["result"];
@@ -409,7 +513,7 @@ impl GitPort for SocketGit {
                 Some("applied") => {
                     reply["target"] == reference
                         && reply["old"] == params["expected_old"]
-                        && reply["new"] == params["expected_source"]
+                        && reply["new"] == source_oid
                         && reply["acknowledged_at"]
                             .as_str()
                             .is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok())
@@ -450,7 +554,7 @@ impl GitPort for SocketGit {
             });
         let receipt = if published {
             if outcome == Some("applied") {
-                json!({"outcome":"applied","target":reference,"old":params["expected_old"],"new":params["expected_source"],
+                json!({"outcome":"applied","target":reference,"old":params["expected_old"],"new":source_oid,
                     "acknowledged_at":reply["acknowledged_at"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t|t.to_rfc3339())})
             } else {
                 json!({"outcome":"already_present","observed_target":{"algorithm":"sha1","hex":sha1_hex(&reply["observed_target"])?},"caused_by_this_operation":false,
@@ -478,14 +582,89 @@ impl GitPort for SocketGit {
             ) => Some(c),
             _ => None,
         };
-        Ok(
-            json!({"operation_id":operation,"generation":generation,"status":status,"phase":phase,
+        let mut summary = json!({"operation_id":operation,"generation":generation,"status":status,"phase":phase,
             "payload_hash":hash,"outcome":outcome,"reason":reason,"error_code":error_code,"published":published,"receipt":receipt,
             "classification_capability":if capabilities.is_none() {"unavailable"} else if classification {"supported"} else {"unsupported"},
             "rejection_class":class,"classification_record":if class.is_some() {"recorded"} else {"not_recorded"},
             "repository_id":repo.repository_id,"binding_generation":repo.binding_generation,
-            "source_ref":reference,"expected_source":source,"target":reference,"expected_old":old}),
+            "expected_source":source,"target":reference,"expected_old":old});
+        match candidate {
+            Some(id) => summary["candidate_id"] = json!(id),
+            None => summary["source_ref"] = json!(reference),
+        }
+        Ok(summary)
+    }
+}
+
+#[async_trait::async_trait]
+impl GitPort for SocketGit {
+    async fn inspect_publication(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        reference: &str,
+        old: Option<&str>,
+        source: &str,
+    ) -> Result<Value, GitFailure> {
+        self.inspect_publisher(operation, repo, reference, old, (source, None))
+            .await
+    }
+
+    async fn prepare_checkpoint(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        head: &str,
+        handle: Uuid,
+    ) -> Result<(), GitFailure> {
+        // Starting at the retained checkpoint and including only that same
+        // source gives aq-git a candidate at the original commit.
+        self.retain_exact(
+            repo,
+            operation,
+            head,
+            Some(handle),
+            "Publish retained checkpoint",
         )
+        .await
+    }
+
+    async fn publish_checkpoint(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        reference: &str,
+        expected_old: Option<&str>,
+        candidate: CheckpointCandidate<'_>,
+    ) -> Result<RefPublication, GitFailure> {
+        let reference = task_ref(reference)?;
+        let old = sha1(expected_old.unwrap_or("0000000000000000000000000000000000000000"))?;
+        let mut params = json!({"candidate_id":candidate.id,"target":reference,"expected_old":old});
+        // As `publish_ref`: a returned task may rebuild its branch. The remote
+        // update still requires the exact commit of the lease.
+        if expected_old.is_some() {
+            params["update"] = json!("replace");
+        }
+        let result = self.call((operation, "publish"), repo, params).await?;
+        RefPublication::from_reply(&result, reference, &old, Some(candidate.head))
+    }
+
+    async fn inspect_checkpoint_publication(
+        &self,
+        operation: Uuid,
+        repo: &GitTarget,
+        reference: &str,
+        old: Option<&str>,
+        candidate: CheckpointCandidate<'_>,
+    ) -> Result<Value, GitFailure> {
+        self.inspect_publisher(
+            operation,
+            repo,
+            reference,
+            old,
+            (candidate.head, Some(candidate.id)),
+        )
+        .await
     }
     async fn reconcile_publication(
         &self,

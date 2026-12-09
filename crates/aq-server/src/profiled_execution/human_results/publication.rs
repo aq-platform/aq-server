@@ -38,7 +38,7 @@ pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
         _ => AppError::Busy,
     }
 }
-pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
+pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()> {
     let page = Page {
         profile: Some(ReadProfile::RecordedNativeV2),
         project_id: Some(key.0),
@@ -46,6 +46,10 @@ pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -
         limit: Some(1),
     };
     read_as(s, user, &page, Some((key.1, &key.2))).await?;
+    Ok(())
+}
+pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
+    authorize(s, user, key).await?;
     publication::identity(&s.store.pool, key.0, key.1, &key.2, repo)
         .await
         .map_err(error)
@@ -129,7 +133,21 @@ async fn redispatch(
     Json(q): Json<Redispatch>,
 ) -> Result<Json<Value>> {
     let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
-    let id = identity(&s, &user, &key, q.repository_id).await?;
+    if q.operation_id.is_nil() {
+        return Err(error(aq_delivery::DeliveryError::InvalidInput(
+            "redispatch needs its own operation ID",
+        )));
+    }
+    authorize(&s, &user, &key).await?;
+    let load = || publication::identity(&s.store.pool, key.0, key.1, &key.2, q.repository_id);
+    let id = match load().await {
+        Err(aq_delivery::DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
+            super::super::results::repair(&s, (key.0, key.1, &key.2), q.repository_id).await?;
+            load().await
+        }
+        result => result,
+    }
+    .map_err(error)?;
     #[cfg(feature = "supervisor_full_access")]
     let expected = crate::stall::followthrough::RECOVERY
         .try_with(|recovery| {

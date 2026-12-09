@@ -12,6 +12,17 @@ use uuid::Uuid;
 pub mod control_diagnostics;
 
 #[cfg(feature = "test-support")]
+pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit<'_> {
+    state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .bulk()
+        .try_acquire()
+        .unwrap()
+}
+
+#[cfg(feature = "test-support")]
 tokio::task_local! { static STORE_PROFILE: u32; }
 
 /// Build a fixture with a real registered migration prefix. The scope affects
@@ -416,6 +427,27 @@ pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<St
             }
         }
         reasons
+    }
+}
+
+/// Like [`scheduling_reasons`], with the task each decision names.
+pub fn scheduling_decisions(
+    state: &mut crate::AppState,
+) -> impl FnMut() -> Vec<(Option<Uuid>, String)> + use<> {
+    use crate::scheduling_diagnostics::{Capture, Observation};
+    let (capture, mut receiver) = Capture::channel(256);
+    state.store.scheduling_diagnostics = Some(capture);
+    move || {
+        let mut decisions = Vec::new();
+        while let Ok(observation) = receiver.try_recv() {
+            if let Observation::Decision {
+                task_id, reason, ..
+            } = observation
+            {
+                decisions.push((task_id, reason.to_owned()));
+            }
+        }
+        decisions
     }
 }
 

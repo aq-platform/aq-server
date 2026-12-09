@@ -31,7 +31,11 @@ pub enum AppError {
     BadRequest(String),
     InputDeadline,
     Conflict(String),
+<<<<<<< HEAD
     ExternalSettlementRefused(&'static str, String),
+=======
+    SourceObservation(aq_role_settings::refusals::SourceFailure),
+>>>>>>> refs/remotes/central/main
     DefinitionIdentityConflict,
     RepositoryAdoptionUnavailable(&'static str),
     /// Fixed endpoint diagnostic; never includes database or terminal payloads.
@@ -47,6 +51,10 @@ pub enum AppError {
     UpdateInProgress(String),
     Maintenance(String),
     UpdatesUnavailable(String),
+    PhasePrepareUnavailable {
+        stage: &'static str,
+        cause: &'static str,
+    },
     InvalidVersion(String),
     /// A row lock timed out or deadlocked (55P03, 40P01, 40001): 503 with `Retry-After`.
     Busy,
@@ -67,7 +75,11 @@ impl AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
+<<<<<<< HEAD
             | AppError::ExternalSettlementRefused(..)
+=======
+            | AppError::SourceObservation(_)
+>>>>>>> refs/remotes/central/main
             | AppError::ExecutionCancelled
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -77,9 +89,10 @@ impl AppError {
             }
             AppError::EnrollmentInvalid => StatusCode::BAD_REQUEST,
             AppError::UpdateInProgress(_) => StatusCode::CONFLICT,
-            AppError::Maintenance(_) | AppError::UpdatesUnavailable(_) | AppError::Busy => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            AppError::Maintenance(_)
+            | AppError::UpdatesUnavailable(_)
+            | AppError::PhasePrepareUnavailable { .. }
+            | AppError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InvalidVersion(_) => StatusCode::BAD_REQUEST,
             AppError::Internal | AppError::TerminalRelayFailure(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -101,7 +114,11 @@ impl AppError {
                 aq_terminal_relay::Error::InputDeadline.to_string(),
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
+<<<<<<< HEAD
             AppError::ExternalSettlementRefused(code, detail) => (*code, detail.clone()),
+=======
+            AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
+>>>>>>> refs/remotes/central/main
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),
@@ -129,6 +146,10 @@ impl AppError {
             AppError::UpdateInProgress(m) => (UPDATE_IN_PROGRESS, m.clone()),
             AppError::Maintenance(m) => (MAINTENANCE, m.clone()),
             AppError::UpdatesUnavailable(m) => (UPDATES_UNAVAILABLE, m.clone()),
+            AppError::PhasePrepareUnavailable { stage, cause } => (
+                UPDATES_UNAVAILABLE,
+                format!("phase Prepare {stage}: {cause}"),
+            ),
             AppError::InvalidVersion(m) => (INVALID_VERSION, m.clone()),
             AppError::Busy => ("overloaded", "row lock contended; retry the same operation".into()),
             AppError::Internal => (INTERNAL, "internal server error".to_string()),

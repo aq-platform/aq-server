@@ -6,6 +6,7 @@ pub use credential_policy::*;
 mod domain;
 mod feedback;
 pub use feedback::*;
+pub mod harness_catalog;
 mod placement;
 pub use placement::*;
 mod balancing;

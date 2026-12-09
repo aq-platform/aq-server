@@ -13,6 +13,8 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod held_slot;
+
 #[tokio::test]
 async fn owner_can_manage_machine_and_node_names_limits_and_removal() {
     let f = common::profiled::fixture().await;
@@ -1434,6 +1436,7 @@ fn configure_subscription_login(f: &mut common::profiled::Fixture, path: &std::p
     };
     let choice = &f.selection.choice;
     let credential = aq_selection::AuthorizedCredential {
+        kind: Default::default(),
         profile: choice.credential_profile.clone(),
         provider: "anthropic".into(),
         account_reference: choice.account_reference.clone(),

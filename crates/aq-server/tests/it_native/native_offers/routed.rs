@@ -190,6 +190,48 @@ async fn routed_task_is_offered_on_the_level_document_of_its_class() {
     assert!(stored_route(&c).is_some(), "a placed route is kept");
 }
 
+/// A ready routed task with an eligible node is never skipped silently: while
+/// its project is skipped whole, each poll names the task with the reason;
+/// released, it is offered within one poll (2026-12-07: a held project's
+/// routed task had no attempt for hours and no record named it).
+#[tokio::test]
+async fn a_skipped_routed_task_is_named_with_its_reason_and_offered_once_released() {
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pause = "UPDATE project_execution_bindings SET paused=$2 WHERE project_id=$1";
+    let set = async |paused: Option<Value>| {
+        let query = sqlx::query(pause).bind(project).bind(paused);
+        query.execute(&c.env.env.pool).await.unwrap();
+    };
+    set(Some(json!({}))).await;
+    assert_eq!(not_offered(&c).await, 0, "a skip is not a refusal");
+    let named = decisions();
+    assert!(
+        named.contains(&(Some(task), "project_paused".to_owned())),
+        "every skipped poll names the ready task: {named:?}"
+    );
+    set(None).await;
+    c.request.operation_id = Uuid::new_v4();
+    let level = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let level = offered_on(&c).await;
+        assembled(&c).await;
+        level
+    })
+    .await
+    .expect("a released routed task with an eligible idle node is offered within one poll");
+    assert_eq!(level, LEVEL);
+    assert!(
+        !decisions()
+            .iter()
+            .any(|(_, reason)| reason == "project_paused"),
+        "released, the task is no longer skipped"
+    );
+}
+
 #[tokio::test]
 async fn unrouted_task_is_not_offered_when_routing_is_on_and_is_offered_when_off() {
     let mut c = setup().await;
@@ -238,6 +280,24 @@ async fn a_waiting_task_at_the_head_does_not_hide_the_ready_tasks_behind_it() {
         "the task on the second page waits for a route too"
     );
     assert!(wanted.contains(&c.env.lineage.task_id) && wanted.contains(&c.second_task));
+}
+
+/// A released head task can be offered again immediately. The next poll
+/// still reaches the eligible task on page two before repeating the head.
+#[tokio::test]
+async fn successful_head_offer_yields_to_the_next_ready_page() {
+    let c = setup().await;
+    c.mode.store(11, Ordering::SeqCst);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    let first = page.offers.remove(0).offered.offer;
+    assert_eq!(first.manifest.bindings.task_id, c.env.lineage.task_id);
+    fail_and_release(&c, first.binding.attempt_id).await;
+    assert_eq!(offered_task(&c).await, c.second_task);
 }
 
 /// Tasks recorded as waiting for a route.
@@ -619,7 +679,7 @@ async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() 
 async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_routes() {
     for source in ["owner", "router"] {
         let c = two_provider_capacity_case().await;
-        let legacy = json!({"c":"standard-high","h":["opencode"],"p":["fixture-a"],"pf":[],
+        let legacy = json!({"c":"standard-high","h":[roles::HARNESS],"p":["fixture-a"],"pf":[],
             "l":null,"i":"pinned","d":null,"s":source,"n":1});
         *c.metadata.lock().unwrap() = json!({"aq:route": legacy});
         limits(&c, 0, 1).await;
@@ -628,6 +688,196 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
         assert_eq!(holds(&c).await, 0);
         assert_eq!(skips(&c).await, 0);
     }
+}
+
+/// A current owner route (`task.route.set` stores `i: any`) limits the harnesses: the
+/// scheduler uses the routed harness when it has room, waits for its full cell, or
+/// reports that no node advertises the harnesses the route requires.
+#[tokio::test]
+async fn provider_capacity_honors_a_current_owner_harness_route() {
+    use aq_swarm_settings::admission::{CEILING, HARNESS_UNAVAILABLE};
+
+    let owner = |harnesses: &[&str]| json!({"c":"standard-high","h":harnesses,"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    let c = two_provider_capacity_case().await;
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner(&["claude"])});
+    limits(&c, 1, 1).await;
+    provider_offer(&c, "anthropic", "model-b").await;
+    drop(c);
+
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pool = &c.env.env.pool;
+    let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let capacity = format!("/api/projects/{project}/admission-capacity");
+    let read = async |path: &str| {
+        let (status, body) =
+            crate::common::selection::call(&c.env.env.app, path, None, "owner@localhost").await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+
+    // Occupy the only slot in the Gemini provider/class cell from a separate node.
+    limits(&c, 1, 1).await;
+    let node = crate::common::sealed::node(pool).await;
+    let reservation = Uuid::new_v4();
+    sqlx::query("INSERT INTO manual_agent_sessions(id,actor_id,node_id,project_id,spec,status,stage,created_at_ms,updated_at_ms) VALUES($1,$2,$3,$4,$5,'preparing','Preparing',1,1)")
+        .bind(reservation).bind(c.env.actor).bind(node).bind(project)
+        .bind(json!({"provider":"fixture-a","intelligence_class":"standard-high"}))
+        .execute(pool).await.unwrap();
+
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner(&["opencode", "antigravity"])});
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert_eq!(attempts(&c).await, 0);
+    let missing = read(&work).await;
+    assert_eq!(
+        missing["data"]["readiness"]["state"], "waiting",
+        "{missing}"
+    );
+    let reason = &missing["data"]["readiness"]["reasons"][0];
+    assert_eq!(reason["code"], HARNESS_UNAVAILABLE);
+    assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
+    assert_eq!(read(&capacity).await["candidate_count"], 0);
+    assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
+
+    let wait = async || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT observed_at_ms,expires_at_ms FROM swarm_waiting WHERE task_id=$1",
+        )
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let parked = wait().await;
+    assert_eq!(parked.1, i64::MAX);
+    for _ in 0..3 {
+        c.request.operation_id = Uuid::new_v4();
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(offered(&body).is_empty(), "{body}");
+        assembled(&c).await;
+        assert_eq!(wait().await, parked);
+        let polled = decisions();
+        assert!(!polled.is_empty(), "the scheduler ran");
+        assert!(polled.iter().all(|(id, _)| *id != Some(task)), "{polled:?}");
+    }
+
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner(&[roles::HARNESS])});
+    c.request.operation_id = Uuid::new_v4();
+    assert_capacity_wait(&c).await;
+    let full = read(&work).await;
+    assert_eq!(full["data"]["readiness"]["reasons"][0]["code"], CEILING);
+    assert!(decisions().contains(&(Some(task), "admission_wait".into())));
+
+    sqlx::query("UPDATE manual_agent_sessions SET status='stopped',stopped_at_ms=2 WHERE id=$1")
+        .bind(reservation)
+        .execute(pool)
+        .await
+        .unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "fixture-a", "model-a").await;
+    let wait: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_waiting WHERE task_id=$1)")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!wait, "placement clears the previous capacity wait");
+}
+
+#[tokio::test]
+async fn routed_harness_wait_wakes_when_enrolled_node_advertises_harness() {
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (pool, node, task) = (&c.env.env.pool, c.env.env.node, c.env.lineage.task_id);
+    let expected = vec![roles::HARNESS.to_owned()];
+    let route = json!({"c":"standard-high","h":expected,"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    *c.metadata.lock().unwrap() = json!({"aq:route": route});
+
+    let read_inventory = "SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1";
+    let inventory: Value = sqlx::query_scalar(read_inventory)
+        .bind(node)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut unrelated = inventory.clone();
+    unrelated["harnesses"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|h| h["harness"] != roles::HARNESS);
+    let advertise = async |snapshot: &Value| {
+        sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+            .bind(node)
+            .bind(snapshot)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let mut empty = inventory.clone();
+    empty["harnesses"] = json!([]);
+    advertise(&empty).await;
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    let parked = async || {
+        aq_swarm_settings::admission::parked_harnesses(pool, &[task])
+            .await
+            .unwrap()
+    };
+    assert_eq!(parked().await.get(&task), Some(&expected));
+
+    advertise(&unrelated).await;
+    assert_eq!(
+        parked().await.get(&task),
+        Some(&expected),
+        "unrelated inventory leaves the task parked"
+    );
+
+    // Enrollment: a new node's first inventory advertises the harness.
+    let enrolled = crate::common::sealed::node(pool).await;
+    sqlx::query("INSERT INTO intelligence_node_snapshots(node_id,boot_id,sequence,revision,snapshot) VALUES($1,$2,1,1,$3)")
+        .bind(enrolled).bind(Uuid::new_v4()).bind(&inventory)
+        .execute(pool).await.unwrap();
+    assert!(
+        parked().await.is_empty(),
+        "a newly enrolled node's matching inventory wakes the task at commit"
+    );
+    // Woken, the task is evaluated again. This node cannot serve it, but the
+    // enrolled node can, so it is not parked again.
+    decisions();
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&c).await;
+    let polled = decisions();
+    assert!(polled.iter().any(|(id, _)| *id == Some(task)), "{polled:?}");
+    assert!(parked().await.is_empty(), "{polled:?}");
+    // Once the enrolled node is revoked no node advertises the harness again.
+    sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
+        .bind(enrolled)
+        .execute(pool)
+        .await
+        .unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert_eq!(parked().await.get(&task), Some(&expected));
+
+    // A capability update of an enrolled node wakes the task and admits it.
+    advertise(&inventory).await;
+    assert!(
+        parked().await.is_empty(),
+        "matching inventory wakes the task at commit"
+    );
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "fixture-a", "model-a").await;
 }
 
 #[tokio::test]

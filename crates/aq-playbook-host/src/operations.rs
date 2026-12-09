@@ -34,6 +34,75 @@ fn interval_events<S: Storage>(engine: &Engine<S>, now_ms: i64) -> Result<Value,
         .map_err(runner_error)?;
     Ok(serde_json::json!(count))
 }
+/// The operations in the engine's recovery queue (dispatched or unknown, or
+/// a cancellation whose answer was lost) that a run waits on.
+fn waiting(state: &runner::State) -> BTreeSet<String> {
+    let Some(scopes) = state.indexes.effects.get(EffectQueueKind::Recovery.key()) else {
+        return BTreeSet::new();
+    };
+    scopes
+        .values()
+        .flatten()
+        .filter(|id| matches!(recovered(state, id), Recovered::Waiting(_)))
+        .cloned()
+        .collect()
+}
+/// The most unresolved operations a recovery report names.
+const UNRESOLVED_LISTED: usize = 8;
+/// What recovery did to each operation a run waited on before it ran
+/// (`before`, from [`waiting`]), judged on the engine state after it.
+fn recovery_report(before: &BTreeSet<String>, after: &runner::State, attempted: usize) -> Value {
+    let (mut reconciled, mut requeued, mut waiting) = (0, 0, 0);
+    let mut unresolved = Vec::new();
+    for id in before {
+        match recovered(after, id) {
+            Recovered::Advanced => reconciled += 1,
+            Recovered::Requeued => requeued += 1,
+            Recovered::Waiting(intent) => {
+                waiting += 1;
+                if unresolved.len() < UNRESOLVED_LISTED {
+                    let reason = intent.reason.as_deref().unwrap_or("no outcome recorded");
+                    unresolved.push(serde_json::json!({
+                        "operation": intent.id,
+                        "run": intent.run,
+                        "command": intent.command.name,
+                        "status": intent.status,
+                        "reason": reason.chars().take(200).collect::<String>(),
+                    }));
+                }
+            }
+        }
+    }
+    serde_json::json!({"reconciled":reconciled,"requeued":requeued,"attempted":attempted,
+        "unresolved_count":waiting,"unresolved":unresolved})
+}
+enum Recovered<'a> {
+    /// Answered, accepted with a live handle, retired, or its completion is
+    /// ready for the next drive: its run moves on.
+    Advanced,
+    /// Prepared again: the next drive dispatches it once more.
+    Requeued,
+    /// Still dispatched or unknown, and its run still waits on it.
+    Waiting(&'a Intent),
+}
+fn recovered<'a>(state: &'a runner::State, id: &str) -> Recovered<'a> {
+    let Some(intent) = state.intents.get(id) else {
+        return Recovered::Advanced;
+    };
+    let waits = state.runs.get(&intent.run).is_some_and(|run| {
+        !run.status.terminal()
+            && matches!(&run.pending, Some(runner::Pending::Effect { intent: pending }) if pending == id)
+    });
+    match intent.status {
+        IntentStatus::Prepared => Recovered::Requeued,
+        IntentStatus::Dispatched | IntentStatus::Unknown
+            if waits && !state.indexes.completion_ready.contains(id) =>
+        {
+            Recovered::Waiting(intent)
+        }
+        _ => Recovered::Advanced,
+    }
+}
 fn retryable_plugin(intent: &Intent, now_ms: i64) -> bool {
     intent.deadline_at_ms > now_ms
         && !intent.cancel_requested
@@ -144,6 +213,7 @@ impl Request {
     fn available(&self, shared: &Shared) -> bool {
         if let Request::Activate { artifact, .. }
         | Request::ActivateAt { artifact, .. }
+        | Request::RestoreActivate { artifact, .. }
         | Request::ConfigureBinding { artifact, .. } = self
             && shared
                 .stale_artifacts
@@ -210,6 +280,10 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let state = self.engine.snapshot().map_err(engine_error)?;
         json(state.bindings.get(name).ok_or(Error::Invalid)?)
     }
+    fn artifact(&self, digest: &str) -> Result<Value, Error> {
+        let state = self.engine.snapshot().map_err(engine_error)?;
+        json(state.artifacts.get(digest))
+    }
     fn runs(&self, after: Option<String>, limit: usize) -> Result<Value, Error> {
         json(
             self.engine
@@ -234,6 +308,40 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 .map_err(engine_error)?,
         };
         Ok(Value::Null)
+    }
+    /// Install `artifacts` and activate `target` in one owner step. The
+    /// engine disposes of an unreferenced artifact outside its per-source
+    /// rollback window in the install's own commit, and an artifact it
+    /// disposed of before ranks below every recorded activation of its
+    /// source; so the window is widened for this step and the stored policy
+    /// written back after it, whatever the outcome. The activation makes the
+    /// target the newest of its source, inside the window again. A stop in
+    /// between leaves the wider window until the next open writes the
+    /// configured `artifact_keep` back.
+    fn restore(
+        &self,
+        artifacts: Vec<Artifact>,
+        target: Activation,
+        at: Option<i64>,
+    ) -> Result<Value, Error> {
+        let state = self.engine.snapshot().map_err(engine_error)?;
+        let policy = state.retention.policy.clone();
+        let keep = state.artifacts.len().saturating_add(artifacts.len()) + 1;
+        let wide = runner::RetentionPolicy {
+            artifact_keep: policy.artifact_keep.max(keep),
+            ..policy.clone()
+        };
+        self.engine
+            .set_retention_policy(wide)
+            .map_err(engine_error)?;
+        let result = artifacts
+            .into_iter()
+            .try_for_each(|a| install(self.engine, self.shared, a).map(|_| ()))
+            .and_then(|()| self.activate(target, at));
+        let restored = self.engine.set_retention_policy(policy);
+        let value = result?;
+        restored.map_err(engine_error)?;
+        Ok(value)
     }
     fn configure(
         &self,
@@ -311,16 +419,26 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         cancel_effect(self.engine, self.host, now_ms)?;
         Ok(Value::Null)
     }
+    /// The engine's own recovery of its dispatched and unknown operations.
+    /// `reconciled` counts only the operations that recovery moved on: the
+    /// engine's own count is of attempts, including one whose outcome stayed
+    /// unknown (task 5d1e2f30). `requeued` are dispatched again by the next
+    /// drive; `unresolved` names the first few still waiting and why.
     fn recover(&mut self, now_ms: i64) -> Result<Value, Error> {
-        Ok(
-            serde_json::json!({"reconciled":self.engine.recover(self.host,now_ms).map_err(engine_error)?}),
-        )
+        let before = waiting(&self.engine.snapshot().map_err(engine_error)?);
+        let attempted = self
+            .engine
+            .recover(self.host, now_ms)
+            .map_err(engine_error)?;
+        let after = self.engine.snapshot().map_err(engine_error)?;
+        Ok(recovery_report(&before, &after, attempted))
     }
 
     fn run(&mut self, request: Request) -> Result<Value, Error> {
         match request {
             Inspect { query } => self.inspect(query),
             Binding { binding } => self.binding(&binding),
+            InstalledArtifact { digest } => self.artifact(&digest),
             Runs { after, limit } => self.runs(after, limit),
             EventStatus { event_key } => event_status(self.engine, &event_key),
             Admission { key } => self.admission(&key),
@@ -329,12 +447,13 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
             ReconcileDelivery {
                 intents,
                 scan_after,
+                queue_after,
                 now_ms,
             } => reconcile_delivery(
                 self.engine,
                 self.host,
                 &intents,
-                scan_after.as_deref(),
+                (scan_after.as_deref(), queue_after.as_deref()),
                 now_ms,
             ),
             Cancel { run, now_ms } => self.cancel(&run, now_ms),
@@ -350,6 +469,17 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 authority,
                 now_ms,
             } => self.activate(Activation::new(binding, artifact, authority), Some(now_ms)),
+            RestoreActivate {
+                artifacts,
+                binding,
+                artifact,
+                authority,
+                now_ms,
+            } => self.restore(
+                artifacts,
+                Activation::new(binding, artifact, authority),
+                now_ms,
+            ),
             ConfigureBinding {
                 binding,
                 artifact,

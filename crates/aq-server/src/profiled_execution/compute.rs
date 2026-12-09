@@ -7,13 +7,14 @@ use crate::{
     },
 };
 use aq_admission::LaunchBinding;
+use aq_machine_control::slots::{self, HELD_SLOT_DIAGNOSIS_FORMAT};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 enum Occupancy {
     Busy,
-    /// Released without a typed witness: a lost release or a parked predecessor.
-    LostRelease,
+    /// Released by a durable record that the SQL reuse guard verifies.
+    DurableRelease,
     Stopped(serde_json::Value),
 }
 
@@ -24,7 +25,7 @@ pub(crate) enum Pins {
     Slot(u32),
 }
 
-const HELD: &str = "SELECT a.attempt_id,a.kind,l.launch_binding FROM execution_attempts a LEFT JOIN profiled_launches l USING(attempt_id)";
+const HELD: &str = "FROM execution_attempts a LEFT JOIN profiled_launches l USING(attempt_id)";
 const RELEASED: &str = "EXISTS(SELECT 1 FROM execution_attempt_compute c WHERE c.attempt_id=a.attempt_id AND c.released)";
 
 /// Caller owns the current enrolled-node lock. Bound work and fail closed when
@@ -38,29 +39,35 @@ pub(crate) async fn busy_locked(
     node: Uuid,
     pinned: Pins,
 ) -> Result<bool, AppError> {
-    let stored = aq_machine_control::slots::available(tx)
+    let version = slots::schema_version(tx)
         .await
         .map_err(crate::machine_api::mapped)?;
-    let occupants = if stored {
-        format!(
-            "{HELD} WHERE a.node_id=$1 AND a.holds_task AND NOT {RELEASED} ORDER BY a.attempt_id LIMIT 1025 FOR UPDATE OF a"
-        )
+    let stored = version >= 135;
+    let diagnosed = if version >= HELD_SLOT_DIAGNOSIS_FORMAT {
+        "EXISTS(SELECT 1 FROM held_slot_stop_proofs p WHERE p.attempt_id=a.attempt_id)"
     } else {
-        format!(
-            "{HELD} WHERE a.node_id=$1 AND a.holds_task ORDER BY a.attempt_id LIMIT 1025 FOR UPDATE OF a"
-        )
+        "false"
     };
-    let rows = sqlx::query(&occupants)
-        .bind(node)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|_| AppError::Internal)?;
+    let occupants =
+        format!("SELECT a.attempt_id,a.kind,l.launch_binding,{diagnosed} AS diagnosed {HELD}");
+    let unreleased = if stored {
+        format!("AND NOT {RELEASED}")
+    } else {
+        String::new()
+    };
+    let rows = sqlx::query(&format!(
+        "{occupants} WHERE a.node_id=$1 AND a.holds_task {unreleased} ORDER BY a.attempt_id LIMIT 1025 FOR UPDATE OF a"
+    ))
+    .bind(node)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| AppError::Internal)?;
     let slot = match pinned {
         Pins::All => None,
         Pins::Slot(slot) => Some(slot as i32),
     };
     let released = if stored {
-        sqlx::query(&format!("{HELD} LEFT JOIN execution_attempt_slots s USING(attempt_id) WHERE a.node_id=$1 AND a.holds_task AND {RELEASED} AND ($2::INTEGER IS NULL OR s.slot IS NULL OR s.slot=$2) ORDER BY a.attempt_id LIMIT 1025"))
+        sqlx::query(&format!("{occupants} LEFT JOIN execution_attempt_slots s USING(attempt_id) WHERE a.node_id=$1 AND a.holds_task AND {RELEASED} AND ($2::INTEGER IS NULL OR s.slot IS NULL OR s.slot=$2) ORDER BY a.attempt_id LIMIT 1025"))
             .bind(node)
             .bind(slot)
             .fetch_all(&mut **tx)
@@ -81,7 +88,7 @@ pub(crate) async fn busy_locked(
     {
         match occupancy_locked(tx, node, row, lock).await? {
             Occupancy::Busy => busy = true,
-            Occupancy::LostRelease => {}
+            Occupancy::DurableRelease => {}
             Occupancy::Stopped(pin) => {
                 pins.insert(row.get::<Uuid, _>("attempt_id").to_string(), pin);
             }
@@ -105,6 +112,13 @@ async fn occupancy_locked(
 ) -> Result<Occupancy, AppError> {
     if row.get::<String, _>("kind") != "profiled_v1" {
         return Ok(Occupancy::Busy);
+    }
+    if row.get::<bool, _>("diagnosed") {
+        return Ok(if lock {
+            Occupancy::Busy
+        } else {
+            Occupancy::DurableRelease
+        });
     }
     let id: Uuid = row.get("attempt_id");
     let Some(binding) = row.get::<Option<serde_json::Value>, _>("launch_binding") else {
@@ -136,12 +150,12 @@ async fn occupancy_locked(
     };
     // A lost release frees compute while B4 can retain the task.
     if receipt.id.as_str().starts_with("aq.lost-attempt-release/") {
-        return Ok(Occupancy::LostRelease);
+        return Ok(Occupancy::DurableRelease);
     }
     // H5: a retained parked predecessor with its own stopped-writer proof keeps
     // its task claim and open wait but no compute (0230, SQL-only proof).
     if crate::hibernation::parked_stopped_locked(tx, id, node).await? {
-        return Ok(Occupancy::LostRelease);
+        return Ok(Occupancy::DurableRelease);
     }
     let pin =
         super::results::compute_stop_locked(tx, node, &binding, grant.grant_id, receipt).await?;
@@ -165,13 +179,13 @@ pub(crate) async fn free_locked(
     slot: u32,
 ) -> Result<bool, AppError> {
     let busy = busy_locked(tx, node, Pins::Slot(slot)).await?;
-    if !aq_machine_control::slots::available(tx)
+    if !slots::available(tx)
         .await
         .map_err(crate::machine_api::mapped)?
     {
         return Ok(slot == 1 && !busy);
     }
-    aq_machine_control::slots::poll_free(tx, node, slot)
+    slots::poll_free(tx, node, slot)
         .await
         .map_err(crate::machine_api::mapped)
 }

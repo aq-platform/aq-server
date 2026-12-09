@@ -92,6 +92,184 @@ async fn opening() -> Recovery {
     }
 }
 
+#[tokio::test]
+async fn an_ordinary_delivery_reads_publishes_and_settles_after_restart() {
+    let mut r = opening().await;
+    for _ in 0..40 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert!(r.checking().await.is_some());
+    let publications = r.publications().await;
+    assert_eq!(publications.len(), 1);
+    let publication = &publications[0];
+    assert_eq!(publication.status, "published");
+    assert_eq!(
+        r.dispatched(r.original.result_id).await,
+        [publication.operation]
+    );
+    let run = &publication.run;
+    let effects = r.effects(run).await;
+    let read = effects
+        .iter()
+        .find(|effect| effect.command == "work.read")
+        .unwrap();
+    assert_eq!(read.status, "completed");
+    let namespace = &r.h.service.namespace;
+    let read_operation: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM playbook_effects WHERE namespace_id=$1 AND generation=$2
+         AND run_id=$3 AND intent_id=$4 AND command_name='work.read' AND status='observed'",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(run)
+    .bind(&read.id)
+    .fetch_one(&r.h.pool().await)
+    .await
+    .unwrap();
+    assert!(r.settled().is_empty());
+
+    r.driver.stop().await.unwrap();
+    r.driver = reopen_driver(&r.h).await;
+    r.driver.recover().await.unwrap();
+    *r.fake.checks.lock().unwrap() = (aq_delivery::ChecksState::Passed, vec![]);
+    let poll = aq_role_settings::delivery::DeliveryLimits::default().github_poll_interval_ms;
+    r.h.later(poll as i64);
+    r.until("the original run completes delivery", |runs| {
+        runs.iter()
+            .any(|item| &item.id == run && item.outcome.as_deref() == Some("delivered"))
+    })
+    .await;
+    assert_eq!(r.settled(), [("complete".into(), r.original.result_id)]);
+    assert_eq!(r.pushes().len(), 1);
+    assert_eq!(r.opened(), 1);
+    assert_eq!(r.publications().await.len(), 1);
+    assert_eq!(
+        r.dispatched(r.original.result_id).await,
+        [publication.operation]
+    );
+    let (settle_intent, settle_effect): (String, Uuid) = sqlx::query_as(
+        "SELECT intent_id,operation_id FROM playbook_effects
+         WHERE namespace_id=$1 AND generation=$2 AND run_id=$3
+         AND command_name='work.complete' AND status='completed'",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(run)
+    .fetch_one(&r.h.pool().await)
+    .await
+    .unwrap();
+    println!(
+        "delivery run={run} read_intent={} read_effect={read_operation} publication_effect={} settlement_intent={settle_intent} settlement_effect={settle_effect}",
+        read.id, publication.operation
+    );
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second_push() {
+    use aq_delivery::retained_publication as publication;
+    let r = opening().await;
+    let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms as i64;
+    *r.fake.publication_transport_lost.lock().unwrap() = true;
+    r.fake.branch_head.lock().unwrap().clear();
+    r.until("the first run loses the publication response", |runs| {
+        runs.len() == 1 && runs[0].status == "completed"
+    })
+    .await;
+    let publications = r.operations("branch.publish").await;
+    assert_eq!(publications.len(), 1);
+    let (original, status) = &publications[0];
+    assert_eq!(status, "refused");
+    assert_eq!(r.pushes().len(), 1);
+    assert!(r.published_without_pull_request().await.is_none());
+
+    // AQ Git's acknowledgment survived the lost response. A later journal
+    // read records the receipt while the original host operation stays refused.
+    *r.fake.publisher_receipt.lock().unwrap() = Some(*original);
+    let pool = r.h.pool().await;
+    let revision: String =
+        sqlx::query_scalar("SELECT report_digest FROM profiled_result_reports WHERE report_id=$1")
+            .bind(r.original.result_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let target = default_target();
+    let identity = publication::identity(
+        &pool,
+        r.original.project_id,
+        r.original.result_id,
+        &revision,
+        target.git.repository_id,
+    )
+    .await
+    .unwrap();
+    let delivery = Delivery::new(r.fake.clone(), r.fake.clone());
+    let evidence = publication::reconcile(
+        &pool,
+        &delivery,
+        &target,
+        &identity,
+        Uuid::new_v4(),
+        *original,
+        r.h.f.actor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(evidence["observation"]["receipt"], "original_journal");
+    assert_eq!(r.operations("branch.publish").await, publications);
+    let wait = r.task_read().await;
+    assert_eq!(
+        wait["reason_code"], "published_without_pull_request",
+        "{wait}"
+    );
+    assert!(
+        wait["message"]
+            .as_str()
+            .unwrap()
+            .contains(&original.to_string())
+    );
+
+    // A transient forge validation failure during replay cannot undo the
+    // publication, even when its ref read is temporarily empty.
+    *r.fake.open_validation_failed.lock().unwrap() = true;
+    r.h.later(repeat);
+    r.until(
+        "the retry finishes with the forge validation failure",
+        |runs| runs.len() == 2 && runs.iter().all(|run| run.status == "completed"),
+    )
+    .await;
+    let output: Value = sqlx::query_scalar(
+        "SELECT output FROM playbook_host_operations
+         WHERE command_name='pull_request.open' AND subject_id=$1",
+    )
+    .bind(r.task.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(output, json!({"reason":"unreachable"}));
+    assert!(r.published_without_pull_request().await.is_some());
+
+    // The next delivery run opens the PR from the same publication.
+    *r.fake.open_validation_failed.lock().unwrap() = false;
+    *r.fake.branch_head.lock().unwrap() = oid('a');
+    r.h.later(repeat);
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert!(r.checking().await.unwrap().contains("PR #7"));
+    assert_eq!(r.opened(), 1);
+    assert_eq!(r.pushes().len(), 1);
+    assert_eq!(r.dispatched(r.original.result_id).await, [*original]);
+    assert!(r.published_without_pull_request().await.is_none());
+    r.driver.stop().await.unwrap();
+}
+
 /// Criteria 1 and 2 (and the recovery of criterion 3 on the ordinary timer):
 /// the publication completes `published` after its run stopped waiting for it.
 /// The next run of the same result reuses that publication without a second

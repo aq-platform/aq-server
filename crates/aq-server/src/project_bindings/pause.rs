@@ -181,14 +181,18 @@ async fn set(
         }
         return Ok(row.get("response"));
     }
-    let old: Option<Option<Value>> = sqlx::query_scalar(
-        "SELECT paused FROM project_execution_bindings WHERE project_id=$1 FOR UPDATE",
-    )
+    let old: Option<(Option<Value>, bool)> = sqlx::query_as(&format!(
+        "SELECT paused,NOT ({}) FROM project_execution_bindings b WHERE project_id=$1 FOR UPDATE",
+        super::delete::NOT_DELETED
+    ))
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
-    let old = old.ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    let (old, deleted) = old.ok_or_else(|| AppError::NotFound("project not found".into()))?;
+    if deleted {
+        return Err(conflict(super::delete::DELETED));
+    }
     let operations: i64 = sqlx::query_scalar("SELECT count(*) FROM project_execution_operations")
         .fetch_one(&mut *tx)
         .await
