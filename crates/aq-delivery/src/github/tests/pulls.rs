@@ -191,6 +191,46 @@ async fn the_merged_task_pull_request_is_found_by_reads_only() {
     drop(mock);
 }
 
+#[tokio::test]
+async fn a_numbered_delivery_pr_preserves_merge_metadata_and_requires_both_repositories() {
+    let (app, mock) = ready().await;
+    let recovery = |head_repo: &str, base_repo: &str| {
+        pull(
+            555,
+            json!({
+                "state": "closed", "merged": true, "merge_commit_sha": "e".repeat(40),
+                "head": {"ref": "recover/d1bdd28e", "sha": moved(), "repo": {"full_name": head_repo}},
+                "base": {"ref": "main", "sha": "c".repeat(40), "repo": {"full_name": base_repo}}
+            }),
+        )
+    };
+    mock.reply(200, vec![], recovery("acme/widgets", "Acme/widgets"));
+    let pr = app
+        .delivery_pull_request(&repo(), 555)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.pull_request.state, PullRequestState::Merged);
+    assert_eq!(pr.pull_request.number, 555);
+    assert_eq!(pr.head_branch, "recover/d1bdd28e");
+    assert_eq!(pr.merge_sha, Some("e".repeat(40)));
+    mock.reply(200, vec![], recovery("fork/widgets", "Acme/widgets"));
+    assert!(
+        app.delivery_pull_request(&repo(), 555)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    mock.reply(200, vec![], recovery("Acme/widgets", "Acme/other"));
+    assert!(
+        app.delivery_pull_request(&repo(), 555)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(requests(&mock), vec![req("GET", "/pulls/555"); 3]);
+}
+
 /// Task 27bbf312: the merged pull requests that carry a commit, from any
 /// branch; one into another base and an unmerged one are not integrations.
 #[tokio::test]
@@ -459,3 +499,72 @@ async fn assert_invalid_open(app: &GitHubApp, mock: &Mock) {
 
 mod checks;
 mod merges;
+
+/// `pull_request.dequeue`: a queued pull request is taken out by its node ID;
+/// one without a queue entry is left alone; an App without the permission is
+/// refused with GitHub's answer and nothing else is sent.
+#[tokio::test]
+async fn dequeue_removes_only_a_queued_pull_request() {
+    let entry = |state: Option<&str>, merged: bool| {
+        json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": merged,
+            "mergeQueueEntry": state.map(|s| json!({"state": s}))}}}})
+    };
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(Some("AWAITING_CHECKS"), false));
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "AWAITING_CHECKS"}}}}),
+    );
+    assert!(app.dequeue(&repo(), 615).await.unwrap());
+    assert_eq!(requests(&mock), [graphql(), graphql()]);
+    let bodies: Vec<Value> = mock.seen().iter().skip(1).map(|s| s.body.clone()).collect();
+    assert_eq!(
+        bodies[0]["variables"],
+        json!({"owner": "Acme", "name": "widgets", "number": 615})
+    );
+    assert!(
+        bodies[1]["query"]
+            .as_str()
+            .unwrap()
+            .contains("dequeuePullRequest(input:{id:$id})")
+    );
+    assert_eq!(bodies[1]["variables"], json!({"id": "PR_615"}));
+    assert_eq!(mock.seen()[1].headers["authorization"], "Bearer ghs_pulls");
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(None, false));
+    assert!(!app.dequeue(&repo(), 615).await.unwrap());
+    assert_eq!(requests(&mock), [graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(None, true));
+    assert!(matches!(
+        app.dequeue(&repo(), 615).await,
+        Err(GitHubApiError::Invalid { message }) if message.contains("already merged")
+    ));
+    assert_eq!(requests(&mock), [graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], entry(Some("QUEUED"), false));
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": null, "errors": [{"type": "FORBIDDEN",
+            "message": "Resource not accessible by integration"}]}),
+    );
+    let error = app.dequeue(&repo(), 615).await.unwrap_err();
+    assert!(matches!(error, GitHubApiError::Invalid { .. }), "{error:?}");
+    assert_eq!(requests(&mock), [graphql(), graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"repository": {"pullRequest": null}}}),
+    );
+    assert_eq!(
+        app.dequeue(&repo(), 615).await.unwrap_err(),
+        GitHubApiError::NotFound
+    );
+}

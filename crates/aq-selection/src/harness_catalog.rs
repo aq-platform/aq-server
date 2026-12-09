@@ -59,3 +59,93 @@ impl OpenCodeRoute {
         }
     }
 }
+
+pub const ANTIGRAVITY_VERSION: &str = "1.5.25";
+pub const ANTIGRAVITY_ADAPTER: &str = "aq.antigravity-result-local-adapter";
+pub const ANTIGRAVITY_ARCHIVE_URL: &str = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz";
+pub const ANTIGRAVITY_ARCHIVE_SHA256: &str =
+    "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210";
+pub const ANTIGRAVITY_ARCHIVE_MEMBER: &str = "antigravity";
+pub const ANTIGRAVITY_BINARY_SHA256: &str =
+    "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449";
+pub const ANTIGRAVITY_INSTALL_PATH: &str = "/opt/aq/harnesses/antigravity/agy";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AntigravityError {
+    #[error("antigravity_version_unqualified")]
+    Version,
+    #[error("antigravity_adapter_unqualified")]
+    Adapter,
+    #[error("antigravity_confinement_unqualified")]
+    Confinement,
+    #[error("antigravity_model_unqualified")]
+    Model,
+    #[error("antigravity_route_unqualified")]
+    Route,
+}
+pub fn validate_antigravity(h: &InstalledHarness) -> Result<(), AntigravityError> {
+    if h.cli_version != ANTIGRAVITY_VERSION {
+        return Err(AntigravityError::Version);
+    }
+    if h.adapter.id.as_str() != ANTIGRAVITY_ADAPTER {
+        return Err(AntigravityError::Adapter);
+    }
+    if !h
+        .capabilities
+        .iter()
+        .any(|c| c.id.as_str() == "aq.harness.container-confinement" && c.version == 1)
+        || h.capabilities
+            .iter()
+            .any(|c| c.id.as_str() == "aq.harness.confined-worktree")
+    {
+        return Err(AntigravityError::Confinement);
+    }
+    Ok(())
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AntigravityRoute {
+    GeminiApiProxy,
+}
+impl AntigravityRoute {
+    pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, AntigravityError> {
+        match (provider, kind) {
+            ("google", CredentialKind::ApiKey) => Ok(Self::GeminiApiProxy),
+            _ => Err(AntigravityError::Route),
+        }
+    }
+}
+pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
+    if ANTIGRAVITY_MODELS.contains(&model) {
+        Ok(())
+    } else {
+        Err(AntigravityError::Model)
+    }
+}
+pub const ANTIGRAVITY_MODELS: [&str; 25] = [
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-4-argon-high",
+    "gemini-4-argon-medium",
+    "gemini-4-argon-low",
+    "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low",
+    "gemini-3.7-flash-high",
+    "gemini-3.7-flash-medium",
+    "gemini-3.7-flash-low",
+    "gemini-3.6-flash-high",
+    "gemini-3.6-flash-medium",
+    "gemini-3.6-flash-low",
+    "gemini-3.1-pro-high",
+    "gemini-3.1-pro-low",
+];

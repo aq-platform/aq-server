@@ -71,6 +71,75 @@ async fn attest(held: &Held, pool: &sqlx::PgPool, head: &str, exit: i32) {
         .unwrap();
 }
 
+/// Task 25a7152b (#557) landed before later edits to its original paths.
+#[tokio::test]
+async fn task_25a7152b_releases_the_changed_head_hold_after_protected_main_ci() {
+    use aq_delivery::commands::PR_HEAD_HOLD;
+
+    let held = Box::pin(granted()).await;
+    path_proof::history(
+        &held,
+        path_proof::LaterPath::Edited,
+        path_proof::Evidence::Complete,
+    );
+    held.refused(
+        held.receipt(Uuid::new_v4(), 0),
+        "an original path changed on published main",
+    )
+    .await;
+    let env = &held.env;
+    let pool = authorize(&held).await;
+    let task = env.f.selection.lineage.task_id;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held',$3,$4)",
+    )
+    .bind(env.report.report_id)
+    .bind(task)
+    .bind(PR_HEAD_HOLD)
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    held.git.contains.store(false, Ordering::SeqCst);
+    sweep(&held).await;
+    assert_eq!(held.decision().await.as_deref(), Some("held"));
+    assert_eq!(held.receipts().await, 0);
+    assert!(env.holds_task().await);
+
+    held.git.contains.store(true, Ordering::SeqCst);
+    attest(&held, &pool, MAIN, 1).await;
+    sweep(&held).await;
+    assert_eq!(held.receipts().await, 0);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    assert!(env.holds_task().await);
+
+    env.f.time.fetch_add(1, Ordering::SeqCst);
+    attest(&held, &pool, MAIN, 0).await;
+    sweep(&held).await;
+    let evidence: Value =
+        sqlx::query_scalar("SELECT evidence FROM delivery_ancestry_receipts WHERE report_id=$1")
+            .bind(env.report.report_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(evidence["original_head"], held.head);
+    assert_eq!(evidence["published_head"], MAIN);
+    assert_eq!(evidence["ancestry_basis"], PR_HEAD_HOLD);
+    assert!(evidence["patches"].is_null());
+    assert_eq!(held.decision().await.as_deref(), Some("completed"));
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
+}
+
 #[tokio::test]
 async fn supervisor_refreshes_no_grant_main_and_recovers_with_exact_ci() {
     let case = Box::pin(retained::NamedMain::new()).await;
@@ -221,13 +290,13 @@ async fn supervisor_reuses_exact_attestation_and_recovers_a_lost_graph_answer() 
     assert_eq!(lookups[0]["idempotency_key"], written["idempotency_key"]);
 }
 
-struct Forge {
-    head: Arc<Mutex<String>>,
-    status_head: Arc<Mutex<String>>,
+pub(super) struct Forge {
+    pub(super) head: Arc<Mutex<String>>,
+    pub(super) status_head: Arc<Mutex<String>>,
     check_reads: Arc<AtomicUsize>,
 }
 
-async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
+pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     use aq_delivery::github::{DeliveryConfig, GitHubAppConfig, Installation};
     use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::LineEnding};
     let source = admitted(&held.env).await;
@@ -650,6 +719,9 @@ impl AdmissionListeners {
             self.http
                 .post(format!("{}/v1/worker/diagnostics", self.worker))
                 .bearer_auth(credential)
+                .header("x-aq-receiver-id", "hosted")
+                .header("x-aq-receiver-version", "2")
+                .header("x-aq-receiver-features", "receiver_update_v1")
                 .json(&body),
         )
         .await
@@ -851,12 +923,15 @@ async fn admission_relief() {
     assert!(!env.holds_task().await);
     assert_eq!(held.decision().await.as_deref(), Some("completed"));
     assert_eq!(held.receipts().await, 1);
-    assert!(
+    let cleared =
         aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .pop()
+            .unwrap();
+    assert_eq!(cleared.project.artifacts_needed, 0);
+    assert_eq!(cleared.server.artifacts_needed, 0);
+    assert!(cleared.candidates.is_empty());
     let saved = ledger(&pool).await;
     let actions: Vec<_> = saved.findings.values().flat_map(|f| &f.actions).collect();
     assert_eq!(actions.len(), 1);

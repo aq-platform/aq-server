@@ -66,6 +66,7 @@ impl GitPort for NoGit {
 /// one merged pull request. Every write panics.
 struct Forge {
     merged: TaskPullRequest,
+    alternate: Option<TaskPullRequest>,
 }
 fn no_write<T>() -> GitHubResult<T> {
     panic!("recovery makes no forge write")
@@ -84,6 +85,16 @@ impl GitHubAdapter for Forge {
     }
     async fn pull_request(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         Ok(self.merged.pull_request.clone())
+    }
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        number: u64,
+    ) -> GitHubResult<Option<TaskPullRequest>> {
+        Ok(self
+            .alternate
+            .clone()
+            .filter(|pr| pr.pull_request.number == number))
     }
     async fn checks(
         &self,
@@ -251,8 +262,8 @@ impl Case {
             target,
         }
     }
-    fn forge(&self, head: &str) -> Delivery {
-        let merged = TaskPullRequest {
+    fn task_pull(&self, head: &str) -> TaskPullRequest {
+        TaskPullRequest {
             pull_request: PullRequest {
                 number: 32,
                 url: "https://github.com/aq/aq-git/pull/32".into(),
@@ -264,17 +275,24 @@ impl Case {
             },
             head_branch: format!("aq/{}", self.id.task_id),
             merge_sha: Some("42c80caf".repeat(5)),
-        };
-        Delivery::new(Arc::new(NoGit), Arc::new(Forge { merged }))
+        }
     }
     async fn verify(&self, head: &str, lineage: &dyn Lineage) -> Verdict {
+        self.verify_at(head, &"42c80caf".repeat(5), lineage).await
+    }
+    async fn verify_at(&self, head: &str, synced: &str, lineage: &dyn Lineage) -> Verdict {
         let claim = Claim {
             identity: &self.id,
             source_base: Some("base"),
-            synced_main: Some(&"42c80caf".repeat(5)),
+            synced_main: Some(synced),
             pull_request: Some(32),
         };
-        merge::verify(&self.forge(head), &self.target, &claim, lineage)
+        let forge = Forge {
+            merged: self.task_pull(head),
+            alternate: None,
+        };
+        let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+        merge::verify(&delivery, &self.target, &claim, lineage)
             .await
             .unwrap()
     }
@@ -307,6 +325,52 @@ impl Case {
         (id.project_id, id.task_id, id.attempt_id, id.report_id)
     }
 }
+
+#[tokio::test]
+async fn d1bdd28e_records_recovery_pr_555_as_delivery_evidence() {
+    let c = Box::pin(Case::new()).await;
+    let mut older = c.task_pull(&"a".repeat(40));
+    older.pull_request.number = 488;
+    let mut recovery = c.task_pull(&c.id.head);
+    recovery.pull_request.number = 555;
+    recovery.pull_request.url = "https://github.com/aq/aq-git/pull/555".into();
+    recovery.head_branch = "recover/d1bdd28e".into();
+    let merge_sha = recovery.merge_sha.clone().unwrap();
+    let delivery = Delivery::new(
+        Arc::new(NoGit),
+        Arc::new(Forge {
+            merged: older,
+            alternate: Some(recovery),
+        }),
+    );
+    let repo = Scratch::new();
+    repo.commit(&c.id.head, &[("file", "retained")]);
+    repo.commit(&merge_sha, &[("other", "recovery")]);
+    repo.commit("main", &[("file", "later edit")]);
+    let claim = Claim {
+        identity: &c.id,
+        source_base: None,
+        synced_main: Some("main"),
+        pull_request: Some(555),
+    };
+    let Verdict::Merged(merged) = merge::verify(&delivery, &c.target, &claim, &repo)
+        .await
+        .unwrap()
+    else {
+        panic!("recovery PR should verify");
+    };
+    let receipt = c.record(Uuid::new_v4(), &merged).await.unwrap();
+    assert_eq!(receipt["merged"]["fit"], "alternate_branch");
+    assert_eq!(receipt["merged"]["pull_request"], 555);
+    let replay = merge::replay(&mut c.pool.acquire().await.unwrap(), c.ids(), &c.target)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.pull_request, 555);
+    assert_eq!(replay.result_head, c.id.head);
+    assert_eq!(replay.merge_sha, merge_sha);
+}
+
 /// The exact merge needs no central Git read.
 struct NoLineage;
 #[async_trait::async_trait]
@@ -422,6 +486,32 @@ async fn an_external_merge_of_the_exact_result_is_recorded_once_and_completes_it
     assert!(!c.env.holds_task().await);
     assert_eq!(complete(&c.env).await, Settled::Completed);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// An expired hold: the task's own pull request merged at a head that was
+/// rewritten by hand. No central Git proof is asked for; the merge is the
+/// delivery, and the playbook's work.complete completes the task.
+#[tokio::test]
+async fn a_task_branch_pull_request_merged_at_another_head_delivers_an_expired_hold() {
+    let c = Box::pin(Case::new()).await;
+    let rewritten = "d".repeat(40);
+    let forge = Forge {
+        merged: c.task_pull(&rewritten),
+        alternate: None,
+    };
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let Verdict::Merged(merged) = merge::task_branch_merge(&delivery, &c.target, &c.id)
+        .await
+        .unwrap()
+    else {
+        panic!("the task branch's merged pull request is the delivery")
+    };
+    assert_eq!((merged.fit, merged.pull_request), (Fit::TaskBranch, 32));
+    assert_eq!(merged.pull_request_head, rewritten);
+    c.record(Uuid::new_v4(), &merged).await.unwrap();
+    assert_eq!(c.evidence().await, 1);
+    assert_eq!(complete(&c.env).await, Settled::Completed);
+    assert!(!c.env.holds_task().await);
 }
 
 /// aq-playbooks PR 22: the task branch was updated with main before it

@@ -85,6 +85,14 @@ impl FreshReservation {
     }
 }
 pub async fn reserve(state: &AppState, request: Request) -> Result<Reservation, AppError> {
+    reserve_with_observation(state, request, None).await
+}
+
+pub(in crate::profiled_execution) async fn reserve_with_observation(
+    state: &AppState,
+    request: Request,
+    observation: Option<crate::profiled_execution::artifacts::Retain<'_>>,
+) -> Result<Reservation, AppError> {
     let encoded = request.encode().map_err(|_| unavailable())?;
     if encoded.bytes.len() > 8192 {
         return Err(unavailable());
@@ -110,9 +118,12 @@ pub async fn reserve(state: &AppState, request: Request) -> Result<Reservation, 
     // made while every bulk slot is busy stays pending, charged, until it is
     // reconciled (2026-12-07: 15 such reservations held a project).
     if runtime.bulk().available_permits() == 0 {
-        return Err(AppError::UpdatesUnavailable(
-            "source export capacity busy; no reservation made".into(),
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::ExportCapacityBusy,
         ));
+    }
+    if let Some(observation) = observation {
+        crate::profiled_execution::artifacts::retain_in(state, &mut tx, observation, None).await?;
     }
     let limits = crate::source_retention::limits(&mut tx).await?;
     let reserved = limits

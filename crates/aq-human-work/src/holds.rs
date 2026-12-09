@@ -403,7 +403,11 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
             refusal.as_deref(),
         );
     }
-    let (owner, wake, message) = match (owner_available, reason.as_deref()) {
+    let gap = reason
+        .as_deref()
+        .and_then(aq_machine_control::failed_checkpoint::Gap::from_code)
+        .filter(|_| owner_available);
+    let waiting = match (owner_available, reason.as_deref()) {
         (false, _) => (
             "project_owner",
             "original_retry_authority_restored",
@@ -435,6 +439,8 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
             "AQ will resume the original retry approval at its scheduled check.",
         ),
     };
+    let (owner, wake, message) =
+        gap.map_or(waiting, aq_machine_control::failed_checkpoint::Gap::explain);
     Some(
         json!({"code":"owner_retry_pending","operation_id":operation,"attempt_id":predecessor,
         "hold_reason":reason,"message":message,"blocker_owner":owner,
@@ -451,10 +457,21 @@ pub(crate) fn retry_escalation(
     refusal: Option<&str>,
 ) -> Option<Value> {
     (disposition == "rejected" && refusal == Some("owner_retry_evidence_wait_expired")).then(|| {
+        // A failed checkpoint's missing proof stays named, with who acts on it, within the
+        // 512-character message bound.
+        let message = match reason
+            .as_deref()
+            .and_then(aq_machine_control::failed_checkpoint::Gap::from_code)
+        {
+            Some(gap) => {
+                let (owner, _, next) = gap.explain();
+                format!("The owner retry expired; the original attempt still holds the task and another approval alone cannot resolve it. Missing proof ({owner}): {next}")
+            }
+            None => "The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence.".to_owned(),
+        };
         json!({"code":"owner_retry_evidence_wait_expired","operation_id":operation,
             "attempt_id":predecessor,"hold_reason":reason,"blocker_owner":"aq_operator",
-            "wake_condition":"original_retry_evidence_reviewed",
-            "message":"The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence."})
+            "wake_condition":"original_retry_evidence_reviewed","message":message})
     })
 }
 

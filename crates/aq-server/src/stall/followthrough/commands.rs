@@ -226,7 +226,8 @@ pub(super) async fn run(
     let current = observe::pending(pool, Some(*subject))
         .await?
         .pop()
-        .filter(|row| row.project == *project && row.task == *task);
+        .filter(|row| row.project == *project && row.task == *task)
+        .filter(|row| !row.head_held() || command == "result.delivery.ancestry");
     let (payload, attempt, dispatch) = if let Some((
         owner,
         attempt,
@@ -247,7 +248,9 @@ pub(super) async fn run(
                USING (report_id,attempt_id)
              WHERE x.report_id=$1 AND x.attempt_id=$2 AND s.disposition='confirmed'
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=x.report_id
-                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')))",
+                            AND (d.decision,d.reason) IS DISTINCT FROM ('held','publication_stuck')
+                            AND ((d.decision,d.reason) IS DISTINCT FROM ('held','pull_request_head_changed')
+                                 OR x.evidence->>'ancestry_basis' IS DISTINCT FROM 'pull_request_head_changed')))",
         ).bind(subject).bind(attempt).fetch_one(pool).await?;
         if !finalize_ancestry && (current.is_none() || (!active && !replay_ancestry)) {
             // The observation changed after journaling. Check receipts retained by

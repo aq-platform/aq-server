@@ -107,6 +107,7 @@ pub(super) async fn list(
     // Inbox reads are delivery too. Advance only streams with returned mail,
     // never a caller-supplied cursor for an empty or unselected stream.
     if !page.messages.is_empty() {
+        observed_input(&mut tx, conversation, stamp(&state)?).await?;
         let owner = page
             .messages
             .iter()
@@ -174,7 +175,11 @@ pub(super) async fn body(
     }
     // Only a valid, authorized body read acknowledges mail. This shares the
     // transaction with the read, including partial UTF-8 body chunks.
-    acknowledge(&mut tx, request.message_id, "read", stamp(&state)?).await?;
+    let at = stamp(&state)?;
+    acknowledge(&mut tx, request.message_id, "read", at).await?;
+    if end > offset {
+        observed_input(&mut tx, conversation, at).await?;
+    }
     tx.commit().await.map_err(db)?;
     Ok(Json(
         json!({"api_version":1,"message_id":request.message_id,"cursor":row.get::<i64,_>("cursor").to_string(),"payload_digest":row.get::<String,_>("payload_digest"),"offset":request.offset,"next_offset":end.to_string(),"complete":end==text.len(),"body":&text[offset..end]}),
@@ -245,12 +250,28 @@ pub(super) async fn ack(
         Disposition::Read => "read",
     };
     let kept = acknowledge(&mut tx, request.message_id, disposition, at as u64).await?;
+    if disposition == "read" {
+        observed_input(&mut tx, conversation, at as u64).await?;
+    }
     let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"recipient":request.recipient,"cursor":cursor.to_string(),"disposition":kept});
     receipt(&mut tx, &actor, request.operation_id, &payload, &response)
         .await
         .map_err(|_| unavailable())?;
     tx.commit().await.map_err(db)?;
     Ok(Json(response))
+}
+
+/// Record successful input consumption in the same transaction as the read.
+/// Delivery-only acknowledgements must not refresh this observation.
+async fn observed_input(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation: Uuid,
+    at: u64,
+) -> Result<()> {
+    sqlx::query("UPDATE supervisor_sessions SET input_consumed_at_ms=GREATEST(input_consumed_at_ms,$2) WHERE conversation_id=$1")
+        .bind(conversation).bind(i64::try_from(at).map_err(|_| unavailable())?)
+        .execute(&mut **tx).await.map_err(db)?;
+    Ok(())
 }
 
 /// Reading never regresses to `received`, and either acknowledgement stops

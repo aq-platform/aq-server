@@ -2,8 +2,13 @@
 //! Graph, Git and host observations are synthetic; no physical worker is qualified.
 use super::*;
 use aq_admission::{startup::NativeOffer, transport::Register};
+use aq_manual_sessions::held_slot_diagnostics;
 use aq_server::profiled_execution::{lost, registration};
 use common::native_offer::Case;
+use serde_json::json;
+
+#[path = "node_slots/available_diagnosis.rs"]
+mod available_diagnosis;
 
 async fn auth(c: &Case) -> aq_server::worker_api::AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
@@ -65,6 +70,19 @@ async fn authority_state(c: &Case, attempt: Uuid) -> Value {
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
+}
+
+async fn assert_recorded_slot(c: &Case, offer: &NativeOffer, slot: i32) {
+    let binding = &offer.offered.offer.binding;
+    let stored: (Uuid, Uuid, i32) = sqlx::query_as(
+        "SELECT a.offer_id,s.node_id,s.slot FROM execution_attempts a
+         JOIN execution_attempt_slots s USING(attempt_id) WHERE a.attempt_id=$1",
+    )
+    .bind(binding.attempt_id)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (binding.offer_id, c.env.env.node, slot));
 }
 
 pub(super) async fn poll_slot(c: &Case, slot: u32) -> Vec<NativeOffer> {
@@ -290,10 +308,10 @@ async fn running_siblings_redeliver_to_their_slot_restart_and_release_independen
 
 #[tokio::test]
 async fn an_old_worker_is_one_slot_even_when_the_setting_is_two() {
-    let c = setup().await;
+    let (c, first) = common::native_offer::published().await;
     c.mode.store(7, Ordering::SeqCst);
     assert!(poll_slot(&c, 2).await.is_empty());
-    let first = offered(&c, 1).await;
+    assert_recorded_slot(&c, &first, 1).await;
     assert_eq!(
         offered(&c, 1).await.offered.offer.binding,
         first.offered.offer.binding
@@ -305,6 +323,229 @@ async fn an_old_worker_is_one_slot_even_when_the_setting_is_two() {
             .await
             .unwrap();
     assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
+async fn free_slot_report_flags_cancelling_attempt_without_releasing_it() {
+    let mut c = setup().await;
+    let node = c.env.env.node;
+    let boot = c.request.identity.boot_id;
+    set_max_agents(&c, 8).await;
+    register(&c, 8, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+
+    let offer = offered(&c, 8).await;
+    let start = super::lost::running_started(&mut c, &offer).await;
+    let binding = &start.binding;
+    let attempt = binding.attempt_id;
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        attempt,
+        Uuid::new_v4(),
+        "Cancel the running fixture",
+    )
+    .await
+    .unwrap();
+    let before = authority_state(&c, attempt).await;
+    let app = aq_server::build_admin_router(c.env.env.state.clone());
+    let path = format!("/api/execution/attempts/{attempt}");
+    let read_attempt = async || {
+        let (status, view) = common::selection::call(&app, &path, None, "owner@localhost").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{view}");
+        view
+    };
+    let read_candidate = async || read_attempt().await.get("slot_recovery_candidate").cloned();
+    assert!(read_candidate().await.is_none());
+
+    let worker = aq_server::build_worker_router(c.env.env.state.clone());
+    let post_report = async |report: aq_swarm::machine::MachineReport| {
+        let response = worker
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/worker/machine")
+                    .header("authorization", format!("Bearer {}", c.env.env.credential))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(serde_json::to_vec(&report).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+    };
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    post_report(machine_report(node, boot, now - 2, [1, 5, 8])).await;
+    assert!(read_candidate().await.is_none());
+    post_report(machine_report(node, boot, now - 1, [1, 5])).await;
+    let view = read_attempt().await;
+    let mut candidate = json!({
+        "reason": "slot_not_reported_held",
+        "node_id": node,
+        "offer_id": binding.offer_id,
+        "slot": 8,
+        "assignment_boot_id": boot,
+        "assignment_generation": binding.assignment_generation,
+        "report_boot_id": boot,
+        "report_age_ms": 0,
+    });
+    assert_eq!(view["slot_recovery_candidate"], candidate);
+    assert_eq!(view["status"], "cancelling");
+    assert_eq!(view["holds_task"], true);
+    for blocker in ["stop_not_proven", "effects_unknown", "source_not_retained"] {
+        assert!(
+            view["replacement"]["blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(blocker)),
+            "{view}"
+        );
+    }
+    assert_eq!(authority_state(&c, attempt).await, before);
+    assert!(poll_slot(&c, 8).await.is_empty());
+    let sibling = offered(&c, 4).await;
+    assert_eq!(sibling.offered.lifecycle_binding.task_id, c.second_task);
+
+    sqlx::query("UPDATE node_machine_reports SET received_at_ms=$2 WHERE node_id=$1")
+        .bind(node)
+        .bind((now - aq_machine_control::slot_availability::FRESH_MS) as i64)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert!(read_candidate().await.is_none());
+    post_report(machine_report(node, boot, now, [])).await;
+    assert_eq!(read_candidate().await.as_ref(), Some(&candidate));
+
+    let new_boot = Uuid::new_v4();
+    register(&c, 8, Some(new_boot)).await;
+    assert!(read_candidate().await.is_none());
+    post_report(machine_report(node, new_boot, now, [])).await;
+    candidate["report_boot_id"] = json!(new_boot);
+    assert_eq!(read_candidate().await.as_ref(), Some(&candidate));
+
+    let pool = &c.env.env.pool;
+    let mut conn = pool.acquire().await.unwrap();
+    let slots = aq_machine_control::slots::view_at(&mut conn, node, now)
+        .await
+        .unwrap();
+    assert!(!slots.free(8));
+    drop(conn);
+    let stop = common::native_started::stop_request(&start);
+    aq_server::profiled_execution::stopped::record(&c.env.env.state, &auth(&c).await, &stop)
+        .await
+        .unwrap();
+    let view = read_attempt().await;
+    assert_eq!(view["status"], "finished");
+    assert_eq!(view["stop"]["kind"], "stopped");
+    assert!(view.get("slot_recovery_candidate").is_none());
+
+    // The legacy stop receipt cannot satisfy the phase-backed compute reuse proof.
+    let mut conn = pool.acquire().await.unwrap();
+    let slots = aq_machine_control::slots::view_at(&mut conn, node, now)
+        .await
+        .unwrap();
+    assert!(!slots.free(8));
+}
+
+fn machine_report(
+    node: Uuid,
+    boot: Uuid,
+    now: u64,
+    unavailable: impl IntoIterator<Item = u32>,
+) -> aq_swarm::machine::MachineReport {
+    let mut report: aq_swarm::machine::MachineReport = serde_json::from_str(include_str!(
+        "../../../../../protocol/worker-machine/v1/fixtures/report-linux.json"
+    ))
+    .unwrap();
+    report.observed_at_ms = now;
+    report.sandbox_admission = None;
+    report.slot_availability = Some(aq_dashboard_contract::SlotAvailabilityReport {
+        node_id: node,
+        boot_id: boot,
+        observed_at_ms: now,
+        unavailable: unavailable
+            .into_iter()
+            .map(|slot| aq_dashboard_contract::UnavailableSlot {
+                slot,
+                code: "local_recovery".into(),
+                since_ms: now - 1_000,
+            })
+            .collect(),
+    });
+    report
+}
+
+#[tokio::test]
+async fn held_slot_diagnosis_matches_published_slots_and_detects_reuse() {
+    let c = setup().await;
+    let pool = &c.env.env.pool;
+    let node = c.env.env.node;
+    let boot = c.request.identity.boot_id;
+    let project = c.env.lineage.project_id;
+    set_max_agents(&c, 8).await;
+    register(&c, 8, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+
+    let laptop = offered(&c, 8).await;
+    let desktop = offered(&c, 4).await;
+    let previous = &laptop.offered.offer.binding;
+    assert_ne!(
+        desktop.offered.offer.binding.attempt_id,
+        previous.attempt_id
+    );
+    assert_eq!(offered(&c, 8).await.offered.offer.binding, *previous);
+    assert_eq!(
+        offered(&c, 4).await.offered.offer.binding,
+        desktop.offered.offer.binding
+    );
+
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        previous.attempt_id,
+        Uuid::new_v4(),
+        "Release unused offer for slot reuse",
+    )
+    .await
+    .unwrap();
+    let replacement = offered(&c, 8).await;
+    assert_ne!(
+        replacement.offered.offer.binding.attempt_id,
+        previous.attempt_id
+    );
+
+    sqlx::query("UPDATE nodes SET machine_key='slot-fixture',slot=1 WHERE id=$1")
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    aq_swarm::machine::record(pool, node, &machine_report(node, boot, now, [4, 8]), now)
+        .await
+        .unwrap();
+
+    for (offer, slot, reason) in [
+        (&laptop, 8, "slot_reassigned"),
+        (&desktop, 4, "receiver_unavailable"),
+        (&replacement, 8, "receiver_unavailable"),
+    ] {
+        assert_recorded_slot(&c, offer, slot).await;
+        let binding = &offer.offered.offer.binding;
+        let request = serde_json::from_value(json!({
+            "operation_id": Uuid::new_v4(), "target": {
+                "machine_id": "slot-fixture", "node_id": node, "boot_id": boot, "slot": slot,
+                "expected_attempt_id": binding.attempt_id,
+                "expected_generation": binding.assignment_generation,
+            }
+        }))
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let result = held_slot_diagnostics::request(&mut tx, c.env.actor, Some(project), request)
+            .await
+            .unwrap_or_else(|error| panic!("held-slot request returned {} ({})", error.0, error.1));
+        assert_eq!(result["project_id"], json!(project));
+        assert_eq!(result["reason"], reason, "{result}");
+        tx.commit().await.unwrap();
+    }
 }
 
 #[tokio::test]

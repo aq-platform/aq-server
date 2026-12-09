@@ -59,6 +59,7 @@ async fn session_login_leases_writes_back_and_refuses_a_stale_base_or_missing_cr
             kind: CredentialKind::SubscriptionLogin,
             allowed_backends: aq_selection::default_allowed_backends(),
             credential: AuthorizedCredential {
+                kind: Default::default(),
                 profile: crate::common::profiled::artifact("supervisor-login", b"profile"),
                 provider: "openai".into(),
                 account_reference: "fixture".into(),

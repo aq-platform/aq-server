@@ -173,7 +173,7 @@ pub(super) async fn membership(
   Resource::Search => return Err(Error::Invalid),
   Resource::Projects=>{
    if !a.owner {return Err(AppError::Forbidden("project inspection requires owner".into()).into());}
-   sqlx::query_scalar("SELECT project_id FROM project_execution_bindings WHERE ($1::uuid IS NULL OR project_id=$1) ORDER BY project_id LIMIT 257").bind(project).fetch_all(&mut *tx).await?
+   sqlx::query_scalar(&format!("SELECT project_id FROM project_execution_bindings b WHERE ($1::uuid IS NULL OR project_id=$1) AND {} ORDER BY project_id LIMIT 257",crate::project_bindings::delete::NOT_DELETED)).bind(project).fetch_all(&mut *tx).await?
   },
   Resource::Sessions=>sqlx::query_scalar("SELECT e.session_id FROM execution_attempts e WHERE ($1::uuid IS NULL OR CASE WHEN e.kind='profiled_v1' THEN e.state->'offer'->'manifest'->'bindings'->>'project_id' ELSE e.state->'offer'->'spec'->>'project_id' END=$1::text) AND ($2 OR EXISTS(SELECT 1 FROM session_inspection_acl a WHERE a.principal_id=$3 AND a.can_inspect AND a.expires_at_ms>$4 AND a.session_identity = CASE WHEN e.kind='profiled_v1' THEN e.state->'offer'->'binding'->'session' ELSE jsonb_build_object('kind','remote','node_id',e.node_id,'boot_id',e.state->'offer'->'identity'->'boot_id','attempt_id',e.attempt_id,'session_id',e.session_id,'assignment_generation',e.state->'offer'->'attempt'->'generation') END)) ORDER BY e.session_id LIMIT 257").bind(project).bind(a.owner).bind(a.actor).bind(now as i64).fetch_all(&mut *tx).await?
  };

@@ -24,6 +24,26 @@ enum Placement<'a> {
 }
 impl LoadedRegistry {
     pub fn digest(&self) -> aq_selection::Result<aq_selection::Digest> {
+        self.digest_with_credentials(&self.credentials)
+    }
+
+    /// Before the selection credential exposed its kind, placement already committed
+    /// to the operator's kind. Only the redundant resolved field was absent.
+    pub fn matches_legacy_digest(&self, installed: &str) -> aq_selection::Result<bool> {
+        if self.credentials.iter().all(|c| c.kind.is_api_key()) {
+            return Ok(false);
+        }
+        let mut previous = self.credentials.clone();
+        for credential in &mut previous {
+            credential.kind = aq_selection::CredentialKind::ApiKey;
+        }
+        Ok(self.digest_with_credentials(&previous)?.as_str() == installed)
+    }
+
+    fn digest_with_credentials(
+        &self,
+        credentials: &[AuthorizedCredential],
+    ) -> aq_selection::Result<aq_selection::Digest> {
         // The backend allowlist participates through `registry.credentials`, whose
         // canonical, skip-if-unrestricted field `load` derives; `c.credential` is
         // validated unrestricted, so it also serializes exactly as before.
@@ -45,7 +65,7 @@ impl LoadedRegistry {
             self.config.revision,
             placements,
             &self.config.qualified_harnesses,
-            &self.credentials,
+            credentials,
             &self.fingerprints,
         ))
     }
@@ -177,6 +197,33 @@ mod tests {
     /// input; see docs/implementation/C5a1.md. A change here forces every
     /// existing installation through a 409 until its revision is bumped.
     const LEGACY_DIGEST: &str = "35c9911673be2ce9dece9de54ea211f45be4b59f83f6b238e08a215cd0873ebd";
+
+    #[test]
+    fn existing_subscription_registry_keeps_its_exact_placement_and_rotation_fences() {
+        // Pre-kind resolved credential bytes, with SubscriptionLogin in placement.
+        const INSTALLED: &str = "173f99d6002f4c0bd44ccb8282127086699cdef40a87892af80fef6b415d2817";
+        let mut cfg = legacy_config();
+        cfg.credentials[0].kind = CredentialKind::SubscriptionLogin;
+        let mut loaded = cfg.load().unwrap();
+        assert_ne!(loaded.digest().unwrap().as_str(), INSTALLED);
+        assert!(loaded.matches_legacy_digest(INSTALLED).unwrap());
+        loaded.fingerprints[0] = Some("changed".into());
+        assert!(!loaded.matches_legacy_digest(INSTALLED).unwrap());
+        cfg.credentials[0].allow_enrolled_nodes = false;
+        assert!(
+            !cfg.load()
+                .unwrap()
+                .matches_legacy_digest(INSTALLED)
+                .unwrap()
+        );
+        assert!(
+            !legacy_config()
+                .load()
+                .unwrap()
+                .matches_legacy_digest(INSTALLED)
+                .unwrap()
+        );
+    }
 
     #[test]
     fn credential_legacy_default_config_digest_is_unchanged() {

@@ -2,7 +2,7 @@
 //! ordered projects, failed-attempt replacement within budget, and an exact
 //! commit frozen at offer time. It never calls a model provider.
 use super::{
-    artifacts::{ArtifactBody, RetainedSet, canonical},
+    artifacts::{ArtifactBody, canonical, retain_request},
     build, compose, fairness, now, on_heap, publication, refused,
 };
 use crate::{
@@ -224,20 +224,15 @@ async fn reservation(
     }
     // Original proposal remains Context. Final Source owner publication is a
     // separate receipt of the actual admission observation, not the Git bundle.
-    let mut proposals = RetainedSet::new(
-        project,
-        now(state)?
-            .checked_add(7 * 86_400_000)
-            .ok_or_else(|| refused("source reservation retention deadline overflow"))?,
-    );
-    let artifact_body = ArtifactBody::new(
+    let until = now(state)?
+        .checked_add(7 * 86_400_000)
+        .ok_or_else(|| refused("source reservation retention deadline overflow"))?;
+    let body = ArtifactBody::new(
         ArtifactKind::Context,
         observed.artifact.clone(),
         &observed.bytes,
     );
-    proposals
-        .retain(state, OwnerKind::SourceRetention, artifact_body)
-        .await?;
+    let proposal = retain_request(project, until, OwnerKind::SourceRetention, body)?;
     let binding = &compiled.frozen.project.binding;
     let identity = source::repository_identity(
         state,
@@ -245,7 +240,7 @@ async fn reservation(
         binding.repository_binding_generation,
     )
     .await?;
-    source_exports::reserve(
+    source_exports::reserve_with_observation(
         state,
         source_exports::Request {
             schema_version: 1,
@@ -262,6 +257,7 @@ async fn reservation(
             source_retention_handle: observed.retention_handle,
             source_observation: observed.artifact,
         },
+        Some(proposal),
     )
     .await
     .map_err(export_error)
@@ -395,6 +391,15 @@ impl<'a> PollDiagnostics<'a> {
     }
 
     fn record(&self, task: Option<Uuid>, reason: &'static str) {
+        self.record_with_assembly(task, reason, None);
+    }
+
+    fn record_with_assembly(
+        &self,
+        task: Option<Uuid>,
+        reason: &'static str,
+        assembly: Option<Box<aq_machine_control::offer_assembly::Observation>>,
+    ) {
         if let (Some(task), Ok(mut reasons)) = (task, self.reasons.lock()) {
             reasons.insert(task, reason);
         }
@@ -410,6 +415,7 @@ impl<'a> PollDiagnostics<'a> {
                 task,
                 reason,
                 (self.clock)().timestamp_millis(),
+                assembly,
             );
         }
     }
@@ -450,12 +456,17 @@ impl<'a> PollDiagnostics<'a> {
         true
     }
 
-    // The durable handoff counter needs a fresh observation on each poll.
-    // Its diagnostic has already been emitted to the scheduling log.
-    fn counted_handoff(&self, task: Uuid) {
+    // Dispositions with their own retry policy must bypass the node's skip memo.
+    fn forget_skip_reason(&self, task: Uuid) {
         if let Ok(mut reasons) = self.reasons.lock() {
             reasons.remove(&task);
         }
+    }
+
+    fn harness_unavailable(&self, task: Uuid) {
+        self.record(Some(task), "route_all_excluded");
+        // Inventory owns the wake, so it must bypass the node's skip memo.
+        self.forget_skip_reason(task);
     }
 
     fn empty(&self) {
@@ -468,16 +479,24 @@ impl<'a> PollDiagnostics<'a> {
 async fn record_source_failure(
     state: &AppState,
     diagnostics: &PollDiagnostics<'_>,
-    task: Uuid,
-    project: Uuid,
+    refused: RefusedTask,
+    claim: &aq_machine_control::offer_assembly::TaskClaim,
     reason: SourceFailure,
 ) {
-    diagnostics.record(Some(task), reason.code());
-    tracing::warn!(task_id = %task, %project, reason = reason.code(), "offer source observation refused");
+    let assembly = claim.observation();
+    tracing::warn!(
+        task_id = %refused.task, project = %refused.project, claim_id = %assembly.claim_id,
+        poll_operation = %assembly.poll_operation_id, owner_node = %assembly.owner_node,
+        owner_slot = assembly.owner_slot, stage = assembly.stage, stage_ms = assembly.stage_ms,
+        git_operation = ?assembly.git_operation_id, waiting_for = assembly.waiting_for,
+        wait_ms = assembly.wait_ms,
+        reason = reason.code(), "offer source observation refused"
+    );
+    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
     if crate::role_settings::tables(state) {
         aq_role_settings::refusals::record(
             &state.store.pool,
-            RefusedTask { task, project },
+            refused,
             &OfferRefusal::SourceObservation { reason },
             (state.clock)().timestamp_millis(),
         )
@@ -518,20 +537,31 @@ async fn refused_successor(
     // Spec 0011 §4: a route this node cannot serve skips a first attempt for the poll; so does
     // a routed task no candidate resolves for (a refused poll took the node out of service).
     let unresolved = decision.inputs.route.is_some() && decision.outcome.resolved.is_none();
-    let unservable = successor.is_none() && (unservable_route(decision).is_some() || unresolved);
+    let route_refusal = unservable_route(decision);
+    let unservable = successor.is_none() && (route_refusal.is_some() || unresolved);
     if unservable {
         tracing::warn!(task_id = %decision.inputs.project.lineage.task_id, reasons = ?decision.outcome.reason_codes, "no candidate serves this routed task on the polling node; skipped");
     }
-    let waiting = aq_swarm_settings::admission::is_wait(&decision.outcome.reason_codes);
-    if waiting || unservable {
-        let reason = match unservable_route(decision) {
-            Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
-            Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
-            None if waiting => "admission_wait",
-            None => "route_unserved",
-        };
-        diagnostics.record(Some(decision.inputs.project.lineage.task_id), reason);
-        skipped.insert(decision.inputs.project.lineage.task_id);
+    use aq_swarm_settings::admission;
+    let codes = &decision.outcome.reason_codes;
+    let harness_unavailable = codes
+        .iter()
+        .any(|code| code == admission::HARNESS_UNAVAILABLE);
+    let waiting = admission::is_wait(codes);
+    if harness_unavailable || waiting || unservable {
+        let task = decision.inputs.project.lineage.task_id;
+        if harness_unavailable {
+            diagnostics.harness_unavailable(task);
+        } else {
+            let reason = match route_refusal {
+                Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
+                Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
+                None if waiting => "admission_wait",
+                None => "route_unserved",
+            };
+            diagnostics.record(Some(task), reason);
+        }
+        skipped.insert(task);
         return true;
     }
     let (None, Some(s)) = (&decision.outcome.resolved, successor) else {
@@ -540,7 +570,8 @@ async fn refused_successor(
     diagnostics.record(Some(s.task), "successor_selection_refused");
     let (pool, reasons) = (&state.store.pool, &decision.outcome.reason_codes);
     holds::selection_refused(pool, s, reasons, (state.clock)()).await;
-    diagnostics.counted_handoff(s.task);
+    // The durable handoff counter needs a fresh observation on each poll.
+    diagnostics.forget_skip_reason(s.task);
     skipped.insert(s.task)
 }
 /// The route reason selection refused a routed task for: no candidate can serve its route
@@ -960,6 +991,39 @@ async fn offers(
                 };
                 let next = ready.next_cursor.clone();
                 rotation::advance(policy.project_id, cursor.as_deref(), next.clone());
+                // Spec 0011 §4, before any context read: a task's route, or its wait for one.
+                let placements =
+                    on_heap(|| crate::routing::placements(state, &record, &ready.items));
+                let placements = placements.await?;
+                // A parked route stays out of admission until a matching
+                // inventory commits or the task's harness requirement changes.
+                let routed: Vec<_> = placements
+                    .iter()
+                    .filter_map(|(&task, placement)| {
+                        matches!(placement, Placement::Routed(_)).then_some(task)
+                    })
+                    .collect();
+                if !routed.is_empty() {
+                    use aq_swarm_settings::admission;
+                    let parked = admission::parked_harnesses(&state.store.pool, &routed)
+                        .await
+                        .map_err(db)?;
+                    ready.items.retain(|item| {
+                        let task = &item.revision.task_id;
+                        let (Some(parked), Some(Placement::Routed(route))) =
+                            (parked.get(task), placements.get(task))
+                        else {
+                            return true;
+                        };
+                        route.limits().balancing.is_none_or(|policy| {
+                            !policy.valid()
+                                || !admission::same_harness_requirement(
+                                    parked,
+                                    &policy.required_harnesses,
+                                )
+                        })
+                    });
+                }
                 for candidate in &mut ready.items {
                     if !aq_machine_control::launch::eligible(
                         &state.store.pool,
@@ -974,10 +1038,6 @@ async fn offers(
                         skipped.insert(candidate.revision.task_id);
                     }
                 }
-                // Spec 0011 §4, before any context read: a task's route, or its wait for one.
-                let placements =
-                    on_heap(|| crate::routing::placements(state, &record, &ready.items));
-                let placements = placements.await?;
                 // Spec 0014 §5.5, §5.2: a task whose effective role is disabled
                 // or missing, or whose level has no document, gets no offer.
                 let nodes = ready.items.iter().map(|c| {
@@ -1069,6 +1129,19 @@ async fn offers(
                             {
                                 return Ok(Assessment::Blocked("owner_retry_pending"));
                             }
+                            if replacement.needs_release
+                                && super::super::policy_retry::report_of(
+                                    &mut connection,
+                                    task,
+                                    replacement.predecessor,
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Assessment::Blocked(
+                                    super::super::policy_retry::NEEDS_RETRY,
+                                ));
+                            }
                         }
                         if let Assessment::Blocked(reason) = a {
                             holds::selection_hold(
@@ -1112,24 +1185,66 @@ async fn offers(
             return Ok(page);
         };
         // A sibling slot is assembling this task: this slot takes the next one.
-        let claim =
-            match aq_machine_control::offer_assembly::claim_task(task.task_id, auth.id(), slot) {
-                Ok(claim) => claim,
-                Err(owner) => {
-                    if owner.start.elapsed().as_secs() >= 15 {
-                        tracing::info!(task_id = %task.task_id, owner_node = %owner.node,
-                        owner_slot = owner.slot, stage = owner.stage,
-                        stage_age_ms = owner.stage_start.elapsed().as_millis() as u64,
-                        claim_age_ms = owner.start.elapsed().as_millis() as u64,
-                        "sibling poll observed a slow task offer assembly");
+        let refused_task = RefusedTask {
+            task: task.task_id,
+            project: policy.project_id,
+        };
+        let claim = match aq_machine_control::offer_assembly::claim_task(
+            policy.project_id,
+            task.task_id,
+            auth.id(),
+            slot,
+            request.operation_id,
+        ) {
+            Ok(claim) => claim,
+            Err(contention) => {
+                if let Some(assembly) = contention.observation {
+                    if assembly.claim_ms >= 15_000 {
+                        tracing::info!(
+                            task_id = %task.task_id, claim_id = %assembly.claim_id,
+                            owner_node = %assembly.owner_node, owner_slot = assembly.owner_slot,
+                            stage = assembly.stage, stage_age_ms = assembly.stage_ms,
+                            claim_age_ms = assembly.claim_ms, waiting_for = assembly.waiting_for,
+                            git_operation = ?assembly.git_operation_id, wait_ms = assembly.wait_ms,
+                            "sibling poll observed a slow task offer assembly"
+                        );
                     }
-                    diagnostics.record(Some(task.task_id), "task_assembly_contention");
-                    skipped.insert(task.task_id);
-                    continue;
+                    diagnostics.record_with_assembly(
+                        Some(task.task_id),
+                        "task_assembly_contention",
+                        Some(assembly),
+                    );
+                } else {
+                    diagnostics.unchanged(task.task_id);
                 }
-            };
-        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
+                skipped.insert(task.task_id);
+                continue;
+            }
+        };
         let route = route.as_ref();
+        if let Some(route) = route
+            && let Some(policy) = route.limits().balancing
+            && policy.valid()
+            && !policy.required_harnesses.is_empty()
+            && !snapshot
+                .harnesses
+                .iter()
+                .any(|h| policy.required_harnesses.contains(&h.harness))
+            && aq_swarm_settings::admission::park_unadvertised_route(
+                &state.store.pool,
+                task.task_id,
+                &route.c.to_string(),
+                &policy.required_harnesses,
+                now(state)? as i64,
+            )
+            .await
+            .map_err(db)?
+        {
+            diagnostics.harness_unavailable(task.task_id);
+            skipped.insert(task.task_id);
+            continue;
+        }
+        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
         let replacement = assessment.replacement().cloned();
         // R6: a successor's hold is recorded against the attempt count read before its refusal.
         let successor = match &replacement {
@@ -1208,9 +1323,18 @@ async fn offers(
             )
         };
         let compiled = match on_heap(compile).await {
+            Err(AppError::Conflict(reason))
+                if super::super::policy_retry::refusal_code(&reason).is_some() =>
+            {
+                diagnostics.record(
+                    Some(task.task_id),
+                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
                     return Ok(page);
                 }
@@ -1292,19 +1416,25 @@ async fn offers(
             }
             None => None,
         };
-        // A replacement whose retained base is out of date observes the moving ref, as a new
-        // offer does (`replacement::fresh_base`); its work is on the task branch it starts from.
-        let fresh_base = match replacement
-            .as_ref()
-            .filter(|_| enrolled && retained.is_some())
-        {
-            Some(r) => {
+        // The policy retry carries its own patch and can follow the moving ref.
+        // Other replacements follow the existing stale-base checks.
+        let fresh_base = match replacement.as_ref().filter(|_| retained.is_some()) {
+            Some(_)
+                if compiled.policy_retry.is_some()
+                    && matches!(
+                        policy.source,
+                        aq_admission::SourceSelection::NamedRef { .. }
+                    ) =>
+            {
+                true
+            }
+            Some(r) if enrolled => {
                 let fresh = || {
                     replacement::fresh_base(state, task.task_id, r.predecessor, &context.context)
                 };
                 on_heap(fresh).await?
             }
-            None => false,
+            _ => false,
         };
         let retained = retained.filter(|_| !fresh_base);
         // Past the fence, a newer revision differs only in placement: export it again.
@@ -1319,7 +1449,7 @@ async fn offers(
             let fresh = async {
                 let predecessor = replacement.as_ref().map(|r| r.predecessor);
                 let frozen = &compiled.frozen;
-                claim.stage("source observation");
+                claim.stage("initial source read");
                 let observed = match (&handoff, &repin) {
                     (Some(base), _) => {
                         on_heap(|| source::observe_handoff(state, frozen, &policy_record, base))
@@ -1332,7 +1462,7 @@ async fn offers(
                     (None, None) => {
                         let observed = on_heap(|| {
                             source::Observer::new(state, frozen, &policy_record)
-                                .for_offer(&context, enrolled, None)
+                                .for_offer(&context, enrolled, None, &claim)
                         })
                         .await?;
                         recovered_main = observed.recovered_main;
@@ -1402,14 +1532,7 @@ async fn offers(
                     continue;
                 }
                 Err(AppError::SourceObservation(reason)) => {
-                    record_source_failure(
-                        state,
-                        &diagnostics,
-                        task.task_id,
-                        policy.project_id,
-                        reason,
-                    )
-                    .await;
+                    record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                     if reason.node_wide() {
                         return Ok(page);
                     }
@@ -1423,7 +1546,7 @@ async fn offers(
                         && let Some(s) = successor
                     {
                         holds::skipped(&state.store.pool, s, reason.code(), (state.clock)()).await;
-                        diagnostics.counted_handoff(s.task);
+                        diagnostics.forget_skip_reason(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
@@ -1440,7 +1563,7 @@ async fn offers(
                     let why = format!("successor export refused: {error:?}");
                     if let Some(s) = successor {
                         holds::skipped(&state.store.pool, s, &why, (state.clock)()).await;
-                        diagnostics.counted_handoff(s.task);
+                        diagnostics.forget_skip_reason(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
@@ -1519,9 +1642,18 @@ async fn offers(
             )
         };
         let mut compiled = match on_heap(compile).await {
+            Err(AppError::Conflict(reason))
+                if super::super::policy_retry::refusal_code(&reason).is_some() =>
+            {
+                diagnostics.record(
+                    Some(task.task_id),
+                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
                     return Ok(page);
                 }
@@ -1554,7 +1686,7 @@ async fn offers(
                     let observed =
                         on_heap(|| {
                             source::Observer::new(state, &compiled.frozen, &policy_record)
-                                .for_offer(&context, enrolled, recovered_main.as_ref())
+                                .for_offer(&context, enrolled, recovered_main.as_ref(), &claim)
                         })
                         .await?;
                     (observed.source, observed.renewed_binding)
@@ -1565,8 +1697,7 @@ async fn offers(
         .await;
         let (source, renewed) = match observed {
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
                     return Ok(page);
                 }
@@ -1665,9 +1796,18 @@ async fn offers(
         // The publication transaction rolled back. Keep polling other tasks and
         // reconsider this task with fresh capacity on a later poll.
         let offer = match offer {
+            Err(AppError::Conflict(reason))
+                if super::super::policy_retry::refusal_code(&reason).is_some() =>
+            {
+                diagnostics.record(
+                    Some(task.task_id),
+                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
+                );
+                skipped.insert(task.task_id);
+                continue;
+            }
             Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, task.task_id, policy.project_id, reason)
-                    .await;
+                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 skipped.insert(task.task_id);
                 continue;
             }

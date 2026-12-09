@@ -26,8 +26,10 @@ pub use policy::{
     CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
     ComparedCommitMetadata,
 };
+pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
+pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
 pub mod result_patch;
@@ -40,8 +42,8 @@ pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
     BaseProtection, BranchDeletion, Checks, CommitPullRequest, GitHubRepository, MergeMethod,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait,
-    TaskPullRequest,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueRemoval,
+    QueueWait, RemovalProvenance, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,
@@ -78,6 +80,12 @@ pub enum DeliveryError {
     Protocol,
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
+    #[error("aq-git temporarily refused the main read")]
+    GitReadBusy,
+    #[error("aq-git refused the main read")]
+    GitReadRefused,
+    #[error("retained main observation expired before use")]
+    ObservationExpired,
     #[error("delivery database error")]
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]

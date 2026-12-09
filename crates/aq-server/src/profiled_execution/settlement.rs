@@ -14,6 +14,8 @@ mod facts;
 pub(crate) use facts::retained_bundle_head;
 mod owner;
 pub mod publication;
+mod reopen;
+pub(crate) use automatic::independent;
 pub(crate) use automatic::recover_held_for_retry_exact;
 pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;
@@ -23,10 +25,13 @@ pub use automatic::{
 };
 pub use automatic::{complete_by_playbook, recover_held_for_retry, return_by_playbook};
 pub(crate) use automatic::{
-    complete_reviewed_revision, observe_reviewed_overlap_task, reviewed_overlap_owner_gates,
-    reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
+    complete_reviewed_revision, delivered_without_facts, observe_reviewed_overlap_task,
+    record_delivered_facts, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
+    settle_workspace_checkpoint_locked,
 };
 pub use facts::record_facts;
+pub(super) use facts::record_facts_locked;
+pub(crate) use reopen::recover_unretained_completion;
 
 /// The review requirement an offer must name for this validation policy body:
 /// D3's default completion policy is settled by the policy actor, every other

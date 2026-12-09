@@ -148,8 +148,8 @@ impl PhasePolicy {
                 && manifest.harness.harness.as_str() == "codex"
                 && manifest.harness.cli_version.as_str() == "0.166.0"
                 && manifest.harness.adapter.id.as_str() == "aq.codex-result-local-adapter";
-            // Docker-local sandbox executors (MS1 Claude, W1 Codex): no
-            // terminal input, container confinement only.
+            // Docker-local sandbox executors require container confinement
+            // and disabled terminal input.
             let declares = |id: &str| {
                 manifest
                     .harness

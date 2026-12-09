@@ -20,6 +20,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 fn credential() -> AuthorizedCredential {
     AuthorizedCredential {
+        kind: Default::default(),
         profile: ArtifactRef {
             id: Text::new("fixture-account").unwrap(),
             version: Text::new("1").unwrap(),
@@ -154,6 +155,41 @@ async fn manual_observation_has_authenticated_provenance_exact_replay_and_expiry
     observations::verify_refusals(&app, &body).await;
     observations::verify_removed_scope(&state, body, first).await;
     observations::verify_rotation(&state).await;
+}
+
+#[tokio::test]
+async fn subscription_inventory_survives_a_pre_kind_registry_and_owner_reregistration() {
+    let mut reg = registry(None);
+    reg.credentials[0].kind = aq_selection::CredentialKind::SubscriptionLogin;
+    let (db, state, _) = setup(reg.clone()).await;
+    let node = Node::enroll(&db, &state, "subscription-upgrade", "fixture").await;
+    node.identify(&state).await;
+    reg.credentials[0].allowed_node_ids = vec![node.identity.node_id];
+    let state = configured(&state, &reg);
+    let admin = aq_server::build_admin_router(state.clone());
+    let worker = aq_server::build_worker_router(state);
+    assert_eq!(register(&admin, Session::Owner).await, StatusCode::OK);
+
+    // Seed the previously installed representation. The placement already pins
+    // the subscription kind, but resolved credentials did not include it.
+    let mut previous = reg.load().unwrap();
+    previous.credentials[0].kind = aq_selection::CredentialKind::ApiKey;
+    sqlx::query(
+        "UPDATE intelligence_registry SET config_digest=$1, credentials=$2 WHERE singleton",
+    )
+    .bind(previous.digest().unwrap().as_str())
+    .bind(serde_json::to_value(&previous.credentials).unwrap())
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+    node.verify_inventory(&worker, &node.inventory_body()).await;
+
+    assert_eq!(register(&admin, Session::Owner).await, StatusCode::OK);
+    let (_, view) = call(&admin, "/api/intelligence/registry", None, Session::Owner).await;
+    assert_eq!(view["credentials"][0]["kind"], "subscription-login");
+    assert_eq!(register(&admin, Session::Owner).await, StatusCode::OK);
+    let (_, again) = call(&admin, "/api/intelligence/registry", None, Session::Owner).await;
+    assert_eq!(again["revision"], view["revision"]);
 }
 
 #[tokio::test]

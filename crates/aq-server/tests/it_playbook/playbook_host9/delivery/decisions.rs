@@ -838,6 +838,46 @@ async fn work_hold_holds_a_result_until_a_later_decision() {
 }
 
 #[tokio::test]
+async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
+    let h = delivery(false).await;
+    h.activated().await;
+    let (task, p) = h.stopped(h.scope.project_id, "failed");
+    assert_eq!(h.asked().await, 1);
+    let held = h.run(
+        "hold-1",
+        "work.hold",
+        hold(task, p.result_id, "returns_exhausted"),
+    );
+    assert_eq!(held.await, empty("held"));
+    h.answers(Settled::Returned);
+    let (limits, _) = aq_role_settings::delivery_limits(&h.pool().await)
+        .await
+        .unwrap();
+    // Inside the interval the hold stays.
+    h.later(limits.hold_followup_interval_ms as i64 - 1);
+    h.asked().await;
+    assert!(h.settled().is_empty());
+    // A task whose pull request was merged outside delivery is not sent back.
+    *h.settle.merged.lock().unwrap() = true;
+    h.later(1);
+    h.asked().await;
+    assert!(h.settled().is_empty());
+    *h.settle.merged.lock().unwrap() = false;
+    h.asked().await;
+    assert_eq!(h.settled(), [("hold_expired".to_owned(), p.result_id)]);
+    assert_eq!(
+        h.decision(p.result_id).await.unwrap(),
+        returned_for("hold_expired", None, true)
+    );
+    let returns: i32 = sqlx::query_scalar("SELECT returns FROM delivery_tasks WHERE task_id=$1")
+        .bind(task)
+        .fetch_one(&h.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(returns, 1);
+}
+
+#[tokio::test]
 async fn a_stale_hold_and_its_notification_cannot_act_on_a_same_head_replacement() {
     let h = delivery(false).await;
     let (task, original) = h.stopped(h.scope.project_id, "success");

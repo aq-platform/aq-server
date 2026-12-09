@@ -1027,6 +1027,20 @@ fn expired_owner_retry_escalates_with_original_evidence_reason() {
         assert_eq!(shown["wake_condition"], "original_retry_evidence_reviewed");
         assert!(shown.get("next_check_at_ms").is_none());
     }
+    for gap in aq_machine_control::failed_checkpoint::Gap::ALL {
+        let shown = crate::holds::retry_escalation(
+            operation,
+            attempt,
+            Some(gap.code().into()),
+            "rejected",
+            Some("owner_retry_evidence_wait_expired"),
+        )
+        .unwrap();
+        let (owner, _, next) = gap.explain();
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains(owner) && message.contains(next), "{gap:?}");
+        assert!(message.chars().count() <= 512, "{gap:?}: {message}");
+    }
     for (disposition, reason) in [
         ("confirmed", None),
         ("conflict", None),

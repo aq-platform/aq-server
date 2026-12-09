@@ -1,7 +1,7 @@
 //! Real SQL/router fences with explicitly synthetic provider material and runtime.
 use crate::common;
 use aq_admission::{Digest, Label, MaterialLease, transport::*};
-use aq_selection::{AuthorizedCredential, DeliveryCapability};
+use aq_selection::{AuthorizedCredential, BackendKind, CredentialKind, DeliveryCapability};
 use aq_server::{
     execution::{
         authority::hot::{HotState, LaunchOwner},
@@ -10,7 +10,11 @@ use aq_server::{
     intelligence::config::{CredentialConfig, IntelligenceConfig, MaterialDeliveryMode},
     profiled_execution::{
         config::{ProfiledConfig, QualifiedRuntime},
-        material_api,
+        login_refresh::{
+            self,
+            api::{self, MaterialRefresh, RefreshOutcome},
+        },
+        material, material_api,
         registration::{self, NativeRegistration},
     },
 };
@@ -68,6 +72,7 @@ fn material_intelligence(f: &Fixture, path: &std::path::Path) -> IntelligenceCon
             kind: Default::default(),
             allowed_backends: aq_selection::default_allowed_backends(),
             credential: AuthorizedCredential {
+                kind: Default::default(),
                 profile: choice.credential_profile.clone(),
                 provider: choice.provider.clone(),
                 account_reference: choice.account_reference.clone(),
@@ -93,7 +98,8 @@ async fn setup() -> Case {
     let path = dir.path().join("provider");
     std::fs::write(&path, SECRET).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    configure_material_delivery(&mut f, &path).await;
+    let intelligence = material_intelligence(&f, &path);
+    configure_material_delivery(&mut f, intelligence).await;
     let request = prepare(&f).await;
     Case {
         f,
@@ -102,9 +108,9 @@ async fn setup() -> Case {
         _dir: dir,
     }
 }
-async fn configure_material_delivery(f: &mut Fixture, path: &std::path::Path) {
+async fn configure_material_delivery(f: &mut Fixture, intelligence: IntelligenceConfig) {
     let mut cfg = (*f.state.config).clone();
-    cfg.intelligence = Some(Arc::new(material_intelligence(f, path).load().unwrap()));
+    cfg.intelligence = Some(Arc::new(intelligence.load().unwrap()));
     let registration = Register {
         schema_version: 1,
         operation_id: Uuid::new_v4(),
@@ -163,8 +169,6 @@ async fn configure_material_delivery(f: &mut Fixture, path: &std::path::Path) {
 }
 
 async fn prepare(f: &Fixture) -> MaterialFetch {
-    let pool = f.db.pool().await;
-    let attempt = insert(f).await;
     let lease = MaterialLease {
         schema_version: 1,
         lease_id: Uuid::new_v4(),
@@ -180,6 +184,12 @@ async fn prepare(f: &Fixture) -> MaterialFetch {
         issued_at_ms: NOW,
         expires_at_ms: NOW + 1000,
     };
+    prepare_with(f, lease).await
+}
+
+async fn prepare_with(f: &Fixture, lease: MaterialLease) -> MaterialFetch {
+    let pool = f.db.pool().await;
+    let attempt = insert(f).await;
     let owner = LaunchOwner {
         guardian_id: Uuid::new_v4(),
         launch_id: Uuid::new_v4(),
@@ -258,6 +268,217 @@ async fn fetch(c: &Case) -> axum::response::Response {
     )
     .await
 }
+
+fn opencode_login(account: &str, expires: u64) -> Vec<u8> {
+    serde_json::to_vec(&json!({"openai": {
+        "type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+        "accountId": account, "expires": expires,
+    }}))
+    .unwrap()
+}
+
+fn issue_opencode(f: &Fixture, head: Option<&login_refresh::HeadSource>) -> MaterialLease {
+    material::issue_for_selection_from(
+        f.state.config.intelligence.as_ref().unwrap(),
+        &f.selection,
+        &f.profiled.offer.binding,
+        Uuid::new_v4(),
+        NOW,
+        NOW + 1000,
+        Some(BackendKind::DockerLocal),
+        head,
+    )
+    .unwrap()
+}
+
+async fn opencode_case(
+    provider: &str,
+    kind: CredentialKind,
+    bytes: &[u8],
+) -> (Case, MaterialLease) {
+    let mut f = fixture().await;
+    f.selection.choice.provider = provider.into();
+    f.selection.choice.harness = "opencode".into();
+    f.selection.choice.cli_version = aq_selection::harness_catalog::OPENCODE_VERSION.into();
+    f.selection.choice.adapter =
+        artifact(aq_selection::harness_catalog::OPENCODE_ADAPTER, b"fixture");
+    f.profiled = common::profiled::state_from_selection(&f.selection, &f.node);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut intelligence = material_intelligence(&f, &path);
+    intelligence.material_store = Some(dir.path().join("store"));
+    intelligence.credentials[0].kind = kind;
+    configure_material_delivery(&mut f, intelligence).await;
+    let lease = issue_opencode(&f, None);
+    let request = prepare_with(&f, lease.clone()).await;
+    (
+        Case {
+            f,
+            request,
+            path,
+            _dir: dir,
+        },
+        lease,
+    )
+}
+
+async fn write_back_opencode(c: &Case, base_version: i64, bytes: &[u8]) -> (StatusCode, Vec<u8>) {
+    let request = MaterialRefresh {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        identity: c.request.identity.clone(),
+        binding: c.request.binding.clone(),
+        lease_id: c.request.lease_id,
+        base_version,
+        content_digest: Digest::of(bytes),
+    };
+    let response = aq_server::build_worker_router(c.f.state.clone())
+        .oneshot(
+            Request::post(api::PATH)
+                .header("content-type", "application/octet-stream")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .header(
+                    api::HEADER,
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&request).unwrap()),
+                )
+                .body(Body::from(bytes.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    (
+        status,
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+}
+
+async fn assert_opencode_delivery(c: &Case, version: &str, expected: &[u8]) {
+    let response = fetch(c).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(response.headers()[material_api::VERSION_HEADER], version);
+    let metadata = response.headers()[material_api::METADATA_HEADER].as_bytes();
+    let metadata: MaterialDelivery =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(metadata).unwrap()).unwrap();
+    assert_eq!(metadata.lease.lease_id, c.request.lease_id);
+    assert_eq!(metadata.lease.schema_version, 1);
+    assert_eq!(metadata.lease.provider.as_str(), "openai");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        bytes.as_ref() == expected,
+        "raw synthetic OpenCode login bytes"
+    );
+    metadata
+        .lease
+        .verify_material(&c.request.binding, &bytes, NOW)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn opencode_chatgpt_auth_fetch_refresh_and_renewal_are_versioned() {
+    let base = opencode_login("fixture-account", NOW + 10_000);
+    let renewed = opencode_login("fixture-account", NOW + 20_000);
+    let (mut c, lease) = opencode_case("openai", CredentialKind::SubscriptionLogin, &base).await;
+    assert_opencode_delivery(&c, "0", &base).await;
+
+    for rejected in [
+        base.clone(),
+        opencode_login("fixture-account", NOW + 9_000),
+        opencode_login("different-account", NOW + 20_000),
+    ] {
+        let (status, body) = write_back_opencode(&c, 0, &rejected).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(serde_json::from_slice::<RefreshOutcome>(&body).is_err());
+    }
+    for replayed in [false, true] {
+        let (status, body) = write_back_opencode(&c, 0, &renewed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<RefreshOutcome>(&body).unwrap(),
+            RefreshOutcome {
+                accepted: true,
+                version: 1,
+                replayed
+            }
+        );
+    }
+    let stale = opencode_login("fixture-account", NOW + 30_000);
+    let (status, body) = write_back_opencode(&c, 0, &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<RefreshOutcome>(&body).unwrap(),
+        RefreshOutcome {
+            accepted: false,
+            version: 1,
+            replayed: false
+        }
+    );
+
+    let pool = c.f.db.pool().await;
+    let registry = c.f.state.config.intelligence.clone().unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        login_refresh::continuous_locked(&mut tx, &registry, 0, &lease)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM profiled_launch_materials WHERE attempt_id=$1"
+        )
+        .bind(lease.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+    let head = login_refresh::newest_source(
+        &pool,
+        &registry,
+        &lease.credential_profile,
+        lease.credential_revision,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    bind_next_attempt(&mut c.f);
+    let next = issue_opencode(&c.f, Some(&head));
+    c.request = prepare_with(&c.f, next).await;
+    assert_opencode_delivery(&c, "1", &renewed).await;
+}
+
+#[tokio::test]
+async fn opencode_api_key_and_ollama_routes_refuse_chatgpt_auth_write_back() {
+    let login = opencode_login("fixture-account", NOW + 20_000);
+    for provider in ["openai", "ollama"] {
+        let (c, _) = opencode_case(provider, CredentialKind::ApiKey, SECRET).await;
+        let response = fetch(&c).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !response
+                .headers()
+                .contains_key(material_api::VERSION_HEADER)
+        );
+        assert_eq!(
+            write_back_opencode(&c, 0, &login).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+}
+
 #[tokio::test]
 async fn private_delivery_retimes_original_expiry_without_grant_or_secret_receipt() {
     let c = setup().await;
@@ -593,6 +814,11 @@ async fn fetch_with(
 /// Moves the fixture to a fresh attempt on the same node and boot, as
 /// `dashboard_search` does, and prepares its own admitted lease.
 async fn second_attempt(f: &mut Fixture) -> MaterialFetch {
+    bind_next_attempt(f);
+    prepare(f).await
+}
+
+fn bind_next_attempt(f: &mut Fixture) {
     let task = Uuid::new_v4();
     let attempt = Uuid::new_v4();
     let session = aq_session_protocol::SessionIdentity::Remote {
@@ -618,7 +844,6 @@ async fn second_attempt(f: &mut Fixture) -> MaterialFetch {
     .unwrap();
     f.profiled.offer.binding.launch_manifest_digest =
         aq_session_protocol::canonical_digest(&f.profiled.offer.manifest).unwrap();
-    prepare(f).await
 }
 #[tokio::test]
 async fn lease_bound_to_permit_refuses_other_attempt() {
