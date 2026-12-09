@@ -167,7 +167,15 @@ async fn monthly_vm_budget_prices_authenticated_facts_and_refuses_placement() {
     assert_eq!(count, 1);
 }
 async fn seeded(transport_active: Option<bool>) -> (Fixture, OwnerSource) {
+    seeded_with(transport_active, |_| {}).await
+}
+/// [`seeded`], with `edit` applied to the fixture before its rows are inserted.
+async fn seeded_with(
+    transport_active: Option<bool>,
+    edit: impl FnOnce(&mut Fixture),
+) -> (Fixture, OwnerSource) {
     let mut f = fixture().await;
+    edit(&mut f);
     if let Some(active) = transport_active {
         let request = aq_observation_admission::Request {
             version: 1,
@@ -1327,6 +1335,7 @@ mod accounting {
     };
     use aq_server::observations::{budget, catalog};
     use std::sync::Arc;
+    mod transcript_catalog;
 
     #[tokio::test]
     async fn configured_but_unenrolled_source_never_stops_or_quarantines() {
@@ -1470,18 +1479,6 @@ mod accounting {
     }
     fn install(f: &mut Fixture, kind: aq_selection::CredentialKind, cards: Vec<RateCardRevision>) {
         let choice = &f.selection.choice;
-        let credential = aq_selection::AuthorizedCredential {
-            kind: Default::default(),
-            allowed_backends: aq_selection::default_allowed_backends(),
-            profile: choice.credential_profile.clone(),
-            provider: choice.provider.clone(),
-            account_reference: choice.account_reference.clone(),
-            endpoint_reference: choice.endpoint_reference.clone(),
-            revision: 1,
-            enabled: true,
-            provisionable: false,
-            material_owner: None,
-        };
         let accounting = AccountingCatalog {
             sources: vec![SourcePolicy {
                 provider: choice.provider.clone(),
@@ -1499,6 +1496,28 @@ mod accounting {
                 }],
             }],
             rate_cards: cards,
+        };
+        install_catalog(f, kind, accounting);
+    }
+    /// Installs a registry whose credential is the selection's and whose
+    /// accounting catalog is `accounting`.
+    fn install_catalog(
+        f: &mut Fixture,
+        kind: aq_selection::CredentialKind,
+        accounting: AccountingCatalog,
+    ) {
+        let choice = &f.selection.choice;
+        let credential = aq_selection::AuthorizedCredential {
+            kind: Default::default(),
+            allowed_backends: aq_selection::default_allowed_backends(),
+            profile: choice.credential_profile.clone(),
+            provider: choice.provider.clone(),
+            account_reference: choice.account_reference.clone(),
+            endpoint_reference: choice.endpoint_reference.clone(),
+            revision: 1,
+            enabled: true,
+            provisionable: false,
+            material_owner: None,
         };
         let mut config = (*f.state.config).clone();
         config.intelligence = Some(Arc::new(

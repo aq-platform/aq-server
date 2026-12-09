@@ -1,6 +1,6 @@
 //! `pull_request.merge` into a base branch that requires a merge queue.
 use super::*;
-use crate::policy::QueueWait;
+use crate::policy::{GitHubAdapter, QueueWait};
 
 /// 2026-11-26T00:00:00Z: the merge began here.
 const SINCE_MS: i64 = 1_795_651_200_000;
@@ -432,4 +432,92 @@ async fn a_manual_removal_is_aqs_only_with_its_app_id_and_this_operations_enqueu
         assert!(c.detail.unwrap().contains("provenance unknown"));
     }
     assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
+async fn queue_observation_requires_a_live_entry_on_the_exact_head() {
+    let (app, mock) = app().await;
+    mock.token(
+        &format!("forge-{}", Uuid::new_v4()),
+        Utc::now() + Span::hours(1),
+    );
+    for (head, entry_head, expected_position) in [
+        (sha('a'), Some(sha('a')), Some(3)),
+        (sha('b'), Some(sha('a')), None),
+        (sha('a'), Some(sha('b')), None),
+        (sha('a'), None, None),
+    ] {
+        mock.reply(200, vec![], pull(7, json!({})));
+        let mut look = queue_look(
+            true,
+            entry_head.as_ref().map(|_| "AWAITING_CHECKS"),
+            Some(("AddedToMergeQueueEvent", "", AFTER)),
+        );
+        let pr = &mut look["data"]["repository"]["pullRequest"];
+        pr["headRefOid"] = json!(head);
+        if let Some(entry_head) = entry_head {
+            pr["mergeQueueEntry"]["position"] = json!(3);
+            pr["mergeQueueEntry"]["headCommit"] = json!({"oid": entry_head});
+        }
+        mock.reply(200, vec![], look);
+        let mut observation = crate::policy::MergeObservation::default();
+        let outcome = app
+            .merge_observed(
+                &target().github,
+                7,
+                MergeMethod::Merge,
+                &sha('a'),
+                "main",
+                recorded(false, None),
+                &mut observation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, crate::policy::MergeOutcome::Queued);
+        assert_eq!(
+            observation.queue_entry.and_then(|entry| entry.position),
+            expected_position
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_enqueue_reports_position_and_time_from_the_same_entry() {
+    let (app, mock) = app().await;
+    mock.token(
+        &format!("forge-{}", Uuid::new_v4()),
+        Utc::now() + Span::hours(1),
+    );
+    for (entry_head, expected) in [
+        (
+            sha('a'),
+            crate::policy::MergeOutcome::Enqueued {
+                enqueued_at_ms: ENQUEUED_MS,
+            },
+        ),
+        (sha('b'), crate::policy::MergeOutcome::Queued),
+    ] {
+        queued(&mock, None, None);
+        mock.reply(200, vec![], json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+            "state": "QUEUED", "position": 4, "enqueuedAt": ENQUEUED_AT, "headCommit": {"oid": entry_head}
+        }}}}));
+        let mut observation = crate::policy::MergeObservation::default();
+        let outcome = app
+            .merge_observed(
+                &target().github,
+                7,
+                MergeMethod::Merge,
+                &sha('a'),
+                "main",
+                recorded(false, None),
+                &mut observation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            observation.queue_entry.map(|entry| entry.position),
+            (entry_head == sha('a')).then_some(Some(4))
+        );
+    }
 }

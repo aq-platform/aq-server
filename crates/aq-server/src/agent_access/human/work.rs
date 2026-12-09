@@ -3,6 +3,8 @@
 //! Readiness combines Graph dependencies, execution holds and current scheduler observations.
 use super::*;
 
+mod hold_observation;
+
 type OwnerRoute = (State<AppState>, Extension<Arc<ReadRuntime>>, RequireOwner);
 const HISTORY_LIMIT: u16 = 25;
 /// The public schema's longest blocker list.
@@ -349,6 +351,11 @@ pub(super) async fn work(
     task.add_routing(&mut data, &raw["node"]).await;
     if open && let Some(assembly) = aq_machine_control::offer_assembly::current(p, id) {
         data["readiness"]["offer_assembly"] = json!(assembly);
+    }
+    if open
+        && let Some(observation) = hold_observation::read(&task, a.actor.id, &data, stamp(&s)).await
+    {
+        data["hold_observation"] = observation;
     }
     finish(&s, &r, a, data).await
 }
