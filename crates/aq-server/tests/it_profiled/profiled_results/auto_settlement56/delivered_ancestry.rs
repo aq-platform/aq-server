@@ -24,6 +24,7 @@ mod reviewed_correction;
 
 #[path = "delivered_ancestry/alternate_integration.rs"]
 mod alternate_integration;
+#[cfg(feature = "supervisor_full_access")]
 #[path = "delivered_ancestry/independent_delivery.rs"]
 mod independent_delivery;
 

@@ -534,9 +534,11 @@ the current task. Then call `result.delivery.independent.accept` with those
 identities, a fresh `operation_id`, `published_head` (the synced main),
 `delivered_base` and `delivered_head` (the delivered change, which must be in
 main's history and not reverted by later edits), the passing `commands`,
-`acceptance` keyed by criterion ID and a `reason`. A supervisor cannot decide
-a task whose policy requires the owner's review. AQ reconciles the attempt's
-effects first and refuses while any are unknown.
+`acceptance` keyed by criterion ID and a `reason`. AQ also verifies required
+checks on that exact commit through GitHub branch protection or an authenticated
+host CI watcher for an AQ-managed repository. A supervisor cannot decide a
+task whose policy requires the owner's review. AQ confirms the original
+source retention and reconciles the attempt's effects before recording a decision.
 
 The accepted decision records the attempt's disposition
 (`superseded_by_independent_delivery`) together with the task's guarded Graph

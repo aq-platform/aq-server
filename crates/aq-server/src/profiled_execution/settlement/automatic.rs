@@ -947,10 +947,8 @@ async fn dispatch(
         // Older default-policy intents may have crossed the Graph boundary
         // before the effect check existed. Look for their receipt first.
         // Authoritative absence allows a resend only with current owner facts.
-        // An independent delivery decision checked its own effects and does
-        // not rely on the original attempt's source.
         let decided_by = row.get::<Value, _>("evidence")["decided_by"].clone();
-        if decided_by != "playbook" && decided_by != independent::DECIDED_BY {
+        if decided_by != "playbook" {
             let r = results::load_locked(state, &mut tx, report_id).await?;
             let current = graph_completion::lock_row(&mut tx, report_id)
                 .await
@@ -961,7 +959,10 @@ async fn dispatch(
             {
                 return status(&current);
             }
-            let reason = if crate::source_retention::first_confirmed_locked(&mut tx, &r)
+            let reason = if decided_by == independent::DECIDED_BY {
+                independent::send_fences(state, &mut tx, &r).await?;
+                None
+            } else if crate::source_retention::first_confirmed_locked(&mut tx, &r)
                 .await?
                 .is_none()
             {

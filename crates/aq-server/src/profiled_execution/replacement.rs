@@ -68,11 +68,22 @@ pub async fn assess_task_in(
 /// The hold of a task whose independent delivery decision has a Graph
 /// completion prepared or possibly dispatched.
 pub const INDEPENDENT_DELIVERY_PENDING: &str = "independent_delivery_pending";
+const INDEPENDENT_DELIVERY_FORMAT: u32 = 248;
 
 async fn independent_delivery_pending(
     conn: &mut sqlx::PgConnection,
     task: Uuid,
 ) -> Result<bool, AppError> {
+    // Poll also serves frozen historical stores. Only the migration that
+    // introduced the decision can create an independent delivery hold.
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if version.parse::<u32>().map_err(internal)? < INDEPENDENT_DELIVERY_FORMAT {
+        return Ok(false);
+    }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM independent_delivery_decisions d
          JOIN profiled_auto_settlements s USING(report_id,attempt_id)
@@ -300,6 +311,10 @@ pub(crate) async fn release_with_policy_input(
     sql::lock_release(&mut tx, task, replacement.predecessor)
         .await
         .map_err(db)?;
+    // A poll can have selected this replacement before the decision was recorded.
+    if independent_delivery_pending(&mut tx, task).await? {
+        return Err(AppError::Conflict(INDEPENDENT_DELIVERY_PENDING.into()));
+    }
     if let Some(required) = pending_publication_owner(&mut tx, replacement.predecessor).await?
         && owner_operation != Some(required)
     {

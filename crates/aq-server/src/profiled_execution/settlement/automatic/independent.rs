@@ -11,10 +11,11 @@
 //! frozen intent ([`drive`]); none of them prepares a second one.
 use super::*;
 use aq_delivery::{
-    commands::GitTarget,
+    commands::{GitTarget, onboarded_target},
+    github::GitHubApp,
     local_integration::{self as ci, CiCommand},
-    main_sync,
-    source_checks::hex40,
+    main_sync::{self, MainSync},
+    source_checks::{Repository, commit_matches, hex40},
 };
 use aq_profiled_state::Stop;
 use serde::{Deserialize, Serialize};
@@ -88,11 +89,17 @@ pub(crate) struct Subject<'a> {
 /// decision is recorded.
 #[derive(PartialEq, Eq)]
 struct Frozen {
-    git: GitTarget,
-    reference: String,
-    main_head: String,
-    main_retention_handle: Uuid,
+    main: MainSync,
     project_revision: u64,
+}
+
+impl Frozen {
+    fn git(&self) -> GitTarget {
+        GitTarget {
+            repository_id: self.main.repository_id,
+            binding_generation: self.main.binding_generation,
+        }
+    }
 }
 
 pub(crate) fn refused(why: &str) -> AppError {
@@ -270,20 +277,82 @@ async fn freeze(
 ) -> Result<Frozen> {
     let scope = super::super::publication::ancestry::delivery_scope_locked(state, tx, r).await?;
     let project = crate::project_bindings::current_locked(tx, scope.project_id).await?;
+    main_sync::lock_scope(tx, &scope)
+        .await
+        .map_err(|_| unavailable())?;
     let main = main_sync::latest(&mut **tx, &scope)
         .await
         .map_err(|_| unavailable())?
         .ok_or_else(|| refused("protected main has not been synced"))?;
     Ok(Frozen {
-        git: GitTarget {
-            repository_id: scope.repository_id,
-            binding_generation: scope.binding_generation,
-        },
-        reference: scope.reference.clone(),
-        main_head: main.head,
-        main_retention_handle: main.retention_handle,
+        main,
         project_revision: project.revision,
     })
+}
+
+/// Verify required CI through the bound repository's evidence provider.
+/// The reviewer's task-specific commands and criterion attestations are kept alongside it.
+async fn verify_ci(state: &AppState, frozen: &Frozen) -> Result<Value> {
+    let main = &frozen.main;
+    let target = onboarded_target(&state.store.pool, main.project_id, frozen.git())
+        .await
+        .map_err(db)?;
+    if let Some(target) = target {
+        if main.reference != format!("refs/heads/{}", target.default_branch) {
+            return Err(refused(
+                "the synced ref is not the protected default branch",
+            ));
+        }
+        let github = state
+            .config
+            .delivery
+            .as_ref()
+            .and_then(|d| d.github.as_ref());
+        let forge = GitHubApp::from_config(github).map_err(|_| unavailable())?;
+        let checks = aq_delivery::reviewed_revision::protected_checks(&forge, &target, &main.head)
+            .await
+            .map_err(ci_error)?;
+        return Ok(json!({"kind":"github_required_checks","checks":checks}));
+    }
+    let watcher = state
+        .config
+        .host_ci
+        .get(&main.project_id)
+        .ok_or_else(|| refused("no required CI evidence provider for the bound repository"))?;
+    let socket = &state
+        .source_retention
+        .as_ref()
+        .ok_or_else(unavailable)?
+        .config
+        .git_socket;
+    let repo = Repository {
+        id: main.repository_id,
+        generation: main.binding_generation,
+    };
+    let commit = aq_delivery::offer_source::read(
+        socket,
+        repo,
+        "inspect",
+        json!({"oid":{"algorithm":"sha1","hex":main.head}}),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    if !commit_matches(&commit, &main.head) {
+        return Err(refused("the synced CI commit tree is unavailable"));
+    }
+    let tree = commit["tree"]["hex"].as_str().ok_or_else(unavailable)?;
+    let receipt = watcher
+        .observe(main, tree, now(state)?)
+        .await
+        .map_err(ci_error)?;
+    Ok(json!({"kind":"host_ci","receipt":receipt}))
+}
+
+fn ci_error(error: aq_delivery::DeliveryError) -> AppError {
+    match error {
+        aq_delivery::DeliveryError::InvalidInput(reason) => refused(reason),
+        _ => AppError::UpdatesUnavailable("required CI evidence is unavailable".into()),
+    }
 }
 
 /// A decision already recorded for this report: the same request replays it,
@@ -315,6 +384,30 @@ fn validate_acceptance(r: &results::RecordedResult, d: &Decision) -> Result<()> 
     Ok(())
 }
 
+async fn fence_actor(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &super::super::actor::ActorPin,
+) -> Result<()> {
+    #[cfg(feature = "supervisor_full_access")]
+    if aq_supervisor_control::owner::fence(tx, now(state)? as u64)
+        .await
+        .map_err(|e| match e.0 {
+            axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
+            axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
+            _ => unavailable(),
+        })?
+        .is_some_and(|owner| owner.id != actor.id())
+    {
+        return Err(AppError::Forbidden(
+            "supervisor owner authorization changed".into(),
+        ));
+    }
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let _ = state;
+    actor.fence(tx).await
+}
+
 /// `result.delivery.independent.show`: the recorded decision and its
 /// settlement, or what a decision must name now. Writes nothing.
 pub(crate) async fn show(state: &AppState, s: &Subject<'_>, supervisor: bool) -> Result<Value> {
@@ -342,11 +435,11 @@ pub(crate) async fn show(state: &AppState, s: &Subject<'_>, supervisor: bool) ->
     let b = &r.report.binding;
     Ok(json!({"basis":{
         "project_id":s.project,"report_id":s.report,"revision":s.revision,
-        "repository_id":frozen.git.repository_id,"binding_generation":frozen.git.binding_generation,
+        "repository_id":frozen.main.repository_id,"binding_generation":frozen.main.binding_generation,
         "attempt_id":b.attempt_id,"assignment_generation":b.assignment_generation,
         "task_id":r.spec.task.task_id,"task_version":task.version,
         "original_outcome":r.report.outcome,"source_receipt_ids":r.report.source_receipt_ids,
-        "reference":frozen.reference,"published_head":frozen.main_head,
+        "reference":frozen.main.reference,"published_head":frozen.main.head,
         "effects_quiescent":quiescent,"review_requirement":r.outcome.review,
         "acceptance_criteria":r.outcome.acceptance_criteria,
     }}))
@@ -374,7 +467,7 @@ pub(crate) async fn accept(
         .await
         .map_err(db)?;
     if let Some(receipt) = prior(&mut tx, s.report, &request).await? {
-        actor.fence(&mut tx).await?;
+        fence_actor(state, &mut tx, actor).await?;
         tx.commit().await.map_err(db)?;
         return replay(state, s.report, receipt).await;
     }
@@ -382,10 +475,10 @@ pub(crate) async fn accept(
     validate_acceptance(&r, d)?;
     let frozen = freeze(state, &mut tx, &r).await?;
     tx.rollback().await.map_err(db)?;
-    if frozen.main_head != d.published_head {
+    if frozen.main.head != d.published_head {
         return Err(refused(&format!(
             "published_head {} is not the latest synced main {}; attest CI on the latest synced main",
-            d.published_head, frozen.main_head
+            d.published_head, frozen.main.head
         )));
     }
     // Git and Graph reads hold no lock.
@@ -395,7 +488,7 @@ pub(crate) async fn accept(
         d.published_head.as_str(),
     );
     let change =
-        super::super::publication::ancestry::verify_delivered_change(state, &frozen.git, range)
+        super::super::publication::ancestry::verify_delivered_change(state, &frozen.git(), range)
             .await?
             .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
     let observed = observe_reviewed_overlap_task(state, &r).await?;
@@ -405,6 +498,7 @@ pub(crate) async fn accept(
             d.task_version, observed.version
         )));
     }
+    let required_ci = verify_ci(state, &frozen).await?;
 
     let mut tx = begin_waiting(state).await?;
     let r = results::load_locked(state, &mut tx, s.report).await?;
@@ -412,7 +506,7 @@ pub(crate) async fn accept(
         .await
         .map_err(db)?;
     if let Some(receipt) = prior(&mut tx, s.report, &request).await? {
-        actor.fence(&mut tx).await?;
+        fence_actor(state, &mut tx, actor).await?;
         tx.commit().await.map_err(db)?;
         return replay(state, s.report, receipt).await;
     }
@@ -426,18 +520,14 @@ pub(crate) async fn accept(
             "the delivery target, project binding or synced main changed",
         ));
     }
+    fence_actor(state, &mut tx, actor).await?;
     // Reconcile the attempt's outstanding effects and retain its source. The
     // progress is kept even when the decision must wait for the rest.
-    if !refresh_stopped_facts_locked(&mut tx, &r)
-        .await?
-        .effects_quiescent
-    {
+    let facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    if let Some(why) = missing_facts(facts) {
         tx.commit().await.map_err(db)?;
-        return Err(refused(
-            "effects_unknown: the attempt's effects are not reconciled yet",
-        ));
+        return Err(refused(why));
     }
-    actor.fence(&mut tx).await?;
     let attempt = r.report.binding.attempt_id;
     let hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
         .await
@@ -453,7 +543,7 @@ pub(crate) async fn accept(
     let receipt = json!({"kind":KIND,"operation_id":d.operation_id,"reviewer":reviewer,
         "request_digest":request,"reason":d.reason,
         "identity":{"project_id":s.project,"report_id":s.report,"revision":s.revision,
-            "repository_id":frozen.git.repository_id,"binding_generation":frozen.git.binding_generation,
+            "repository_id":frozen.main.repository_id,"binding_generation":frozen.main.binding_generation,
             "task_id":r.spec.task.task_id,"attempt_id":attempt,
             "assignment_generation":r.report.binding.assignment_generation},
         "attempt_disposition":DISPOSITION,
@@ -461,10 +551,11 @@ pub(crate) async fn accept(
             "source_receipt_ids":r.report.source_receipt_ids,"stop":hot.stop,
             "retention":hot.retention,"effects":hot.effects},
         "task":{"observed":observed,"expected":task},
-        "provenance":{"reference":frozen.reference,"published_head":d.published_head,
-            "main_retention_handle":frozen.main_retention_handle,
+        "provenance":{"reference":frozen.main.reference,"published_head":d.published_head,
+            "main_retention_handle":frozen.main.retention_handle,
             "project_revision":frozen.project_revision,
-            "delivered_base":d.delivered_base,"delivered_head":d.delivered_head,"change":change},
+            "delivered_base":d.delivered_base,"delivered_head":d.delivered_head,"change":change,
+            "required_ci":required_ci},
         "commands":d.commands,"acceptance":d.acceptance,
         "previous_settlement":previous,"previous_delivery_decision":delivery_hold,
         "recorded_at_ms":time});
@@ -477,8 +568,8 @@ pub(crate) async fn accept(
     .bind(attempt)
     .bind(r.spec.task.task_id)
     .bind(d.operation_id)
-    .bind(frozen.git.repository_id)
-    .bind(i64::try_from(frozen.git.binding_generation).map_err(|_| AppError::Internal)?)
+    .bind(frozen.main.repository_id)
+    .bind(i64::try_from(frozen.main.binding_generation).map_err(|_| AppError::Internal)?)
     .bind(&d.delivered_head)
     .bind(&d.published_head)
     .bind(&request)
@@ -558,7 +649,7 @@ pub(crate) async fn drive(state: &AppState, report: Uuid) -> Result<AutoSettleme
     match s.disposition {
         AutoDisposition::Possible => dispatch(state, tx, &row, &r).await,
         AutoDisposition::Prepared => {
-            first_send_fences(state, &mut tx, &r).await?;
+            send_fences(state, &mut tx, &r).await?;
             dispatch(state, tx, &row, &r).await
         }
         _ => {
@@ -568,10 +659,8 @@ pub(crate) async fn drive(state: &AppState, report: Uuid) -> Result<AutoSettleme
     }
 }
 
-/// Before a prepared completion is first sent: the attempt still holds the
-/// task after its stop, no owner gate appeared and its effects are quiescent.
-/// A refusal leaves the intent prepared for a later replay.
-async fn first_send_fences(
+/// Fence a send after restart or after Graph confirms the original request is absent.
+pub(super) async fn send_fences(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
@@ -583,7 +672,9 @@ async fn first_send_fences(
         "SELECT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$2)
              OR EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')
              OR EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
-                       WHERE s.report_id=$3 AND d.state='pending')",
+                       WHERE s.report_id=$3 AND d.state='pending')
+             OR EXISTS(SELECT 1 FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
+                       WHERE i.predecessor=$1 AND i.released_at IS NULL AND d.disposition IN ('pending','unknown'))",
     )
     .bind(attempt)
     .bind(r.spec.task.task_id)
@@ -597,10 +688,30 @@ async fn first_send_fences(
     if gated || crate::task_workspace_resume::checkpoint_required(tx, attempt).await? {
         return Err(refused("an owner decision is pending"));
     }
-    if !refresh_stopped_facts_locked(tx, r).await?.effects_quiescent {
+    let receipt = recorded(tx, r.report.report_id)
+        .await?
+        .ok_or_else(unavailable)?;
+    let frozen = freeze(state, tx, r).await?;
+    if receipt["provenance"]["published_head"] != frozen.main.head
+        || receipt["provenance"]["reference"] != frozen.main.reference
+        || receipt["provenance"]["project_revision"] != frozen.project_revision
+    {
         return Err(refused(
-            "effects_unknown: the attempt's effects are not reconciled yet",
+            "the synced main or project binding changed before dispatch",
         ));
     }
+    if let Some(why) = missing_facts(refresh_stopped_facts_locked(tx, r).await?) {
+        return Err(refused(why));
+    }
     Ok(())
+}
+
+fn missing_facts(facts: ReplacementFacts) -> Option<&'static str> {
+    if !facts.effects_quiescent {
+        Some("effects_unknown: the attempt's effects are not reconciled yet")
+    } else if !facts.source_retained {
+        Some("source_not_retained: the attempt's source retention is unconfirmed")
+    } else {
+        None
+    }
 }
