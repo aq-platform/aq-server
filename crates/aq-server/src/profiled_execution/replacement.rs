@@ -65,6 +65,25 @@ pub async fn assess_task_in(
     Ok(assessment)
 }
 
+/// The hold of a task whose independent delivery decision has a Graph
+/// completion prepared or possibly dispatched.
+pub const INDEPENDENT_DELIVERY_PENDING: &str = "independent_delivery_pending";
+
+async fn independent_delivery_pending(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM independent_delivery_decisions d
+         JOIN profiled_auto_settlements s USING(report_id,attempt_id)
+         WHERE d.task_id=$1 AND s.disposition IN ('prepared','possible'))",
+    )
+    .bind(task)
+    .fetch_one(conn)
+    .await
+    .map_err(internal)
+}
+
 async fn assess_on(
     conn: &mut sqlx::PgConnection,
     task: Uuid,
@@ -72,6 +91,11 @@ async fn assess_on(
     decide: fn(&[Prior], &Limits, u64) -> Assessment,
     fresh: bool,
 ) -> Result<Assessment, AppError> {
+    // Task 98fd1031: an independent delivery decision is completing the task
+    // through its holder's claim; no replacement may start meanwhile.
+    if independent_delivery_pending(conn, task).await? {
+        return Ok(Assessment::Blocked(INDEPENDENT_DELIVERY_PENDING));
+    }
     // H3 rung 5: a quarantined lineage is never replaced until an owner acts.
     if sql::lineage_quarantined(conn, task)
         .await

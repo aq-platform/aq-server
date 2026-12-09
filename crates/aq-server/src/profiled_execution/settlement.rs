@@ -15,6 +15,7 @@ pub(crate) use facts::retained_bundle_head;
 mod owner;
 pub mod publication;
 mod reopen;
+pub(crate) use automatic::independent;
 pub(crate) use automatic::recover_held_for_retry_exact;
 pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;

@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 mod ancestry;
 mod correction;
+mod independent;
 pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
@@ -217,6 +218,7 @@ pub fn routes() -> Router<AppState> {
         .merge(ancestry::routes())
         .merge(merged::routes())
         .merge(correction::routes())
+        .merge(independent::routes())
         .route("/api/human/results", get(list))
         .route("/api/human/results/{id}/revisions/{revision}", get(detail))
         .route("/api/v1/results/{id}/revisions/{revision}", get(v1))

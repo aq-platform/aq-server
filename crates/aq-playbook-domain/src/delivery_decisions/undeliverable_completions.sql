@@ -20,6 +20,8 @@ LEFT JOIN delivery_decisions d ON d.result_id = s.report_id
 WHERE s.disposition = 'confirmed'
   AND NOT EXISTS (SELECT 1 FROM reviewed_revision_deliveries c
                   WHERE c.report_id=s.report_id)
+  AND NOT EXISTS (SELECT 1 FROM independent_delivery_decisions c
+                  WHERE c.report_id=s.report_id AND c.attempt_id=s.attempt_id)
   AND (report.body->>'outcome' IS DISTINCT FROM 'success'
        OR (p.report_id IS NULL
            AND NOT EXISTS (

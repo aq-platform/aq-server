@@ -24,6 +24,8 @@ mod reviewed_correction;
 
 #[path = "delivered_ancestry/alternate_integration.rs"]
 mod alternate_integration;
+#[path = "delivered_ancestry/independent_delivery.rs"]
+mod independent_delivery;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 

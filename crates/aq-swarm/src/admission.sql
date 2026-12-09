@@ -89,6 +89,10 @@ WITH pins AS MATERIALIZED (
                  'reference','refs/heads/' || (correction.receipt#>>'{basis,target,default_branch}'),
                  'result_head',correction.receipt#>>'{basis,integration,amended_head}',
                  'protected_head',correction.receipt#>>'{basis,integration,main_head}')
+             WHEN independent.operation_id IS NOT NULL THEN jsonb_build_object(
+                 'kind','independent_delivery','operation_id',independent.operation_id,
+                 'reference',independent.receipt#>>'{provenance,reference}',
+                 'result_head',independent.delivered_head,'protected_head',independent.published_head)
              WHEN m.operation_id IS NOT NULL THEN jsonb_build_object(
                  'kind','exact_merge','operation_id',m.operation_id,'reference',m.target_ref,
                  'result_head',m.expected_head_sha,'protected_head',m.merge_sha)
@@ -107,6 +111,8 @@ WITH pins AS MATERIALIZED (
     LEFT JOIN delivery_ancestry_receipts ancestry ON ancestry.report_id=r.report_id AND ancestry.attempt_id=y.attempt_id
       AND ancestry.task_id=y.task_id AND ancestry.evidence->>'revision'=r.report_digest
     LEFT JOIN reviewed_revision_deliveries correction ON correction.report_id=r.report_id AND correction.task_id=y.task_id
+    LEFT JOIN independent_delivery_decisions independent ON independent.report_id=r.report_id
+      AND independent.attempt_id=y.attempt_id AND independent.task_id=y.task_id
     LEFT JOIN LATERAL (
         SELECT operation_id,target_ref,expected_head_sha,merge_sha FROM delivery_merge_evidence m
         WHERE m.project_id=y.project_id AND m.task_id=y.task_id AND m.attempt_id=y.attempt_id
