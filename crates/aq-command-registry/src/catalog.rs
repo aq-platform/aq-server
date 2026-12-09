@@ -1,6 +1,6 @@
 //! The static catalog: reads, agent commands and the non-owner routes of
 //! action kinds. Mutations that are `ActionKind`s are added by `Registry::new`.
-use super::{Body, CommandSpec, Kind, Params, Route, TargetRule};
+use super::{Body, CommandSpec, Kind, Params, ReplacedBy, Route, TargetRule};
 use aq_agent_grants::op;
 
 const fn read(
@@ -41,6 +41,7 @@ const fn mutation(
         owner: None,
         supervisor: None,
         agent: None,
+        replaced_by: None,
     }
 }
 

@@ -197,6 +197,96 @@
     {
       "cli": [
         "attempt",
+        "settle-external"
+      ],
+      "grant": "attempt.settle_external",
+      "kind": "mutation",
+      "name": "attempt.settle_external",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:113f779dbfd25a933b8e1a791abc97b333992c836a57c5601821baa636d84afb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "published_head",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/execution/attempts/{id}/external-settlement"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:113f779dbfd25a933b8e1a791abc97b333992c836a57c5601821baa636d84afb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "published_head",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/execution/attempts/{id}/external-settlement"
+          }
+        }
+      },
+      "summary": "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "attempt",
         "show"
       ],
       "grant": "dashboard.read",
@@ -7794,6 +7884,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.authoring_limits"
+      },
       "summary": "Set Settings authoring-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -7840,6 +7934,10 @@
             "path": "/v1/supervisor/owner/api/settings/authoring-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.authoring_limits"
       },
       "summary": "Read Settings authoring-limits and its revision (owner or global supervisor)",
       "target": {
@@ -7920,6 +8018,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.delivery"
+      },
       "summary": "Set Settings delivery-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -7966,6 +8068,10 @@
             "path": "/v1/supervisor/owner/api/settings/delivery-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.delivery"
       },
       "summary": "Read Settings delivery-document and its revision (owner or global supervisor)",
       "target": {
@@ -8046,6 +8152,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.delivery_limits"
+      },
       "summary": "Set Settings delivery-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8092,6 +8202,10 @@
             "path": "/v1/supervisor/owner/api/settings/delivery-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.delivery_limits"
       },
       "summary": "Read Settings delivery-limits and its revision (owner or global supervisor)",
       "target": {
@@ -8242,6 +8356,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.global_supervisor"
+      },
       "summary": "Set Settings global-supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8288,6 +8406,10 @@
             "path": "/v1/supervisor/owner/api/settings/global-supervisor-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.global_supervisor"
       },
       "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
       "target": {
@@ -8468,6 +8590,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.node_limits"
+      },
       "summary": "Set Settings node-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8514,6 +8640,10 @@
             "path": "/v1/supervisor/owner/api/settings/node-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.node_limits"
       },
       "summary": "Read Settings node-limits and its revision (owner or global supervisor)",
       "target": {
@@ -8594,6 +8724,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.observation_limits"
+      },
       "summary": "Set Settings observation-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8640,6 +8774,10 @@
             "path": "/v1/supervisor/owner/api/settings/observation-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.observation_limits"
       },
       "summary": "Read Settings observation-limits and its revision (owner or global supervisor)",
       "target": {
@@ -8721,6 +8859,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.store_limits"
+      },
       "summary": "Set Settings profiles/limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8768,6 +8910,10 @@
             "path": "/v1/supervisor/owner/api/settings/profiles/limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.store_limits"
       },
       "summary": "Read Settings profiles/limits and its revision (owner or global supervisor)",
       "target": {
@@ -8848,6 +8994,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.routing"
+      },
       "summary": "Set Settings routing-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8894,6 +9044,10 @@
             "path": "/v1/supervisor/owner/api/settings/routing-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.routing"
       },
       "summary": "Read Settings routing-document and its revision (owner or global supervisor)",
       "target": {
@@ -8974,6 +9128,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.selection_defaults"
+      },
       "summary": "Set Settings selection-defaults at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9020,6 +9178,10 @@
             "path": "/v1/supervisor/owner/api/settings/selection-defaults"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.selection_defaults"
       },
       "summary": "Read Settings selection-defaults and its revision (owner or global supervisor)",
       "target": {
@@ -9194,6 +9356,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.source_retention_limits"
+      },
       "summary": "Set Settings source-retention-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9240,6 +9406,10 @@
             "path": "/v1/supervisor/owner/api/settings/source-retention-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.source_retention_limits"
       },
       "summary": "Read Settings source-retention-limits and its revision (owner or global supervisor)",
       "target": {
@@ -9320,6 +9490,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.project_supervisor"
+      },
       "summary": "Set Settings supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9366,6 +9540,10 @@
             "path": "/v1/supervisor/owner/api/settings/supervisor-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.project_supervisor"
       },
       "summary": "Read Settings supervisor-document and its revision (owner or global supervisor)",
       "target": {
@@ -9446,6 +9624,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.supervisor_limits"
+      },
       "summary": "Set Settings supervisor-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9492,6 +9674,10 @@
             "path": "/v1/supervisor/owner/api/settings/supervisor-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.supervisor_limits"
       },
       "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
       "target": {

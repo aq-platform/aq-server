@@ -238,6 +238,15 @@ pub struct CommandSpec {
     pub owner: Option<Route>,
     pub supervisor: Option<Route>,
     pub agent: Option<Route>,
+    /// The `settings.*` command and key that replace this legacy command
+    /// (settings-commands design §9). Its behaviour is unchanged.
+    pub replaced_by: Option<ReplacedBy>,
+}
+/// A legacy command's replacement: `settings.get` or `settings.set` on `key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplacedBy {
+    pub command: &'static str,
+    pub key: &'static str,
 }
 impl CommandSpec {
     pub fn route(&self, p: Principal) -> Option<&Route> {
@@ -403,8 +412,12 @@ pub fn document(
                 }
                 principals.insert(p.as_str().into(), entry);
             }
-            json!({"name":c.name,"kind":c.kind,"grant":c.grant,"owner_only":c.owner_only(),
-                "target":c.target.describe(),"summary":c.summary,"cli":c.cli(),"principals":principals})
+            let mut command = json!({"name":c.name,"kind":c.kind,"grant":c.grant,"owner_only":c.owner_only(),
+                "target":c.target.describe(),"summary":c.summary,"cli":c.cli(),"principals":principals});
+            if let Some(replaced_by) = c.replaced_by {
+                command["replaced_by"] = json!({"command":replaced_by.command,"key":replaced_by.key});
+            }
+            command
         })
         .collect();
     json!({

@@ -877,6 +877,10 @@ async fn history_pages_graph_entries_and_attempts_with_bound_cursor() {
     assert_eq!(h["items"][0]["sequence"], "2");
     assert_eq!(h["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(h["attempts"][0]["holds_task"], true);
+    // Task e3a91f5c: every attempt names what started it.
+    let started = &h["attempts"][0]["started_by"];
+    assert!(started["mechanism"].is_string(), "{h}");
+    assert!(started.get("predecessor_attempt_id").is_some(), "{h}");
     let cursor = h["next_cursor"].as_str().unwrap();
     assert_ne!(cursor, "upstream-page-2");
     let next = x
