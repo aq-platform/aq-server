@@ -4,6 +4,14 @@ Date: 2026-12-05. Assignment: `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31`.
 Scope: global and project supervisors; investigation and draft proposals only.
 No production code, settings, deployments, or supervisor sessions were changed.
 
+Current evidence status (2026-12-09, task revision 14): 81 retained messages,
+72 anchored replies; global accepted-to-post p50/p95 **22.462 / 1542.098 s**,
+project **46.492 / 393.257 s**. Component attribution, cache/context metrics
+and deployed wake-fix verification remain unavailable. Read the dated
+follow-ups below for current coverage: the original source observations are
+historical. In particular, bounded inline mail is now present in source, and
+`2d7f4b91` identifies a task rather than a commit.
+
 ## Findings and evidence coverage
 
 The strongest immediate recommendation is to verify the deployed server **and
@@ -535,3 +543,46 @@ reasons given in the previous follow-up.
 
 This worker's grants cannot produce either. No production behaviour, setting,
 deployment or task state was changed.
+
+## Revision 14 recheck after the second main merge
+
+Attempt `26737015-5eba-5363-89b6-310bafadfa47`, 2026-12-09. The runner
+reports a clean merge of main `33ad8de5047a1d7801781451dc74be99b1a629b4`.
+At 20:56 UTC, `aq commands` and `aq whoami` again exposed no session telemetry
+or deployment reads. `aq message inbox --json` returned zero messages and
+`has_more: false`. No broader interface or principal was used.
+
+The authorized knowledge record `5b640412-8191-451a-99ec-a3c7cddeb5cc` was
+read again with `aq knowledge show ... --json`. All 81 retained CSV rows,
+including null cells, exactly match that export. The summary script again
+reproduces 72 anchored pairs and the percentiles above. No new component,
+usage, lifecycle, digest or deployment evidence was supplied. Search results
+are not proof of exhaustive absence: the `supervisor wake` search reported
+partial coverage (`scan_budget`).
+
+The acceptance criterion remains unmet for the measured component breakdown,
+cache/context metrics and production wake verification. The needed evidence
+is still the correlated telemetry export and server/fleet revision attestation
+listed above. No production code or task state was changed; this recheck does
+not undertake any parent or sibling implementation task.
+
+Recheck commands and outcomes (Rust output under `/tmp/aq-target`):
+
+| Command | Outcome |
+| --- | --- |
+| `python3 docs/investigations/supervisor-latency-summary.py` | Exit 0; 81 messages, 72 pairs, unchanged p50/p95 |
+| `python3 /tmp/check-latency-export.py` | Exit 0; every CSV row matches the newly read export |
+| `cargo test -p aq-supervisor-host --lib --locked -- session::deliver` | Exit 0; 9 passed, 0 failed, 0 ignored |
+| `cargo test -p aq-playbook-domain --lib --locked -- supervisor_digest` | Exit 0; 28 passed, 0 failed, 0 ignored |
+| `cargo fmt --all --check` | Exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Exit 0 |
+| `python3 scripts/migration_catalog.py` | Exit 0; 250 migrations |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2; Git history and `origin/main` unavailable |
+| `python3 scripts/build-budget.py` | Exit 0; ceilings only, without the main-branch ratchet |
+
+The two Rust suites test source behavior; they are not deployed-session
+observations. Database-backed and production telemetry checks were unavailable.
+Git fetch/merge could not be repeated without `.git`; the runner supplied the
+merged tree. No commit or push was attempted.
+Feature-variant Clippy and database integration suites were not run: this
+attempt changed only the investigation document and touched no feature path.
