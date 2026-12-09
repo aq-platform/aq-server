@@ -7,4 +7,4 @@ CREATE TABLE credential_login_validations (
  validated_at_ms bigint NOT NULL CHECK (validated_at_ms > 0)
 );
 
-UPDATE meta SET value='252' WHERE key='state_format_version';
+UPDATE meta SET value='253' WHERE key='state_format_version';
