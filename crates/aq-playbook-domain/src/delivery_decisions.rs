@@ -22,6 +22,7 @@ use std::{sync::Mutex, time::Duration};
 use uuid::Uuid;
 
 mod deliverable;
+pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
 
 /// What the server's settlement did to a result for `work.complete` or
@@ -220,12 +221,15 @@ pub async fn expire_hold(
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND NOT EXISTS(\
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND d.reason IS DISTINCT FROM $2
+           AND d.reason IS DISTINCT FROM $3 AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
     )
     .bind(cutoff)
+    .bind(OWNER_DRAFT)
+    .bind(ACTORLESS_LINEAGE)
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -252,10 +256,13 @@ pub async fn expire_hold(
         return Ok(Some(task));
     }
     sqlx::query(
-        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'",
+        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
+         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4",
     )
     .bind(result)
     .bind(now_ms)
+    .bind(OWNER_DRAFT)
+    .bind(ACTORLESS_LINEAGE)
     .execute(pool)
     .await?;
     ended.map(|_| None)

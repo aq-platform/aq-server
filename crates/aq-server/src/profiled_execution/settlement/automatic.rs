@@ -1369,6 +1369,35 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);
     }
+    if fenced {
+        use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
+        let operations = ServerDelivery::new(state.clone());
+        let target = operations
+            .target(r.spec.lifecycle.project_id)
+            .await
+            .map_err(|_| AppError::Busy)?;
+        let delivery = if target.is_some() {
+            Some(operations.commands().await.ok_or(AppError::Busy)?)
+        } else {
+            None
+        };
+        let scope = (r.spec.task.task_id, r.report.binding.attempt_id, report_id);
+        let hold = aq_delivery::result_guard::hold_if_protected(
+            &mut tx,
+            scope,
+            delivery.as_ref().zip(target.as_ref()),
+            now(state)?,
+        )
+        .await
+        .map_err(|error| match error {
+            aq_delivery::DeliveryError::Database(error) => db(error),
+            _ => AppError::Busy,
+        })?;
+        if hold.is_some() {
+            tx.commit().await.map_err(db)?;
+            return Ok(Settled::Stale);
+        }
+    }
     if !reworked {
         held_as = sqlx::query_scalar(
             "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",

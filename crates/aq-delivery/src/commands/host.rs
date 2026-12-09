@@ -12,6 +12,7 @@ use super::{
 use crate::DeliveryError;
 use crate::github::{GitHubApp, GitHubAppConfig};
 use crate::policy::{GitHubAdapter, GitHubRepository, UnconfiguredGitHub};
+use crate::result_guard;
 use crate::retained_publication::{self, PublicationRead};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -544,6 +545,45 @@ pub async fn run_step(
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {
+            let report = request_uuid(&request["result_ready"], "result_id");
+            let explicit = match (command, report) {
+                ("branch.publish", Some(report)) => {
+                    retained_publication::explicit_dispatch(db, report).await?
+                }
+                _ => false,
+            };
+            if matches!(command, "branch.publish" | "branch.renumber_migrations")
+                && !explicit
+                && let (Some(task), Some(attempt), Some(report)) = (
+                    task,
+                    request_uuid(&request["result_ready"], "attempt_id"),
+                    report,
+                )
+            {
+                let mut blocked = match result_guard::hold_if_protected(
+                    db,
+                    (task, attempt, report),
+                    Some((delivery, target)),
+                    now_ms,
+                )
+                .await
+                {
+                    Ok(Some(reason)) => Some(result_guard::completion(reason)),
+                    Err(DeliveryError::Transport) => Some(Completion::refused("unreachable")),
+                    Err(error) => return Err(error),
+                    Ok(None) => None,
+                };
+                if let Some(completion) = &mut blocked {
+                    if command == "branch.publish"
+                        && !retained_publication::dispatched(&mut *db, operation, report).await?
+                    {
+                        // Preserve first-dispatch eligibility for an explicit
+                        // publication request of the held result.
+                        completion.diagnostic = Some("publication_not_dispatched");
+                    }
+                    return Ok(blocked);
+                }
+            }
             let admitted = if command == "branch.publish" {
                 if request
                     .get("publication_target")
@@ -603,6 +643,22 @@ pub async fn run_step(
                     step
                 } else if identity.prepare_source(delivery, target).await.is_err() {
                     Step::Retry("prepare the retained checkpoint".into())
+                } else if !explicit
+                    && request["expected_old"].is_string()
+                    && result_guard::owner_draft(delivery, target, identity.task_id).await?
+                {
+                    result_guard::record_hold(
+                        db,
+                        identity.task_id,
+                        identity.report_id,
+                        result_guard::OWNER_DRAFT,
+                        now_ms,
+                    )
+                    .await?;
+                    Step::Done(Completion {
+                        diagnostic: Some("publication_not_dispatched"),
+                        ..Completion::refused("unreachable")
+                    })
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
@@ -631,6 +687,15 @@ pub async fn run_step(
                     .await
                     .ok_or(DeliveryError::InvalidInput("request"))?
             };
+            if command == "branch.renumber_migrations"
+                && let Some(Step::Done(answer)) = &run.step
+                && answer.diagnostic == Some(result_guard::OWNER_DRAFT)
+                && let (Some(task), Some(report)) =
+                    (task, request_uuid(&request["result_ready"], "result_id"))
+            {
+                result_guard::record_hold(db, task, report, result_guard::OWNER_DRAFT, now_ms)
+                    .await?;
+            }
             if let (Some(task), Some(refreshed)) = (task, &run.refreshed) {
                 record_refresh(db, frozen, (project, task, target), refreshed, now_ms).await?;
             }

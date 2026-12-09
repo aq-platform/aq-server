@@ -71,6 +71,41 @@ fn statuses(statuses: &[(&str, &str)]) -> Value {
 }
 
 #[tokio::test]
+async fn draft_lookup_uses_the_live_open_prs_for_the_task_branch() {
+    let (app, mock) = ready().await;
+    mock.reply(
+        200,
+        vec![],
+        json!([pull(
+            7,
+            json!({"draft": true,
+        "mergeable": null, "mergeable_state": "unknown"})
+        )]),
+    );
+    mock.reply(200, vec![], json!([pull(7, json!({"draft": false}))]));
+    mock.reply(200, vec![], json!([pull(7, json!({}))]));
+    let branch = "refs/heads/aq/task-1";
+    assert!(app.branch_has_draft(&repo(), branch).await.unwrap());
+    assert!(!app.branch_has_draft(&repo(), branch).await.unwrap());
+    assert!(matches!(
+        app.branch_has_draft(&repo(), branch).await,
+        Err(GitHubApiError::Protocol(_))
+    ));
+    assert_eq!(
+        mock.seen()[1].query.as_deref(),
+        Some("state=open&head=Acme%3Aaq%2Ftask-1&per_page=100&page=1")
+    );
+    assert_eq!(
+        requests(&mock),
+        [
+            req("GET", "/pulls"),
+            req("GET", "/pulls"),
+            req("GET", "/pulls")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn open_or_find_returns_the_open_pull_request_for_the_head() {
     let (app, mock) = ready().await;
     mock.reply(200, vec![], json!([pull(7, json!({}))]));
