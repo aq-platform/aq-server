@@ -434,14 +434,14 @@ with `X-Accepted-Github-Permissions: pull_requests=write` and `issues=write`.
 GraphQL `dequeuePullRequest` returned `FORBIDDEN`. The owner confirmed that
 the GitHub App installation has Pull requests read and write.
 
-The rejection came from GitHub when it evaluated the credential installed
-for `aq-github`. The proxy passes that credential to `gh` as `GH_TOKEN`
-without minting or narrowing it. The response header identifies the
-permissions accepted by each endpoint. It does not identify the token's
-installation or the permissions and repositories requested when it was
-minted. A restricted mint or a profile pointing to a different credential
-could explain the gap. Distinguishing them requires the profile's provisioning
-record, which is unavailable in AQ. The fleet host keeps the token private.
+GitHub rejected the effective access of the credential selected by `aq-github`.
+The proxy reads the file mapped by `github_profiles["aq-github"]` on the fleet
+host and passes the credential to `gh` as `GH_TOKEN`. This path has no token
+minting or permission filtering. The response header identifies the permissions
+accepted by each endpoint. The installation ID, repository selection and
+effective permissions from the profile's provisioning record would distinguish a
+restricted token mint from a profile mapped to a different credential. That
+metadata is unavailable in AQ, and the token stays private on the fleet host.
 
 The AQ commands below use delivery's independently minted App installation
 token. Delivery's mint request limits the token to the target repository and

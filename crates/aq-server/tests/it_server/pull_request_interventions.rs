@@ -9,7 +9,10 @@ use aq_playbook_domain::{
     Namespace, delivery_runs::DeliveryRuns, delivery_store::PgDelivery,
     host_operations::Operations, host_values::HostResult,
 };
-use aq_server::{AppState, config::Config, identity::verifier_from_config, test_support::TestDb};
+use aq_server::{
+    AppState, config::Config, identity::verifier_from_config, project_bindings::domain,
+    test_support::TestDb,
+};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -195,16 +198,32 @@ enabled=true
                 "memory_bytes":268435456,"cpu_millis":60000,"process_limit":8,
                 "cost_limit_microunits":null,"currency":null,"require_hard_cost_enforcement":false}
         });
-        let binding: aq_server::project_bindings::domain::ProjectBinding =
-            serde_json::from_value(binding).unwrap();
-        // Not in replica mode: the insert trigger makes the project supervisor's scope.
-        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
-            .bind(project).bind(json!(binding)).execute(&pool).await.unwrap();
+        let binding: domain::ProjectBinding = serde_json::from_value(binding).unwrap();
+        let observation = domain::BindingObservation {
+            repository_id: binding.repository_id,
+            graph_workspace_id: binding.graph_workspace_id,
+            repository_adapter_reference: binding.repository_adapter_reference.clone(),
+            graph_adapter_reference: binding.graph_adapter_reference.clone(),
+            repository: domain::ExternalStatus::Verified,
+            graph: domain::ExternalStatus::Verified,
+            repository_generation: Some(binding.repository_binding_generation),
+            observed_at_ms: NOW as u64,
+            expires_at_ms: NOW as u64 + 30_000,
+        };
+        // The insert trigger creates the project supervisor's scope.
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,$3,$4)")
+            .bind(project)
+            .bind(json!(binding))
+            .bind(NOW)
+            .bind(json!(observation))
+            .execute(&pool)
+            .await
+            .unwrap();
         let namespace = Namespace {
             namespace_id: Uuid::new_v4(),
             generation: 1,
             name: "delivery".into(),
-            workspace_id: Uuid::new_v4(),
+            workspace_id: binding.graph_workspace_id,
             project_id: project,
             owner_user_id: owner,
         };
