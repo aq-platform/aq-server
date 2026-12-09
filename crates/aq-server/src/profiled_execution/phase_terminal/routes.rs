@@ -18,6 +18,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/worker/profiled-v2/started", post(started))
         .route("/v1/worker/profiled-v2/history", post(history))
+        .route(
+            "/v1/worker/profiled-v2/receipt-inventory",
+            post(super::super::receipt_inventory::read),
+        )
         .with_state(state.clone())
         .merge(
             Router::new()

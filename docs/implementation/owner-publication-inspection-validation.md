@@ -41,12 +41,39 @@ inspection, not publication identities. `/opt/aq/bin/aq commands` exited 0
 and identified the sandbox principal as `agent`; it exposes retained-result
 review reads but no publication inspection route.
 
-Consequently no successful deployed owner readback, original publication
-identity or deployed recorded outcome was obtained. Owner/supervisor readback
-on a deployed build remains an acceptance limitation. No publication,
-reconciliation, redispatch, commit or push was performed.
+That agent-principal attempt did not obtain a deployed publication record.
+The subsequent owner readback below supplies the deployed evidence. No
+publication, reconciliation, redispatch, commit or push was performed by the
+agent.
 
-## Local checks
+## Owner qualification (2026-12-07 UTC)
+
+The owner subsequently confirmed successful live owner CLI readback against
+the same retained project, repository, report and revision named in the exact
+invocation above. Task comment `fc2adb55-57a6-5ac3-9a81-08c4376c6b29`
+(2026-12-07 12:51:21 UTC) records:
+
+- Publication operation: `0044680a-805d-8388-b174-958893eb0712`.
+- Recorded status: `refused`; reason: `unreachable`; diagnostic:
+  `remote_rejected`.
+- The inspection did not request redispatch or reconciliation.
+
+This is owner-reported deployed evidence, not a successful replay by this
+sandbox's agent principal. Live supervisor-principal readback remains
+unverified; the supported scoped supervisor bridge is covered by the registry
+forwarding test.
+
+Task comment `4e579eec-2918-55e2-9dfe-ba8ece1bb636`
+(2026-12-07 16:03:10 UTC) also confirms PostgreSQL qualification of
+`owner_publication_command_reads_retained_outcome_only_for_its_repository`
+at commit `7d2527b57edfac08d807f55fb888a62b7b4e0f1b` in the
+[merge CI shard](https://github.com/aq-platform/aq-server/actions/runs/47846338684/job/146742317337).
+The test passed the retained owner-command identity/outcome assertions,
+other-repository refusal, unchanged recorded effects and zero publisher
+requests. This CI result supersedes the earlier local database limitation as
+qualification evidence; it does not mean the database test ran in this sandbox.
+
+## Earlier local checks (2026-12-06 UTC)
 
 Rust build output is under `/tmp/aq-target`; subsequent Cargo downloads and
 caches are under `/tmp/aq-cargo`.
@@ -75,3 +102,38 @@ An optional attempt to prepare temporary PostgreSQL packages using
 failed with exit 100 (`setgroups`/`seteuid` not permitted); no PostgreSQL service
 was installed or started. CodeScene and unrelated feature-on qualifications
 were not run.
+
+## Supplied-tree verification (2026-12-08 UTC)
+
+The handler, query declaration, published catalog and retained regression tests
+were inspected again. They already implement the assigned repository-scoped
+read; this attempt changes only this evidence record. The two owner comments
+above were read with `/opt/aq/bin/aq comment list --json --limit 10` (exit 0).
+
+Local commands and outcomes:
+
+- `cargo test -p aq-command-registry --locked`: exit 0, 40 unit tests passed,
+  zero doctests, including owner and scoped supervisor publication forwarding.
+- `cargo test -p aq-command-registry --locked --no-default-features`: exit 101,
+  35 passed and one failed. Publication inspection forwarding passed; the
+  unrelated `global_supervisor_tools_are_owner_and_supervisor_only` test panicked
+  at `src/tests.rs:1188` by unwrapping a missing supervisor route. No Rust source
+  was changed in this attempt, and this out-of-scope failure was left unchanged.
+- `cargo fmt --all --check`: exit 0.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
+- `python3 scripts/migration_catalog.py`: exit 0, 240 migrations.
+- `python3 scripts/build-budget.py`: exit 0, ceilings passed (74 test binaries,
+  aq-server 131305 library lines); no main-history comparison was available.
+- `python3 scripts/renumber-migrations.py --check`: exit 2 because the workspace
+  has no Git repository. Fetch/merge and comparison to `/aq/main` are unavailable
+  here; `/aq/main` is absent.
+
+Build output is under `/tmp/aq-target`, with subsequent Cargo caches under
+`/tmp/aq-cargo`. No database test or deployed publication command was rerun:
+`DATABASE_URL` is unset, PostgreSQL is unavailable and the scoped agent command
+list does not authorize the owner inspection route. PostgreSQL and deployed
+owner qualification rely on the attributed owner evidence above. Live
+supervisor readback and CodeScene remain unverified. No Rust source, test,
+catalog or build-budget change was necessary; unrelated feature variants were
+not run. The documentation diff was reviewed against a pre-edit copy because
+Git history is unavailable.

@@ -316,6 +316,14 @@ reported:
   changed binding, or Git cannot be reached.
 - `preserved_export_pending`: the replay did not finish.
 
+A task can report `source_observation` with reason `export_unavailable`
+before the project reaches a quota limit. Inspect the same project read in
+that case. If reconciliation times out or returns 503, re-read the operation
+before acting again. Central Git can finish the export after the HTTP request
+ends. Reuse the existing operation ID if its action is still `reconcile`.
+After verification, check the task's readiness and look for a worker start or
+another admission constraint.
+
 A Git journal that is missing is reported as `not_journaled`. That alone is
 never a reason to release the export. While a live owner exports a source, the
 Server does not reserve another export of the same project, repository,
@@ -619,6 +627,10 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+## Answer implementation questions
+
+Answer routine implementation questions within the approved project scope using question.answer and the current decision revision. Check the acceptance criteria and runtime contract, then record the choice and rationale. If the asking worker stopped, verify custody of its partial work, supply the exact retained patch to the successor when its checkout starts from main, use task.retry when eligible, and verify a fresh Started receipt. Escalate changes to owner requirements, permissions or human signoffs.
 
 ## Relay technical evidence
 

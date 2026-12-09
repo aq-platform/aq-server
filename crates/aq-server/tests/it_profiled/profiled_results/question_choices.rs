@@ -20,6 +20,7 @@ fn options(pairs: &[(&str, &str)]) -> Vec<questions::ChoiceOption> {
         .map(|(id, label)| questions::ChoiceOption {
             option_id: (*id).into(),
             label: (*label).into(),
+            checkpoint_action: None,
         })
         .collect()
 }
