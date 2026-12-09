@@ -33,16 +33,30 @@ pub(super) struct Admission<'a> {
     pub record: &'a ProjectRecord,
     pub service: &'a Value,
     pub body: &'a [u8],
+    pub recovery: Option<Reopen<'a>>,
     #[cfg(feature = "project_environments")]
     pub needs_task: Option<(Uuid, bool)>,
 }
+#[derive(Clone, Copy)]
+pub(super) struct Reopen<'a> {
+    pub task: Uuid,
+    pub report: Uuid,
+    pub content_revision: Option<u64>,
+    pub reason: &'a str,
+}
+
 impl Admission<'_> {
-    pub(super) async fn retain(&self, state: &AppState, user: &User) -> Result<bool> {
+    pub(super) async fn retain(
+        &self,
+        state: &AppState,
+        user: &User,
+    ) -> Result<Option<&'static str>> {
         let Admission {
             id,
             record,
             service,
             body,
+            recovery,
             #[cfg(feature = "project_environments")]
             needs_task,
         } = *self;
@@ -63,8 +77,21 @@ impl Admission<'_> {
             )
             .await?
             {
-                return Ok(false);
+                return Ok(Some("needs_not_writable"));
             }
+        }
+        if let Some(recovery) = recovery
+            && let Some(reason) =
+                crate::profiled_execution::settlement::recover_unretained_completion(
+                    state,
+                    &mut tx,
+                    record,
+                    (recovery.task, recovery.report, recovery.content_revision),
+                    (id, user.id, recovery.reason),
+                )
+                .await?
+        {
+            return Ok(Some(reason));
         }
         let inserted = sqlx::query(
         "INSERT INTO dashboard_graph_intents(operation_id,project_id,project_revision,project_binding,workspace_id,service_identity,idempotency_key,body)
@@ -88,7 +115,7 @@ impl Admission<'_> {
             return Err(unavailable());
         }
         tx.commit().await.map_err(|_| unavailable())?;
-        Ok(true)
+        Ok(None)
     }
 }
 pub(super) async fn load(

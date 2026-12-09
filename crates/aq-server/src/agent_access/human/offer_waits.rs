@@ -35,9 +35,13 @@ pub(super) async fn refresh(
         Wait::GraphContextIncomplete
         | Wait::MergeEvidenceUnavailable
         | Wait::MainSyncUnavailable
+        | Wait::MainSyncFailed { .. }
         | Wait::SourceBaseChanged => None,
     };
-    if matches!(wait, Wait::MainSyncUnavailable) {
+    if matches!(
+        wait,
+        Wait::MainSyncUnavailable | Wait::MainSyncFailed { .. }
+    ) {
         // A successful sync for another project's ref is not recovery of this
         // task's source. Wait for a fresh observation of its configured ref.
         let source = state.config.profiled_execution.as_ref().and_then(|config| {
@@ -121,8 +125,52 @@ pub(super) async fn refresh(
         };
         // Delivery can change without changing Graph's task revision. Retry the
         // offer when the prerequisite gate passes; its source fence remains mandatory.
-        match aq_delivery::main_sync::OfferAncestry::load(pool, repository, task, raw).await {
-            Ok(_) => resolved = true,
+        let checked = async {
+            let required =
+                aq_delivery::main_sync::OfferAncestry::load(pool, repository, task, raw).await?;
+            if let Some(wait) = required.pending_delivery() {
+                let source = state
+                    .config
+                    .profiled_execution
+                    .as_ref()
+                    .and_then(|config| {
+                        config
+                            .projects
+                            .iter()
+                            .find(|p| p.project_id == binding.project_id)
+                    })
+                    .map(|p| &p.source);
+                let Some(runtime) = state.source_retention.as_ref() else {
+                    return Err(wait);
+                };
+                let follower = aq_delivery::main_sync::MainFollower::new(
+                    pool,
+                    &runtime.config.git_socket,
+                    || (state.clock)().timestamp_millis() as u64,
+                );
+                match source {
+                    Some(aq_admission::SourceSelection::NamedRef { reference }) => {
+                        let scope = aq_delivery::main_sync::Scope::new(
+                            binding.project_id,
+                            binding.repository_id,
+                            binding.repository_binding_generation,
+                            reference.as_str(),
+                        );
+                        follower.dependent_on(&scope, &required).await?;
+                    }
+                    Some(aq_admission::SourceSelection::Immutable { object }) => {
+                        required
+                            .verify_or_refresh(&follower, &object.hex, None)
+                            .await?;
+                    }
+                    None => return Err(wait),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match checked {
+            Ok(()) => resolved = true,
             Err(current) => {
                 // A different remaining prerequisite may still prevent an offer.
                 // Replace the old observation rather than reporting it as ready.
@@ -158,9 +206,9 @@ impl Sweep {
         if state.agent_access.is_none() || !crate::role_settings::tables(state) {
             return Ok(());
         }
-        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT task_id,project_id FROM task_offer_refusals
-             WHERE refusal->>'code'='delivery_ancestry_wait' AND ($1::uuid IS NULL OR task_id>$1)
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT task_id,project_id,refusal->>'code' FROM task_offer_refusals
+             WHERE refusal->>'code' IN ('delivery_ancestry_wait','source_observation') AND ($1::uuid IS NULL OR task_id>$1)
              ORDER BY task_id LIMIT 8",
         )
         .bind(self.after)
@@ -170,10 +218,15 @@ impl Sweep {
         if rows.is_empty() {
             self.after = None;
         }
-        for (task, project) in rows {
+        for (task, project, code) in rows {
             self.after = Some(task);
             let checked = async {
                 let record = crate::project_bindings::current(state, project).await?;
+                if code == "source_observation" {
+                    return super::source_waits::refresh(state, &record.binding, task, false)
+                        .await
+                        .map(|_| ());
+                }
                 let raw = context(state, record.binding.graph_workspace_id, task).await?;
                 refresh(state, &record.binding, task, &raw).await
             }

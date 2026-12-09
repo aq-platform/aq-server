@@ -27,7 +27,7 @@ pub(crate) use writes::action::SendMessage;
 
 pub use writes::digest_in;
 pub(crate) use writes::system_message;
-pub(crate) use writes::system_message_in;
+pub(crate) use writes::{system_message_in, system_message_with_operation};
 type Result<T> = std::result::Result<T, AppError>;
 const CONTRACT: &str = "human-supervisor-conversation-1";
 pub(super) const MAX_OPERATIONS: i64 = 4096;

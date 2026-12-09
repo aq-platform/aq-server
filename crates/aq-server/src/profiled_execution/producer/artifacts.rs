@@ -49,33 +49,39 @@ impl RetainedSet {
             Admission::Replay(old) => return Ok(old.clone()),
             Admission::Refused => return Err(refused("retained artifact admission")),
         }
-        let ArtifactBody {
-            kind,
-            artifact,
-            bytes,
-        } = body;
-        let id = Uuid::new_v5(
-            &Uuid::from_bytes(*b"aq-offer-retain!"),
-            &canonical(&(self.project, &artifact, kind, self.until))?,
-        );
-        let retained = artifacts::retain_for(
-            state,
-            artifacts::Retain {
-                artifact_id: id,
-                project_id: self.project,
-                owner,
-                artifact,
-                kind,
-                bytes,
-                retain_until_ms: self.until,
-            },
-            self.stage,
-        )
-        .await?;
+        let request = retain_request(self.project, self.until, owner, body)?;
+        let id = request.artifact_id;
+        let retained = artifacts::retain_for(state, request, self.stage).await?;
         self.entries.push((id, retained.clone()));
         Ok(retained)
     }
     pub fn descriptors(&self) -> Vec<RetainedArtifact> {
         self.entries.iter().map(|(_, r)| r.clone()).collect()
     }
+}
+
+pub(super) fn retain_request(
+    project: Uuid,
+    until: u64,
+    owner: OwnerKind,
+    body: ArtifactBody<'_>,
+) -> Result<artifacts::Retain<'_>, AppError> {
+    let ArtifactBody {
+        kind,
+        artifact,
+        bytes,
+    } = body;
+    let artifact_id = Uuid::new_v5(
+        &Uuid::from_bytes(*b"aq-offer-retain!"),
+        &canonical(&(project, &artifact, kind, until))?,
+    );
+    Ok(artifacts::Retain {
+        artifact_id,
+        project_id: project,
+        owner,
+        artifact,
+        kind,
+        bytes,
+        retain_until_ms: until,
+    })
 }

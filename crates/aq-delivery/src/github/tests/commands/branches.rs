@@ -339,6 +339,12 @@ async fn a_publish_without_a_publication_recovers_the_exact_result_the_forge_alr
     }
     // The branch is elsewhere, absent or unobservable: the original answer stands.
     mock.reply(200, vec![], at('b'));
+    mock.reply(
+        200,
+        vec![],
+        json!({"merge_base_commit":{"sha":sha('c')},
+        "ahead_by":1,"behind_by":1,"commits":[]}),
+    );
     mock.reply(200, vec![], json!([]));
     let moved = publish(None).await;
     assert_eq!((moved.outcome, moved.output), ("conflict", json!({})));

@@ -15,10 +15,18 @@ use aq_server::profiled_execution::{
 use std::collections::HashMap;
 use tower::ServiceExt;
 
+#[path = "delivered_ancestry/managed_overlap.rs"]
+mod managed_overlap;
 #[path = "delivered_ancestry/retained.rs"]
 mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
 mod reviewed_correction;
+
+#[path = "delivered_ancestry/alternate_integration.rs"]
+mod alternate_integration;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/independent_delivery.rs"]
+mod independent_delivery;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
@@ -204,12 +212,21 @@ type Patches = HashMap<(String, String), Vec<u8>>;
 /// prove nothing was published.
 struct Git {
     repo: Arc<Mutex<Option<Repo>>>,
+    followed: Arc<Mutex<Option<Followed>>>,
     contains: Arc<AtomicBool>,
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
+    retained_heads: Arc<Mutex<HashMap<Uuid, String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
+}
+struct Followed {
+    scope: main_sync::Scope,
+    remote: std::path::PathBuf,
+    time: Arc<std::sync::atomic::AtomicI64>,
+    available: bool,
+    pause: Option<Arc<GitPause>>,
 }
 #[derive(Default)]
 struct GitPause {
@@ -222,10 +239,12 @@ impl Git {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         let git = Self {
             repo: Arc::default(),
+            followed: Arc::default(),
             contains: Arc::new(AtomicBool::new(true)),
             ancestry: Arc::default(),
             patches: Arc::default(),
             path_reads: Arc::default(),
+            retained_heads: Arc::default(),
             requests: Arc::default(),
             pause_contains: Arc::default(),
         };
@@ -235,7 +254,9 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
+        let followed = git.followed.clone();
         let ancestry = git.ancestry.clone();
         let pause_contains = git.pause_contains.clone();
         tokio::spawn(async move {
@@ -252,6 +273,55 @@ impl Git {
                     "ok":false,"error":{"code":code,"details":{}}})
                 };
                 let result = match op {
+                    "repo.retain_ref" => {
+                        let (scope, remote, time, available, pause) = {
+                            let mut followed = followed.lock().unwrap();
+                            let followed = followed.as_mut().expect("configured followed ref");
+                            (
+                                followed.scope.clone(),
+                                followed.remote.clone(),
+                                followed.time.clone(),
+                                followed.available,
+                                followed.pause.take(),
+                            )
+                        };
+                        assert_eq!(req["repository_id"], json!(scope.repository_id));
+                        assert_eq!(req["expected_binding_generation"], scope.binding_generation);
+                        assert_eq!(p["ref"], scope.reference);
+                        if let Some(pause) = pause {
+                            pause.entered.notify_one();
+                            pause.resume.notified().await;
+                        }
+                        if !available {
+                            reader
+                                .get_mut()
+                                .write_all(
+                                    format!("{}\n", missing("remote_unavailable")).as_bytes(),
+                                )
+                                .await
+                                .unwrap();
+                            continue;
+                        }
+                        let repo = repo.lock().unwrap();
+                        let repo = repo.as_ref().unwrap();
+                        repo.git(&[
+                            "fetch",
+                            "-q",
+                            "--no-tags",
+                            remote.to_str().unwrap(),
+                            &scope.reference,
+                        ]);
+                        let head = repo.oid("FETCH_HEAD");
+                        repo.git(&["update-ref", &scope.reference, &head]);
+                        let handle = req["operation_id"].as_str().unwrap();
+                        repo.git(&[
+                            "update-ref",
+                            &format!("refs/aq-git/retained/{handle}"),
+                            &head,
+                        ]);
+                        json!({"ref":scope.reference,"head":{"algorithm":"sha1","hex":head},
+                            "retention_handle":handle,"synced_at_ms":time.load(Ordering::SeqCst)})
+                    }
                     "capabilities" => {
                         json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
                     }
@@ -289,6 +359,16 @@ impl Git {
                             },
                         );
                         json!({"contains":contains,"semantics":"strict_commit_ancestry_v1"})
+                    }
+                    "retention.inspect" => {
+                        let handle: Uuid = serde_json::from_value(p["handle_id"].clone()).unwrap();
+                        let heads = retained_heads.lock().unwrap();
+                        let refs = heads.get(&handle).map(|head| {
+                            json!([{"name":format!("refs/aq-git/retained/{handle}"),"oid":head}])
+                        });
+                        json!({"version":1,"id":handle,"repository_id":req["repository_id"],
+                            "binding_generation":req["expected_binding_generation"],"generation":1,
+                            "state":"active","refs":refs,"release_operation":null,"release_reason":null})
                     }
                     "inspect" => {
                         let repo = repo.lock().unwrap();
@@ -337,7 +417,10 @@ impl Git {
                     }
                     other => panic!("unexpected aq-git operation {other}"),
                 };
-                let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
+                let mut reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
+                if op == "repo.retain_ref" {
+                    reply["operation_id"] = req["operation_id"].clone();
+                }
                 let stream = reader.get_mut();
                 stream
                     .write_all(format!("{reply}\n").as_bytes())
@@ -763,18 +846,6 @@ async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
 
 async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
     Box::pin(granted_profiled(f, outcome, None)).await
-}
-
-/// The read-only Graph profile of the delivery fixture, whose launch binding
-/// [`super::replacement::seed_agent_binding`] records for an effect ledger.
-fn read_only_profile() -> Value {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
-    ))
-    .unwrap();
-    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
-    profile["capabilities"] = json!(["read.get", "read.context"]);
-    profile
 }
 
 async fn granted_profiled(

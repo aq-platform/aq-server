@@ -23,20 +23,47 @@ impl<'a> FrozenCommand<'a> {
     fn task(&self) -> Option<Uuid> {
         Uuid::parse_str(self.text("task")?).ok()
     }
-    fn open(&self) -> Option<OpenPullRequest<'a>> {
+    fn open<'b>(&self, retired: &'b [u64]) -> Option<OpenPullRequest<'b>>
+    where
+        'a: 'b,
+    {
         Some(OpenPullRequest {
             title: self.text("title")?,
             body: self.text("body")?,
             known_pr: self.number(),
+            retired,
         })
     }
-    /// A merge's place in a merge queue as its request froze it. A request
-    /// frozen without a queue deadline has none to wait.
+    /// The finished pull requests the frozen request retired (task 5e6ef613).
+    fn retired(&self) -> Vec<u64> {
+        self.request["retired_pull_requests"]
+            .as_array()
+            .map(|numbers| numbers.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default()
+    }
+    /// A merge's place in a merge queue as its request froze it, with the
+    /// enqueue this operation recorded (`queue_enqueue`). A request frozen
+    /// without a queue deadline has none to wait.
     pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait {
         QueueWait {
             since_ms: self.request["queued_since_ms"].as_i64().unwrap_or(0),
             give_up: now_ms >= self.request["queue_deadline_at_ms"].as_i64().unwrap_or(0),
+            enqueued_at_ms: self.recorded_enqueue(),
+            aq_actor_id: self.request["pr_head_owner_id"].as_u64(),
         }
+    }
+    /// GitHub's enqueue time this very operation recorded for its pull
+    /// request at its pinned head; any other record counts for nothing.
+    fn recorded_enqueue(&self) -> Option<i64> {
+        let record = &self.request["queue_enqueue"];
+        let head = self
+            .text("pull_request_head")
+            .or(self.text("expected_head_sha"))?;
+        (record["operation"].as_str() == Some(self.operation.to_string().as_str())
+            && record["pull_request"].as_u64() == Some(self.number()?)
+            && record["head"].as_str() == Some(head))
+        .then(|| record["enqueued_at_ms"].as_i64())
+        .flatten()
     }
     fn required(&self) -> Option<Vec<String>> {
         self.request["required"]
@@ -58,7 +85,11 @@ impl<'a> FrozenCommand<'a> {
         let refresh = self.request.get("refresh").map(Refresh::from_request);
         if let Some(number) = self.number() {
             match delivery.github.pull_request(&target.github, number).await {
-                Ok(pr) if pr.state == PullRequestState::Merged && result == pr.head_sha => {
+                Ok(pr)
+                    if pr.state == PullRequestState::Merged
+                        && pr.base_branch == target.default_branch
+                        && result == pr.head_sha =>
+                {
                     return Some(Step::Done(Completion::new(
                         "published",
                         json!({"head":pr.head_sha}),
@@ -67,6 +98,7 @@ impl<'a> FrozenCommand<'a> {
                 // A refresh AQ made of this result counts as its publication: never push over it.
                 Ok(pr)
                     if pr.state != PullRequestState::Closed
+                        && pr.base_branch == target.default_branch
                         && result != pr.head_sha
                         && delivery.accepts(target, (result, refresh), &pr).await =>
                 {
@@ -80,7 +112,10 @@ impl<'a> FrozenCommand<'a> {
                 Err(_) => return Some(Step::Retry("observe the retained pull request".into())),
             }
         }
-        None
+        delivery
+            .observe_publication(target, self.task()?, result)
+            .await
+            .map(|receipt| Step::Done(Delivery::observed_publication_completion(result, &receipt)))
     }
     async fn branch(self, delivery: &Delivery, target: &DeliveryTarget, task: Uuid) -> Step {
         if let Some(step) = self.branch_preflight(delivery, target).await {
@@ -164,6 +199,7 @@ impl<'a> FrozenCommand<'a> {
             self.request["check_log_bytes"].as_u64().unwrap_or(0),
         )
         .for_head(self.text("result_head"), frozen.is_some())
+        .with_owner(self.request["pr_head_owner_id"].as_u64())
         .with_refresh(self.request.get("refresh").map(Refresh::from_request));
         let poll = delivery
             .await_checks_step(target, request, (now_ms, deadline))
@@ -234,7 +270,8 @@ impl Delivery {
             "main.sync" => self.main_sync(command.operation, target).await,
             "branch.publish" => command.branch(self, target, command.task()?).await,
             "pull_request.open" => {
-                self.pull_request_open(target, command.task()?, command.open()?)
+                let retired = command.retired();
+                self.pull_request_open(target, command.task()?, command.open(&retired)?)
                     .await
             }
             "pull_request.merge" => {
@@ -248,5 +285,55 @@ impl Delivery {
             _ => return None,
         };
         Some(Run::done(step))
+    }
+}
+
+#[cfg(test)]
+mod queue_wait_tests {
+    use super::*;
+
+    /// The enqueue a merge recorded counts only for that very operation, its
+    /// pull request and its pinned head; it is read from the request on every
+    /// look, so a restart keeps it.
+    #[test]
+    fn a_recorded_enqueue_counts_only_for_its_operation_pull_request_and_head() {
+        let op = Uuid::from_u128(6);
+        let head = "a".repeat(40);
+        let request = |record: Value| {
+            json!({"pull_request": 7, "expected_head_sha": head, "queued_since_ms": 100,
+                   "queue_deadline_at_ms": 200, "pr_head_owner_id": 42, "queue_enqueue": record})
+        };
+        let record =
+            json!({"operation": op, "pull_request": 7, "head": head, "enqueued_at_ms": 90});
+        let wait =
+            |request: &Value| FrozenCommand::new(op, "pull_request.merge", request).queue_wait(150);
+        assert_eq!(
+            wait(&request(record.clone())),
+            QueueWait {
+                since_ms: 100,
+                give_up: false,
+                enqueued_at_ms: Some(90),
+                aq_actor_id: Some(42)
+            }
+        );
+        for (key, other) in [
+            ("operation", json!(Uuid::from_u128(5))),
+            ("pull_request", json!(8)),
+            ("head", json!("b".repeat(40))),
+        ] {
+            let mut other_record = record.clone();
+            other_record[key] = other;
+            assert_eq!(wait(&request(other_record)).enqueued_at_ms, None, "{key}");
+        }
+        let historical = json!({"pull_request": 7, "expected_head_sha": head, "queued_since_ms": 100, "queue_deadline_at_ms": 200});
+        assert_eq!(
+            FrozenCommand::new(op, "pull_request.merge", &historical).queue_wait(250),
+            QueueWait {
+                since_ms: 100,
+                give_up: true,
+                enqueued_at_ms: None,
+                aq_actor_id: None
+            }
+        );
     }
 }

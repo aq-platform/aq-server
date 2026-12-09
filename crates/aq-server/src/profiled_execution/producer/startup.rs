@@ -37,7 +37,7 @@ fn provenance(part: StartupPart, origin: &Origin<'_>) -> String {
         StartupPart::Task => origin.task.into(),
         StartupPart::TaskThread => origin.thread.unwrap_or("aq.task-thread").into(),
         StartupPart::Reporting => super::result_startup::STARTUP_ID.into(),
-        StartupPart::RetryEvidence => "aq.previous-delivery-check".into(),
+        StartupPart::RetryEvidence => origin.retry_evidence.into(),
     }
 }
 /// The names the context plan gives the parts that have an identity of
@@ -46,6 +46,7 @@ pub struct Origin<'a> {
     pub role: &'a str,
     pub task: &'a str,
     pub thread: Option<&'a str>,
+    pub retry_evidence: &'a str,
 }
 pub async fn retain(
     state: &AppState,

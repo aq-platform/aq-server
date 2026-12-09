@@ -8,6 +8,14 @@ const AFTER: &str = "2026-11-26T00:05:00Z";
 const BEFORE: &str = "2026-11-25T23:55:00Z";
 
 async fn merge(delivery: &Delivery, give_up: bool, check_log_bytes: u64) -> Step {
+    let queue = QueueWait {
+        since_ms: SINCE_MS,
+        give_up,
+        ..QueueWait::default()
+    };
+    merge_with(delivery, queue, check_log_bytes).await
+}
+async fn merge_with(delivery: &Delivery, queue: QueueWait, check_log_bytes: u64) -> Step {
     delivery
         .pull_request_merge(
             TaskOperation::new(Uuid::from_u128(6), &target(), TASK),
@@ -16,10 +24,7 @@ async fn merge(delivery: &Delivery, give_up: bool, check_log_bytes: u64) -> Step
                 method: MergeMethod::Merge,
                 expected_head: &sha('a'),
                 result_head: None,
-                queue: QueueWait {
-                    since_ms: SINCE_MS,
-                    give_up,
-                },
+                queue,
                 check_log_bytes,
             },
         )
@@ -36,16 +41,11 @@ fn removed(mock: &Mock, reason: &'static str) {
         Some(("RemovedFromMergeQueueEvent", reason, AFTER)),
     );
 }
-fn mutation(mock: &Mock, entry: &str) {
-    let name = if entry == "dequeue" {
-        "dequeuePullRequest"
-    } else {
-        "enqueuePullRequest"
-    };
+fn enqueue(mock: &Mock) {
     mock.reply(
         200,
         vec![],
-        json!({"data": {name: {"mergeQueueEntry": {"state": "QUEUED"}}}}),
+        json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
     );
 }
 fn graphql_bodies(mock: &Mock) -> Vec<Value> {
@@ -63,7 +63,7 @@ async fn a_merge_queue_merge_is_enqueued_at_the_head_and_completes_when_github_m
     // Behind is no obstacle: the queue builds onto main itself.
     mock.reply(200, vec![], pull(7, json!({"mergeable_state": "behind"})));
     mock.reply(200, vec![], queue_look(true, None, None));
-    mutation(&mock, "enqueue");
+    enqueue(&mock);
     assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
     let enqueue = graphql_bodies(&mock)[1].clone();
     assert!(
@@ -118,17 +118,16 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
     // No failed checks recorded: the delivery playbook returns it as a merge conflict.
     assert!(c.pull_request.is_none());
     removed(&mock, "manual");
-    assert_eq!(
-        done(merge(&delivery, false, 0).await).outcome,
-        "not_mergeable"
-    );
+    let manual = done(merge(&delivery, false, 0).await);
+    assert_eq!(manual.outcome, "not_mergeable");
+    assert_eq!(manual.diagnostic, Some("merge_queue_manual_removal"));
     // A removal before this merge began is an earlier merge's: enqueue again.
     queued(
         &mock,
         None,
         Some(("RemovedFromMergeQueueEvent", "manual", BEFORE)),
     );
-    mutation(&mock, "enqueue");
+    enqueue(&mock);
     assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
     // GitHub refuses the enqueue (a required check has not passed).
     queued(&mock, None, None);
@@ -224,39 +223,214 @@ async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() 
 }
 
 #[tokio::test]
-async fn a_merge_past_its_queue_deadline_is_taken_out_unless_github_is_merging_it() {
+async fn a_merge_past_its_deadline_observes_existing_entries_without_mutating_the_queue() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
-    queued(
-        &mock,
-        Some("QUEUED"),
-        Some(("AddedToMergeQueueEvent", "", AFTER)),
-    );
-    mutation(&mock, "dequeue");
-    assert_eq!(
-        done(merge(&delivery, true, 0).await).outcome,
-        "not_mergeable"
-    );
-    assert_eq!(graphql_bodies(&mock)[1]["variables"], json!({"id": "PR_7"}));
-    // Already being merged: GitHub refuses the dequeue and the merge is looked at again.
-    queued(
-        &mock,
-        Some("LOCKED"),
-        Some(("AddedToMergeQueueEvent", "", AFTER)),
-    );
-    mock.reply(
-        200,
-        vec![],
-        json!({"errors": [{"type": "UNPROCESSABLE", "message": "cannot dequeue a locked entry"}]}),
-    );
-    assert!(matches!(merge(&delivery, true, 0).await, Step::Retry(_)));
+    for state in ["QUEUED", "AWAITING_CHECKS", "LOCKED"] {
+        queued(
+            &mock,
+            Some(state),
+            Some(("AddedToMergeQueueEvent", "", AFTER)),
+        );
+        assert!(matches!(merge(&delivery, true, 0).await, Step::Retry(_)));
+    }
     // Not in the queue: nothing is enqueued once the wait is over.
     queued(&mock, None, None);
     assert_eq!(
         done(merge(&delivery, true, 0).await).outcome,
         "not_mergeable"
     );
-    assert_eq!(graphql_bodies(&mock).len(), 5);
+    assert_eq!(graphql_bodies(&mock).len(), 4);
+    assert!(
+        graphql_bodies(&mock)
+            .iter()
+            .all(|body| body["query"].as_str().unwrap().starts_with("query"))
+    );
+    assert!(git.operations().is_empty());
+}
+
+/// GitHub's clock 10 minutes behind the host's: AQ's enqueue at 23:50 GitHub
+/// time, after the host accepted the merge at 00:00 host time.
+const ENQUEUED_AT: &str = "2026-11-25T23:50:00Z";
+const ENQUEUED_MS: i64 = SINCE_MS - 10 * 60 * 1000;
+/// AQ's own GitHub App bot user ID (`delivery-limits.pr_head_owner_id`).
+const AQ_APP: u64 = 42;
+
+fn enqueued_at(mock: &Mock, at: &str, head: &str) {
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+            "state": "QUEUED", "enqueuedAt": at, "headCommit": {"oid": head}}}}}),
+    );
+}
+/// A `manual` removal at `at` (GitHub's clock) by `login` with user ID `id`.
+fn removed_by(mock: &Mock, at: &str, login: &str, id: Option<u64>) {
+    let mut look = queue_look(
+        true,
+        None,
+        Some(("RemovedFromMergeQueueEvent", "manual", at)),
+    );
+    look["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0]["actor"] =
+        json!({"login": login, "databaseId": id});
+    mock.reply(200, vec![], pull(7, json!({})));
+    mock.reply(200, vec![], look);
+}
+fn recorded(give_up: bool, enqueued_at_ms: Option<i64>) -> QueueWait {
+    QueueWait {
+        since_ms: SINCE_MS,
+        give_up,
+        enqueued_at_ms,
+        aq_actor_id: Some(AQ_APP),
+    }
+}
+
+/// The enqueue answers GitHub's own enqueue time for the entry at exactly the
+/// expected head; the host keeps it with the operation. An answer for another
+/// head, or without a time, is waited on but proves nothing.
+#[tokio::test]
+async fn an_enqueue_reports_githubs_enqueue_time_for_the_exact_head() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    queued(&mock, None, None);
+    enqueued_at(&mock, ENQUEUED_AT, &sha('a'));
+    let step = merge(&delivery, false, 0).await;
+    assert_eq!(step, Step::Retry("enqueued in the merge queue".into()));
+    let asked = graphql_bodies(&mock)[1]["query"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(asked.contains("enqueuedAt") && asked.contains("headCommit{oid}"));
+
+    queued(&mock, None, None);
+    enqueued_at(&mock, ENQUEUED_AT, &sha('b'));
+    assert_eq!(
+        merge(&delivery, false, 0).await,
+        Step::Retry("in the merge queue".into())
+    );
+    queued(&mock, None, None);
+    enqueue(&mock);
+    assert_eq!(
+        merge(&delivery, false, 0).await,
+        Step::Retry("in the merge queue".into())
+    );
+    assert!(git.operations().is_empty());
+}
+
+/// Once the operation has recorded its enqueue, queue events count from
+/// GitHub's enqueue time on GitHub's clock, whatever the host's clock says
+/// and across a restart (the bound comes from the record, not the process).
+#[tokio::test]
+async fn the_recorded_enqueue_bounds_queue_events_on_githubs_clock() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    // 23:55 GitHub time is after AQ's enqueue though before the host's
+    // acceptance: it is this operation's removal, not an earlier one.
+    removed_by(&mock, BEFORE, "owner", Some(7));
+    let c = done(merge_with(&delivery, recorded(false, Some(ENQUEUED_MS)), 0).await);
+    assert_eq!(
+        (c.outcome, c.diagnostic),
+        ("not_mergeable", Some("merge_queue_manual_removal"))
+    );
+    // A removal before the recorded enqueue is an earlier one's. Past the
+    // deadline nothing is enqueued again; before it, the operation enqueues.
+    removed_by(&mock, "2026-11-25T23:45:00Z", "owner", Some(7));
+    assert_eq!(
+        done(merge_with(&delivery, recorded(true, Some(ENQUEUED_MS)), 0).await).outcome,
+        "not_mergeable"
+    );
+    removed_by(&mock, "2026-11-25T23:45:00Z", "owner", Some(7));
+    enqueue(&mock);
+    assert!(matches!(
+        merge_with(&delivery, recorded(false, Some(ENQUEUED_MS)), 0).await,
+        Step::Retry(_)
+    ));
+    // The enqueue's own event may carry the second before the entry's time.
+    queued(
+        &mock,
+        None,
+        Some(("AddedToMergeQueueEvent", "", "2026-11-25T23:49:59Z")),
+    );
+    assert_eq!(
+        merge_with(&delivery, recorded(true, Some(ENQUEUED_MS)), 0).await,
+        Step::Retry("in the merge queue".into())
+    );
+    // A live entry stays past the deadline: a runner backlog that keeps the
+    // merge group waiting is no reason to take it out.
+    queued(
+        &mock,
+        Some("AWAITING_CHECKS"),
+        Some(("AddedToMergeQueueEvent", "", ENQUEUED_AT)),
+    );
+    assert!(matches!(
+        merge_with(&delivery, recorded(true, Some(ENQUEUED_MS)), 0).await,
+        Step::Retry(_)
+    ));
+    assert!(
+        graphql_bodies(&mock)
+            .iter()
+            .filter(|b| b["query"].as_str().unwrap().starts_with("mutation"))
+            .all(|b| b["query"].as_str().unwrap().contains("enqueuePullRequest")),
+        "never a dequeue"
+    );
+    assert!(git.operations().is_empty());
+}
+
+/// Only AQ's App (by user ID) removing the entry this operation recorded it
+/// enqueued is AQ's own removal. The same actor without the record (as for
+/// #570 and #571, removed before records were kept), another actor, or an
+/// unknown AQ App ID keeps unknown provenance and holds as an owner removal.
+#[tokio::test]
+async fn a_manual_removal_is_aqs_only_with_its_app_id_and_this_operations_enqueue() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    removed_by(&mock, AFTER, "agent-queue-train", Some(AQ_APP));
+    let c = done(merge_with(&delivery, recorded(false, Some(ENQUEUED_MS)), 0).await);
+    assert_eq!(
+        (c.outcome, c.diagnostic),
+        ("not_mergeable", Some("merge_queue_aq_removal"))
+    );
+    let detail = c.detail.unwrap();
+    for part in [
+        "actor agent-queue-train (GitHub user 42)",
+        "removed pull request #7",
+        &format!("at head {}", sha('a')),
+        &Uuid::from_u128(6).to_string(),
+        &format!("enqueued that head at {ENQUEUED_MS} ms"),
+    ] {
+        assert!(detail.contains(part), "{part}: {detail}");
+    }
+
+    let unknown = [
+        // The bot's login and an elapsed deadline, without an enqueue record.
+        (recorded(true, None), "agent-queue-train", Some(AQ_APP)),
+        // Another actor, or one GitHub names without an ID.
+        (recorded(false, Some(ENQUEUED_MS)), "owner", Some(7)),
+        (
+            recorded(false, Some(ENQUEUED_MS)),
+            "agent-queue-train",
+            None,
+        ),
+        // AQ's App ID unknown to the operation.
+        (
+            QueueWait {
+                aq_actor_id: None,
+                ..recorded(false, Some(ENQUEUED_MS))
+            },
+            "agent-queue-train",
+            Some(AQ_APP),
+        ),
+    ];
+    for (queue, login, id) in unknown {
+        removed_by(&mock, AFTER, login, id);
+        let c = done(merge_with(&delivery, queue, 0).await);
+        assert_eq!(
+            (c.outcome, c.diagnostic),
+            ("not_mergeable", Some("merge_queue_manual_removal")),
+            "{login} {id:?} {queue:?}"
+        );
+        assert!(c.detail.unwrap().contains("provenance unknown"));
+    }
     assert!(git.operations().is_empty());
 }
 

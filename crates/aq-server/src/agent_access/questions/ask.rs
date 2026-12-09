@@ -1,5 +1,5 @@
 use super::*;
-use aq_wait_engine::question::QuestionWait;
+use aq_wait_engine::question::{CheckpointAction, QuestionWait};
 use sqlx::postgres::PgRow;
 
 /// Ask (or replay) one free-text question for the authenticated attempt.
@@ -52,11 +52,12 @@ pub(super) async fn ask_full(
     checkpoint: Option<&Checkpoint>,
 ) -> Result<Value> {
     if !submission.valid(MAX_QUESTION_BYTES)
-        || !shape.valid()
+        || !shape.valid_for(checkpoint)
         || checkpoint.is_some_and(|c| !c.valid())
     {
         return Err(QuestionError("invalid_request"));
     }
+    let handoff = handoff::Request::parse(submission.text, shape, checkpoint)?;
     let digest = wire::Digest::of(submission.text.as_bytes());
     let mut tx = state.store.pool.begin().await?;
     let caller = waits::load_caller(state, &mut tx, node, attempt).await?;
@@ -69,17 +70,30 @@ pub(super) async fn ask_full(
     {
         return Err(QuestionError("invalid_request"));
     }
+    let with_default_choices =
+        (bound.is_some() && shape.options.is_none()).then(|| default_checkpoint_shape(shape));
     if let Some(previous) = replay(
         &mut tx,
         attempt,
         &submission,
         &digest,
         shape,
+        with_default_choices.as_ref(),
         bound.as_ref(),
     )
     .await?
     {
         return Ok(previous);
+    }
+    let shape = with_default_choices.as_ref().unwrap_or(shape);
+    if bound.is_some()
+        && !shape
+            .options
+            .iter()
+            .flatten()
+            .any(|option| option.checkpoint_action == Some(CheckpointAction::Approve))
+    {
+        return Err(QuestionError("invalid_request"));
     }
     if let Some(result) = &shape.result {
         linked_result(&mut tx, caller.fence.scope.project_id, result).await?;
@@ -98,6 +112,9 @@ pub(super) async fn ask_full(
     let row = decision.insert(&mut tx).await?;
     if let Some(bound) = &bound {
         bound.insert(&mut tx, wait.decision_id).await?;
+    }
+    if let Some(handoff) = handoff {
+        handoff.register(&mut tx, wait.decision_id).await?;
     }
     let request = wait.registration(&caller.fence, waits::default_policy().reference)?;
     let response = waits::register_locked(state, &mut tx, &caller, &request).await?;
@@ -118,6 +135,26 @@ pub(super) async fn ask_full(
     )
     .await;
     Ok(view)
+}
+
+fn default_checkpoint_shape(shape: &QuestionShape) -> QuestionShape {
+    let options = [
+        ("approve", "Approve", CheckpointAction::Approve),
+        (
+            "request_changes",
+            "Request changes",
+            CheckpointAction::RequestChanges,
+        ),
+    ]
+    .map(|(id, label, action)| ChoiceOption {
+        option_id: id.into(),
+        label: label.into(),
+        checkpoint_action: Some(action),
+    });
+    QuestionShape {
+        options: Some(options.into()),
+        result: shape.result.clone(),
+    }
 }
 
 /// A checkpoint binding resolved to the exact pinned report revision.
@@ -192,6 +229,7 @@ async fn replay(
     submission: &Submission<'_>,
     digest: &wire::Digest,
     shape: &QuestionShape,
+    with_default_choices: Option<&QuestionShape>,
     bound: Option<&Bound>,
 ) -> Result<Option<Value>> {
     let row = sqlx::query(&format!(
@@ -202,7 +240,11 @@ async fn replay(
     .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else { return Ok(None) };
-    if row.get::<String, _>("question_digest") != digest.as_str() || super::shape(&row) != *shape {
+    // Replays can match a retained legacy shape or the defaults added at ask.
+    let retained_shape = super::shape(&row);
+    if row.get::<String, _>("question_digest") != digest.as_str()
+        || (&retained_shape != shape && Some(&retained_shape) != with_default_choices)
+    {
         return Err(QuestionError("id_conflict"));
     }
     // The same operation with another (or no) checkpoint is another question.

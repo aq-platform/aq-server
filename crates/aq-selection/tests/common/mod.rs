@@ -5,7 +5,7 @@
 //! An execution profile names one credential profile per harness (spec 0014
 //! §5.3), so the two candidates run on different harnesses: `primary`
 //! (fixture-a) on `codex` with `account-a`, `fallback` (fixture-b) on
-//! `opencode` with `account-b`.
+//! `gemini` with `account-b`.
 use aq_profiles::roles::{Candidate, Confinement, Execution, Intelligence, Launch, Limits, Role};
 use aq_profiles::*;
 use aq_selection::*;
@@ -143,7 +143,7 @@ fn profiles() -> Fx {
                     provider: "fixture-b".into(),
                     model: "model-b".into(),
                     reasoning: "default".into(),
-                    harnesses: vec!["opencode".into()],
+                    harnesses: vec!["gemini".into()],
                 },
             ],
             selection: Default::default(),
@@ -152,10 +152,10 @@ fn profiles() -> Fx {
             id: "sandbox".into(),
             name: "Sandbox".into(),
             description: "The fixture node.".into(),
-            harnesses: vec!["codex".into(), "opencode".into()],
+            harnesses: vec!["codex".into(), "gemini".into()],
             environment: serde_json::from_value(serde_json::json!(ENVIRONMENT)).unwrap(),
             confinement: Confinement::Native,
-            credentials: [("codex", "account-a"), ("opencode", "account-b")]
+            credentials: [("codex", "account-a"), ("gemini", "account-b")]
                 .into_iter()
                 .map(|(harness, profile)| (harness.into(), profile.into()))
                 .collect(),
@@ -176,6 +176,7 @@ fn credentials() -> Vec<AuthorizedCredential> {
     [("a", "fixture-a"), ("b", "fixture-b")]
         .iter()
         .map(|(suffix, provider)| AuthorizedCredential {
+            kind: Default::default(),
             profile: artifact(&format!("account-{suffix}")),
             provider: (*provider).into(),
             account_reference: format!("billing-{suffix}"),
@@ -200,7 +201,7 @@ fn installation(
         revision: 1,
         observed_at_ms: 1000,
         expires_at_ms: 20000,
-        harnesses: vec![installed("codex"), installed("opencode")],
+        harnesses: vec![installed("codex"), installed("gemini")],
         credential_bindings: credentials
             .iter()
             .map(|c| CredentialBinding {
@@ -309,7 +310,7 @@ pub fn fixture() -> (Fx, SelectionInputs) {
         now_ms: 2000,
         placement: None,
         route: None,
-        launches: vec![prepared("codex"), prepared("opencode")],
+        launches: vec![prepared("codex"), prepared("gemini")],
     };
     (fx, input)
 }

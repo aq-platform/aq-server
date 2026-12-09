@@ -273,17 +273,27 @@ async fn machine(
     Ok(Json(serde_json::json!({"recorded": true})))
 }
 
+#[derive(serde::Serialize)]
+struct EnrolledProbeResponse {
+    #[serde(flatten)]
+    probe: ProbeResponse,
+    capabilities: [&'static str; 1],
+}
+
 async fn probe(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<ProbeRequest>,
-) -> Result<Json<ProbeResponse>, AppError> {
+) -> Result<Json<EnrolledProbeResponse>, AppError> {
     authenticate(&state, &headers).await?;
     if req.nonce.chars().count() > 64 {
         return Err(bad("nonce must be at most 64 characters"));
     }
-    Ok(Json(ProbeResponse {
-        nonce: req.nonce,
-        server_time: (state.clock)(),
+    Ok(Json(EnrolledProbeResponse {
+        probe: ProbeResponse {
+            nonce: req.nonce,
+            server_time: (state.clock)(),
+        },
+        capabilities: ["receipt_inventory_v2"],
     }))
 }

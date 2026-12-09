@@ -1,18 +1,27 @@
 //! Retain followed branches and refresh the cached head under the configured limits.
 use super::{MainSync, Retained, Scope, bound, latest, limits, record};
-use crate::{DeliveryError, OperationContext, Result, protocol};
+use crate::{DeliveryError, OperationContext, OperationStatus, Result, protocol};
 use aq_role_settings::delivery::DeliveryLimits;
+use aq_role_settings::refusals::SourceFailure;
 use serde_json::json;
 use sqlx::PgPool;
 use std::{path::Path, time::Duration};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainProgress {
+    Reading,
+    Recording,
+    Retrying(SourceFailure),
+}
+
 /// The database, Git service and clock for following a project's named refs.
 pub struct MainFollower<'a, F> {
     pub(super) pool: &'a PgPool,
     pub(super) socket: &'a Path,
     now_ms: F,
+    progress: Option<&'a (dyn Fn(Uuid, RetainProgress) + Sync)>,
 }
 impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
     pub fn new(pool: &'a PgPool, socket: &'a Path, now_ms: F) -> Self {
@@ -20,15 +29,27 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
             pool,
             socket,
             now_ms,
+            progress: None,
         }
     }
 
-    /// Sync `scope`'s ref from the remote and retain its head under one new
-    /// operation, waiting at most `wait_ms`, then record the head.
-    async fn retain(&self, scope: &Scope, wait_ms: u64) -> Result<(Uuid, MainSync)> {
+    /// Observes the Git read and receipt write, with a bounded cause on retry.
+    pub fn with_progress(mut self, progress: &'a (dyn Fn(Uuid, RetainProgress) + Sync)) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Sync and retain one exact operation, then record its validated receipt.
+    async fn retain(
+        &self,
+        scope: &Scope,
+        operation_id: Uuid,
+        deadline_ms: u64,
+        wait: Duration,
+    ) -> Result<MainSync> {
         scope.validate()?;
         let context = OperationContext {
-            operation_id: Uuid::new_v4(),
+            operation_id,
             repository_id: scope.repository_id,
             binding_generation: scope.binding_generation,
         };
@@ -38,12 +59,21 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
         "request_id":context.operation_id,"operation":"repo.retain_ref",
         "repository_id":scope.repository_id,"operation_id":context.operation_id,
         "expected_binding_generation":scope.binding_generation,"params":params,
-        "deadline_ms":wait_ms}))?;
+        "deadline_ms":deadline_ms}))?;
         request.push(b'\n');
-        let raw = protocol::exchange_within(self.socket, &request, Duration::from_millis(wait_ms))
-            .await?;
+        let raw = protocol::exchange_within(self.socket, &request, wait).await?;
         let receipt = protocol::decode::<Retained>(raw, &context, "repo.retain_ref", &params)?;
-        let retained = receipt.outcome.map_err(|_| DeliveryError::Transport)?;
+        let retained = receipt.outcome.map_err(|error| {
+            if matches!(
+                receipt.operation_state,
+                None | Some(OperationStatus::Pending)
+            ) && error.retryable_candidate()
+            {
+                DeliveryError::GitReadBusy
+            } else {
+                DeliveryError::GitReadRefused
+            }
+        })?;
         let synced = MainSync {
             schema_version: 1,
             project_id: scope.project_id,
@@ -58,8 +88,11 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
         if !synced.validate() || synced.synced_at_ms > now {
             return Err(DeliveryError::Protocol);
         }
+        if let Some(progress) = &self.progress {
+            progress(operation_id, RetainProgress::Recording);
+        }
         record(self.pool, &synced, now).await?;
-        Ok((context.operation_id, synced))
+        Ok(synced)
     }
 
     /// The head an offer for `scope` starts from: the latest record while it is
@@ -86,29 +119,59 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
     pub async fn refresh(&self, scope: &Scope, limits: &DeliveryLimits) -> Result<MainSync> {
         let started = tokio::time::Instant::now();
         let budget = Duration::from_millis(limits.git_transfer_timeout_ms);
-        let mut wait_ms = limits.git_transfer_timeout_ms;
+        let mut operation = Uuid::new_v4();
+        let mut deadline_ms = limits.git_transfer_timeout_ms;
+        let mut wait = budget;
         for attempt in 1..=2 {
-            let (operation, synced) = self.retain(scope, wait_ms).await?;
-            let now = (self.now_ms)();
-            if synced.fresh(now, limits.main_freshness_ms) {
-                return Ok(synced);
+            if let Some(progress) = &self.progress {
+                progress(operation, RetainProgress::Reading);
             }
-            if now < synced.synced_at_ms {
-                return Err(DeliveryError::Protocol);
+            let error = match self.retain(scope, operation, deadline_ms, wait).await {
+                Ok(synced) => {
+                    let now = (self.now_ms)();
+                    if synced.fresh(now, limits.main_freshness_ms) {
+                        return Ok(synced);
+                    }
+                    let Some(age_ms) = now.checked_sub(synced.synced_at_ms) else {
+                        return Err(DeliveryError::Protocol);
+                    };
+                    tracing::warn!(
+                        project = %scope.project_id, repository = %scope.repository_id, %operation,
+                        attempt, age_ms, freshness_ms = limits.main_freshness_ms,
+                        "retained main observation expired before use"
+                    );
+                    DeliveryError::ObservationExpired
+                }
+                Err(error) => error,
+            };
+            let remaining = budget.saturating_sub(started.elapsed());
+            if attempt == 2 || remaining.as_millis() == 0 {
+                return Err(error);
             }
-            tracing::warn!(
-                project = %scope.project_id, repository = %scope.repository_id, %operation,
-                attempt, age_ms = now - synced.synced_at_ms,
-                freshness_ms = limits.main_freshness_ms, "retained main observation expired before use"
-            );
-            // A queued pin can finish after the remote observation expires.
-            // A new operation obtains another observation within the original transfer budget.
-            wait_ms = budget.saturating_sub(started.elapsed()).as_millis() as u64;
-            if wait_ms == 0 {
-                break;
+            let retried = operation;
+            let reason = super::source_failure(&error);
+            match error {
+                // A completed pin is immutable. A new operation observes the remote again.
+                DeliveryError::ObservationExpired => {
+                    operation = Uuid::new_v4();
+                    deadline_ms = remaining.as_millis() as u64;
+                    wait = Duration::from_millis(deadline_ms);
+                }
+                // Transient Git refusal permits replaying the exact request only.
+                DeliveryError::GitReadBusy if remaining > Duration::from_millis(50) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    wait = budget.saturating_sub(started.elapsed());
+                    if wait.is_zero() {
+                        return Err(error);
+                    }
+                }
+                _ => return Err(error),
+            }
+            if let Some(progress) = &self.progress {
+                progress(retried, RetainProgress::Retrying(reason));
             }
         }
-        Err(DeliveryError::Protocol)
+        unreachable!("the final retain attempt returns")
     }
 
     /// The background loop: a pass now, then one every `main_sync_interval_ms`
@@ -150,15 +213,114 @@ pub async fn sync_bound(
     let limits = limits(pool).await?;
     let mut synced = 0;
     for scope in bound(pool, projects).await? {
+        let operation = Uuid::new_v4();
         match follower
-            .retain(&scope, limits.git_transfer_timeout_ms)
+            .retain(
+                &scope,
+                operation,
+                limits.git_transfer_timeout_ms,
+                Duration::from_millis(limits.git_transfer_timeout_ms),
+            )
             .await
         {
             Ok(_) => synced += 1,
             Err(error) => {
-                tracing::warn!(project = %scope.project_id, %error, "main sync deferred")
+                tracing::warn!(project = %scope.project_id, %operation,
+                    reason = super::source_failure(&error).code(), "main sync deferred")
             }
         }
     }
     Ok(synced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    #[tokio::test]
+    async fn main_refresh_retries_only_a_transient_refusal_with_the_same_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("git.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let peer = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for code in ["overloaded", "binding_changed"] {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut request = String::new();
+                stream.read_line(&mut request).await.unwrap();
+                let body: serde_json::Value = serde_json::from_str(&request).unwrap();
+                requests.push(request);
+                let reply = json!({
+                    "protocol_version": 1, "request_id": body["request_id"],
+                    "operation_id": body["operation_id"], "ok": false,
+                    "error": {"code": code, "message": "opaque adapter details",
+                              "details": {}, "retry": "safe_same_operation"}
+                });
+                stream
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let observations = std::sync::Mutex::new(Vec::new());
+        let progress = |operation, cause| observations.lock().unwrap().push((operation, cause));
+        let follower = MainFollower::new(&pool, &socket, || 10_000).with_progress(&progress);
+        let scope = Scope::new(Uuid::new_v4(), Uuid::new_v4(), 1, "refs/heads/main");
+        let limits = DeliveryLimits {
+            git_transfer_timeout_ms: 1500,
+            ..Default::default()
+        };
+        let error = follower.refresh(&scope, &limits).await.unwrap_err();
+        assert!(matches!(error, DeliveryError::GitReadRefused));
+        let requests = tokio::time::timeout(Duration::from_secs(2), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests[0], requests[1]);
+        let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        let operation = serde_json::from_value(request["operation_id"].clone()).unwrap();
+        assert_eq!(
+            *observations.lock().unwrap(),
+            [
+                (operation, RetainProgress::Reading),
+                (
+                    operation,
+                    RetainProgress::Retrying(SourceFailure::GitReadBusy)
+                ),
+                (operation, RetainProgress::Reading),
+            ]
+        );
+        let error = follower.refresh(&scope, &limits).await.unwrap_err();
+        assert_eq!(
+            super::super::source_failure(&error),
+            SourceFailure::GitTransport
+        );
+    }
+
+    #[test]
+    fn main_refresh_failure_categories_exclude_adapter_payloads() {
+        for (error, failure) in [
+            (DeliveryError::Transport, SourceFailure::GitTransport),
+            (DeliveryError::Protocol, SourceFailure::GitProtocol),
+            (
+                DeliveryError::Database(sqlx::Error::PoolClosed),
+                SourceFailure::SourceDatabase,
+            ),
+            (
+                DeliveryError::ObservationExpired,
+                SourceFailure::ObservationExpired,
+            ),
+            (DeliveryError::GitReadBusy, SourceFailure::GitReadBusy),
+        ] {
+            assert_eq!(super::super::source_failure(&error), failure);
+        }
+    }
 }

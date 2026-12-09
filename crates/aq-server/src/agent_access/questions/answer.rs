@@ -23,6 +23,7 @@ pub async fn answer(
 pub struct Recorded {
     origin: aq_notifications::policy::Origin,
     decision: Uuid,
+    pub(crate) checkpoint_wake: bool,
 }
 
 impl Recorded {
@@ -94,6 +95,42 @@ pub(crate) async fn record_in(
     operation_id: Uuid,
     reply: Reply<'_>,
 ) -> Result<(Value, Option<Recorded>)> {
+    record_with_delivery(state, tx, owner, decision, operation_id, reply, None).await
+}
+
+/// The caller holds the pending technical question and has appended its
+/// task comment in this transaction. The answer wakes the existing wait and
+/// points to that comment, including when the original attempt has ended.
+pub(crate) async fn record_handoff_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    submission: Submission<'_>,
+    delivery: Value,
+) -> Result<Option<Recorded>> {
+    let (_, recorded) = record_with_delivery(
+        state,
+        tx,
+        owner,
+        decision,
+        submission.operation_id,
+        Reply::Text(submission.text),
+        Some(delivery),
+    )
+    .await?;
+    Ok(recorded)
+}
+
+async fn record_with_delivery(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    operation_id: Uuid,
+    reply: Reply<'_>,
+    delivery: Option<Value>,
+) -> Result<(Value, Option<Recorded>)> {
     let row = sqlx::query("SELECT * FROM question_decisions WHERE decision_id=$1 FOR UPDATE")
         .bind(decision.id)
         .fetch_optional(&mut **tx)
@@ -127,19 +164,29 @@ pub(crate) async fn record_in(
         workspace_id: row.get("workspace_id"),
     };
     let recorded_at = AnswerTime { next, at };
-    let delivery = answer.delivery(tx, &row, recorded_at).await?;
+    let delivery = match delivery {
+        Some(delivery) => delivery,
+        None => answer.delivery(tx, &row, recorded_at).await?,
+    };
     let recorded = RecordedAnswer {
         time: recorded_at,
         digest: receipt_digest,
         delivery,
     };
     let row = answer.write(tx, recorded).await?;
-    crate::checkpoint_feedback::settle_answered(tx, decision.id, at).await?;
+    let checkpoint_wake = crate::checkpoint_feedback::settle_answered(
+        tx,
+        decision.id,
+        chosen.and_then(|option| option.checkpoint_action),
+        at,
+    )
+    .await?;
     Ok((
         receipt(&row),
         Some(Recorded {
             origin: aq_notifications::policy::Origin::new(operation_id, scope),
             decision: decision.id,
+            checkpoint_wake,
         }),
     ))
 }

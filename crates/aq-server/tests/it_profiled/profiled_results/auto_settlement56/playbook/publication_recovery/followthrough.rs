@@ -145,6 +145,10 @@ async fn stalled_repair_survives_restart_and_closes_after_three_worker_starts() 
     assert_eq!(step.outcome, "published");
     assert_eq!(c.pushes(), [(publication, None, Some(c.id.head.clone()))]);
     assert_eq!(c.redispatch(publication).await.2, Some(action.id));
+    // This fixture steps the publisher directly. Retain its terminal answer
+    // as the host would before the playbook uses it to settle the result.
+    sqlx::query("UPDATE playbook_host_operations SET status='published',output=$2,completed_at_ms=$3 WHERE operation_id=$1")
+        .bind(publication).bind(&step.output).bind(now as i64).execute(&c.pool).await.unwrap();
     assert_eq!(complete(&c.env).await, Settled::Completed);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
     assert!(!c.env.holds_task().await);
@@ -197,13 +201,7 @@ async fn stalled_repair_survives_restart_and_closes_after_three_worker_starts() 
         let observed = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let found = finding(&c.pool).await;
-                if found
-                    .affected
-                    .values()
-                    .filter(|a| a.picked_up_at_ms.is_some())
-                    .count()
-                    == picked_up
-                {
+                if found.affected.len() == 3 - picked_up {
                     break found;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -212,6 +210,11 @@ async fn stalled_repair_survives_restart_and_closes_after_three_worker_starts() 
         .await
         .expect("worker start wakes follow-through");
         assert_eq!(observed.id, opened.id);
+        assert!(
+            !observed
+                .affected
+                .contains_key(&worker.selection.lineage.task_id)
+        );
         assert_eq!(
             matches!(observed.status, Status::Resolved { .. }),
             picked_up == 3

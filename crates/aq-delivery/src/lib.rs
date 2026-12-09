@@ -2,6 +2,7 @@
 //! only `git_grant` (spec 0016 §5.2) serves the server's `/v1/git` route.
 //! Policy callers supply retained receipt IDs; this module resolves all source
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
+pub mod alternate_integration;
 pub mod artifact_files;
 pub mod commands;
 pub mod delivered_ancestry;
@@ -21,8 +22,14 @@ mod dispatch;
 mod refs;
 use refs::{branch, destination_key, oid};
 mod policy;
+pub use policy::{
+    CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
+    ComparedCommitMetadata,
+};
+pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
+pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
 pub mod result_patch;
@@ -34,9 +41,15 @@ pub mod source_checks;
 pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
+<<<<<<< HEAD
     BaseProtection, BranchDeletion, CheckProgress, Checks, GitHubRepository, MergeMethod,
     MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState,
     QueueEntry, QueueWait, TaskPullRequest,
+=======
+    BaseProtection, BranchDeletion, Checks, CommitPullRequest, GitHubRepository, MergeMethod,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueRemoval,
+    QueueWait, RemovalProvenance, TaskPullRequest,
+>>>>>>> refs/remotes/central/main
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,
@@ -73,6 +86,12 @@ pub enum DeliveryError {
     Protocol,
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
+    #[error("aq-git temporarily refused the main read")]
+    GitReadBusy,
+    #[error("aq-git refused the main read")]
+    GitReadRefused,
+    #[error("retained main observation expired before use")]
+    ObservationExpired,
     #[error("delivery database error")]
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]
@@ -249,6 +268,28 @@ impl DeliveryService {
         // publish wire parameters. Reloaded on replay from immutable evidence.
         intent.params["candidate"] = serde_json::to_value(candidate)?;
         self.execute(&op, intent).await
+    }
+    /// The canonical key a publication holds `target` under.
+    pub fn destination_key(target: &str) -> String {
+        destination_key(target)
+    }
+    /// The publish operation holding this destination now, if any.
+    pub async fn destination_owner(
+        &self,
+        repository_id: Uuid,
+        target: &str,
+    ) -> Result<Option<Uuid>> {
+        let key = destination_key(target);
+        let held: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT target,operation_id FROM delivery_destinations WHERE repository_id=$1",
+        )
+        .bind(repository_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(held
+            .into_iter()
+            .find(|(held, _)| destination_key(held) == key)
+            .map(|(_, operation)| operation))
     }
     pub async fn candidate_show(&self, r: ObservationRequest) -> Result<Receipt<CandidateResult>> {
         self.observe(r, "candidate.show", "candidate_id").await
