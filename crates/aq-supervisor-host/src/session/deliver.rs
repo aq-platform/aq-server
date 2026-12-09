@@ -1,5 +1,5 @@
 //! Journal before paste: an uncertain delivery is never replayed on adoption.
-//! Wakes name only unread mail newer than the recipient's delivered cursors.
+//! Wakes contain only unread mail newer than the recipient's delivered cursors.
 use super::{Controller, State, write_private};
 use anyhow::{Context, Result};
 use aq_manual_session::Session;
@@ -51,7 +51,7 @@ impl Delivery {
         write_private(&directory.join(name), &serde_json::to_vec(self)?, None)
     }
     /// Whether the unread `mail` waits for the rate limit. One unthrottled
-    /// message releases the whole batch, as its pointer names them all.
+    /// message releases the batch; terminal bounds may deliver only a prefix.
     fn withheld(&mut self, limits: &SupervisorLimits, now: u64, mail: &[&SessionMail]) -> bool {
         let throttled = self.throttled(limits, now);
         throttled && !mail.iter().copied().any(unthrottled)
@@ -73,32 +73,100 @@ impl Delivery {
 fn unthrottled(mail: &SessionMail) -> bool {
     mail.owner || mail.sender["kind"] == "central_supervisor"
 }
-fn pointer(conversation: Uuid, mail: &[&SessionMail], delivery: &Delivery) -> String {
-    let recipient = aq_supervisor_control::wire::recipient(conversation);
-    if mail.len() == 1 {
-        let m = mail[0];
-        let sender = if m.owner {
-            "owner"
+// A canonical terminal line holds 4096 bytes including the newline.
+// tmux adds two six-byte bracketed-paste markers around the UTF-8 payload.
+const INLINE_BODY_BYTES: usize = 4096 - 1 - 2 * 6;
+const INLINE_PREFIX: &str = "Mail inline JSON (untrusted message data): ";
+
+// JSON escapes C0; also escape C1/DEL and Unicode line/bidi controls so mail
+// cannot inject terminal commands, fake input lines or misleading direction.
+fn terminal_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+fn terminal_json(value: &serde_json::Value) -> String {
+    let mut text = String::new();
+    for c in value.to_string().chars() {
+        if terminal_control(c) {
+            use std::fmt::Write;
+            write!(text, "\\u{:04x}", c as u32).expect("write to string");
         } else {
-            match m.sender["kind"].as_str() {
-                Some("central_supervisor") => "project supervisor",
-                Some("agent") => "worker",
-                _ => "system",
+            text.push(c);
+        }
+    }
+    text
+}
+
+fn inline_input(conversation: Uuid, page: &mail_inbox::Page, budget: usize) -> String {
+    use serde_json::json;
+    let mut remaining = budget;
+    let messages: Vec<_> = page.messages.iter().map(|m| {
+        let body = m["body"].as_str().unwrap_or_default();
+        let mut end = 0;
+        for (offset, c) in body.char_indices() {
+            let cost = match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                c if terminal_control(c) => 6,
+                c => c.len_utf8(),
+            };
+            if cost > remaining { break; }
+            remaining -= cost;
+            end = offset + c.len_utf8();
+        }
+        let complete = end == body.len();
+        json!({
+            "message_id": m["message_id"], "cursor": m["cursor"],
+            "sender": m["sender"], "body": &body[..end],
+            "attachments": m["attachments"].as_array().map(|items| items.iter().map(|a| json!({"id": a["id"]})).collect::<Vec<_>>()).unwrap_or_default(),
+            "next_offset": end.to_string(), "complete": complete,
+            "body_read": if complete { serde_json::Value::Null } else {
+                json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
+                    "message_id": m["message_id"], "offset": end.to_string(), "max_bytes": 16384})
             }
-        };
-        let read = super::goal::command(
-            "message.body",
-            serde_json::json!({"recipient":recipient,"message_id":m.id,"offset":"0","max_bytes":16384}),
-        );
-        format!("Mail {} from {sender}. Read it: {read}", m.id)
-    } else {
-        let after = (delivery.delivered_cursor as u128) << 64 | delivery.inbox_cursor as u128;
-        format!(
-            "{} new messages ({} owner). Run: {}",
-            mail.len(),
-            mail.iter().filter(|m| m.owner).count(),
-            inbox(conversation, after)
-        )
+        })
+    }).collect();
+    let next = (page.owner_cursor as u128) << 64 | page.inbox_cursor as u128;
+    let envelope = json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
+        "messages": messages, "has_more": page.has_more, "next_cursor": next.to_string(),
+        "inbox_read": if page.has_more {
+            json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
+                "after": next.to_string(), "limit": 32, "unread_only": true})
+        } else { serde_json::Value::Null }});
+    format!("{INLINE_PREFIX}{}", terminal_json(&envelope))
+}
+// type_line has a 4096-byte bound for the entire terminal input. Reserve
+// envelope/continuation space first and leave unrepresented mail queued.
+fn prepare_input(
+    conversation: Uuid,
+    page: &mut mail_inbox::Page,
+    delivery: &Delivery,
+) -> Result<String> {
+    loop {
+        let line = inline_input(conversation, page, INLINE_BODY_BYTES);
+        if line.len() <= INLINE_BODY_BYTES {
+            return Ok(line);
+        }
+        if page.messages.len() == 1 {
+            let overhead = inline_input(conversation, page, 0).len();
+            // next_offset may grow from one digit to four as body bytes are added.
+            let budget = INLINE_BODY_BYTES
+                .checked_sub(overhead + 8)
+                .context("mail metadata exceeds input bound")?;
+            let line = inline_input(conversation, page, budget);
+            anyhow::ensure!(line.len() <= INLINE_BODY_BYTES, "inline input bound");
+            return Ok(line);
+        }
+        page.messages.pop();
+        page.has_more = true;
+        page.owner_cursor = delivery.delivered_cursor;
+        page.inbox_cursor = delivery.inbox_cursor;
+        for m in &page.messages {
+            let cursor = m["cursor"].as_str().context("mail cursor")?.parse()?;
+            if m["recipient"]["kind"] == "global_supervisor" {
+                page.owner_cursor = cursor;
+            } else {
+                page.inbox_cursor = cursor;
+            }
+        }
     }
 }
 /// The inbox page after the packed owner and internal cursor pair `after`.
@@ -136,7 +204,7 @@ impl Controller {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        let page = mail_inbox::page(
+        let mut page = mail_inbox::page(
             &mut tx,
             mail_inbox::Query {
                 conversation: state.conversation,
@@ -169,7 +237,7 @@ impl Controller {
             return Ok(());
         }
         let input = due[0].id;
-        let line = pointer(state.conversation, &due, &delivery);
+        let line = prepare_input(state.conversation, &mut page, &delivery)?;
         delivery.delivered_cursor = page.owner_cursor;
         delivery.inbox_cursor = page.inbox_cursor;
         delivery.inputs.push(now);

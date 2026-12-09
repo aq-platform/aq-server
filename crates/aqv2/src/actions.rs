@@ -102,6 +102,12 @@ pub(crate) fn payload(path: &Path) -> Result<Value> {
             "Expected a regular JSON payload file of at most 64 KiB",
         )
     };
+    let bytes = payload_bytes(path, bad)?;
+    serde_json::from_slice::<crate::json::UniqueJson>(&bytes)
+        .map(|value| value.0)
+        .map_err(|_| bad())
+}
+pub(crate) fn payload_bytes(path: &Path, bad: impl Fn() -> Value) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
@@ -117,9 +123,7 @@ pub(crate) fn payload(path: &Path) -> Result<Value> {
     if bytes.len() > 65536 {
         return Err(bad());
     }
-    serde_json::from_slice::<crate::json::UniqueJson>(&bytes)
-        .map(|value| value.0)
-        .map_err(|_| bad())
+    Ok(bytes)
 }
 pub fn decision(id: Uuid, path: &Path) -> Result<ActionRequest> {
     let mut payload = payload(path)?;

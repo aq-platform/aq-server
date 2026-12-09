@@ -113,6 +113,12 @@ async fn initialize(
         if let Some(why) = config.profile.namespace_refusal(generation, stored) {
             return Err(refused(&why));
         }
+        // The owner or the project binding: name the namespace, the binding
+        // revision and the remedy (the routes' 503 shows this text).
+        let binding = service.initialize_refusal().await;
+        if let Some(why) = binding.step("reading the namespace's owner and binding")? {
+            return Err(refused(&why));
+        }
     }
     initialized.step("initializing the namespace")?;
     Ok(service)

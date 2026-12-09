@@ -209,8 +209,7 @@ impl Driver {
     }
 }
 impl Driver {
-    /// The recorded cause and required action of each rejected effect that
-    /// recovery closed (the engine's own reason is private).
+    /// The host's classified cause of a refusal or recovery closure.
     async fn effect_rejections(&self, effects: &mut [EffectView]) -> Result<()> {
         let rejected: Vec<String> = (effects.iter())
             .filter(|effect| effect.status == "rejected")

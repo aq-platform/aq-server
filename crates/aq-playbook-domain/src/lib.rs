@@ -123,6 +123,10 @@ pub enum Error {
     Fenced,
     #[error("playbook_storage_unknown")]
     Unknown,
+    /// A binding rollback's recorded target (this digest) is neither
+    /// installed in the engine nor kept by AQ. Nothing was changed.
+    #[error("playbook_rollback_target_unavailable")]
+    RollbackUnavailable(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -159,7 +163,9 @@ impl Error {
             Error::DeadlineExpired | Error::DeadlineElapsed => FailureClass::Timeout,
             Error::Forbidden | Error::Fenced => FailureClass::StaleAuthority,
             Error::Overloaded | Error::Unknown => FailureClass::Unavailable,
-            Error::Invalid | Error::Conflict => FailureClass::Permanent,
+            Error::Invalid | Error::Conflict | Error::RollbackUnavailable(_) => {
+                FailureClass::Permanent
+            }
         }
     }
 }
@@ -187,6 +193,63 @@ impl From<sqlx::Error> for Error {
             Self::Overloaded
         } else {
             Self::Unknown
+        }
+    }
+}
+/// A failed pass of the rolling deletion of finished bridge rows: which
+/// table, the class of the failure and, for a storage failure, the
+/// database's own identity of it (SQLSTATE, constraint, table and, for a
+/// foreign key, the referenced key). It never names row contents.
+#[derive(Debug)]
+pub struct PruneFailure {
+    pub table: &'static str,
+    pub error: Error,
+    pub storage: Option<String>,
+}
+impl PruneFailure {
+    pub fn new(table: &'static str, error: Error) -> Self {
+        Self {
+            table,
+            error,
+            storage: None,
+        }
+    }
+    /// `error` from the deletion statement of `table`.
+    pub fn storage(table: &'static str, error: sqlx::Error) -> Self {
+        let storage = error.as_database_error().map(|db| {
+            let mut found = format!("sqlstate {}", db.code().unwrap_or_default());
+            if let Some(constraint) = db.constraint() {
+                found.push_str(&format!(", constraint {constraint}"));
+            }
+            if let Some(table) = db.table() {
+                found.push_str(&format!(", table {table}"));
+            }
+            // Only a foreign key's detail: it names the key, not the row.
+            let referenced = db
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .filter(|pg| pg.code() == "23503")
+                .and_then(|pg| pg.detail());
+            if let Some(detail) = referenced {
+                found.push_str(&format!(
+                    ": {}",
+                    detail.chars().take(240).collect::<String>()
+                ));
+            }
+            found
+        });
+        Self {
+            table,
+            error: error.into(),
+            storage,
+        }
+    }
+}
+impl std::fmt::Display for PruneFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.table, self.error)?;
+        match &self.storage {
+            Some(storage) => write!(f, " ({storage})"),
+            None => Ok(()),
         }
     }
 }
@@ -488,6 +551,15 @@ pub fn grant_actor(value: &Authority) -> Result<(Uuid, i64)> {
     }
     Ok((id, revision))
 }
+/// The refusal of a rollback whose target cannot be restored: which
+/// artifact, that nothing changed, and how to recover.
+fn rollback_unavailable(code: &str, artifact: &str) -> serde_json::Value {
+    json!({"code": code, "disposition": "refused", "retryable": false, "artifact": artifact,
+           "message": format!("The recorded rollback target {artifact} is no longer installed and AQ \
+               keeps no copy of it. Nothing was changed: the binding keeps its current artifact and \
+               its rollback history. Install that artifact again (POST /api/playbooks/artifacts) \
+               and retry the rollback, or activate another artifact.")})
+}
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let code = self.to_string();
@@ -499,6 +571,13 @@ impl IntoResponse for Error {
                 StatusCode::NOT_FOUND
             }
             Error::Conflict | Error::Fenced => StatusCode::CONFLICT,
+            Error::RollbackUnavailable(ref artifact) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(rollback_unavailable(&code, artifact)),
+                )
+                    .into_response();
+            }
             Error::Overloaded => StatusCode::TOO_MANY_REQUESTS,
             Error::Unknown => StatusCode::SERVICE_UNAVAILABLE,
         };
@@ -523,6 +602,10 @@ mod failure_class_tests {
             (Error::Unknown, FailureClass::Unavailable),
             (Error::Invalid, FailureClass::Permanent),
             (Error::Conflict, FailureClass::Permanent),
+            (
+                Error::RollbackUnavailable("digest".into()),
+                FailureClass::Permanent,
+            ),
         ];
         for (error, class) in cases {
             assert_eq!(error.class(), class, "{error}");

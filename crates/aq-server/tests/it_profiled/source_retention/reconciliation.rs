@@ -244,13 +244,26 @@ async fn reconciliation_records_historical_custody_without_reopening_released_at
         .bind(h.offer.attempt.attempt_id).bind(json!(disposition)).execute(&h.pool).await.unwrap();
     let state = attempt_state(&h).await;
     assert!(!state.1);
+    let canonical = transfer_path(&h, h.offer.spec.project_id);
+    let by_receipt = format!(
+        "/api/projects/{}/source-transfers/{}",
+        h.offer.spec.project_id,
+        journal["id"].as_str().unwrap(),
+    );
+    let (code, pending) = h.request(Request::get(canonical), vec![], None).await;
+    assert_eq!(code, StatusCode::OK, "{pending}");
+    assert_eq!(pending["state"], "import_pending");
+    assert_eq!(pending["import_operation_id"], journal["id"]);
+    let (code, same) = h.request(Request::get(&by_receipt), vec![], None).await;
+    assert_eq!(code, StatusCode::OK, "{same}");
+    assert_eq!(same, pending);
     let active = async {
         let (mut client, show) = accept(&listener, "operation.show").await;
         reply(&mut client, &show, journal).await;
         let (mut client, inspect) = accept(&listener, "retention.inspect").await;
         reply(&mut client, &inspect, active_retention(&h.manifest)).await;
     };
-    let path = transfer_path(&h, h.offer.spec.project_id) + "/reconcile";
+    let path = by_receipt + "/reconcile";
     let ((code, view), ()) = tokio::join!(h.json(&path, json!({})), active);
     assert_eq!(code, StatusCode::OK, "{view}");
     assert_eq!(view["holds_task"], false);

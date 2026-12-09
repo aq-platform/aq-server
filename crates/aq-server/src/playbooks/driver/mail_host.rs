@@ -41,6 +41,18 @@ impl DomainHost for MailHost {
     }
     fn reconcile_delivery(&mut self, intent: &Intent) -> Option<DispatchResult> {
         let command = intent.command.name.as_str();
+        if command == "work.read" {
+            return Some(match self.reconcile(intent) {
+                DispatchResult::Rejected { reason }
+                    if reason != aq_playbook_host::DELIVERY_ADMISSION_EXPIRED =>
+                {
+                    DispatchResult::Rejected {
+                        reason: aq_playbook_host::DELIVERY_READ_REFUSED.into(),
+                    }
+                }
+                answer => answer,
+            });
+        }
         if !matches!(command, "work.complete" | "work.return") {
             return Some(self.reconcile(intent));
         }
@@ -55,7 +67,7 @@ impl DomainHost for MailHost {
         let received_ms = self.service.current_time();
         let (result, path) = match grant_actor(&intent.authority) {
             Ok(grant) => (
-                self.dispatch_adapter(intent, grant, false),
+                self.dispatch_adapter(intent, grant, false, received_ms),
                 DispatchPath::UnavailablePlugin,
             ),
             Err(_) => (grant_refused(), DispatchPath::GrantBinding),
@@ -91,7 +103,7 @@ impl Host for MailHost {
         // The host's own clock when it took the command: the engine stamps
         // dispatch and answer with the one time it read before dispatch.
         let received_ms = self.service.current_time();
-        let (result, path) = self.answer(intent);
+        let (result, path) = self.answer(intent, received_ms);
         self.diagnose(intent, &result, path, received_ms);
         result
     }
@@ -181,12 +193,12 @@ impl MailHost {
     /// Which branch answers `intent`, and its answer. A refused grant
     /// binding answers before any branch is called, with the answer each
     /// branch gave for it before.
-    fn answer(&mut self, intent: &Intent) -> (DispatchResult, DispatchPath) {
+    fn answer(&mut self, intent: &Intent, received_ms: i64) -> (DispatchResult, DispatchPath) {
         let Ok((id, revision)) = grant_actor(&intent.authority) else {
             return (grant_refused(), DispatchPath::GrantBinding);
         };
         if self.host_command(intent) {
-            let result = self.dispatch_adapter(intent, (id, revision), true);
+            let result = self.dispatch_adapter(intent, (id, revision), true, received_ms);
             return (result, DispatchPath::HostAdapter);
         }
         if intent.command.name == "decision.request" {
@@ -228,8 +240,9 @@ impl MailHost {
         intent: &Intent,
         (id, revision): (Uuid, i64),
         plugin_available: bool,
+        received_ms: i64,
     ) -> DispatchResult {
-        let result = self.handle.block_on(async {
+        let mut result = self.handle.block_on(async {
             if plugin_available {
                 self.service
                     .host_dispatch(&self.runtime, id, revision, intent)
@@ -244,6 +257,30 @@ impl MailHost {
                     .await
             }
         });
+        if let Err(error) = &result
+            && *error != Error::Unknown
+            && intent.command.name == "work.read"
+            && self.service.profile.is_delivery()
+        {
+            let command = super::super::host_adapters::HostIntent::new(id, revision, intent);
+            let receipt =
+                self.service
+                    .retain_read_refusal(&self.runtime, command, received_ms, error);
+            match self.handle.block_on(receipt) {
+                Ok(retained) => result = Ok(retained),
+                Err(storage) => {
+                    tracing::warn!(run = %intent.run, intent = %intent.id, %storage,
+                        "could not retain the work.read refusal");
+                    // If storage could not retain a transient refusal, let
+                    // the engine keep its cause for delivery recovery.
+                    if matches!(error, Error::Overloaded | Error::DeadlineExpired) {
+                        return DispatchResult::Unknown {
+                            reason: error.to_string(),
+                        };
+                    }
+                }
+            }
+        }
         // D11 GATE-05 fixture: the AQ effect and its final row committed,
         // then the reply is lost before the runner records it.
         #[cfg(feature = "test-support")]

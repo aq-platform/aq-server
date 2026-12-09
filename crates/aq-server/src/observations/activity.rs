@@ -43,13 +43,15 @@ const ATTEMPTS: &str = "SELECT e.attempt_id,e.task_id,e.session_id,e.node_id,e.h
  c.recorded_at_ms AS cancel_requested_ms,d.attempt_id IS NOT NULL AS abandoned,\
  (b.binding->>'generation')::bigint AS generation,COALESCE(NOT b.revoked,FALSE) AS mailbox,\
  t.observed_at_ms AS peer_ms,NULLIF(t.last_output_at_ms,0) AS output_ms,\
- (extract(epoch FROM n.last_seen_at)*1000)::bigint AS worker_seen_ms,n.machine_key,n.slot,\
+ (extract(epoch FROM n.last_seen_at)*1000)::bigint AS worker_seen_ms,n.machine_key,slots.slot,\
+ l.launch_binding#>>'{session,boot_id}' AS launch_boot_id,\
  se.rung,ns.count AS nudges,ns.last_ms AS nudged_ms,ns.inbox_only AS nudge_inbox_only,\
  r.attempt_id AS replacement_id,r.started_ms AS replacement_started_ms,r.holds_task AS replacement_holds \
  FROM execution_attempts e \
  JOIN profiled_launches l ON l.attempt_id=e.attempt_id \
  JOIN admission_source_observations o ON o.observation_id=l.source_observation_id \
  JOIN nodes n ON n.id=e.node_id \
+ LEFT JOIN execution_attempt_slots slots ON slots.attempt_id=e.attempt_id AND slots.node_id=e.node_id \
  LEFT JOIN profiled_authority_hot h ON h.attempt_id=e.attempt_id \
  CROSS JOIN LATERAL (SELECT COALESCE(h.state,e.state) AS s) a \
  LEFT JOIN profiled_started_receipts sr ON sr.attempt_id=e.attempt_id \
@@ -226,6 +228,7 @@ fn item(
         "worker": {"node_id": row.get::<Uuid, _>("node_id"),
             "machine_key": row.get::<Option<String>, _>("machine_key"),
             "slot": row.get::<Option<i32>, _>("slot"),
+            "boot_id": row.get::<Option<String>, _>("launch_boot_id"),
             "last_seen_at_ms": ms("worker_seen_ms")},
         "assessment": assessment,
         "activity": {

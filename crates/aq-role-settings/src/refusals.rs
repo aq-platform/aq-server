@@ -128,6 +128,9 @@ pub enum DeliveryAncestryWait {
     },
     MergeEvidenceUnavailable,
     MainSyncUnavailable,
+    MainSyncFailed {
+        failure: SourceFailure,
+    },
     AncestryUnavailable {
         prerequisite: Uuid,
         merge_sha: String,
@@ -157,6 +160,7 @@ impl DeliveryAncestryWait {
             Self::MainSyncUnavailable => {
                 "the repository's followed branch could not be refreshed and retained".into()
             }
+            Self::MainSyncFailed { failure } => failure.message().into(),
             Self::AncestryUnavailable {
                 prerequisite,
                 merge_sha,
@@ -186,6 +190,9 @@ pub enum SourceFailure {
     GitServiceUnavailable,
     GitReadBusy,
     GitOperationFailed,
+    GitTransport,
+    GitProtocol,
+    SourceDatabase,
     BindingExpired,
     BindingChanged,
     BindingUnverified,
@@ -195,6 +202,7 @@ pub enum SourceFailure {
     ObservationExpired,
     InvalidObservation,
     ExportUnavailable,
+    ExportCapacityBusy,
     ExportMismatch,
 }
 
@@ -205,6 +213,9 @@ impl SourceFailure {
             Self::GitServiceUnavailable => "source_git_service_unavailable",
             Self::GitReadBusy => "source_git_read_busy",
             Self::GitOperationFailed => "source_git_operation_failed",
+            Self::GitTransport => "source_git_transport",
+            Self::GitProtocol => "source_git_protocol",
+            Self::SourceDatabase => "source_database",
             Self::BindingExpired => "source_binding_expired",
             Self::BindingChanged => "source_binding_changed",
             Self::BindingUnverified => "source_binding_unverified",
@@ -214,6 +225,7 @@ impl SourceFailure {
             Self::ObservationExpired => "source_observation_expired",
             Self::InvalidObservation => "source_observation_invalid",
             Self::ExportUnavailable => "source_export_unavailable",
+            Self::ExportCapacityBusy => "source_export_capacity_busy",
             Self::ExportMismatch => "source_export_mismatch",
         }
     }
@@ -224,6 +236,13 @@ impl SourceFailure {
             Self::GitServiceUnavailable => "The source Git service is unreachable.",
             Self::GitReadBusy => "Git could not complete the source read within its retry budget.",
             Self::GitOperationFailed => "Git did not return a valid source operation result.",
+            Self::GitTransport => "Transport to the source Git service failed or timed out.",
+            Self::GitProtocol => {
+                "The source Git service returned an invalid or uncorrelated response."
+            }
+            Self::SourceDatabase => {
+                "The source observation could not be read from or recorded in the database."
+            }
             Self::BindingExpired => "The verified project binding expired while checking source.",
             Self::BindingChanged => "The project binding changed while checking source.",
             Self::BindingUnverified => "The project binding could not be verified again.",
@@ -234,13 +253,21 @@ impl SourceFailure {
             }
             Self::ObservationExpired => "The source observation expired before it could be used.",
             Self::InvalidObservation => "The source observation is inconsistent.",
-            Self::ExportUnavailable => "The source export could not be verified yet.",
+            Self::ExportUnavailable => {
+                "The source export could not be verified. Check source.exports.show and reconcile any pending operation; AQ rechecks this task automatically."
+            }
+            Self::ExportCapacityBusy => {
+                "All source export slots are busy. No new reservation was made; AQ rechecks this task automatically."
+            }
             Self::ExportMismatch => "The retained source export failed verification.",
         }
     }
 
     pub fn node_wide(self) -> bool {
-        matches!(self, Self::ReadContention | Self::GitServiceUnavailable)
+        matches!(
+            self,
+            Self::ReadContention | Self::GitServiceUnavailable | Self::SourceDatabase
+        )
     }
 }
 
@@ -590,6 +617,25 @@ mod tests {
         };
         assert_eq!(missing.shown(1)["code"], "platform_text_missing");
         assert!(missing.message().contains("environment `lab`"));
+    }
+
+    #[test]
+    fn source_capacity_is_specific_and_legacy_export_failures_remain_readable() {
+        use super::SourceFailure;
+        let legacy: OfferRefusal = serde_json::from_value(serde_json::json!({
+            "code":"source_observation", "reason":"export_unavailable"
+        }))
+        .unwrap();
+        assert!(legacy.message().contains("source.exports.show"));
+        let busy = OfferRefusal::SourceObservation {
+            reason: SourceFailure::ExportCapacityBusy,
+        };
+        assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
+        assert!(busy.message().contains("No new reservation"));
+        assert_eq!(
+            SourceFailure::ExportCapacityBusy.code(),
+            "source_export_capacity_busy"
+        );
     }
 
     #[test]

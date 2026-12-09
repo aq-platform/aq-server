@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -42,40 +42,146 @@ pub fn enter(node: Uuid, slot: u32) -> Option<Permit<'static>> {
 /// nodes, poll at the same time and would otherwise all assemble the task at
 /// the head of the queue, contend for its one source export and lose at
 /// publication. A slot that finds the task taken goes on with the next task.
-pub fn claim_task(task: Uuid, node: Uuid, slot: u32) -> Result<TaskClaim, AssemblyOwner> {
+pub fn claim_task(
+    project: Uuid,
+    task: Uuid,
+    node: Uuid,
+    slot: u32,
+    poll_operation: Uuid,
+) -> Result<TaskClaim, Contention> {
     let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
     match tasks.entry(task) {
-        Entry::Occupied(entry) => Err(*entry.get()),
+        Entry::Occupied(mut entry) => {
+            let owner = entry.get_mut();
+            let now = Instant::now();
+            let observation = (owner.project == project && now >= owner.next_sample).then(|| {
+                owner.next_sample = now + Duration::from_secs(15);
+                Box::new(owner.snapshot(now))
+            });
+            Err(Contention { observation })
+        }
         Entry::Vacant(entry) => {
             let start = Instant::now();
             entry.insert(AssemblyOwner {
+                project,
+                claim_id: Uuid::new_v4(),
+                poll_operation,
                 node,
                 slot,
                 start,
                 stage: "task context",
+                waiting_for: "task context and prerequisites",
+                git_operation_id: None,
                 stage_start: start,
+                wait_start: start,
+                next_sample: start,
             });
             Ok(TaskClaim(task))
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AssemblyOwner {
-    pub node: Uuid,
-    pub slot: u32,
-    pub start: Instant,
-    pub stage: &'static str,
-    pub stage_start: Instant,
+#[derive(Debug)]
+pub struct Contention {
+    pub observation: Option<Box<Observation>>,
 }
+
+#[derive(Debug, serde::Serialize)]
+pub struct Observation {
+    pub claim_id: Uuid,
+    pub poll_operation_id: Uuid,
+    pub owner_node: Uuid,
+    pub owner_slot: u32,
+    pub stage: &'static str,
+    pub waiting_for: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_operation_id: Option<Uuid>,
+    pub wait_ms: u64,
+    pub stage_ms: u64,
+    pub claim_ms: u64,
+}
+
+struct AssemblyOwner {
+    project: Uuid,
+    claim_id: Uuid,
+    poll_operation: Uuid,
+    node: Uuid,
+    slot: u32,
+    start: Instant,
+    stage: &'static str,
+    waiting_for: &'static str,
+    git_operation_id: Option<Uuid>,
+    stage_start: Instant,
+    wait_start: Instant,
+    next_sample: Instant,
+}
+
+impl AssemblyOwner {
+    fn snapshot(&self, now: Instant) -> Observation {
+        Observation {
+            claim_id: self.claim_id,
+            poll_operation_id: self.poll_operation,
+            owner_node: self.node,
+            owner_slot: self.slot,
+            stage: self.stage,
+            waiting_for: self.waiting_for,
+            git_operation_id: self.git_operation_id,
+            wait_ms: now.duration_since(self.wait_start).as_millis() as u64,
+            stage_ms: now.duration_since(self.stage_start).as_millis() as u64,
+            claim_ms: now.duration_since(self.start).as_millis() as u64,
+        }
+    }
+}
+
 static TASKS: Mutex<BTreeMap<Uuid, AssemblyOwner>> = Mutex::new(BTreeMap::new());
+
+/// Sample only a live claim in the requested project.
+pub fn current(project: Uuid, task: Uuid) -> Option<Observation> {
+    let tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = tasks.get(&task).filter(|owner| owner.project == project)?;
+    Some(owner.snapshot(Instant::now()))
+}
+
 pub struct TaskClaim(Uuid);
 impl TaskClaim {
+    pub fn task_id(&self) -> Uuid {
+        self.0
+    }
+
+    pub fn observation(&self) -> Observation {
+        let tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        tasks[&self.0].snapshot(Instant::now())
+    }
+
     pub fn stage(&self, stage: &'static str) {
         let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(owner) = tasks.get_mut(&self.0) {
-            owner.stage = stage;
-            owner.stage_start = Instant::now();
+        let owner = tasks.get_mut(&self.0).expect("live task claim");
+        let now = Instant::now();
+        owner.stage = stage;
+        owner.waiting_for = stage;
+        owner.git_operation_id = None;
+        owner.stage_start = now;
+        owner.wait_start = now;
+        owner.next_sample = now;
+    }
+
+    pub fn waiting_for(&self, operation: &'static str) {
+        self.waiting_for_operation(operation, None);
+    }
+
+    pub fn waiting_for_git(&self, step: &'static str, operation: Uuid) {
+        self.waiting_for_operation(step, Some(operation));
+    }
+
+    fn waiting_for_operation(&self, operation: &'static str, git_operation_id: Option<Uuid>) {
+        let mut tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = tasks.get_mut(&self.0).expect("live task claim");
+        if (owner.waiting_for, owner.git_operation_id) != (operation, git_operation_id) {
+            owner.waiting_for = operation;
+            owner.git_operation_id = git_operation_id;
+            let now = Instant::now();
+            owner.wait_start = now;
+            owner.next_sample = now;
         }
     }
 }
@@ -166,20 +272,53 @@ mod tests {
         assert!(refresh(&mut original, current, 20000));
         assert_eq!((original.revision, original.expires_at_ms), (9, 48000));
     }
-    #[test]
-    fn a_task_has_one_assembler_until_its_claim_is_dropped() {
-        let (a, b) = (Uuid::from_u128(71), Uuid::from_u128(72));
-        let first = claim_task(a, b, 2).unwrap();
-        first.stage("source observation");
-        let owner = claim_task(a, a, 7).err().unwrap();
-        assert_eq!(
-            (owner.node, owner.slot, owner.stage),
-            (b, 2, "source observation")
-        );
-        assert!(owner.stage_start >= owner.start);
-        let _other = claim_task(b, b, 1).unwrap();
-        drop(first);
-        assert!(claim_task(a, a, 7).is_ok());
+    #[tokio::test]
+    async fn siblings_observe_one_claim_and_a_canceled_assembler_releases_it() {
+        use tokio::sync::oneshot;
+
+        let [project, task, node, poll] = std::array::from_fn(|_| Uuid::new_v4());
+        let (reading, entered) = oneshot::channel();
+        let (reply, delayed_source) = oneshot::channel::<()>();
+        let (exporting, advanced) = oneshot::channel();
+        let assembler = tokio::spawn(async move {
+            let claim = claim_task(project, task, node, 2, poll).unwrap();
+            claim.stage("initial source read");
+            claim.waiting_for("repo.retain_ref");
+            reading.send(()).unwrap();
+            delayed_source.await.unwrap();
+            claim.stage("source export verification");
+            exporting.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(claim);
+        });
+        entered.await.unwrap();
+        let contend = |slot| claim_task(project, task, node, slot, Uuid::new_v4());
+        assert!(current(Uuid::new_v4(), task).is_none());
+        let first = contend(3).err().unwrap().observation.unwrap();
+        assert_eq!(first.poll_operation_id, poll);
+        assert_eq!((first.owner_node, first.owner_slot), (node, 2));
+        assert_eq!(first.stage, "initial source read");
+        assert_eq!(first.waiting_for, "repo.retain_ref");
+        assert!(first.claim_ms >= first.stage_ms && first.stage_ms >= first.wait_ms);
+        assert!(contend(4).err().unwrap().observation.is_none());
+        assert_eq!(current(project, task).unwrap().claim_id, first.claim_id);
+
+        reply.send(()).unwrap();
+        advanced.await.unwrap();
+        let next = contend(4).err().unwrap().observation.unwrap();
+        assert_eq!(next.claim_id, first.claim_id);
+        assert_eq!(next.stage, "source export verification");
+        assert!(next.claim_ms >= first.claim_ms);
+        assert!(contend(3).err().unwrap().observation.is_none());
+
+        assembler.abort();
+        assert!(assembler.await.unwrap_err().is_cancelled());
+        assert!(current(project, task).is_none());
+        let new = claim_task(project, task, node, 4, poll).unwrap();
+        let current = new.observation();
+        assert_ne!(current.claim_id, first.claim_id);
+        assert_eq!(current.owner_slot, 4);
+        assert_eq!(current.stage, "task context");
     }
     #[test]
     fn only_one_assembler_per_node_and_bounded_total_until_owner_drops() {

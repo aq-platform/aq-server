@@ -246,3 +246,17 @@ Focused runtime fixtures:
 No original Review Marketplace decision is part of this workflow. Running a
 live worker suspension, local input gating, dispatch/parking/recovery and
 continuation launch remain the aq-worker task's responsibility.
+
+### Discover an admitted successor before attachment
+
+A worker with a fresh native grant can POST its exact lifecycle `successor`
+binding and `fresh_offer_digest` to `/v1/worker/lifecycle/continuation/lookup`.
+The read uses the same runner credentials and validates the same live admission
+as attachment. It returns HTTP 200 with `{"continuation_id":"<uuid>"}` when AQ
+has handed the predecessor's claim to this attempt, or
+`{"continuation_id":null}` for an ordinary admitted launch. The worker supplies
+the returned ID to the existing continuation POST. A refused lookup cannot be
+interpreted as an ordinary launch. Repeating this read creates no attachment.
+
+This additive route lets earlier clients keep their current offer and directives
+formats. The worker owns harness checkpoint production and the input fence.

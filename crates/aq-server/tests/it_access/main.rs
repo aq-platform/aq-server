@@ -13,6 +13,7 @@ mod agent_commands;
 mod agent_launch;
 mod agent_route_grants;
 mod agent_task_comments;
+mod checkpoint_wakes;
 mod graph_mutations;
 mod image_labels;
 mod intelligence;

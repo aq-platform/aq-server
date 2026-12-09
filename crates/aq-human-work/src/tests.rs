@@ -887,6 +887,32 @@ fn exhausted_delivery_names_the_retry_owner_and_original_result() {
 }
 
 #[test]
+fn a_publication_refused_before_dispatch_names_the_cause_and_the_redispatch_command() {
+    // Task 5e6ef613: the 25a7152b loop, refused `no_branch` before dispatch.
+    let attempt = Uuid::new_v4();
+    let result = Uuid::new_v4();
+    let stopped = Hold::from_authority(attempt, &authority("finished", "stopped", Value::Null));
+    let reason = delivery_hold(
+        &stopped,
+        result,
+        "publication_refused",
+        Some("Publication of commit x was refused before dispatch (no_branch) 5 times."),
+    );
+    assert_eq!(reason["hold_reason"], "publication_refused");
+    assert_eq!(reason["result_id"], json!(result));
+    assert_eq!(reason["blocker_owner"], "project_owner");
+    assert_eq!(reason["wake_condition"], "owner_publication_redispatch");
+    let message = reason["message"].as_str().unwrap();
+    assert!(message.contains(&result.to_string()), "{message}");
+    assert!(message.contains("result.publication.show"), "{message}");
+    assert!(
+        message.contains("result.publication.redispatch"),
+        "{message}"
+    );
+    assert!(message.ends_with("(no_branch) 5 times."), "{message}");
+}
+
+#[test]
 fn a_stuck_publication_names_the_result_and_the_redispatch_command() {
     let attempt = Uuid::new_v4();
     let result = Uuid::new_v4();
@@ -1000,6 +1026,20 @@ fn expired_owner_retry_escalates_with_original_evidence_reason() {
         assert_eq!(shown["blocker_owner"], "aq_operator");
         assert_eq!(shown["wake_condition"], "original_retry_evidence_reviewed");
         assert!(shown.get("next_check_at_ms").is_none());
+    }
+    for gap in aq_machine_control::failed_checkpoint::Gap::ALL {
+        let shown = crate::holds::retry_escalation(
+            operation,
+            attempt,
+            Some(gap.code().into()),
+            "rejected",
+            Some("owner_retry_evidence_wait_expired"),
+        )
+        .unwrap();
+        let (owner, _, next) = gap.explain();
+        let message = shown["message"].as_str().unwrap();
+        assert!(message.contains(owner) && message.contains(next), "{gap:?}");
+        assert!(message.chars().count() <= 512, "{gap:?}: {message}");
     }
     for (disposition, reason) in [
         ("confirmed", None),

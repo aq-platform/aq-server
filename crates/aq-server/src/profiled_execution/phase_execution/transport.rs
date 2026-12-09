@@ -8,8 +8,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use std::sync::LazyLock;
 use tokio::sync::Semaphore;
-static INGRESS: Semaphore = Semaphore::const_new(2);
+const MAX_IN_FLIGHT: usize = 2;
+static INGRESS: Semaphore = Semaphore::const_new(MAX_IN_FLIGHT);
+static ATTEMPTS: LazyLock<aq_machine_control::offer_assembly::Gate> =
+    LazyLock::new(|| aq_machine_control::offer_assembly::Gate::new(MAX_IN_FLIGHT));
 /// Root worker router supplies the General view. Cold admission must not consume
 /// renewal or cleanup connections; the issuer separately bounds actual owners.
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -66,9 +70,28 @@ async fn prepare_inner(state: &AppState, request: Request) -> Result<Response, A
     let q = super::super::phase_profile::decode_prepare(&bytes)?;
     require_terminal_storage(state).await?;
     macro_rules! respond {
-        ($family:path, $delivery:expr) => {{
+        ($family:path, $q:ident, $delivery:expr) => {{
             use $family as family;
-            let document = family::Document::ExecutionDelivery(Box::new($delivery));
+            // A duplicate releases its ingress permit promptly so another task
+            // can Prepare while this attempt is waiting on a remote owner.
+            let _owner = ATTEMPTS.enter($q.original.binding.attempt_id).ok_or(
+                AppError::PhasePrepareUnavailable {
+                    stage: "grant_authority",
+                    cause: "prepare_in_progress",
+                },
+            )?;
+            let delivery = $delivery;
+            if let Err(error) = &delivery {
+                record_failure(
+                    state,
+                    auth.id(),
+                    $q.original.binding.attempt_id,
+                    &$q.accepted_receipt_digest,
+                    error,
+                )
+                .await;
+            }
+            let document = family::Document::ExecutionDelivery(Box::new(delivery?));
             // An already-committed receipt remains uncertain if its response
             // cannot be encoded. No new operation/expiry may replace it.
             document.validate_shape().map_err(|_| {
@@ -93,7 +116,8 @@ async fn prepare_inner(state: &AppState, request: Request) -> Result<Response, A
             }
             respond!(
                 aq_admission::preparation_v2,
-                super::prepare(state, &auth, &q, nonce).await?
+                q,
+                super::prepare(state, &auth, &q, nonce).await
             )
         }
         super::super::phase_profile::PrepareRequest::Refresh(q) => {
@@ -105,9 +129,51 @@ async fn prepare_inner(state: &AppState, request: Request) -> Result<Response, A
             }
             respond!(
                 aq_admission::preparation_refresh_v1,
-                super::super::phase_refresh_execution::prepare(state, &auth, &q, nonce).await?
+                q,
+                super::super::phase_refresh_execution::prepare(state, &auth, &q, nonce).await
             )
         }
+    }
+}
+
+async fn record_failure(
+    state: &AppState,
+    node: uuid::Uuid,
+    attempt: uuid::Uuid,
+    accepted_digest: &aq_admission::Digest,
+    error: &AppError,
+) {
+    let (stage, cause) = match error {
+        AppError::PhasePrepareUnavailable { stage, cause } => (*stage, *cause),
+        AppError::Busy => ("grant_authority", "database_contention"),
+        AppError::UpdatesUnavailable(_) => ("grant_authority", "outcome_unavailable"),
+        _ => return,
+    };
+    tracing::warn!(attempt_id = %attempt, stage, cause, "phase Prepare unavailable");
+    // Keep the diagnostic write outside the authority tables and bound its wait.
+    let write = sqlx::query(
+        "INSERT INTO profiled_phase_prepare_failures(attempt_id,failure)
+         SELECT a.attempt_id,$4 FROM execution_attempts a
+         JOIN profiled_authority_hot h USING(attempt_id)
+         JOIN profiled_v2_accepts v USING(attempt_id)
+         WHERE a.attempt_id=$1 AND a.node_id=$2 AND v.node_id=$2
+           AND v.receipt_digest=$3 AND a.holds_task AND h.state->>'status'='preparing'
+         ON CONFLICT(attempt_id) DO UPDATE SET failure=EXCLUDED.failure",
+    )
+    .bind(attempt)
+    .bind(node)
+    .bind(accepted_digest.as_str())
+    .bind(serde_json::json!({
+        "stage": stage,
+        "cause": cause,
+        "observed_at_ms": (state.clock)().timestamp_millis()
+    }))
+    .execute(&state.store.pool);
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), write).await,
+        Ok(Ok(_))
+    ) {
+        tracing::debug!(attempt_id = %attempt, "phase Prepare diagnostic could not be retained");
     }
 }
 

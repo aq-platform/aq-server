@@ -119,6 +119,7 @@ fn login_registry(
             kind,
             allowed_backends: aq_selection::default_allowed_backends(),
             credential: AuthorizedCredential {
+                kind: Default::default(),
                 profile: choice.credential_profile.clone(),
                 provider: provider.to_owned(),
                 account_reference: choice.account_reference.clone(),

@@ -9,7 +9,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 fn error(status: StatusCode, message: &'static str) -> Response {
-    aq_manual_sessions::Error(status, message).into_response()
+    crate::read::Refused(status, message).into_response()
 }
 
 /// Handle only the question inbox, detail and answer routes. These use relational
@@ -57,7 +57,9 @@ pub(super) async fn authorize(
             .bind(decision)
             .fetch_optional(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
     match actual {
         Some(actual) if actual == project => Ok(true),
         Some(_) => Err(error(

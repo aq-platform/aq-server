@@ -291,6 +291,98 @@ pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<V
     Ok(fact)
 }
 
+/// What central Git journaled for one export operation (`operation.show`).
+/// A missing journal is reported as missing, never as proof that the
+/// operation did not happen: it justifies neither a release nor a new export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitReceipt {
+    Recorded {
+        status: String,
+        phase: String,
+        error: Option<Value>,
+    },
+    Missing,
+    BindingChanged,
+    /// The journaled operation is not this export.
+    Foreign,
+    Unavailable,
+}
+impl GitReceipt {
+    /// Replaying the original request under its own operation ID is Git's
+    /// idempotency contract: it returns the recorded result, or completes the
+    /// recorded intent, or performs the operation once. Indeterminate, failed,
+    /// foreign or unobservable operations are left as they are.
+    pub(crate) fn replayable(&self) -> bool {
+        match self {
+            Self::Recorded {
+                status,
+                phase,
+                error,
+            } => {
+                error.is_none()
+                    && phase != "indeterminate"
+                    && matches!(status.as_str(), "complete" | "pending")
+            }
+            Self::Missing => true,
+            _ => false,
+        }
+    }
+    pub(crate) fn json(&self) -> Value {
+        match self {
+            Self::Recorded {
+                status,
+                phase,
+                error,
+            } => json!({"status":status,"phase":phase,"error":error}),
+            Self::Missing => json!({"status":"not_journaled"}),
+            Self::BindingChanged => json!({"status":"binding_changed"}),
+            Self::Foreign => json!({"status":"foreign_operation"}),
+            Self::Unavailable => json!({"status":"unavailable"}),
+        }
+    }
+}
+/// Read-only and bounded (3 s): never dispatches or replays the export.
+pub(crate) async fn export_receipt(
+    state: &AppState,
+    operation: Uuid,
+    repository: Uuid,
+    binding_generation: u64,
+) -> GitReceipt {
+    let Ok(rt) = runtime(state) else {
+        return GitReceipt::Unavailable;
+    };
+    let request_id = json!(format!("profiled-export-receipt-{}", Uuid::new_v4()));
+    let body = json!({"protocol_version":1,"request_id":request_id,"operation":"operation.show","repository_id":repository,"expected_binding_generation":binding_generation,"params":{"target_operation_id":operation},"deadline_ms":2000});
+    let reply = tokio::time::timeout(Duration::from_secs(3), super::git_reply(&rt, &body)).await;
+    let Ok(Ok(mut reply)) = reply else {
+        return GitReceipt::Unavailable;
+    };
+    if reply["protocol_version"] != 1 || reply["request_id"] != request_id {
+        return GitReceipt::Unavailable;
+    }
+    if reply["ok"] == false {
+        return match reply["error"]["code"].as_str() {
+            Some("operation_not_found") => GitReceipt::Missing,
+            Some("binding_conflict") => GitReceipt::BindingChanged,
+            _ => GitReceipt::Unavailable,
+        };
+    }
+    if !successful_reply(&reply, &request_id) {
+        return GitReceipt::Unavailable;
+    }
+    let record = reply["result"].take();
+    let kind = record["payload"]["operation"].as_str();
+    if record["id"] != operation.to_string() || kind.is_some_and(|k| k != "artifact.export") {
+        return GitReceipt::Foreign;
+    }
+    let text = |key: &str| record[key].as_str().unwrap_or("unknown").to_owned();
+    GitReceipt::Recorded {
+        status: text("status"),
+        phase: text("phase"),
+        error: Some(record["error"].clone()).filter(|e| !e.is_null()),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionObservation {
@@ -342,6 +434,32 @@ pub(crate) async fn inspect_retained_for_execution(
     .await
     .map_err(|_| pending())?
 }
+
+/// The phase issuer already holds its own bounded request permit. Confirm the
+/// linked export through a metadata read even when bulk export/download is full.
+pub(crate) async fn inspect_retained_for_prepare(
+    state: &AppState,
+    token: &ReservedExport,
+    fact: &VerifiedExport,
+) -> Result<RetentionObservation> {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        inspect_retained_inner(state, token, fact),
+    )
+    .await
+    .map_err(|_| AppError::PhasePrepareUnavailable {
+        stage: "source_retention",
+        cause: "inspection_deadline",
+    })?
+    .map_err(|error| match error {
+        AppError::UpdatesUnavailable(_) => AppError::PhasePrepareUnavailable {
+            stage: "source_retention",
+            cause: "inspection_unavailable",
+        },
+        error => error,
+    })
+}
+
 async fn inspect_retained_inner(
     state: &AppState,
     token: &ReservedExport,

@@ -692,6 +692,42 @@ async fn question_ask_sends_ordered_choices_and_the_result_link() {
     assert!(fake.drain().is_empty());
 }
 #[tokio::test]
+async fn question_ask_sends_custom_checkpoint_actions() {
+    let mut fake = fake(default_reply).await;
+    let revision = "2b".repeat(32);
+    fake.run(&[
+        "question",
+        "ask",
+        "Review the pinned result?",
+        "--checkpoint-result",
+        DECISION,
+        "--checkpoint-revision",
+        &revision,
+        "--option",
+        "accept=Continue",
+        "--option",
+        "revise=Review again",
+        "--approve-option",
+        "accept",
+        "--request-changes-option",
+        "revise",
+    ])
+    .await
+    .unwrap();
+    let seen = fake.drain();
+    assert_eq!(seen.len(), 1);
+    let params = &seen[0].body["params"];
+    assert_eq!(params["checkpoint"]["revision"], revision);
+    assert_eq!(
+        params["options"],
+        json!([
+            {"option_id":"accept","label":"Continue","checkpoint_action":"approve"},
+            {"option_id":"revise","label":"Review again","checkpoint_action":"request_changes"},
+        ])
+    );
+}
+
+#[tokio::test]
 async fn question_wait_polls_show_until_answered_within_its_bound() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = calls.clone();

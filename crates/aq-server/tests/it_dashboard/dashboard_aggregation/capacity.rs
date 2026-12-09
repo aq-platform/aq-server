@@ -80,6 +80,7 @@ async fn capacity_reports_slots_eligibility_availability_and_storage() {
 
 fn configure_accounts(f: &mut common::profiled::Fixture) -> AuthorizedCredential {
     let credential = |profile: &str, account: &str, enabled: bool| AuthorizedCredential {
+        kind: Default::default(),
         allowed_backends: aq_selection::default_allowed_backends(),
         profile: ArtifactRef {
             id: Text::new(profile).unwrap(),

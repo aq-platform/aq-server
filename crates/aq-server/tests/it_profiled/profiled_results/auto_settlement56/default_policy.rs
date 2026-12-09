@@ -462,3 +462,25 @@ async fn failed_or_unknown_report_never_completes_a_task_without_required_checks
         "confirmed receipt releases the claim"
     );
 }
+
+#[tokio::test]
+async fn default_completion_waits_for_the_stopped_effect_ledger() {
+    let profile = read_only_profile();
+    let env = Box::pin(auto_env_source(
+        "not_required",
+        axum::http::StatusCode::OK,
+        ReportSetup {
+            keep_checks: false,
+            graph_profile: Some(profile.clone()),
+            ..Default::default()
+        },
+    ))
+    .await;
+    let held = env.settle().await;
+    env.assert_not_completed(&held, AutoDisposition::Held, "effects_unknown")
+        .await;
+    super::replacement::seed_agent_binding(&env, &profile).await;
+    assert_eq!(env.settle().await.disposition, AutoDisposition::Confirmed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+}

@@ -204,11 +204,59 @@ impl DeliveryRuns<'_> {
             None
         };
         let waits = |wanted: &str| limits.filter(|_| name == wanted);
+        let target = if matches!(
+            name,
+            "branch.publish"
+                | "pull_request.merge"
+                | "pull_request.await_checks"
+                | "pull_request.close"
+                | aq_playbook_host::RENUMBER_MIGRATIONS
+        ) {
+            self.operations.target(subject.project).await?
+        } else {
+            None
+        };
+        let head = latest.map_or("", |record| record.head.as_str());
+        // Task 5e6ef613: an earlier result's finished pull request is retired
+        // when the publication is frozen, read from the forge.
+        let retired = match (name, task, &target) {
+            ("branch.publish", Some(task), Some(target)) => {
+                match self.operations.commands().await {
+                    Some(commands) => {
+                        delivery::retirement(self.pool, &commands, target, task, head)
+                            .await
+                            .map_err(delivery_error)?
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        // The owner's rule for an expired hold: the returned task's next result
+        // replaces whatever the pull request branch holds by then.
+        let overwrite = match (name, task, &target, &retired) {
+            ("branch.publish", Some(task), Some(target), None)
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT COALESCE((SELECT reason=$2 FROM delivery_decisions WHERE task_id=$1 \
+                     AND decision='returned' ORDER BY decided_at_ms DESC LIMIT 1),false)",
+                )
+                .bind(task)
+                .bind(crate::delivery_decisions::HOLD_EXPIRED)
+                .fetch_one(self.pool)
+                .await? =>
+            {
+                match self.operations.commands().await {
+                    Some(commands) => commands.observe_task_branch(target, task).await.ok(),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         let accepting = Accepting {
             command: name,
             project: subject.project,
             task,
-            head: latest.map_or("", |record| record.head.as_str()),
+            head,
             subject: crate::host_values::subject(&subject.id, 0),
             text,
             longest_check_wait_ms: waits("pull_request.await_checks")
@@ -217,19 +265,10 @@ impl DeliveryRuns<'_> {
             check_log_bytes: limits.map(|l| l.check_log_bytes),
             longest_merge_queue_wait_ms: waits("pull_request.merge")
                 .map(|l| l.longest_merge_queue_wait_ms),
-            target: if matches!(
-                name,
-                "branch.publish"
-                    | "pull_request.merge"
-                    | "pull_request.await_checks"
-                    | "pull_request.close"
-                    | aq_playbook_host::RENUMBER_MIGRATIONS
-            ) {
-                self.operations.target(subject.project).await?
-            } else {
-                None
-            },
+            target,
             result_ids: origin.map(|event| (event.attempt_id, event.result_id)),
+            retired,
+            overwrite,
         };
         let mut request = match delivery::frozen_request(self.pool, accepting, input, now()?)
             .await
@@ -334,6 +373,14 @@ impl DeliveryRuns<'_> {
             .as_str()
             .and_then(|p| Uuid::parse_str(p).ok())
             .ok_or(Error::Unknown)?;
+        if let Some(number) = request["pull_request"].as_u64()
+            && let Some(completion) = aq_delivery::pull_request_interventions::complete_wait(
+                db, project, number, operation, command,
+            )
+            .await?
+        {
+            return Ok(Some(completion));
+        }
         let target = self.operations.target(project).await?;
         let commands = self.operations.commands().await;
         let now = now()?;

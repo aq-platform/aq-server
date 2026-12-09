@@ -167,15 +167,23 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(len(world.gh_calls), 2)
         self.assertEqual(world.docker_calls, [])
 
-    def test_pull_cli_reports_a_failed_prepare_without_emitting_a_pair(self):
-        world = World()
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with patch.object(release, "command", world.command), redirect_stdout(stdout), redirect_stderr(stderr):
-            status = release.main(["pull", COMMIT, "supervisor_full_access"])
-        self.assertEqual(status, 1)
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("feature set", stderr.getvalue())
-        self.assertEqual(world.docker_calls, [])
+    def test_pull_cli_refuses_missing_wrong_sha_and_wrong_feature_receipts(self):
+        for case, have_artifact, receipt_fields, error in (
+            ("missing", False, {}, "missing or ambiguous release receipt"),
+            ("wrong SHA", True, {"commit": "7" * 40}, "receipt identity or feature set"),
+            ("wrong features", True, {"features": "supervisor_full_access"}, "receipt identity or feature set"),
+        ):
+            with self.subTest(case=case):
+                world = World()
+                world.have_artifact = have_artifact
+                world.receipt.update(receipt_fields)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(release, "command", world.command), redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = release.main(["pull", COMMIT, FEATURES])
+                self.assertEqual(status, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn(error, stderr.getvalue())
+                self.assertEqual(world.docker_calls, [])
 
     def test_both_images_must_match_the_receipt_and_expected_labels(self):
         for image in (SERVER_ID, BASE_ID):

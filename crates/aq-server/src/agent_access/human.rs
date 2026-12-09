@@ -7,6 +7,7 @@ pub(crate) mod enqueue;
 pub(crate) mod graph_actions;
 pub mod offer_waits;
 mod overview;
+mod source_waits;
 pub(crate) mod task_execution;
 pub mod task_termination;
 mod work;

@@ -58,6 +58,7 @@ fn profile_ref(name: &str) -> ArtifactRef {
 
 pub(super) fn credential(name: &str, provider: &str, enabled: bool) -> AuthorizedCredential {
     AuthorizedCredential {
+        kind: Default::default(),
         profile: profile_ref(name),
         provider: provider.into(),
         account_reference: format!("{name}-account"),

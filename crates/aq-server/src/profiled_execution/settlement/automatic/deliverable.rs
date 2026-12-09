@@ -14,18 +14,82 @@ use aq_playbook_domain::delivery_decisions::{
 pub(super) async fn refusal(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
+    correction: bool,
 ) -> Result<Option<Undeliverable>> {
-    let pushed = aq_delivery::git_grant::pushed_of(&mut **tx, r.report.report_id)
+    let success = correction || outcome_acceptable(r.report.outcome);
+    let source = if correction || !success {
+        None
+    } else {
+        source_locked(tx, r).await?
+    };
+    let expects_source = r.outcome.kind == OutcomeKind::SourceChangeReviewed;
+    let evidence = ResultEvidence {
+        success,
+        source_retained: correction || source.is_some(),
+        claims_source: !r.report.source_receipt_ids.is_empty(),
+        expects_source,
+    };
+    if let Err(cause) = decisions::deliverable(evidence) {
+        return Ok(Some(cause));
+    }
+    let facts = refresh_stopped_facts_locked(tx, r).await?;
+    if !facts.effects_quiescent {
+        return Ok(Some(Undeliverable::EffectsUnknown));
+    }
+    if let Some(head) = source {
+        let base = aq_machine_control::lineage_base(
+            tx,
+            r.spec.task.task_id,
+            &r.spec.source.resolved_object.hex,
+        )
+        .await?;
+        if base.as_deref() != Some(&head)
+            && merged_locked(tx, r).await?.is_none()
+            && !aq_delivery::retained_publication::exact_published(tx, r.report.report_id, &head)
+                .await
+                .map_err(db)?
+        {
+            return Ok(Some(Undeliverable::DeliveryMissing));
+        }
+    }
+    Ok(None)
+}
+
+pub(in super::super) async fn source_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<Option<String>> {
+    if let Some(pushed) = aq_delivery::git_grant::pushed_of(&mut **tx, r.report.report_id)
         .await
         .map_err(db)?
-        .is_some();
-    let evidence = ResultEvidence {
-        success: outcome_acceptable(r.report.outcome),
-        source_receipts: r.report.source_receipt_ids.len(),
-        pushed,
-        expects_source: r.outcome.kind == OutcomeKind::SourceChangeReviewed,
-    };
-    Ok(decisions::deliverable(evidence).err())
+    {
+        return Ok(Some(pushed.head));
+    }
+    Ok(crate::source_retention::first_confirmed_locked(tx, r)
+        .await?
+        .map(|(_, source)| source.receipt.source.hex))
+}
+
+pub(in super::super) async fn merged_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<Option<Value>> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(
+           (SELECT to_jsonb(m) FROM delivery_merge_evidence m
+             WHERE result_id=$1 AND attempt_id=$2 AND task_id=$3 AND project_id=$4
+             ORDER BY observed_at_ms DESC,operation_id LIMIT 1),
+           (SELECT evidence FROM delivery_ancestry_receipts
+             WHERE report_id=$1 AND attempt_id=$2 AND task_id=$3 AND repository_id=$5))",
+    )
+    .bind(r.report.report_id)
+    .bind(r.report.binding.attempt_id)
+    .bind(r.spec.task.task_id)
+    .bind(r.spec.lifecycle.project_id)
+    .bind(r.spec.source.repository_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)
 }
 
 /// Whether the guard decides for a settlement in state `prior`: every state
@@ -53,11 +117,18 @@ pub(super) async fn hold(
     cause: Undeliverable,
 ) -> Result<Settled> {
     let report_id = r.report.report_id;
+    let settled = if cause.awaits_evidence() {
+        Settled::Pending
+    } else {
+        Settled::NotDeliverable
+    };
     if prior.is_some_and(|s| {
-        s.disposition == AutoDisposition::Held && s.reason.as_deref() == Some(NOT_DELIVERABLE)
+        s.disposition == AutoDisposition::Held
+            && s.reason.as_deref() == Some(NOT_DELIVERABLE)
+            && s.evidence["cause"] == cause.as_str()
     }) {
         tx.commit().await.map_err(db)?;
-        return Ok(Settled::NotDeliverable);
+        return Ok(settled);
     }
     let (task, attempt, time) = (
         r.spec.task.task_id,
@@ -99,5 +170,5 @@ pub(super) async fn hold(
         prior = ?prior.map(|s| s.disposition),
         "delivery playbook refused to complete a task from a result that is not deliverable; the task stays held"
     );
-    Ok(Settled::NotDeliverable)
+    Ok(settled)
 }

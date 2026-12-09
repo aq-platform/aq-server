@@ -26,6 +26,16 @@ fn unique(bytes: &[u8]) -> Result<Value> {
         .map(|v| v.0)
         .map_err(|_| invalid("Expected JSON with unique object keys"))
 }
+/// A Markdown payload from a bounded regular file or stdin.
+pub fn markdown_source(source: &str) -> Result<String> {
+    let invalid_markdown = || invalid("Expected a UTF-8 Markdown file of at most 64 KiB");
+    let bytes = if source == "-" {
+        stdin()?
+    } else {
+        crate::actions::payload_bytes(std::path::Path::new(source), invalid_markdown)?
+    };
+    String::from_utf8(bytes).map_err(|_| invalid_markdown())
+}
 /// A JSON document from a file or `-` (stdin).
 pub fn json_source(source: &str) -> Result<Value> {
     if source == "-" {

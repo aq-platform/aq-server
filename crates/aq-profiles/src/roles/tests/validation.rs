@@ -158,6 +158,7 @@ fn every_harness_has_an_explicit_set_of_reasoning_levels() {
         ("codex", &["default", "low", "medium", "high"][..]),
         ("opencode", &["default", "low", "medium", "high"][..]),
         ("gemini", &["default"][..]),
+        ("antigravity", &["default"][..]),
     ] {
         for value in all {
             assert_eq!(
@@ -254,7 +255,7 @@ fn duplicate_or_malformed_candidates_report_each_field() {
             vec![
                 format!("{p}candidate 1: lists harness `claude` twice"),
                 format!(
-                    "{p}candidate 1: unknown harness `pi`; the harnesses are claude, codex, gemini, opencode"
+                    "{p}candidate 1: unknown harness `pi`; the harnesses are claude, codex, gemini, opencode, antigravity"
                 ),
             ],
         ),
@@ -338,7 +339,7 @@ fn execution_profile_rules() {
             |e| e.harnesses = vec!["docker".into()],
             vec![
                 format!(
-                    "{p}harnesses: unknown harness `docker`; the harnesses are claude, codex, gemini, opencode"
+                    "{p}harnesses: unknown harness `docker`; the harnesses are claude, codex, gemini, opencode, antigravity"
                 ),
                 format!("{p}## Credentials: names no credential for harness `docker`"),
                 format!("{p}## Credentials: `claude` is not one of this profile's harnesses"),

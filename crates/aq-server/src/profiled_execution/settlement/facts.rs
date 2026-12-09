@@ -87,18 +87,21 @@ async fn gather_source_locked(
     r: &results::RecordedResult,
     enrolled: bool,
 ) -> Result<SourceFacts> {
-    // Spec 0016 §5.1: the source is the task ref, confirmed at the reported
-    // head when the report was recorded; the report id keys its evidence.
     if !enrolled {
         return gather_confirmed_source_locked(tx, r).await;
     }
-    if let Some(pushed) = aq_delivery::git_grant::pushed_of(&mut **tx, r.report.report_id)
-        .await
-        .map_err(db)?
-    {
+    let retained: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT COALESCE(source_receipt_id,report_id),head FROM delivery_pushed_results
+         WHERE report_id=$1 AND head IS NOT NULL",
+    )
+    .bind(r.report.report_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some((operation, head)) = retained {
         let start = &r.spec.source.resolved_object.hex;
         let base = aq_machine_control::lineage_base(tx, r.spec.task.task_id, start).await?;
-        return Ok(SourceFacts::retained(r.report.report_id, pushed.head, base));
+        return Ok(SourceFacts::retained(operation, head, base));
     }
     Ok(SourceFacts::default())
 }
@@ -234,24 +237,34 @@ impl Gathered {
 pub async fn record_facts(state: &AppState, report_id: Uuid) -> Result<Value> {
     let mut tx = super::automatic::begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
+    let facts = record_facts_locked(state, &mut tx, &r).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(facts)
+}
+
+pub(crate) async fn record_facts_locked(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<Value> {
+    let report_id = r.report.report_id;
     // The same per-report lock as a playbook's decision on this result.
-    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
+    aq_profiled_state::result_reads::lock_settlement(tx, report_id)
         .await
         .map_err(db)?;
-    if !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+    if !super::super::has_delivery_grant(&mut **tx, r.report.binding.attempt_id).await? {
         return Err(conflict());
     }
-    let g = gather_locked(state, &mut tx, &r, true).await?;
+    let g = gather_locked(state, tx, r, true).await?;
     // H5: a parked predecessor is suspended, its report neither success nor failure.
-    let suspended =
-        crate::hibernation::suspended_hold(&mut tx, r.report.binding.attempt_id).await?;
+    let suspended = crate::hibernation::suspended_hold(tx, r.report.binding.attempt_id).await?;
     let suspended = suspended
         .map(|(reason, evidence)| json!({"reason": reason, "suspension": evidence["suspension"]}));
     let facts = json!({
         "suspended": suspended,
         "report": r.receipt_artifact,
         "outcome": r.report.outcome,
-        "accepted": g.accepted(&r),
+        "accepted": g.accepted(r),
         "source": g.source_evidence(),
         "lineage_unknown": g.lineage_unknown,
         "checks": g.check_evidence,
@@ -264,10 +277,9 @@ pub async fn record_facts(state: &AppState, report_id: Uuid) -> Result<Value> {
         .bind(task)
         .bind(&facts)
         .bind(time)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
-    tx.commit().await.map_err(db)?;
     Ok(facts)
 }
 

@@ -11,12 +11,118 @@ fn identity() -> Identity {
         report_id: Uuid::from_u128(3),
         revision: "c".repeat(64),
         head: sha('a'),
+        checkpoint: None,
     }
 }
 fn request(id: &Identity) -> Value {
     json!({"project":id.project_id,"task":id.task_id,"result_head":id.head,
         "publication_target":target(),"result_ready":{"project_id":id.project_id,"task_id":id.task_id,
         "attempt_id":id.attempt_id,"result_id":id.report_id}})
+}
+
+#[tokio::test]
+async fn a_retained_checkpoint_publishes_its_exact_candidate_under_the_forge_lease() {
+    use crate::retained_publication::RetainedCheckpoint;
+
+    let mut id = identity();
+    let handle = Uuid::new_v4();
+    id.checkpoint = Some(RetainedCheckpoint {
+        receipt_id: Uuid::new_v4(),
+        retention_handle: handle,
+    });
+    let candidate = id.candidate().unwrap();
+    let candidate_id = candidate.id;
+    let operation = Uuid::new_v4();
+    let oid = json!({"algorithm":"sha1","hex":id.head});
+    let lease = sha('b');
+    let expected = json!({"candidate_id":candidate_id,"target":task_branch(TASK),
+        "expected_old":{"algorithm":"sha1","hex":lease},"update":"replace"});
+    let bad = Arc::new(Mutex::new(false));
+    let changed = bad.clone();
+    let git = FakeGit::start(move |r| match r["operation"].as_str().unwrap() {
+        "candidate.create" => {
+            assert_eq!(r["operation_id"], json!(candidate_id));
+            assert_eq!(r["params"]["base"], oid);
+            assert_eq!(
+                r["params"]["sources"],
+                json!([{"oid":oid,"retention_handle":handle}])
+            );
+            let head = if *changed.lock().unwrap() {
+                json!({"algorithm":"sha1","hex":sha('c')})
+            } else {
+                oid.clone()
+            };
+            json!({"candidate_id":candidate_id,"retention_handle":candidate_id,
+                "state":"ready","candidate":head,"clean_prefix":head})
+        }
+        "publish" => {
+            assert_eq!(r["params"], expected);
+            json!({"outcome":"applied","target":task_branch(TASK),"old":expected["expected_old"],"new":oid,
+                "acknowledged_at":"2026-12-07T00:00:00Z"})
+        }
+        "operation.show" => {
+            if r["params"]["target_operation_id"] != json!(operation) {
+                return json!({"error":{"code":"operation_not_found","message":"unknown operation"}});
+            }
+            let mut params = expected.clone();
+            if *changed.lock().unwrap() {
+                params["candidate_id"] = json!(Uuid::new_v4());
+            }
+            let payload = json!({"operation":"publish","repository_id":target().git.repository_id,
+                "expected_binding_generation":target().git.binding_generation,"params":params});
+            json!({"version":1,"id":operation,"generation":1,"status":"complete",
+                "payload_hash":crate::digest(&payload).unwrap(),"payload":payload,
+                "result":{"outcome":"applied","target":task_branch(TASK),"old":expected["expected_old"],
+                    "new":oid,"acknowledged_at":"2026-12-07T00:00:00Z"}})
+        }
+        "capabilities" => json!({}),
+        other => panic!("unexpected operation {other}"),
+    });
+    let (delivery, mock) = delivery(&git).await;
+    let target = target();
+    id.prepare_source(&delivery, &target).await.unwrap();
+    let branch = || TaskOperation::new(operation, &target, TASK);
+    let step = done(
+        delivery
+            .branch_publish_from(branch(), Some(&lease), Some(&id.head), Some(candidate))
+            .await,
+    );
+    assert_eq!(
+        (step.outcome, step.output),
+        ("published", json!({"head":id.head}))
+    );
+    let read =
+        || delivery.inspect_publication_from(branch(), Some(&lease), &id.head, Some(candidate));
+    let journal = read().await;
+    assert_eq!(journal["published"], true);
+    assert_eq!(journal["receipt"]["new"]["hex"], id.head);
+    let missing = Uuid::new_v4();
+    let absent = delivery
+        .inspect_publication_from(
+            TaskOperation::new(missing, &target, TASK),
+            Some(&lease),
+            &id.head,
+            Some(candidate),
+        )
+        .await;
+    assert_eq!(absent["state"], "absent");
+    assert_eq!(absent["operation_id"], json!(missing));
+    *bad.lock().unwrap() = true;
+    assert_eq!(read().await["state"], "unavailable");
+    assert!(id.prepare_source(&delivery, &target).await.is_err());
+    assert_eq!(
+        git.operations(),
+        [
+            "candidate.create",
+            "publish",
+            "operation.show",
+            "capabilities",
+            "operation.show",
+            "operation.show",
+            "candidate.create"
+        ]
+    );
+    assert!(mock.seen().is_empty());
 }
 #[test]
 fn exact_identity_and_repository_binding_cannot_be_substituted() {

@@ -549,3 +549,5 @@ fn delivery_task_allowlist_narrows_enrolled_projects() {
     assert!(parse(Some(vec![Uuid::nil()])).is_err());
     assert!(deserialize(json!({"project_allowlist": [project]})).is_err());
 }
+
+mod rest_quota;

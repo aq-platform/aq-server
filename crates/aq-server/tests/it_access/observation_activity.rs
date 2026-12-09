@@ -93,6 +93,11 @@ async fn case() -> Case {
     .execute(&pool)
     .await
     .unwrap();
+    // The node registered on slot 1, but this launch ran on slot 2.
+    let mut tx = common::sealed::replica(&pool).await;
+    sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,2) ON CONFLICT(attempt_id) DO UPDATE SET slot=2")
+        .bind(attempt).bind(f.node.node_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
     let token = common::supervisor::supervisor_token(&f.state, &pool, Some(l.project_id)).await;
     let owner = aq_server::build_admin_router(f.state.clone());
     let machine = aq_server::build_worker_router_with_owner_app(f.state.clone(), owner);
@@ -166,6 +171,8 @@ async fn a_project_supervisor_tells_known_activity_from_missing_telemetry_before
     assert_eq!(a["holds_task"], true);
     assert_eq!(a["started_at_ms"], NOW);
     assert_eq!(a["worker"]["node_id"], json!(c.f.node.node_id));
+    assert_eq!(a["worker"]["slot"], 2);
+    assert_eq!(a["worker"]["boot_id"], json!(c.f.node.boot_id));
     assert_eq!(a["worker"]["last_seen_at_ms"], NOW);
     assert_eq!(a["assessment"], "telemetry_missing", "{a}");
     let activity = &a["activity"];
@@ -301,6 +308,8 @@ async fn nudge_then_stop(c: &Case) {
         .unwrap();
     let a = c.own().await;
     assert_eq!(a["assessment"], "ended", "{a}");
+    assert_eq!(a["worker"]["slot"], 2);
+    assert_eq!(a["worker"]["boot_id"], json!(c.f.node.boot_id));
     assert_eq!(a["recovery"]["stopped_at_ms"], NOW);
     assert_eq!(a["recovery"]["nudges"], 1);
     // Stopped but unsettled: it still holds its task.
@@ -338,6 +347,7 @@ async fn stale_assignment_and_replacement(c: &Case) {
     let attempts = body["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 2, "{body}");
     assert_eq!(attempts[0]["attempt_id"], json!(replacement));
+    assert!(attempts[0]["worker"]["slot"].is_null());
     assert!(attempts[0]["started_at_ms"].is_null());
     let old = &attempts[1];
     assert_eq!(old["attempt_id"], json!(c.attempt));
@@ -394,7 +404,7 @@ async fn other_projects_and_manual_sessions(c: &Case) {
     assert_eq!(body["attempts"], json!([]));
     let (status, body) = c.read(json!({"project_id": other})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "manual_session_refused");
+    assert_eq!(body["error"], "supervisor_refused", "{body}");
 
     // The other project's supervisor reads its own attempt, and only it.
     let token = common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(other)).await;

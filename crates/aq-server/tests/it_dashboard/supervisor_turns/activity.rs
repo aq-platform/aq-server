@@ -161,6 +161,23 @@ async fn activity_follows_heartbeats_and_commands_and_names_only_actions() {
         serde_json::json!({}),
     )
     .await;
+    // Admission alone is not evidence: no receipt, so no reading label.
+    assert_eq!(read().await["activity"], "working");
+    let message = super::inbox::inbox_mail(&f, museum, SECRET, now()).await;
+    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,'received',$2)")
+        .bind(message).bind(now()).execute(&f.pool).await.unwrap();
+    assert_eq!(read().await["activity"], "working");
+    sqlx::query("UPDATE supervisor_inbox_receipts SET disposition='read',acknowledged_at_ms=$2 WHERE message_id=$1")
+        .bind(message).bind(now()).execute(&f.pool).await.unwrap();
+    // A receipt alone is not used: its timestamp can also reflect a later
+    // delivery-only acknowledgement. Only the successful read records input.
+    assert_eq!(read().await["activity"], "working");
+    sqlx::query("UPDATE supervisor_sessions SET input_consumed_at_ms=$2 WHERE conversation_id=$1")
+        .bind(museum)
+        .bind(now())
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let out = read().await;
     assert_eq!(out["activity"], "reading");
     assert_eq!(out["source"], "inferred");
@@ -196,6 +213,20 @@ async fn activity_follows_heartbeats_and_commands_and_names_only_actions() {
         serde_json::json!({}),
     )
     .await;
+    assert_ne!(read().await["activity"], "idle");
+    let reply = super::inbox::inbox_mail(&f, museum, SECRET, now() + 4).await;
+    sqlx::query("UPDATE mailbox_messages SET thread_id=$2 WHERE message_id=$1")
+        .bind(reply)
+        .bind(museum)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO supervisor_posts(message_id,conversation_id,anchor) VALUES($1,$2,1)")
+        .bind(reply)
+        .bind(museum)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let out = read().await;
     assert_eq!(out["activity"], "idle");
     let names: Vec<(&str, &str)> = out["recent_actions"]
@@ -256,4 +287,75 @@ async fn activity_follows_heartbeats_and_commands_and_names_only_actions() {
         (out["activity"].as_str(), out["freshness"].as_str()),
         (Some("disconnected"), Some("disconnected"))
     );
+}
+
+#[tokio::test]
+async fn only_successful_input_reads_refresh_consumption() {
+    let (f, token) = super::inbox::running(None).await;
+    let conversation = f.conversation;
+    let inbox = super::inbox::inbox_thread(&f, conversation).await;
+    let recipient = serde_json::json!({"kind":"global_supervisor","conversation_id":conversation});
+    let observed = || async {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT input_consumed_at_ms FROM supervisor_sessions WHERE conversation_id=$1",
+        )
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(observed().await, None);
+    let list = serde_json::json!({"recipient":recipient,"after":"0","limit":10,"thread_id":inbox});
+    let (status, page) = f
+        .post("/v1/supervisor/inbox", Some(&token), list.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page["messages"].as_array().unwrap().is_empty());
+    assert_eq!(observed().await, None);
+    let message = super::inbox::inbox_mail(&f, conversation, SECRET, now()).await;
+    let (status, _) = f.post("/v1/supervisor/inbox", Some(&token), list).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(observed().await.is_some());
+    sqlx::query(
+        "UPDATE supervisor_sessions SET input_consumed_at_ms=NULL WHERE conversation_id=$1",
+    )
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let body = serde_json::json!({"recipient":recipient,"message_id":message,"offset":"9999","max_bytes":10});
+    let (status, _) = f
+        .post("/v1/supervisor/inbox/body", Some(&token), body.clone())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(observed().await, None);
+    let mut empty = body.clone();
+    empty["offset"] = serde_json::json!(SECRET.len().to_string());
+    let (status, _) = f
+        .post("/v1/supervisor/inbox/body", Some(&token), empty)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(observed().await, None);
+    let mut valid = body;
+    valid["offset"] = serde_json::json!("0");
+    let (status, _) = f
+        .post("/v1/supervisor/inbox/body", Some(&token), valid)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(observed().await.is_some());
+    // A later delivery acknowledgement retains the read disposition, but
+    // must not masquerade as a new consumption observation.
+    sqlx::query(
+        "UPDATE supervisor_sessions SET input_consumed_at_ms=NULL WHERE conversation_id=$1",
+    )
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for (disposition, consumes) in [("received", false), ("read", true)] {
+        let ack = serde_json::json!({"operation_id":Uuid::new_v4(),"recipient":recipient,"message_id":message,"disposition":disposition});
+        let (status, _) = f.post("/v1/supervisor/inbox/ack", Some(&token), ack).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(observed().await.is_some(), consumes);
+    }
 }

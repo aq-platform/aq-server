@@ -100,7 +100,12 @@ fn error(code: RefusalCode, command: &str, message: &str, request_id: Uuid) -> R
     refuse(Refusal::error(code, command, message), request_id)
 }
 
-async fn caller(state: &AppState, s: &Surface, headers: &HeaderMap) -> Result<Caller, RefusalCode> {
+async fn caller(
+    state: &AppState,
+    s: &Surface,
+    headers: &HeaderMap,
+    supervisor_scope: &str,
+) -> Result<Caller, RefusalCode> {
     if s.listener == Listener::Admin {
         let (mut parts, _) = Request::new(()).into_parts();
         parts.headers = headers.clone();
@@ -134,7 +139,7 @@ async fn caller(state: &AppState, s: &Surface, headers: &HeaderMap) -> Result<Ca
         &state.store.pool,
         &mut tx,
         bearer,
-        "enqueue",
+        supervisor_scope,
         at,
     )
     .await
@@ -185,7 +190,7 @@ async fn discover(
     headers: HeaderMap,
 ) -> Response {
     let request_id = Uuid::new_v4();
-    let c = match caller(&state, &s, &headers).await {
+    let c = match caller(&state, &s, &headers, "enqueue").await {
         Ok(c) => c,
         Err(code) => {
             return error(
@@ -237,7 +242,12 @@ async fn invoke(
             );
         }
     };
-    let c = match caller(&state, &s, &headers).await {
+    let supervisor_scope = if aq_settings::transport::is_settings(spec.name) {
+        "settings"
+    } else {
+        "enqueue"
+    };
+    let c = match caller(&state, &s, &headers, supervisor_scope).await {
         Ok(c) => c,
         Err(code) => {
             return error(
@@ -308,7 +318,9 @@ async fn invoke(
                 "owner",
                 aq_agent_grants::Scope::ProjectSelf,
             ));
-            record(None, &allow).await;
+            if !aq_settings::transport::is_settings(spec.name) {
+                record(None, &allow).await;
+            }
             None
         }
     };
@@ -326,7 +338,16 @@ async fn invoke(
     });
     let f = match spec.forward(route, &request, agent) {
         Ok(f) => f,
-        Err(e) => return error(RefusalCode::InvalidRequest, spec.name, e.0, request_id),
+        Err(e) => {
+            if aq_settings::transport::is_settings(spec.name) {
+                record(
+                    None,
+                    &Decision::Deny(Refusal::error(RefusalCode::InvalidRequest, spec.name, e.0)),
+                )
+                .await;
+            }
+            return error(RefusalCode::InvalidRequest, spec.name, e.0, request_id);
+        }
     };
     let mut forwarded = Request::builder().method(f.method).uri(&f.uri);
     for (k, v) in &headers {

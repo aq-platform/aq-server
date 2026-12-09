@@ -199,6 +199,23 @@ impl Operations<'_> {
             .await
     }
 
+    /// Why [`Self::require_project_workspace`] (or, with `installation`,
+    /// [`Self::require_installation_workspace`]) refuses, for the operator;
+    /// `None` when the binding admits the namespace.
+    pub async fn binding_refusal(
+        &self,
+        db: impl PgExecutor<'_>,
+        installation: bool,
+    ) -> Result<Option<String>> {
+        let row: Option<(i64, Value)> = sqlx::query_as(
+            "SELECT revision,binding FROM project_execution_bindings WHERE project_id=$1",
+        )
+        .bind(self.0.project_id)
+        .fetch_optional(db)
+        .await?;
+        Ok(binding_refusal(self.0, installation, row))
+    }
+
     async fn require_binding(&self, db: impl PgExecutor<'_>, expected: Value) -> Result<()> {
         let matches: Option<bool> = sqlx::query_scalar(
             "SELECT binding @> $2 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
@@ -324,6 +341,44 @@ impl Operations<'_> {
     }
 }
 
+/// The operator's reading of a namespace's project execution binding
+/// (`revision`, `binding`): which namespace is refused, the binding revision
+/// that refuses it, and what to change. An installation routing namespace
+/// needs only the binding's graph workspace; a project-scoped one also needs
+/// `enabled`. A pause is the operator's: the remedy never asks to undo it
+/// for an installation namespace.
+pub fn binding_refusal(
+    namespace: &Namespace,
+    installation: bool,
+    binding: Option<(i64, Value)>,
+) -> Option<String> {
+    let who = format!(
+        "playbook namespace \"{}\" ({}, generation {}) of project {}",
+        namespace.name, namespace.namespace_id, namespace.generation, namespace.project_id
+    );
+    let Some((revision, binding)) = binding else {
+        return Some(format!(
+            "{who} is refused: the project has no execution binding; bind the project, or name a bound project in [playbooks.namespace]"
+        ));
+    };
+    let workspace = namespace.workspace_id.to_string();
+    if binding["graph_workspace_id"].as_str() != Some(workspace.as_str()) {
+        let named = match binding["graph_workspace_id"].as_str() {
+            Some(other) => format!("names graph workspace {other}"),
+            None => "names no graph workspace".into(),
+        };
+        return Some(format!(
+            "{who} is refused: project execution binding revision {revision} {named}, not the namespace's workspace {workspace}; correct the binding's graph_workspace_id or [playbooks.namespace] workspace_id"
+        ));
+    }
+    if binding["enabled"] != true && !installation {
+        return Some(format!(
+            "{who} is refused: project execution binding revision {revision} has enabled=false and the namespace is project-scoped (installation_routing=false); enable the project's binding, or set installation_routing=true if this is the installation's routing namespace"
+        ));
+    }
+    None
+}
+
 /// Project the produced knowledge nodes shown by a validated depth-one context
 /// response. A truncated empty result cannot establish that no document exists.
 pub fn produced_knowledge(context: &Value, task: Uuid) -> Option<Vec<Uuid>> {
@@ -350,6 +405,58 @@ pub fn produced_knowledge(context: &Value, task: Uuid) -> Option<Vec<Uuid>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn namespace() -> Namespace {
+        Namespace {
+            namespace_id: Uuid::from_u128(1),
+            generation: 3,
+            name: "installation".into(),
+            workspace_id: Uuid::from_u128(2),
+            project_id: Uuid::from_u128(4),
+            owner_user_id: Uuid::from_u128(5),
+        }
+    }
+
+    #[test]
+    fn binding_refusal_names_the_namespace_revision_and_remedy() {
+        let ns = namespace();
+        let workspace = ns.workspace_id;
+        let paused = json!({"enabled": false, "graph_workspace_id": workspace});
+        let enabled = json!({"enabled": true, "graph_workspace_id": workspace});
+        // The installation namespace serves while its host project is paused.
+        assert_eq!(binding_refusal(&ns, true, Some((94, paused.clone()))), None);
+        assert_eq!(
+            binding_refusal(&ns, true, Some((94, enabled.clone()))),
+            None
+        );
+        assert_eq!(binding_refusal(&ns, false, Some((94, enabled))), None);
+        let project = binding_refusal(&ns, false, Some((93, paused))).unwrap();
+        for part in [
+            "playbook namespace \"installation\"",
+            &ns.namespace_id.to_string(),
+            "generation 3",
+            &ns.project_id.to_string(),
+            "binding revision 93 has enabled=false",
+            "installation_routing=false",
+            "enable the project's binding, or set installation_routing=true",
+        ] {
+            assert!(project.contains(part), "{part}: {project}");
+        }
+        // The workspace is checked for both kinds of namespace.
+        let other = Uuid::from_u128(9);
+        let moved = json!({"enabled": true, "graph_workspace_id": other});
+        let wrong = binding_refusal(&ns, true, Some((7, moved))).unwrap();
+        let named = format!("revision 7 names graph workspace {other}, not the namespace's");
+        assert!(wrong.contains(&named), "{wrong}");
+        assert!(wrong.contains(&format!("workspace {workspace}")), "{wrong}");
+        let none = binding_refusal(&ns, true, Some((8, json!({"enabled": true})))).unwrap();
+        assert!(
+            none.contains("revision 8 names no graph workspace"),
+            "{none}"
+        );
+        let missing = binding_refusal(&ns, true, None).unwrap();
+        assert!(missing.contains("has no execution binding"), "{missing}");
+    }
 
     #[test]
     fn produced_knowledge_needs_live_outgoing_edges_and_knowledge_nodes() {

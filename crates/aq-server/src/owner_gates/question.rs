@@ -82,11 +82,16 @@ pub(super) async fn reply(
     .await
     .map_err(error)?;
     let status = blockers(tx, task, paused).await?;
-    let message = format!(
-        "Owner decision {} answers the question of task {task} at revision {}: \"{}\". AQ wakes the waiting task or mails its continuation. {status}",
-        reply.decision, reply.revision, item.label
-    );
-    system_message_in(tx, Some(project), &message, now as u64).await?;
+    if !answered
+        .as_ref()
+        .is_some_and(|answer| answer.checkpoint_wake)
+    {
+        let message = format!(
+            "Owner decision {} answers the question of task {task} at revision {}: \"{}\". AQ wakes the waiting task or mails its continuation. {status}",
+            reply.decision, reply.revision, item.label
+        );
+        system_message_in(tx, Some(project), &message, now as u64).await?;
+    }
     Ok(Outcome {
         answered,
         ..Outcome::of(

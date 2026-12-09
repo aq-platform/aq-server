@@ -164,7 +164,8 @@ async fn a_recorded_result_waits_with_its_facts_and_no_verdict() {
             .execute(&env.f.db.pool().await)
             .await;
     assert!(released.is_err(), "the claim stays until a Graph receipt");
-    // The playbook decides it.
+    record_merge(&env).await;
+    // The playbook decides it after the merge.
     assert_eq!(complete(&env).await, Settled::Completed);
     assert!(!env.holds_task().await);
 }
@@ -209,7 +210,22 @@ pub(crate) async fn work_reasons(env: &AutoEnv) -> Vec<Value> {
 /// policy"; a decided result is no longer listed as waiting.
 #[tokio::test]
 async fn the_task_read_says_a_result_waits_without_a_delivery_policy() {
-    let env = auto_env("required", axum::http::StatusCode::OK).await;
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        Some(read_only_profile()),
+        false,
+        Some(default_policy("required")),
+        true,
+    ))
+    .await;
+    let env = finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    )
+    .await;
     let reasons = work_reasons(&env).await;
     let waiting = (reasons.iter())
         .find(|r| r["code"] == "result_ready_no_delivery_policy")

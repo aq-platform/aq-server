@@ -161,6 +161,17 @@ a live publication operation for the result (a running `branch.publish`,
 authorized `result.publication.redispatch` not yet sent). Wait for that
 operation to finish, or inspect it with `result.publication.show`.
 
+For a Git-granted result whose current attempt is held with
+`pull_request_head_changed`, an owner or supervisor can use
+`result.delivery.ancestry` to settle that exact retained result. AQ requires
+central Git to prove the retained head is in the latest synced main and
+requires passing CI on that main SHA. Later path contents do not participate
+in this decision. The ancestry receipt records
+`ancestry_basis: pull_request_head_changed` and the exact heads and CI.
+The supervisor sweep can use the same operation after collecting CI.
+Graph completion releases the held attempt and records a completed delivery
+decision. Existing human review and in-flight publication gates still apply.
+
 A verified external merge can supersede a queued first publication. Record the
 merge with `result.delivery.merged`, then attest CI on the latest synced main
 with `result.delivery.ancestry`. For the same result and destination, the
@@ -172,3 +183,51 @@ already has a `completed` or `returned` delivery decision, or a task with a
 multi-repository workspace, is refused too. The request never pushes, forces,
 merges or approves a human phase: a result that still needs a human checkpoint
 records its delivery and stays `stale` until that decision is made.
+
+## Reviewed overlap for AQ-managed repositories
+
+Use `result.delivery.overlap.show` and `result.delivery.overlap.accept` when a
+successful, retained result is an ancestor of the latest synced branch and later
+commits edited the same paths. For an AQ-managed repository, the enabled
+project execution binding must use `fast_forward`. The reviewed branch comes
+from that binding. An owner or project-scoped supervisor still reviews every
+pinned criterion and every reported overlapping path.
+
+Configure the trusted watcher per project in the server vault. Use absolute
+paths accessible to the server.
+
+```toml
+[host_ci."<project UUID>"]
+required_suite = "marketplace-required-v1"
+max_age_seconds = 3600
+receipt_file = "/var/lib/aq/host-ci/marketplace.json"
+key_file = "/vault/host-ci/marketplace.key"
+```
+
+Provision a dedicated 32-byte random key shared by the trusted watcher and
+the server. Keep the key and receipt writer outside the checked-out repository
+and its CI commands. The watcher verifies the complete named suite on the
+exact commit and tree and checks every step's exit code and log digest.
+Version the suite name when its requirements change.
+
+Publish the receipt atomically to `receipt_file`. Its JSON envelope has
+`receipt` and `mac` fields. The watcher fills in the following receipt fields.
+
+| Field | Value |
+| --- | --- |
+| `schema_version` | `1` |
+| `project_id`, `repository_id` | Exact project and repository UUIDs |
+| `binding_generation` | Current repository binding generation |
+| `commit`, `tree` | Exact lowercase SHA-1 object IDs |
+| `suite` | Configured required suite name |
+| `completed_at_ms` | UTC Unix milliseconds at suite completion |
+| `steps` | Nonempty object keyed by step name. Each value has integer `exit_code` and the 64-hex-digit `log_sha256`. |
+
+Compute `mac` as hex-encoded HMAC-SHA256 over the UTF-8 bytes
+`aq.host-ci-receipt.v1`, one zero byte, then the compact UTF-8 JSON of
+`receipt` with keys sorted recursively and integers encoded as JSON numbers.
+The envelope is bounded to 16 KiB. The server confirms the original source
+retention, reads the integrated tree from central Git, and checks receipt
+freshness and scope before first Graph dispatch. The signed receipt forms
+part of the review digest. If the branch, binding, or receipt moves before
+acceptance, inspect and review the current evidence again.

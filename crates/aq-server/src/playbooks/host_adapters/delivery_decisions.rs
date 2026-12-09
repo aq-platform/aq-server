@@ -30,6 +30,11 @@ impl DeliverySettlement for ServerSettlement {
         let settled = send_back(&self.0, result, reason).await;
         settled.map_err(|e| pending("work.return", result, e))
     }
+    async fn merged_elsewhere(&self, result: Uuid, owner: Uuid) -> Result<bool> {
+        crate::profiled_execution::human_results::record_task_branch_merge(&self.0, result, owner)
+            .await
+            .map_err(|e| pending("hold expiry", result, e))
+    }
 }
 fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error {
     tracing::warn!(command, %result, ?error, "playbook decision remains pending");

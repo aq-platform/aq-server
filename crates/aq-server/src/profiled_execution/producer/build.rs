@@ -43,6 +43,7 @@ pub struct Built {
     pub workspace: crate::task_workspace_resume::Scope,
     /// Spec 0016 §5.2: recorded with the attempt and served by `/v1/git/grants`.
     pub git: Option<aq_delivery::git_grant::GitGrant>,
+    pub policy_retry_pin: Option<Digest>,
 }
 fn scope(p: &aq_session_api::Permission) -> Result<wire::Scope, AppError> {
     Ok(wire::Scope {
@@ -340,6 +341,19 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     } else {
         None
     };
+    let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
+        if git
+            .as_ref()
+            .is_some_and(|grant| !input.accepts_checkout(grant.lease.as_deref(), &grant.base))
+        {
+            return Err(AppError::Conflict(
+                super::super::policy_retry::MISMATCH.into(),
+            ));
+        }
+        Some(pin.clone())
+    } else {
+        None
+    };
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
@@ -386,6 +400,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         role: &compiled.role,
         task: compiled.projection.artifact.id.as_str(),
         thread: compiled.thread_identity.as_deref(),
+        retry_evidence: if policy_retry_pin.is_some() {
+            super::super::policy_retry::PROVENANCE
+        } else {
+            "aq.previous-delivery-check"
+        },
     };
     let startup = on_heap(|| {
         startup::retain(
@@ -835,6 +854,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         supports_git_author,
         workspace: workspace.clone(),
         git,
+        policy_retry_pin,
     })
 }
 

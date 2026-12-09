@@ -40,6 +40,18 @@ pub const ADMISSION_CAPACITY: &str = "admission_capacity";
 pub const ANCESTRY_MECHANISM: &str = "main_ancestry";
 /// A retained patch and its source provenance exist for a fresh integration.
 pub const RETAINED_PATCH: &str = "retained_patch";
+/// The exact retained commit reached protected main through another pull
+/// request's branch, and that integration verified for a review (task
+/// 27bbf312). The ancestry operation is not tried again for it.
+pub const INTEGRATED_ELSEWHERE: &str = "integrated_elsewhere";
+pub const REVIEWED_INTEGRATION_MECHANISM: &str = "reviewed_integration";
+
+pub(super) const REVIEWED_INTEGRATION: Path = path(
+    "result.delivery.correction.accept",
+    REVIEWED_INTEGRATION_MECHANISM,
+    Some(INTEGRATED_ELSEWHERE),
+    "review the integration through another pull request: read result.delivery.correction.show, judge each pinned criterion and each listed later edit, then accept it with that evidence and passing CI on synced main",
+);
 
 pub(super) const ANCESTRY: Path = path(
     "result.delivery.ancestry",
@@ -54,7 +66,8 @@ const FRESH: Path = path(
     "retry with fresh=true: one integration attempt of the retained patch on current main",
 );
 
-const ATTEMPT: [Path; 4] = [
+const ATTEMPT: [Path; 5] = [
+    REVIEWED_INTEGRATION,
     path(
         "playbook.event.retry",
         "delivery_event",
@@ -73,7 +86,8 @@ const ATTEMPT: [Path; 4] = [
 /// A Git-granted result's exact publication was definitively refused.
 pub const TERMINAL_PUBLICATION_REFUSAL: &str = "terminal_publication_refusal";
 
-const PUBLICATION: [Path; 5] = [
+const PUBLICATION: [Path; 6] = [
+    REVIEWED_INTEGRATION,
     path(
         "result.publication.reconcile",
         "forge_observation",

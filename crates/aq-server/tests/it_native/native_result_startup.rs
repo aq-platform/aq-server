@@ -270,3 +270,46 @@ async fn docker_local_codex_profile_under_another_adapter_publishes_no_offer() {
     let (status, body) = common::native_offer::poll_offered(&case).await;
     assert_eq!(status, 409, "{body}");
 }
+
+#[tokio::test]
+async fn opencode_docker_local_adapter_publishes_and_retains_the_pinned_definition() {
+    let mut case = common::native_offer::setup().await;
+    let sandbox = aq_admission::DOCKER_LOCAL_PROFILES
+        .iter()
+        .find(|p| p.harness == "opencode")
+        .unwrap();
+    let recipe = ArtifactRef {
+        id: Text::new(sandbox.recipe_id).unwrap(),
+        version: Text::new("1").unwrap(),
+        digest: serde_json::from_value(json!(sandbox.recipe_digest.unwrap())).unwrap(),
+    };
+    enable_as(
+        &mut case,
+        true,
+        (sandbox.profile, sandbox.adapter, recipe.clone()),
+    )
+    .await;
+    let offered = published(&case).await;
+    let manifest = &offered.offered.offer.manifest;
+    assert!(!manifest.terminal.input_enabled);
+    assert_eq!(manifest.harness.adapter.id.as_str(), sandbox.adapter);
+    assert_eq!(
+        offered
+            .startup
+            .startup_inputs
+            .iter()
+            .filter(|span| span.artifact == reporting())
+            .count(),
+        1
+    );
+    let retained: Vec<u8> =
+        sqlx::query_scalar("SELECT body FROM admission_artifacts WHERE descriptor->'artifact'=$1")
+            .bind(json!(manifest.harness.adapter))
+            .fetch_one(&case.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(Digest::of(&retained), manifest.harness.adapter.digest);
+    let opt_in: Value = serde_json::from_slice(&retained).unwrap();
+    assert_eq!(opt_in["profile"], sandbox.profile);
+    assert_eq!(opt_in["recipe"], json!(recipe));
+}

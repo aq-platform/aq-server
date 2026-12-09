@@ -59,7 +59,10 @@ pub const NODE_SANDBOX_CODEX_ADAPTER: &str = "aq.codex-docker-result-local-adapt
 
 /// Whether `adapter` is a node sandbox adapter (Claude or Codex).
 pub fn is_node_sandbox_adapter(adapter: &str) -> bool {
-    adapter == NODE_SANDBOX_ADAPTER || adapter == NODE_SANDBOX_CODEX_ADAPTER
+    adapter == NODE_SANDBOX_ADAPTER
+        || adapter == NODE_SANDBOX_CODEX_ADAPTER
+        || adapter == crate::harness_catalog::OPENCODE_ADAPTER
+        || adapter == crate::harness_catalog::ANTIGRAVITY_ADAPTER
 }
 
 /// `require_container` (MS1) bypasses B1 placement facts, so it is admitted only
@@ -103,6 +106,41 @@ pub fn admit_confinement(
     profile: &aq_profiles::ExecutionConfinement,
     harness: &crate::InstalledHarness,
 ) -> Result<ConfinementMode, (CandidateState, &'static str)> {
+    if harness.harness == "antigravity" {
+        crate::harness_catalog::validate_antigravity(harness)
+            .map_err(|e| (CandidateState::Unsupported, antigravity_reason(e)))?;
+        let placement = placement.ok_or((
+            CandidateState::Unsupported,
+            "antigravity_placement_not_advertised",
+        ))?;
+        if !container_only(placement.backend) {
+            return Err((
+                CandidateState::Unsupported,
+                "antigravity_confinement_unqualified",
+            ));
+        }
+        check(placement, harness)?;
+        return require_container(profile, harness);
+    }
+    if harness.harness == "opencode" {
+        use crate::harness_catalog::{HarnessCatalogError, validate_opencode};
+        validate_opencode(harness).map_err(|e| {
+            let reason = match e {
+                HarnessCatalogError::VersionUnqualified => "opencode_version_unqualified",
+                HarnessCatalogError::AdapterUnqualified => "opencode_adapter_unqualified",
+                _ => "container_confinement_not_advertised",
+            };
+            (CandidateState::Unsupported, reason)
+        })?;
+        let Some(placement) = placement else {
+            return Err((
+                CandidateState::Unsupported,
+                "opencode_placement_not_advertised",
+            ));
+        };
+        check(placement, harness)?;
+        return require_container(profile, harness);
+    }
     if profile.require_container {
         return require_container(profile, harness);
     }
@@ -175,6 +213,25 @@ pub(crate) fn check(placement: &Placement, harness: &InstalledHarness) -> Candid
 /// facts. It applies the same checks, in the same order and with the same typed
 /// reason codes, as selection.
 pub fn recheck(placement: &Placement, choice: &ConcreteChoice) -> Result<(), &'static str> {
+    if choice.harness == "antigravity" {
+        if !container_only(placement.backend) {
+            return Err("antigravity_confinement_unqualified");
+        }
+        if choice.cli_version != crate::harness_catalog::ANTIGRAVITY_VERSION {
+            return Err("antigravity_version_unqualified");
+        }
+        if choice.adapter.id.as_str() != crate::harness_catalog::ANTIGRAVITY_ADAPTER {
+            return Err("antigravity_adapter_unqualified");
+        }
+    }
+    if choice.harness == "opencode" {
+        if choice.cli_version != crate::harness_catalog::OPENCODE_VERSION {
+            return Err("opencode_version_unqualified");
+        }
+        if choice.adapter.id.as_str() != crate::harness_catalog::OPENCODE_ADAPTER {
+            return Err("opencode_adapter_unqualified");
+        }
+    }
     check_parts(
         placement,
         &choice.harness,
@@ -245,4 +302,15 @@ fn check_availability(placement: &Placement) -> CandidateResult {
         return unsupported("required_backend_capability_unsupported");
     }
     Ok(())
+}
+
+pub(crate) fn antigravity_reason(e: crate::harness_catalog::AntigravityError) -> &'static str {
+    use crate::harness_catalog::AntigravityError::*;
+    match e {
+        Version => "antigravity_version_unqualified",
+        Adapter => "antigravity_adapter_unqualified",
+        Confinement => "antigravity_confinement_unqualified",
+        Model => "antigravity_model_unqualified",
+        Route => "antigravity_route_unqualified",
+    }
 }

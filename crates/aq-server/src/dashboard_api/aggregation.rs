@@ -167,7 +167,7 @@ struct OverviewRead<'a> {
 impl<'a> OverviewRead<'a> {
     async fn load(request: &'a DashboardRequest, scope: &'a Scope) -> Result<Self> {
         let mut transaction = tx(&request.runtime).await?;
-        let rows = sqlx::query("SELECT project_id,revision,binding FROM project_execution_bindings WHERE ($1::uuid IS NULL OR project_id=$1) ORDER BY project_id LIMIT 9")
+        let rows = sqlx::query(&format!("SELECT project_id,revision,binding FROM project_execution_bindings b WHERE ($1::uuid IS NULL OR project_id=$1) AND {} ORDER BY project_id LIMIT 9",crate::project_bindings::delete::NOT_DELETED))
         .bind(scope.project()).fetch_all(&mut *transaction).await?;
         let truncated = rows.len() > PROJECTS;
         let projects: Vec<Project> = rows

@@ -100,7 +100,7 @@
         {
           "name": "dashboard-actions",
           "version": "dashboard-actions-1",
-          "digest": "sha256:7d4c3002c0707d0b17be79cc56bb705fe5d4531721f24ccf89194692aeeb5d44"
+          "digest": "sha256:229351ab554e16989f7a289e9ca5f807286796c1626541615851edc595224a41"
         }
       ],
       "default_scope": {

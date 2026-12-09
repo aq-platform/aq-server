@@ -5,9 +5,9 @@
 use aq_profiles::roles::{Kind, SelectionDefaults, Snapshot};
 use uuid::Uuid;
 
-/// The fixture node's one harness. `opencode` takes any provider, so the
-/// fixture's synthetic providers are valid candidates on it.
-pub const HARNESS: &str = "opencode";
+/// The native fixture uses Gemini with default reasoning and synthetic providers.
+/// OpenCode now requires its qualified container and advertised CLI pin.
+pub const HARNESS: &str = "gemini";
 pub const ENVIRONMENT: &str = "confined-worktree";
 /// The level an unrouted task of the fixture project runs on: the fixture
 /// binding names it, so a task routed to `standard-high` is told apart.
@@ -24,11 +24,12 @@ pub fn execution(startup_bytes: u64) -> String {
          - process_limit: 8\n- startup_context_bytes: {startup_bytes}\n- max_output_tokens: 128\n"
     )
 }
-/// A level document with one candidate per `(provider, model, reasoning)`.
+/// A native fixture level with one candidate per input row. Gemini uses its
+/// default reasoning; explicit effort qualification is covered by harness tests.
 pub fn level(id: &str, candidates: &[(&str, &str, &str)]) -> String {
     let rows: String = (candidates.iter())
-        .map(|(provider, model, reasoning)| {
-            format!("| {provider} | {model} | {reasoning} | {HARNESS} |\n")
+        .map(|(provider, model, _reasoning)| {
+            format!("| {provider} | {model} | default | {HARNESS} |\n")
         })
         .collect();
     format!(
@@ -46,8 +47,8 @@ pub fn open_level(id: &str, candidates: &[(&str, &str, &str)]) -> String {
 }
 /// A candidate row: `(provider, model, reasoning)`.
 pub type Candidate = (&'static str, &'static str, &'static str);
-/// The fixture's levels: every shipped id. Two models and three efforts, so
-/// a routed task shows which level it ran on.
+/// The fixture's levels: every shipped id on two models, so a routed task
+/// shows which level it ran on. All use the native harness's default effort.
 pub fn levels() -> Vec<(&'static str, Vec<Candidate>)> {
     let a = |reasoning| vec![("fixture-a", "model-a", reasoning)];
     let small = |reasoning| vec![("fixture-a", "model-small", reasoning)];

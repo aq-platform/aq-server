@@ -1,4 +1,5 @@
 //! Explicit retry over the B4 replacement owner.
+pub(crate) mod recovery_notice;
 use super::graph_actions::{Claim, OwnerRead, current};
 use super::*;
 use crate::dashboard_api::{
@@ -6,7 +7,7 @@ use crate::dashboard_api::{
     contract::Scope,
     errors::ApiError,
 };
-use crate::profiled_execution::replacement;
+use crate::profiled_execution::{policy_retry, replacement};
 use aq_human_work::TaskRetry as Retry;
 use aq_machine_control::{holds, owner_retry};
 use aq_profiled_state::replacement_sql as sql;
@@ -545,6 +546,8 @@ async fn execute(
             replacement::assess_task_for_revision(state, task, now, revision).await?;
         let held = assessment.blocked();
         let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        // The exact proof a failed checkpoint's recovery still misses, if that is the case.
+        let mut missing = None;
         if !fresh
             && matches!(
                 assessment,
@@ -553,7 +556,7 @@ async fn execute(
                 )
             )
         {
-            Box::pin(
+            missing = Box::pin(
                 crate::profiled_execution::settlement::recover_held_for_retry_exact(
                     state,
                     task,
@@ -588,6 +591,14 @@ async fn execute(
         } else {
             limit
         };
+        let policy_input = match (owner_operation, anchor.as_ref().and_then(|a| a.predecessor)) {
+            (Some(operation), Some(predecessor))
+                if limit.is_some() || assessment.replacement().is_some() =>
+            {
+                Box::pin(policy_retry::prepare(state, task, predecessor, operation)).await?
+            }
+            _ => None,
+        };
         if let Some(code) = limit {
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
@@ -606,6 +617,12 @@ async fn execute(
         let r = match &assessment {
             replacement::Assessment::Replace(r) => r,
             replacement::Assessment::Blocked(code) => {
+                let code = match *code {
+                    "replacement_effects_unreconciled" | "replacement_source_retention_unknown" => {
+                        missing.unwrap_or(*code)
+                    }
+                    code => code,
+                };
                 return Ok(
                     if owner_retry::wait_on(&state.store.pool, owner_operation, code)
                         .await
@@ -622,6 +639,10 @@ async fn execute(
             }
 
             replacement::Assessment::Fresh => {
+                let binding = crate::project_bindings::current(state, p.project_id).await?;
+                if super::source_waits::refresh(state, &binding.binding, task, true).await? {
+                    return Ok(override_confirmed(task));
+                }
                 // Abandonment ends the old lineage. Retry acknowledges the fresh
                 // start without releasing anything or manufacturing an attempt.
                 if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
@@ -645,8 +666,23 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
-        replacement::release_as(state, task, r, None, owner_operation).await?;
+        replacement::release_with_policy_input(
+            state,
+            task,
+            r,
+            None,
+            owner_operation,
+            policy_input.as_ref(),
+        )
+        .await?;
         Ok::<_, AppError>(released(r.predecessor))
     };
-    run.await.unwrap_or_else(existing::failure)
+    run.await.unwrap_or_else(|error| {
+        if let AppError::Conflict(reason) = &error
+            && let Some(code) = policy_retry::refusal_code(reason)
+        {
+            return Outcome::refused(code);
+        }
+        existing::failure(error)
+    })
 }

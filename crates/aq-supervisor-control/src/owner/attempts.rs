@@ -33,7 +33,7 @@ pub(super) async fn authorize(
     let Some(id) = target(method, path) else {
         return Ok(false);
     };
-    let error = |status, message| aq_manual_sessions::Error(status, message).into_response();
+    let error = |status, message| crate::read::Refused(status, message).into_response();
     let attempt: Uuid = id
         .parse()
         .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid attempt ID"))?;
@@ -47,7 +47,7 @@ pub(super) async fn authorize(
     .bind(attempt)
     .fetch_optional(pool)
     .await
-    .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?
+    .map_err(|e| crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response())?
     .flatten();
     match actual.and_then(|p| p.parse::<Uuid>().ok()) {
         Some(actual) if actual == project => Ok(true),
@@ -81,7 +81,7 @@ pub(super) async fn authorize_routes(
     let Some(id) = routes_target(method, path) else {
         return Ok(false);
     };
-    let error = |status, message| aq_manual_sessions::Error(status, message).into_response();
+    let error = |status, message| crate::read::Refused(status, message).into_response();
     let task: Uuid = id
         .parse()
         .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid task ID"))?;
@@ -94,7 +94,7 @@ pub(super) async fn authorize_routes(
     .bind(task)
     .fetch_all(pool)
     .await
-    .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+    .map_err(|e| crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response())?;
     let own = project.to_string();
     if projects.is_empty() {
         return Err(error(

@@ -56,6 +56,11 @@ record!(EffectsResponse {
     fence: InputFence,
     observation: lc::EffectsObservation
 });
+record!(ContinuationLookup {
+    successor: Binding,
+    fresh_offer_digest: Digest
+});
+record!(ContinuationIdentity { continuation_id: Option<Uuid> });
 record!(ContinuationRequest {
     continuation_id: Uuid,
     successor: Binding,
@@ -103,6 +108,8 @@ pub fn schemas() -> serde_json::Value {
     serde_json::json!({
         "effects_request": schemars::schema_for!(EffectsRequest),
         "effects_response": schemars::schema_for!(EffectsResponse),
+        "continuation_lookup": schemars::schema_for!(ContinuationLookup),
+        "continuation_identity": schemars::schema_for!(ContinuationIdentity),
         "continuation_request": schemars::schema_for!(ContinuationRequest),
         "directives": schemars::schema_for!(Directives),
         "fetch_query": schemars::schema_for!(FetchQuery),

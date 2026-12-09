@@ -13,7 +13,7 @@
 //! - otherwise the newest observation newer than the last idle heartbeat and
 //!   within `heartbeat_stale_ms`: a native event (`thinking`, `running_tool`
 //!   with an allowlisted name, `idle`, else `working`), or a recorded command:
-//!   `supervisor.post` is `idle` until the next heartbeat, `message.inbox`/`message.body` within
+//!   a committed post is `idle` until the next heartbeat, an observed input read within
 //!   [`READ_HOLD_MS`] is `reading` (observed input consumption), an in-flight
 //!   `gh` is `running_tool`, anything else `working`;
 //! - otherwise the heartbeat: `idle` when the controller observed the CLI
@@ -38,10 +38,6 @@ use uuid::Uuid;
 /// How long an observed inbox read shows as `reading`. After it the
 /// supervisor is `working` until it posts, goes idle or issues another command.
 pub const READ_HOLD_MS: i64 = 15_000;
-/// Commands that consume the supervisor's input.
-const READS: [&str; 2] = ["message.inbox", "message.body"];
-/// The command that answers the owner chat.
-const POST: &str = "supervisor.post";
 
 /// Whether `name` may be shown: a registered command name or action kind, or
 /// the supervisor's `gh` proxy. Every other name reads as null.
@@ -63,6 +59,7 @@ pub struct SessionFacts {
     pub instance_id: Uuid,
     pub phase: String,
     pub heartbeat_at_ms: i64,
+    pub started_at_ms: i64,
     /// Set while the controller observed the CLI idle at `heartbeat_at_ms`.
     pub idle_since_ms: Option<i64>,
 }
@@ -141,6 +138,10 @@ pub struct Facts<'a> {
     /// Newest first.
     pub actions: &'a [ActionFact],
     pub native: Option<&'a NativeEvent>,
+    /// Committed input read, never command admission alone.
+    pub input_consumed_at_ms: Option<i64>,
+    /// Committed reply in this conversation, never command admission alone.
+    pub posted_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,7 +198,8 @@ pub fn derive(f: &Facts<'_>) -> Derived {
     // An observation counts only after the last idle heartbeat, and within
     // the freshness window: an uncertain outcome cannot keep a label alive.
     let current = |at: i64| {
-        f.now_ms.saturating_sub(at) <= stale
+        at >= s.started_at_ms
+            && f.now_ms.saturating_sub(at) <= stale
             && s.idle_since_ms.is_none_or(|_| at > s.heartbeat_at_ms)
     };
     let event = |activity, tool_name, at, source| Derived {
@@ -222,29 +224,15 @@ pub fn derive(f: &Facts<'_>) -> Derived {
             };
             event(activity, tool, n.at_ms, ActivitySource::NativeEvent)
         });
-    let action = f
-        .actions
-        .first()
-        .filter(|a| current(a.at_ms))
-        .and_then(|a| {
-            let (activity, tool) = match (a.allowed, a.command.as_str(), a.completion) {
-                // A post answers the owner: idle until the next heartbeat says
-                // whether the CLI went idle or is still at work.
-                (true, POST, _) if a.at_ms > s.heartbeat_at_ms => (State::Idle, None),
-                (true, POST, _) => return None,
-                (true, name, _)
-                    if READS.contains(&name)
-                        && f.now_ms.saturating_sub(a.at_ms) <= READ_HOLD_MS =>
-                {
-                    (State::Reading, None)
-                }
-                (true, name, Completion::Running) if allowlisted(name) => {
-                    (State::RunningTool, Some(a.command.clone()))
-                }
-                _ => (State::Working, None),
-            };
-            Some(event(activity, tool, a.at_ms, ActivitySource::Inferred))
-        });
+    let action = f.actions.first().filter(|a| current(a.at_ms)).map(|a| {
+        let (activity, tool) = match (a.allowed, a.command.as_str(), a.completion) {
+            (true, name, Completion::Running) if allowlisted(name) => {
+                (State::RunningTool, Some(a.command.clone()))
+            }
+            _ => (State::Working, None),
+        };
+        event(activity, tool, a.at_ms, ActivitySource::Inferred)
+    });
     let newest = match (native, action) {
         (Some(n), Some(a)) => Some(if a.observed_at_ms > n.observed_at_ms {
             a
@@ -253,6 +241,19 @@ pub fn derive(f: &Facts<'_>) -> Derived {
         }),
         (n, a) => n.or(a),
     };
+    let input = f
+        .input_consumed_at_ms
+        .filter(|at| current(*at) && f.now_ms.saturating_sub(*at) <= READ_HOLD_MS)
+        .map(|at| event(State::Reading, None, at, ActivitySource::Inferred));
+    let post = f
+        .posted_at_ms
+        .filter(|at| current(*at) && *at > s.heartbeat_at_ms)
+        .map(|at| event(State::Idle, None, at, ActivitySource::Inferred));
+    // A committed observation wins ties with admission at the same millisecond.
+    let newest = [newest, input, post]
+        .into_iter()
+        .flatten()
+        .max_by_key(|d| d.observed_at_ms);
     newest.unwrap_or_else(|| match s.idle_since_ms {
         Some(idle) => Derived {
             observed_at_ms: Some(idle),
@@ -295,12 +296,20 @@ pub(crate) async fn read(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let row = sqlx::query("SELECT c.enabled,i.project_id,s.instance_id,s.phase,s.heartbeat_at_ms,s.idle_since_ms FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN supervisor_sessions s USING(conversation_id) WHERE c.conversation_id=$1")
+    let row = sqlx::query("SELECT c.enabled,i.project_id,s.instance_id,s.phase,s.heartbeat_at_ms,s.idle_since_ms,s.started_at_ms,s.input_consumed_at_ms FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN supervisor_sessions s USING(conversation_id) WHERE c.conversation_id=$1")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error(StatusCode::NOT_FOUND, "Supervisor not found"))?;
     let rows = recent_actions(&mut tx, id, RECENT_ACTIONS_MAX as i64).await?;
+    // Only committed observations in the current session and freshness window.
+    let since = now
+        .saturating_sub(i64::try_from(limits.heartbeat_stale_ms).unwrap_or(i64::MAX))
+        .max(row.get::<Option<i64>, _>("started_at_ms").unwrap_or(now));
+    let input_consumed_at_ms = row.get::<Option<i64>, _>("input_consumed_at_ms");
+    let posted_at_ms: Option<i64> = sqlx::query_scalar(
+        "SELECT max(m.created_at_ms) FROM supervisor_posts p JOIN mailbox_messages m USING(message_id) WHERE p.conversation_id=$1 AND m.created_at_ms >= $2",
+    ).bind(id).bind(since).fetch_one(&mut *tx).await?;
     tx.rollback().await?;
     let project: Option<Uuid> = row.get("project_id");
     let session = row
@@ -309,6 +318,7 @@ pub(crate) async fn read(
             instance_id,
             phase: row.get("phase"),
             heartbeat_at_ms: row.get("heartbeat_at_ms"),
+            started_at_ms: row.get("started_at_ms"),
             idle_since_ms: row.get("idle_since_ms"),
         });
     let actions: Vec<ActionFact> = rows.iter().filter_map(ActionFact::from_row).collect();
@@ -320,6 +330,8 @@ pub(crate) async fn read(
             session: session.as_ref(),
             actions: &actions,
             native: None,
+            input_consumed_at_ms,
+            posted_at_ms,
         },
         SupervisorScope {
             kind: if project.is_some() {

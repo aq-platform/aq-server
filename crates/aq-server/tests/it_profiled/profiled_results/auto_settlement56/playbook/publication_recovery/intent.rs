@@ -118,6 +118,40 @@ async fn a_bound_pre_dispatch_intent_among_absent_journals_is_resumed_once_and_o
     );
 }
 
+#[tokio::test]
+async fn a_forge_descendant_settles_reconciliation_without_resuming_the_intent() {
+    let c = Box::pin(Case::new()).await;
+    c.refusal_limit(1).await;
+    let dispatch = c.intent(2).await;
+    c.journal.unavailable.store(true, Ordering::SeqCst);
+    let (refused, latest) = c.duplicate_with_id().await;
+    assert_eq!(refused.diagnostic, Some("reconciliation_required"));
+    assert_eq!(
+        c.decision().await.unwrap().1.as_deref(),
+        Some("publication_stuck")
+    );
+    c.journal.unavailable.store(false, Ordering::SeqCst);
+
+    let head = "e".repeat(40);
+    *c.forge.branch.lock().unwrap() = Some(Some(head.clone()));
+    *c.forge.ancestry.lock().unwrap() = Some((c.id.head.clone(), head.clone()));
+    let receipt = c.recover(Uuid::new_v4(), latest).await.unwrap();
+    assert_eq!(receipt["observation"]["state"], "published");
+    assert_eq!(receipt["observation"]["head"], c.id.head);
+    assert_eq!(receipt["observation"]["observed_head"], head);
+    assert_eq!(receipt["observation"]["ahead_by"], 1);
+    assert_eq!(
+        receipt["observation"]["receipt"],
+        "forge_branch_contains_result"
+    );
+    assert_eq!(receipt["hold_cleared"], true);
+    assert_eq!(c.decision().await, None);
+    assert_eq!(c.journal.journals.lock().unwrap()[&dispatch], "intent");
+    assert_eq!(c.duplicate().await.outcome, "published");
+    assert!(c.pushes().is_empty());
+    assert!(c.env.holds_task().await);
+}
+
 /// The original case: the result is already held when aq-git can be read
 /// again, and the supervisor's reconciliation binds the latest operation.
 #[tokio::test]

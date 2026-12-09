@@ -10,6 +10,9 @@ use uuid::Uuid;
 pub const CEILING: &str = "swarm_concurrency_limit_reached";
 pub const PROVIDER_REMOVED: &str = "provider_removed";
 pub const UNCLASSIFIED: &str = "swarm_intelligence_class_unavailable";
+/// No enrolled node with a current inventory advertises a required harness.
+pub const HARNESS_UNAVAILABLE: &str = "harness_unavailable";
+const LEGACY_NO_CAPABLE_NODE: &str = "no_capable_node";
 pub fn is_wait_reason(reason: &str) -> bool {
     matches!(reason, CEILING | UNCLASSIFIED | PROVIDER_REMOVED)
 }
@@ -126,7 +129,17 @@ pub async fn counts_at(conn: &mut PgConnection, now: i64) -> Result<Vec<Count>, 
             count.0 = count.0.saturating_add(1);
         }
     }
-    let waits:Vec<(String,String,i64)>=sqlx::query_as("SELECT provider,intelligence_class,count(*) FROM swarm_waiting w WHERE expires_at_ms>$1 AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=w.task_id AND a.holds_task) GROUP BY provider,intelligence_class").bind(now).fetch_all(&mut *conn).await?;
+    let waits: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT provider,intelligence_class,count(*) FROM swarm_waiting w
+         WHERE expires_at_ms>$1 AND split_part(reason,':',1) NOT IN ($2,$3)
+           AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=w.task_id AND a.holds_task)
+         GROUP BY provider,intelligence_class",
+    )
+    .bind(now)
+    .bind(HARNESS_UNAVAILABLE)
+    .bind(LEGACY_NO_CAPABLE_NODE)
+    .fetch_all(&mut *conn)
+    .await?;
     for (provider, intelligence_class, n) in waits {
         let c = counts
             .entry(Cell {
@@ -331,36 +344,163 @@ pub async fn observe(
         return Ok(None);
     };
     let reason = capacity.reason(cell);
-    record_wait(conn, task, cell, now, reason).await?;
+    record_wait(conn, task, now, cell.zip(reason), None).await?;
     Ok(reason)
+}
+
+/// The route's required harnesses, sorted, when no enrolled node with an
+/// unexpired inventory advertises any of them; `None` when one does or the
+/// route requires none.
+pub fn no_capable_node(required: &[String], advertised: &[String]) -> Option<Vec<String>> {
+    if required.is_empty() || required.iter().any(|h| advertised.contains(h)) {
+        return None;
+    }
+    let mut missing = required.to_vec();
+    missing.sort();
+    missing.dedup();
+    Some(missing)
+}
+/// The stored wait reason for [`HARNESS_UNAVAILABLE`], naming the missing harnesses.
+pub fn harness_unavailable_reason(missing: &[String]) -> String {
+    format!("{HARNESS_UNAVAILABLE}:{}", serde_json::json!(missing))
+}
+/// [`no_capable_node`] against the inventories of enrolled (unrevoked) nodes.
+pub async fn unadvertised(
+    conn: &mut PgConnection,
+    required: &[String],
+    now: i64,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    if required.is_empty() {
+        return Ok(None);
+    }
+    let advertised: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT h->>'harness' FROM intelligence_node_snapshots s
+         JOIN nodes n ON n.id=s.node_id
+         CROSS JOIN LATERAL jsonb_array_elements(s.snapshot->'harnesses') h
+         WHERE n.revoked_at IS NULL AND (s.snapshot->>'expires_at_ms')::bigint>$1
+           AND h->>'harness'=ANY($2)",
+    )
+    .bind(now)
+    .bind(required)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(no_capable_node(required, &advertised))
+}
+
+/// Synchronize the absence check and wait write with the inventory wake trigger.
+pub(crate) async fn lock_harness_waits(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aq-harness-waits-v1',0))")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Check a route before local composition can refuse it for lack of a harness.
+pub async fn park_unadvertised_route(
+    pool: &sqlx::PgPool,
+    task: Uuid,
+    class: &str,
+    required: &[String],
+    now: i64,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_harness_waits(&mut tx).await?;
+    let missing = unadvertised(&mut tx, required, now).await?;
+    if let Some(missing) = &missing {
+        record_harness_wait(&mut tx, task, class, missing, now, true).await?;
+    }
+    tx.commit().await?;
+    Ok(missing.is_some())
+}
+
+pub(crate) async fn record_harness_wait(
+    conn: &mut PgConnection,
+    task: Uuid,
+    class: &str,
+    missing: &[String],
+    now: i64,
+    park: bool,
+) -> Result<(), sqlx::Error> {
+    let cell = Cell {
+        provider: "unknown".into(),
+        intelligence_class: class.into(),
+    };
+    let reason = harness_unavailable_reason(missing);
+    record_wait(
+        conn,
+        task,
+        now,
+        Some((&cell, &reason)),
+        park.then_some(missing),
+    )
+    .await
+}
+
+pub async fn parked_harnesses(
+    pool: &sqlx::PgPool,
+    tasks: &[Uuid],
+) -> Result<BTreeMap<Uuid, Vec<String>>, sqlx::Error> {
+    let rows = sqlx::query_as(
+        "SELECT task_id,parked_harnesses FROM swarm_waiting
+         WHERE task_id=ANY($1) AND parked_harnesses IS NOT NULL",
+    )
+    .bind(tasks)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub fn same_harness_requirement(parked: &[String], required: &[String]) -> bool {
+    no_capable_node(required, &[]).as_deref() == Some(parked)
 }
 
 pub(crate) async fn record_wait(
     conn: &mut PgConnection,
     task: Uuid,
-    cell: Option<&Cell>,
     now: i64,
-    reason: Option<&'static str>,
+    wait: Option<(&Cell, &str)>,
+    parked: Option<&[String]>,
 ) -> Result<(), sqlx::Error> {
-    // Observations are a short-lived projection, including tasks cancelled or
-    // removed from the graph since their last poll. Reclaim expired rows on
-    // writes; read-only settings snapshots never mutate or wait for cleanup.
-    // The owning settings lock was acquired by check before these row locks.
+    // Capacity observations expire, including for tasks cancelled or removed
+    // from Graph. A route parked for inventory is cleared by a matching
+    // advertisement or superseded by placement for a changed route.
+    // Selection holds the settings lock, and parking holds the inventory wake lock.
     sqlx::query("WITH expired AS (SELECT task_id FROM swarm_waiting WHERE expires_at_ms<=$1 ORDER BY expires_at_ms,task_id LIMIT 128 FOR UPDATE SKIP LOCKED) DELETE FROM swarm_waiting w USING expired e WHERE w.task_id=e.task_id")
         .bind(now).execute(&mut *conn).await?;
-    if let (Some(reason), Some(cell)) = (reason, cell) {
-        sqlx::query("INSERT INTO swarm_waiting(task_id,provider,intelligence_class,reason,observed_at_ms,expires_at_ms) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(task_id) DO UPDATE SET provider=EXCLUDED.provider,intelligence_class=EXCLUDED.intelligence_class,reason=EXCLUDED.reason,observed_at_ms=EXCLUDED.observed_at_ms,expires_at_ms=EXCLUDED.expires_at_ms").bind(task).bind(&cell.provider).bind(&cell.intelligence_class).bind(reason).bind(now).bind(now.saturating_add(60000)).execute(&mut *conn).await?;
+    if let Some((cell, reason)) = wait {
+        let expires = if parked.is_some() {
+            i64::MAX
+        } else {
+            now.saturating_add(60000)
+        };
+        sqlx::query(
+            "INSERT INTO swarm_waiting(task_id,provider,intelligence_class,reason,observed_at_ms,expires_at_ms,parked_harnesses)
+             VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(task_id) DO UPDATE SET
+             provider=EXCLUDED.provider,intelligence_class=EXCLUDED.intelligence_class,
+             reason=EXCLUDED.reason,observed_at_ms=EXCLUDED.observed_at_ms,
+             expires_at_ms=EXCLUDED.expires_at_ms,parked_harnesses=EXCLUDED.parked_harnesses",
+        )
+        .bind(task)
+        .bind(&cell.provider)
+        .bind(&cell.intelligence_class)
+        .bind(reason)
+        .bind(now)
+        .bind(expires)
+        .bind(parked)
+        .execute(&mut *conn)
+        .await?;
     } else {
         clear_waiting(conn, task).await?;
     }
     Ok(())
 }
-/// The scheduler refreshes a refused task's observation until it can admit the task.
+/// Overlay a recent wait or a park for the task's current harness requirement.
 pub async fn show_task_wait(
     readiness: &mut Value,
     pool: &sqlx::PgPool,
     task: Uuid,
     now_ms: i64,
+    required: &[String],
 ) -> Result<(), sqlx::Error> {
     if readiness["state"] != "ready" {
         return Ok(());
@@ -369,8 +509,8 @@ pub async fn show_task_wait(
     if !available(&mut conn).await? {
         return Ok(());
     }
-    let wait: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT reason,provider,intelligence_class FROM swarm_waiting w
+    let wait: Option<(String, String, String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT reason,provider,intelligence_class,parked_harnesses FROM swarm_waiting w
          WHERE task_id=$1 AND expires_at_ms>$2 AND NOT EXISTS
            (SELECT 1 FROM execution_attempts a WHERE a.task_id=w.task_id AND a.holds_task)",
     )
@@ -378,22 +518,43 @@ pub async fn show_task_wait(
     .bind(now_ms)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some((code, provider, class)) = wait {
-        let message = match code.as_str() {
-            CEILING => format!(
-                "Waiting for a {provider} {class} slot. AQ will retry automatically when capacity is available."
-            ),
-            PROVIDER_REMOVED => {
-                format!("The {provider} provider is unavailable for the {class} route.")
-            }
-            _ => format!(
-                "AQ could not admit the {provider} {class} route. The scheduler reported {code}."
-            ),
-        };
+    if let Some((code, provider, class, parked)) = wait
+        && parked.is_none_or(|harnesses| same_harness_requirement(&harnesses, required))
+    {
         readiness["state"] = Value::from("waiting");
-        readiness["reasons"] = serde_json::json!([{"code":code,"provider":provider,"intelligence_class":class,"message":message}]);
+        readiness["reasons"] = serde_json::json!([wait_reason_view(&code, &provider, &class)]);
     }
     Ok(())
+}
+/// The readiness reason for a stored wait row.
+pub fn wait_reason_view(code: &str, provider: &str, class: &str) -> Value {
+    if let Some((HARNESS_UNAVAILABLE | LEGACY_NO_CAPABLE_NODE, missing)) = code.split_once(':') {
+        let harnesses: Vec<String> = serde_json::from_str(missing).unwrap_or_else(|_| {
+            missing
+                .split(',')
+                .filter(|h| !h.is_empty())
+                .map(str::to_owned)
+                .collect()
+        });
+        let message = format!(
+            "No enrolled node advertises the {} harness this task's route requires, so no slot can serve it. AQ will offer the task when a node advertises one.",
+            harnesses.join(" or ")
+        );
+        return serde_json::json!({"code":HARNESS_UNAVAILABLE,"harnesses":harnesses,
+            "intelligence_class":class,"message":message});
+    }
+    let message = match code {
+        CEILING => format!(
+            "Waiting for a {provider} {class} slot. AQ will retry automatically when capacity is available."
+        ),
+        PROVIDER_REMOVED => {
+            format!("The {provider} provider is unavailable for the {class} route.")
+        }
+        _ => format!(
+            "AQ could not admit the {provider} {class} route. The scheduler reported {code}."
+        ),
+    };
+    serde_json::json!({"code":code,"provider":provider,"intelligence_class":class,"message":message})
 }
 
 pub async fn clear_waiting(conn: &mut PgConnection, task: Uuid) -> Result<(), sqlx::Error> {
@@ -439,4 +600,48 @@ pub async fn supervisor_check(
     Ok((total.is_some_and(|limit| active.len() >= limit as usize)
         || provider_limit.is_some_and(|limit| running >= limit as usize))
     .then_some(CEILING))
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn no_capable_node_names_the_missing_harnesses_not_a_slot() {
+        let required = names(&["opencode", "antigravity"]);
+        let missing = no_capable_node(&required, &names(&["codex", "claude"])).unwrap();
+        assert_eq!(missing, names(&["antigravity", "opencode"]));
+        let reason = harness_unavailable_reason(&missing);
+        let view = wait_reason_view(&reason, "openai", "standard-medium");
+        assert_eq!(view["code"], HARNESS_UNAVAILABLE);
+        assert_eq!(
+            view["harnesses"],
+            serde_json::json!(["antigravity", "opencode"])
+        );
+        let message = view["message"].as_str().unwrap();
+        assert!(message.contains("antigravity or opencode"), "{message}");
+        assert!(!message.contains("slot."), "{message}");
+    }
+    #[test]
+    fn ceiling_reason_names_the_slot() {
+        let view = wait_reason_view(CEILING, "openai", "standard-medium");
+        assert_eq!(view["code"], CEILING);
+        assert!(
+            view["message"]
+                .as_str()
+                .unwrap()
+                .contains("openai standard-medium slot")
+        );
+    }
+    #[test]
+    fn one_advertised_harness_satisfies_the_route() {
+        assert_eq!(
+            no_capable_node(&names(&["codex", "claude"]), &names(&["codex"])),
+            None
+        );
+        // A route that requires no harness never reports a missing one.
+        assert_eq!(no_capable_node(&[], &[]), None);
+    }
 }

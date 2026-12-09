@@ -354,6 +354,28 @@ async fn retain(c: &Case, attempt: Uuid, role: &str, bytes: &[u8]) -> lc::Retent
     serde_json::from_value(done["receipt"].clone()).unwrap()
 }
 
+#[tokio::test]
+async fn ordinary_native_admission_has_no_continuation() {
+    let (mut c, offer) = native_offer::published().await;
+    let _grant = granted(&mut c, &offer).await;
+    let digest = aq_session_protocol::canonical_digest(&offer.offered.offer).unwrap();
+    let (status, body) = worker(
+        &c,
+        Request::post("/v1/worker/lifecycle/continuation/lookup"),
+        serde_json::to_vec(&json!({
+            "successor": offer.offered.lifecycle_binding,
+            "fresh_offer_digest": digest,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"continuation_id": null})
+    );
+}
+
 async fn parked() -> Parked {
     let (mut c, first) = native_offer::published().await;
     let (grant, clock) = granted(&mut c, &first).await;
@@ -647,7 +669,24 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
 
     let (grant, _) = granted(&mut p.c, &successor).await;
     assert_eq!(grant.original.grant.binding.attempt_id, next);
-    let request = json!({"continuation_id":p.continuation(),
+    let offer_digest = aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap();
+    let lookup = |binding: lc::Binding| {
+        let body = json!({"successor":binding,"fresh_offer_digest":offer_digest}).to_string();
+        worker(
+            &p.c,
+            Request::post("/v1/worker/lifecycle/continuation/lookup"),
+            body.into_bytes(),
+        )
+    };
+    let mut foreign = successor.offered.lifecycle_binding.clone();
+    foreign.task_id = Uuid::new_v4();
+    assert_eq!(lookup(foreign).await.0, 409);
+    let (status, body) = lookup(successor.offered.lifecycle_binding.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let found: aq_lifecycle_api::server::ContinuationIdentity =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(found.continuation_id, Some(p.continuation()));
+    let request = json!({"continuation_id":found.continuation_id.unwrap(),
         "successor":successor.offered.lifecycle_binding,
         "fresh_offer_digest":aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap()});
     let attach = || async {

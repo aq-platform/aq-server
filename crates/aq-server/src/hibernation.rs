@@ -663,6 +663,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/worker/lifecycle/directives", get(get_directives))
         .route("/v1/worker/lifecycle/packets", post(post_packet))
+        .route(
+            "/v1/worker/lifecycle/continuation/lookup",
+            post(native::lookup),
+        )
         .route("/v1/worker/lifecycle/continuation", post(native::attach))
         .layer(DefaultBodyLimit::max(lc::MAX_EVENT_BYTES))
         .with_state(state)
