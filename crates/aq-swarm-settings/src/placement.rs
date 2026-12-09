@@ -81,12 +81,13 @@ async fn select_with_capacity(
         }
     }
     capacity.measure(input);
-    let policy = input
+    let route_policy = input
         .route
         .as_ref()
-        .and_then(|route| route.balancing.as_ref())
-        .or_else(|| input.balancing.as_ref().map(|snapshot| &snapshot.policy));
+        .and_then(|route| route.balancing.as_ref());
+    let policy = route_policy.or_else(|| input.balancing.as_ref().map(|snapshot| &snapshot.policy));
     let required = policy.map_or(&[][..], |policy| policy.required_harnesses.as_slice());
+    let parkable = route_policy.is_some_and(|policy| !policy.required_harnesses.is_empty());
     let class = &input.project.intelligence_profile;
     let cell_for = |provider: String| Cell {
         provider,
@@ -107,40 +108,49 @@ async fn select_with_capacity(
         .collect();
     let mut outcome = rank(launch, input, &unavailable)?;
     let wait = if outcome.resolved.is_none() {
+        if parkable {
+            admission::lock_harness_waits(&mut tx).await?;
+        }
         if let Some(missing) =
             admission::unadvertised(&mut tx, required, input.now_ms as i64).await?
         {
-            outcome.reason_codes = vec![admission::NO_CAPABLE_NODE.into()];
-            Some((
-                cell_for("unknown".into()),
-                admission::no_capable_node_reason(&missing),
-            ))
-        } else {
-            let blocked = blocked_cells.into_iter().find(|(cell, reason)| {
-                // A full cell explains the wait only if the route has an otherwise eligible composition in it.
-                *reason != admission::CEILING
-                    || outcome.traces.iter().any(|trace| {
-                        trace.provider == cell.provider
-                            && trace
-                                .reason_codes
-                                .first()
-                                .is_some_and(|code| code == *reason)
-                    })
-            });
-            blocked.map(|(cell, reason)| {
-                outcome.reason_codes = vec![reason.into()];
-                (cell, reason.into())
-            })
+            admission::record_harness_wait(
+                &mut tx,
+                input.project.lineage.task_id,
+                class,
+                &missing,
+                input.now_ms as i64,
+                parkable,
+            )
+            .await?;
+            tx.commit().await?;
+            outcome.reason_codes = vec![admission::HARNESS_UNAVAILABLE.into()];
+            return Ok(outcome);
         }
+        let blocked = blocked_cells.into_iter().find(|(cell, reason)| {
+            // A full cell explains the wait only if the route has an otherwise eligible composition in it.
+            *reason != admission::CEILING
+                || outcome.traces.iter().any(|trace| {
+                    trace.provider == cell.provider
+                        && trace
+                            .reason_codes
+                            .first()
+                            .is_some_and(|code| code == *reason)
+                })
+        });
+        blocked.map(|(cell, reason)| {
+            outcome.reason_codes = vec![reason.into()];
+            (cell, reason)
+        })
     } else {
         None
     };
     admission::record_wait(
         &mut tx,
         input.project.lineage.task_id,
-        wait.as_ref().map(|(cell, _)| cell),
         input.now_ms as i64,
-        wait.as_ref().map(|(_, reason)| reason.as_str()),
+        wait.as_ref().map(|(cell, reason)| (cell, *reason)),
+        None,
     )
     .await?;
     tx.commit().await?;

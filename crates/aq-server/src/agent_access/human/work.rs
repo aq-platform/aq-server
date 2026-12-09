@@ -318,11 +318,19 @@ pub(super) async fn work(
     if let Some(summary) = &summary {
         readiness["blocker_counts"] = summary.counts();
     }
+    let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
+        .ok()
+        .flatten()
+        .and_then(|route| route.limits().balancing)
+        .filter(aq_routing::BalancingPolicy::valid);
     aq_swarm_settings::admission::show_task_wait(
         &mut readiness,
         &r.pool,
         id,
         (s.clock)().timestamp_millis(),
+        route_policy
+            .as_ref()
+            .map_or(&[], |p| p.required_harnesses.as_slice()),
     )
     .await
     .map_err(|_| unavailable())?;
