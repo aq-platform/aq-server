@@ -1,5 +1,5 @@
 use crate::{
-    Actor, Caller, Class, Error, Key, Receipt,
+    Actor, Caller, Class, Error, Key, Receipt, field_class,
     journal::{self, JOURNAL_KEY},
     key::under,
 };
@@ -9,10 +9,22 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// A catalog collection whose children are individual units.
+/// Whether a catalog pattern names one unit or a collection of units by ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// `key.<id>`: members are created and deleted by ID.
+    Collection,
+    /// `key` itself is the unit.
+    Unit,
+}
+
+/// One catalog entry: a collection whose children are units, or a single unit.
 #[derive(Clone, Copy)]
 pub struct Pattern {
-    pub collection: &'static str,
+    pub key: &'static str,
+    pub shape: Shape,
+    /// Whether keys below a unit address the fields of its object value.
+    pub fields: bool,
     pub class: Class,
     pub value_type: &'static str,
     pub summary: &'static str,
@@ -20,11 +32,62 @@ pub struct Pattern {
     pub replaces: Option<&'static str>,
 }
 
+impl Pattern {
+    /// The key of the unit with `id` (empty for a single unit).
+    pub fn unit_key(&self, id: &str) -> String {
+        match self.shape {
+            Shape::Unit => self.key.to_owned(),
+            Shape::Collection => format!("{}.{id}", self.key),
+        }
+    }
+}
+
+/// A key resolved against the catalog: its unit and, below it, the field path.
 #[derive(Clone, Copy)]
 pub struct Member<'a> {
     pub pattern: &'static Pattern,
+    /// The collection member's ID; empty for a single unit.
     pub id: &'a str,
+    /// The unit key.
     pub key: &'a str,
+    /// The dot-separated field path below the unit, for a field key.
+    pub field: Option<&'a str>,
+}
+
+/// Resolve `key` to its unit and field. `None` when no pattern has it.
+pub fn resolve<'k>(patterns: &'static [Pattern], key: &'k str) -> Option<Member<'k>> {
+    patterns.iter().find_map(|pattern| {
+        let rest = key.strip_prefix(pattern.key)?;
+        let (unit_len, id, field) = match pattern.shape {
+            Shape::Unit if rest.is_empty() => (pattern.key.len(), "", None),
+            Shape::Unit => (pattern.key.len(), "", Some(rest.strip_prefix('.')?)),
+            Shape::Collection => {
+                let rest = rest.strip_prefix('.')?;
+                let (id, field) = match rest.split_once('.') {
+                    Some((id, field)) => (id, Some(field)),
+                    None => (rest, None),
+                };
+                (pattern.key.len() + 1 + id.len(), id, field)
+            }
+        };
+        if (pattern.shape == Shape::Collection && id.is_empty())
+            || field.is_some_and(|field| !pattern.fields || field.is_empty())
+        {
+            return None;
+        }
+        Some(Member {
+            pattern,
+            id,
+            key: &key[..unit_len],
+            field,
+        })
+    })
+}
+
+/// The value at a dot-separated field path of an object value.
+pub fn field_value<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
+    path.split('.')
+        .try_fold(value, |value, part| value.as_object()?.get(part))
 }
 
 pub struct Unit {
@@ -35,6 +98,8 @@ pub struct Unit {
 pub struct Read {
     pub revision: String,
     pub value: Value,
+    /// The value used when nothing is stored, when the backend has one.
+    pub default: Option<Value>,
     pub parsed: Option<Value>,
     pub problem: Option<String>,
 }
@@ -57,7 +122,8 @@ pub struct WriteRequest<'a> {
 }
 
 /// The backend owns validation and the transaction containing the fence, replay
-/// check, write and journal insert. List returns unit metadata without values.
+/// check, write and journal insert. List returns unit metadata without values;
+/// read returns the whole unit, whatever field the member names.
 #[async_trait]
 pub trait Backend: Sync {
     fn patterns(&self) -> &'static [Pattern];
@@ -66,9 +132,9 @@ pub trait Backend: Sync {
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error>;
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Depth {
+pub enum Depth {
     #[default]
     Units,
     Fields,
@@ -77,12 +143,11 @@ enum Depth {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct List {
-    prefix: String,
-    project_id: Option<Uuid>,
-    #[serde(rename = "depth")]
-    _depth: Depth,
-    after: Option<String>,
-    limit: Option<usize>,
+    pub prefix: String,
+    pub project_id: Option<Uuid>,
+    pub depth: Depth,
+    pub after: Option<String>,
+    pub limit: Option<usize>,
 }
 
 pub struct Service<'a, B> {
@@ -96,22 +161,40 @@ impl<'a, B: Backend> Service<'a, B> {
     }
 
     fn member<'k>(&self, key: &'k str) -> Option<Member<'k>> {
-        self.backend.patterns().iter().find_map(|pattern| {
-            let id = key.strip_prefix(pattern.collection)?.strip_prefix('.')?;
-            (!id.contains('.')).then_some(Member { pattern, id, key })
-        })
+        resolve(self.backend.patterns(), key)
     }
 
+    /// The class of any key: its unit's, unless the field is owner-write.
     fn class(&self, key: &str) -> Class {
         if key == JOURNAL_KEY {
             Class::ReadOnly
         } else {
-            self.member(key).map_or(Class::Global, |m| m.pattern.class)
+            let unit = self.member(key).map_or(Class::Global, |m| m.pattern.class);
+            field_class(key, unit, None)
         }
     }
 
-    async fn entries(&self, caller: Caller, prefix: &str) -> Result<Vec<Value>, Error> {
-        // S1 has no project backend. Read metadata only for authorized collections.
+    fn entry(&self, caller: Caller, pattern: &Pattern, key: &str, kind: &str) -> Option<Value> {
+        let class = field_class(key, pattern.class, None);
+        let access = class.access(&Key::parse(key)?, caller);
+        let mut entry = json!({
+            "key": key, "kind": kind, "class": class, "access": access,
+            "type": pattern.value_type, "summary": pattern.summary,
+            "schema": {"description": pattern.grammar},
+        });
+        if let Some(replaces) = pattern.replaces {
+            entry["replaces"] = json!(replaces);
+        }
+        Some(entry)
+    }
+
+    async fn entries(
+        &self,
+        caller: Caller,
+        prefix: &str,
+        depth: Depth,
+    ) -> Result<Vec<Value>, Error> {
+        // No project backend yet. Read metadata only for authorized collections.
         if matches!(caller, Caller::ProjectSupervisor(_)) {
             return Ok(Vec::new());
         }
@@ -124,34 +207,48 @@ impl<'a, B: Backend> Service<'a, B> {
             }));
         }
         for pattern in self.backend.patterns() {
-            if !(under(pattern.collection, prefix) || under(prefix, pattern.collection)) {
+            if !(under(pattern.key, prefix) || under(prefix, pattern.key)) {
                 continue;
             }
-            let entry = |key: &str, kind: &str| {
-                let access = pattern
-                    .class
-                    .access(&Key::parse(key).expect("catalog key"), caller);
-                let mut entry = json!({
-                    "key": key, "kind": kind, "class": pattern.class, "access": access,
-                    "type": pattern.value_type, "summary": pattern.summary,
-                    "schema": {"description": pattern.grammar},
-                });
-                if let Some(replaces) = pattern.replaces {
-                    entry["replaces"] = json!(replaces);
-                }
-                entry
-            };
-            if under(pattern.collection, prefix) {
-                let mut collection = entry(pattern.collection, "collection");
+            if pattern.shape == Shape::Collection && under(pattern.key, prefix) {
+                let mut collection = self
+                    .entry(caller, pattern, pattern.key, "collection")
+                    .ok_or(Error::Internal)?;
                 collection["access"]["write"] = json!(false);
                 entries.push(collection);
             }
             for unit in self.backend.list(pattern).await? {
-                let key = format!("{}.{id}", pattern.collection, id = unit.id);
-                if under(&key, prefix) && Key::parse(&key).is_some() {
-                    let mut value = entry(&key, "unit");
-                    value["revision"] = json!(unit.revision);
-                    entries.push(value);
+                let key = pattern.unit_key(&unit.id);
+                if under(&key, prefix)
+                    && let Some(mut entry) = self.entry(caller, pattern, &key, "unit")
+                {
+                    entry["revision"] = json!(unit.revision);
+                    entries.push(entry);
+                }
+                if depth == Depth::Fields
+                    && pattern.fields
+                    && (under(&key, prefix) || under(prefix, &key))
+                {
+                    let member = Member {
+                        pattern,
+                        id: &unit.id,
+                        key: &key,
+                        field: None,
+                    };
+                    let Some(read) = self.backend.read(member).await? else {
+                        continue;
+                    };
+                    let mut fields = Vec::new();
+                    collect_fields(&key, &read.value, &mut fields);
+                    for (field, value_type) in fields {
+                        if under(&field, prefix)
+                            && let Some(mut entry) = self.entry(caller, pattern, &field, "field")
+                        {
+                            entry["type"] = json!(value_type);
+                            entry["unit"] = json!(key);
+                            entries.push(entry);
+                        }
+                    }
                 }
             }
         }
@@ -174,10 +271,9 @@ impl<'a, B: Backend> Service<'a, B> {
         if !prefix.is_empty() && prefix != "project" && Key::parse(&prefix).is_none() {
             return Err(Error::Request("prefix must end on a valid key segment."));
         }
-        // Both depths list the same units in S1. Markdown has no field keys.
         let after = &query.after;
         let mut page: Vec<_> = self
-            .entries(caller, &prefix)
+            .entries(caller, &prefix, query.depth)
             .await?
             .into_iter()
             .filter(|entry| {
@@ -230,22 +326,43 @@ impl<'a, B: Backend> Service<'a, B> {
             return Err(Error::Request("after applies to the settings journal."));
         }
         let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
+        let unit = Member {
+            field: None,
+            ..member
+        };
         let read = self
             .backend
-            .read(member)
+            .read(unit)
             .await?
             .ok_or_else(|| Error::Unknown(key.into()))?;
-        let mut value = json!({
-            "key": key, "unit": key, "class": class, "access": access,
-            "revision": read.revision, "value": read.value,
+        let (value, default) = match member.field {
+            None => (read.value, read.default),
+            Some(path) => (
+                field_value(&read.value, path)
+                    .cloned()
+                    .ok_or_else(|| Error::Unknown(key.into()))?,
+                read.default
+                    .as_ref()
+                    .and_then(|default| field_value(default, path))
+                    .cloned(),
+            ),
+        };
+        let mut answer = json!({
+            "key": key, "unit": member.key, "class": class, "access": access,
+            "revision": read.revision, "value": value,
         });
-        if let Some(parsed) = read.parsed {
-            value["parsed"] = parsed;
+        if let Some(default) = default {
+            answer["default"] = default;
         }
-        if let Some(problem) = read.problem {
-            value["problem"] = json!(problem);
+        if member.field.is_none() {
+            if let Some(parsed) = read.parsed {
+                answer["parsed"] = parsed;
+            }
+            if let Some(problem) = read.problem {
+                answer["problem"] = json!(problem);
+            }
         }
-        Ok(value)
+        Ok(answer)
     }
 
     pub async fn set(&self, actor: Actor, set: &Set, now_ms: i64) -> Result<Receipt, Error> {
@@ -281,7 +398,7 @@ impl<'a, B: Backend> Service<'a, B> {
     }
 
     pub async fn nearest(&self, caller: Caller, text: &str) -> Result<Value, Error> {
-        let entries = self.entries(caller, "").await?;
+        let entries = self.entries(caller, "", Depth::Units).await?;
         let mut prefix = text;
         loop {
             let children: Vec<_> = entries
@@ -298,6 +415,30 @@ impl<'a, B: Backend> Service<'a, B> {
             }
             prefix = prefix.rsplit_once('.').map_or("", |(parent, _)| parent);
         }
+    }
+}
+
+/// Every field key of an object value, at every depth, with its JSON type.
+pub fn collect_fields(key: &str, value: &Value, fields: &mut Vec<(String, &'static str)>) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    for (name, value) in object {
+        let field = format!("{key}.{name}");
+        if Key::parse(&field).is_none() {
+            continue;
+        }
+        let value_type = match value {
+            Value::Null => "nullable",
+            Value::Bool(_) => "boolean",
+            Value::Number(number) if number.is_f64() => "number",
+            Value::Number(_) => "integer",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        fields.push((field.clone(), value_type));
+        collect_fields(&field, value, fields);
     }
 }
 

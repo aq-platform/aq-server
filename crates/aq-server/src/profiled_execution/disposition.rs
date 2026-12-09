@@ -267,6 +267,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(read).post(write),
         )
         .route(
+            "/api/execution/attempts/{id}/external-settlement",
+            axum::routing::post(super::settlement::publication::ancestry::settle_external),
+        )
+        .route(
             "/api/execution/projects/{project}/attempts/{id}/closed-launch-settlement",
             axum::routing::post(settle_closed),
         )

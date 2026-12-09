@@ -159,6 +159,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "attempt.settle_external",
+        "attempt.settle_external",
+        "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+        post_route(
+            "/api/execution/attempts/{id}/external-settlement",
+            &[("id", "attempt_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["attempt_id","operation_id","published_head","reason"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$"},"reason":{"type":"string","minLength":1,"maxLength":4096}}}"#,
+        ),
+    ),
+    owner_write(
         "attempt.settle_closed_launch",
         "attempt.control",
         "Settle a launch closed before the agent started whose host evidence shows it is over but not that the harness never ran; refused unless its grant expired, its node restarted, it has no history or effects and its task ref is still at the lease. Recorded with your reason; the task gets an ordinary replacement attempt",

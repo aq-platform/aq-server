@@ -7,11 +7,14 @@ mod scope;
 mod service;
 pub mod transport;
 
-pub use error::Error;
-pub use key::Key;
+pub use error::{Error, Problem};
+pub use key::{Key, under};
 pub use merge::{authorize_changes, changed_fields, merge_field};
 pub use scope::{Access, Actor, Caller, Class, OWNER_WRITE_KEYS, field_class};
-pub use service::{Backend, List, Member, Pattern, Read, Service, Set, Unit, WriteRequest};
+pub use service::{
+    Backend, Depth, List, Member, Pattern, Read, Service, Set, Shape, Unit, WriteRequest,
+    collect_fields, field_value, resolve,
+};
 
 use serde::{Deserialize, Serialize};
 

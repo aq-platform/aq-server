@@ -77,6 +77,9 @@ pub struct Service {
     pub(super) delivery: Arc<dyn aq_playbook_domain::delivery_store::DeliveryPort>,
     /// Epic 0: the server's settlement, for `work.complete` and `work.return`.
     pub(super) settlement: Arc<dyn super::host_adapters::DeliverySettlement>,
+    /// When this service first looked for expired delivery holds: only time
+    /// held since then counts toward a hold's expiry (task e3a91f5c).
+    pub(super) holds_watched_since: Arc<std::sync::OnceLock<i64>>,
 }
 pub use aq_playbook_domain::intent_store::MessageResult;
 
