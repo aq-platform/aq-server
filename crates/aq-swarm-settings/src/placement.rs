@@ -81,36 +81,94 @@ async fn select_with_capacity(
         }
     }
     capacity.measure(input);
-    let mut unavailable = BTreeMap::new();
-    let mut first = None;
-    let mut wait = None;
-    for candidate in &launch.candidates {
-        let cell = Cell {
-            provider: candidate.provider.clone(),
-            intelligence_class: input.project.intelligence_profile.clone(),
-        };
-        if let Some(reason) = capacity.reason(Some(&cell)) {
-            unavailable.insert(cell.provider.clone(), reason);
-            if first.is_none() {
-                first = Some(cell);
-                wait = Some(reason);
-            }
-        }
-    }
+    let route_policy = input
+        .route
+        .as_ref()
+        .and_then(|route| route.balancing.as_ref());
+    let policy = route_policy.or_else(|| input.balancing.as_ref().map(|snapshot| &snapshot.policy));
+    let required = policy.map_or(&[][..], |policy| policy.required_harnesses.as_slice());
+    let parkable = route_policy.is_some_and(|policy| !policy.required_harnesses.is_empty());
+    let class = &input.project.intelligence_profile;
+    let cell_for = |provider: String| Cell {
+        provider,
+        intelligence_class: class.clone(),
+    };
+    let blocked_cells: Vec<_> = launch
+        .candidates
+        .iter()
+        .filter(|c| routed(policy, c))
+        .filter_map(|candidate| {
+            let cell = cell_for(candidate.provider.clone());
+            capacity.reason(Some(&cell)).map(|reason| (cell, reason))
+        })
+        .collect();
+    let unavailable = blocked_cells
+        .iter()
+        .map(|(cell, reason)| (cell.provider.clone(), *reason))
+        .collect();
     let mut outcome = rank(launch, input, &unavailable)?;
-    if outcome.resolved.is_some() {
-        wait = None;
-    } else if let Some(reason) = wait {
-        outcome.reason_codes = vec![reason.into()];
-    }
+    let wait = if outcome.resolved.is_none() {
+        if parkable {
+            admission::lock_harness_waits(&mut tx).await?;
+        }
+        if let Some(missing) =
+            admission::unadvertised(&mut tx, required, input.now_ms as i64).await?
+        {
+            admission::record_harness_wait(
+                &mut tx,
+                input.project.lineage.task_id,
+                class,
+                &missing,
+                input.now_ms as i64,
+                parkable,
+            )
+            .await?;
+            tx.commit().await?;
+            outcome.reason_codes = vec![admission::HARNESS_UNAVAILABLE.into()];
+            return Ok(outcome);
+        }
+        let blocked = blocked_cells.into_iter().find(|(cell, reason)| {
+            // A full cell explains the wait only if the route has an otherwise eligible composition in it.
+            *reason != admission::CEILING
+                || outcome.traces.iter().any(|trace| {
+                    trace.provider == cell.provider
+                        && trace
+                            .reason_codes
+                            .first()
+                            .is_some_and(|code| code == *reason)
+                })
+        });
+        blocked.map(|(cell, reason)| {
+            outcome.reason_codes = vec![reason.into()];
+            (cell, reason)
+        })
+    } else {
+        None
+    };
     admission::record_wait(
         &mut tx,
         input.project.lineage.task_id,
-        first.as_ref(),
         input.now_ms as i64,
-        wait,
+        wait.as_ref().map(|(cell, reason)| (cell, *reason)),
+        None,
     )
     .await?;
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// Whether the route's required harnesses and providers admit `candidate`.
+fn routed(
+    policy: Option<&aq_selection::BalancingPolicy>,
+    candidate: &aq_profiles::roles::Candidate,
+) -> bool {
+    policy.is_none_or(|p| {
+        (p.required_harnesses.is_empty()
+            || candidate
+                .harnesses
+                .iter()
+                .any(|h| p.required_harnesses.contains(h)))
+            && (p.required_providers.is_empty()
+                || p.required_providers.contains(&candidate.provider))
+    })
 }

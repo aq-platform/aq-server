@@ -2834,7 +2834,7 @@
               "$id": "urn:aq:dashboard-actions:1:task.reopen:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.reopen`: a completed or canceled task that never had an attempt\nbecomes schedulable again.",
+              "description": "`task.reopen`: reopen a completed or canceled task. Recovery of an\nattempted task additionally pins its confirmed, unretained result.",
               "properties": {
                 "expected_version": {
                   "pattern": "^[1-9][0-9]{0,18}$",
@@ -2847,6 +2847,13 @@
                 "project_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "unretained_result_id": {
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

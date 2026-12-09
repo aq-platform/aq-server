@@ -1,0 +1,191 @@
+{
+  "url": "https://api.github.com/repos/aq-platform/aq-server/compare/b68ef3093c23729f38e44a3986bc6356196c861d...4d01703a020614161d05bfad3bea51d7c10ddd2c",
+  "html_url": "https://github.com/aq-platform/aq-server/compare/b68ef3093c23729f38e44a3986bc6356196c861d...4d01703a020614161d05bfad3bea51d7c10ddd2c",
+  "permalink_url": "https://github.com/aq-platform/aq-server/compare/aq-platform:b68ef30...aq-platform:4d01703",
+  "diff_url": "https://github.com/aq-platform/aq-server/compare/b68ef3093c23729f38e44a3986bc6356196c861d...4d01703a020614161d05bfad3bea51d7c10ddd2c.diff",
+  "patch_url": "https://github.com/aq-platform/aq-server/compare/b68ef3093c23729f38e44a3986bc6356196c861d...4d01703a020614161d05bfad3bea51d7c10ddd2c.patch",
+  "base_commit": {
+    "sha": "b68ef3093c23729f38e44a3986bc6356196c861d",
+    "node_id": "C_kwDOVdXwCNoAKGI2OGVmMzA5M2MyMzcyOWYzOGU0NGEzOTg2YmM2MzU2MTk2Yzg2MWQ",
+    "commit": {
+      "author": {
+        "name": "agent-queue-train[bot]",
+        "email": "333872682+agent-queue-train[bot]@users.noreply.github.com",
+        "date": "2026-12-09T05:36:07Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-09T05:36:07Z"
+      },
+      "message": "Merge pull request #628 from aq-platform/aq/98fd1031-ce3b-4026-be7b-183cedced25b\n\nLet supervisors reconcile independently verified delivery when a failed attempt still holds the task",
+      "tree": {
+        "sha": "f44a70a032b75bae033f0cdb7bf9cdcdc8381826",
+        "url": "https://api.github.com/repos/aq-platform/aq-server/git/trees/f44a70a032b75bae033f0cdb7bf9cdcdc8381826"
+      },
+      "url": "https://api.github.com/repos/aq-platform/aq-server/git/commits/b68ef3093c23729f38e44a3986bc6356196c861d",
+      "comment_count": 0,
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrGOjHCRC1aQ7uu5UhlAAAOnEQACJN+d39hnemUTUiXdADFApx\n5uv0Se7T2qLr+Felek1wxQzcLy6KsSpnznw+H+LyZfAe+dbhELZPfA+p0lHds64/\nRmyDghZnpTyDD0MlfHfwimEP41m+GZXp3kx2DoZ/L2+AIgsEKAnsvDOoGt8H6yhF\nonCc0UFTbgfLlmr8kE7QtThN/i9Zjmz1dwk8DZGORxIfru1BseuOCp6GP49NePLC\nDB7/FErW8CNjMO96gpWoCH213WVcSk6kFeCA/x6iHgKytkkOnpTh8QrrbwPd2B+9\nh1iXqHK94deYtDWo98QRJKA1tHOw+qY3BUZycykdEg7ko4Il6IYEElJQEOUOK4O8\nnBQ4uavDC0Y15gyQpEWn6nE3q0HUWW6bgEQDQBD9T72WwKZcq9/UtX5wuXGKYpYz\ndyNlZw7Q3CTNVkxXdX84ZcIOPKJ8ASVqbnoF98+zThFAEQ/fwnjt61Q23TQx4Umr\nDqyPiJI31mVAYxIKkEf5e6+jba8iT9Wk7vZwra/bGVPk/1VwbtZQUgli3NWkUPku\nmdxXI5sIxExJWGrGhigNpcnHBsjGEA7VatgxExm2KG8vOk/c31x4GQamQVHtX8vC\nXcEcgmr8lzV/FH9SGcmPv3Irnjtmg6qNzz7KfxqPK1v8lTMTbJeLwX6AlqlFO+sp\nAmAVe7A3fHdPg5WoAbZF\n=aaO4\n-----END PGP SIGNATURE-----\n",
+        "payload": "tree f44a70a032b75bae033f0cdb7bf9cdcdc8381826\nparent 4d01703a020614161d05bfad3bea51d7c10ddd2c\nparent 21c38011d3e61c78c6f9ad0cfa5ad42e2892edf0\nauthor agent-queue-train[bot] <333872682+agent-queue-train[bot]@users.noreply.github.com> 1796794567 +0000\ncommitter GitHub <noreply@github.com> 1796794567 +0000\n\nMerge pull request #628 from aq-platform/aq/98fd1031-ce3b-4026-be7b-183cedced25b\n\nLet supervisors reconcile independently verified delivery when a failed attempt still holds the task\n",
+        "verified_at": "2026-12-09T05:36:25Z"
+      }
+    },
+    "url": "https://api.github.com/repos/aq-platform/aq-server/commits/b68ef3093c23729f38e44a3986bc6356196c861d",
+    "html_url": "https://github.com/aq-platform/aq-server/commit/b68ef3093c23729f38e44a3986bc6356196c861d",
+    "comments_url": "https://api.github.com/repos/aq-platform/aq-server/commits/b68ef3093c23729f38e44a3986bc6356196c861d/comments",
+    "author": {
+      "login": "agent-queue-train[bot]",
+      "id": 333872682,
+      "node_id": "BOT_kgDOE-Z-Kg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/198026?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/agent-queue-train%5Bbot%5D",
+      "html_url": "https://github.com/apps/agent-queue-train",
+      "followers_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/followers",
+      "following_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/following{/other_user}",
+      "gists_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/subscriptions",
+      "organizations_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/orgs",
+      "repos_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/repos",
+      "events_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/received_events",
+      "type": "Bot",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "web-flow",
+      "id": 19864447,
+      "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/web-flow",
+      "html_url": "https://github.com/web-flow",
+      "followers_url": "https://api.github.com/users/web-flow/followers",
+      "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+      "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+      "organizations_url": "https://api.github.com/users/web-flow/orgs",
+      "repos_url": "https://api.github.com/users/web-flow/repos",
+      "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/web-flow/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "4d01703a020614161d05bfad3bea51d7c10ddd2c",
+        "url": "https://api.github.com/repos/aq-platform/aq-server/commits/4d01703a020614161d05bfad3bea51d7c10ddd2c",
+        "html_url": "https://github.com/aq-platform/aq-server/commit/4d01703a020614161d05bfad3bea51d7c10ddd2c"
+      },
+      {
+        "sha": "21c38011d3e61c78c6f9ad0cfa5ad42e2892edf0",
+        "url": "https://api.github.com/repos/aq-platform/aq-server/commits/21c38011d3e61c78c6f9ad0cfa5ad42e2892edf0",
+        "html_url": "https://github.com/aq-platform/aq-server/commit/21c38011d3e61c78c6f9ad0cfa5ad42e2892edf0"
+      }
+    ]
+  },
+  "merge_base_commit": {
+    "sha": "4d01703a020614161d05bfad3bea51d7c10ddd2c",
+    "node_id": "C_kwDOVdXwCNoAKDRkMDE3MDNhMDIwNjE0MTYxZDA1YmZhZDNiZWE1MWQ3YzEwZGRkMmM",
+    "commit": {
+      "author": {
+        "name": "agent-queue-train[bot]",
+        "email": "333872682+agent-queue-train[bot]@users.noreply.github.com",
+        "date": "2026-12-09T05:02:01Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-09T05:02:01Z"
+      },
+      "message": "Merge pull request #622 from aq-platform/aq/6d0bf7d0-4b12-434a-b284-9de3cb264841\n\nHeld-slot diagnosis must inspect a cancelling claim on an available slot and settle it only on positive stop evidence",
+      "tree": {
+        "sha": "77549bbb5a5245fb6d7ce10525a88f9a3bc3cfc7",
+        "url": "https://api.github.com/repos/aq-platform/aq-server/git/trees/77549bbb5a5245fb6d7ce10525a88f9a3bc3cfc7"
+      },
+      "url": "https://api.github.com/repos/aq-platform/aq-server/git/commits/4d01703a020614161d05bfad3bea51d7c10ddd2c",
+      "comment_count": 0,
+      "verification": {
+        "verified": true,
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nwsFcBAABCAAQBQJrGODJCRC1aQ7uu5UhlAAAVPoQAIX9sYTd5bsilN1d4I/9brc1\ntY/fi+YTYC2NABwKV3EmfvzpRPf/vQlUq2nY08fcMyMcN2sxhJYV5Q4IzTTomfrK\ncS7+4bL03h5KZ90L5GK5viZAZkyNQOlpDDAnycoQ2js2rQeLKrTEuzMy7r65J+mz\nlwoe7qoeluz18D9lpcF53kOAqLP94XHEjSD4qpdkmybMJfNdf0rd1YX36RuQiozI\nc5Ug47P1aO6K2levR7zrbCHH5SaOhaLjIkCceE2E9Qtdaz/zCXX8wfcMsEiJvSLv\n56t4btaSnR/yxL8ROdTLUxahMHt0n8OU9Tv4HS+p5L55qkJd1jHT7f7YqhrtSXs/\nC07gXvUN/JQGYqA0UaIi/Wm0ZSF8Aa++96A5JRXrn/Y0ptXqv2Ub7Bg6v0tyQc7D\nCxnZbwPMOOZ6LOQg33/99kuFDYHwfTCdn28Ht35+u8yqXMyA7XODZpfiIeJeicl0\nXiWoCPxkBuTd+Q2aiw8FJon6t6XS5JyWpSyvW7nk4TjDXMDs+jHPbgB2POqclgnT\nmZdMZHdwmk0+GHUSAjHzGiMl1kpFpnyd5uyc8N2YsHMqkvz5gY5D/3UhXm/oROMd\nC2ZD0GgO8jPnN/w865yhR0HKFm2zwwAPZr7ilg22QX0Qri3Fxnj6NmrkQ2Tr7Cod\nLqRZ5459bqaHZc+cSJGy\n=sYU1\n-----END PGP SIGNATURE-----\n",
+        "payload": "tree 77549bbb5a5245fb6d7ce10525a88f9a3bc3cfc7\nparent 6248a5b52ed41b7b493097faa15f8b2d320c32cf\nparent 93454d12d3009d7753373f62127e31043dea2961\nauthor agent-queue-train[bot] <333872682+agent-queue-train[bot]@users.noreply.github.com> 1796792521 +0000\ncommitter GitHub <noreply@github.com> 1796792521 +0000\n\nMerge pull request #622 from aq-platform/aq/6d0bf7d0-4b12-434a-b284-9de3cb264841\n\nHeld-slot diagnosis must inspect a cancelling claim on an available slot and settle it only on positive stop evidence\n",
+        "verified_at": "2026-12-09T05:02:19Z"
+      }
+    },
+    "url": "https://api.github.com/repos/aq-platform/aq-server/commits/4d01703a020614161d05bfad3bea51d7c10ddd2c",
+    "html_url": "https://github.com/aq-platform/aq-server/commit/4d01703a020614161d05bfad3bea51d7c10ddd2c",
+    "comments_url": "https://api.github.com/repos/aq-platform/aq-server/commits/4d01703a020614161d05bfad3bea51d7c10ddd2c/comments",
+    "author": {
+      "login": "agent-queue-train[bot]",
+      "id": 333872682,
+      "node_id": "BOT_kgDOE-Z-Kg",
+      "avatar_url": "https://avatars.githubusercontent.com/u/198026?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/agent-queue-train%5Bbot%5D",
+      "html_url": "https://github.com/apps/agent-queue-train",
+      "followers_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/followers",
+      "following_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/following{/other_user}",
+      "gists_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/subscriptions",
+      "organizations_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/orgs",
+      "repos_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/repos",
+      "events_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/agent-queue-train%5Bbot%5D/received_events",
+      "type": "Bot",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "web-flow",
+      "id": 19864447,
+      "node_id": "MDQ6VXNlcjE5ODY0NDQ3",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/web-flow",
+      "html_url": "https://github.com/web-flow",
+      "followers_url": "https://api.github.com/users/web-flow/followers",
+      "following_url": "https://api.github.com/users/web-flow/following{/other_user}",
+      "gists_url": "https://api.github.com/users/web-flow/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/web-flow/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/web-flow/subscriptions",
+      "organizations_url": "https://api.github.com/users/web-flow/orgs",
+      "repos_url": "https://api.github.com/users/web-flow/repos",
+      "events_url": "https://api.github.com/users/web-flow/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/web-flow/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "6248a5b52ed41b7b493097faa15f8b2d320c32cf",
+        "url": "https://api.github.com/repos/aq-platform/aq-server/commits/6248a5b52ed41b7b493097faa15f8b2d320c32cf",
+        "html_url": "https://github.com/aq-platform/aq-server/commit/6248a5b52ed41b7b493097faa15f8b2d320c32cf"
+      },
+      {
+        "sha": "93454d12d3009d7753373f62127e31043dea2961",
+        "url": "https://api.github.com/repos/aq-platform/aq-server/commits/93454d12d3009d7753373f62127e31043dea2961",
+        "html_url": "https://github.com/aq-platform/aq-server/commit/93454d12d3009d7753373f62127e31043dea2961"
+      }
+    ]
+  },
+  "status": "behind",
+  "ahead_by": 0,
+  "behind_by": 6,
+  "total_commits": 0,
+  "commits": [
+
+  ],
+  "files": [
+
+  ]
+}

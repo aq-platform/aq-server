@@ -122,11 +122,13 @@ async fn prepare_on_checks(
     keep_checks: bool,
     checks: Option<(Vec<aq_admission::outcome::RequiredCheck>, bool)>,
 ) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    let seed_empty_ledger = policy_actor.is_some() && graph_profile.is_none();
+    let graph_profile = graph_profile.or_else(|| seed_empty_ledger.then(read_only_profile));
     // Optional synthetic ledger-fixture profile is pinned BEFORE the launch is
     // sealed. The original prepare wrapper preserves every prior fixture byte.
-    if let Some(profile) = graph_profile {
-        assert!(aq_agent_api::valid("ResolvedProfile", &profile));
-        let digest = aq_agent_api::digest(&profile).unwrap();
+    if let Some(profile) = &graph_profile {
+        assert!(aq_agent_api::valid("ResolvedProfile", profile));
+        let digest = aq_agent_api::digest(profile).unwrap();
         let reference = ArtifactRef {
             id: Text::new(profile["profile_id"].as_str().unwrap()).unwrap(),
             version: Text::new(profile["revision"].as_str().unwrap()).unwrap(),
@@ -351,6 +353,18 @@ async fn prepare_on_checks(
         .unwrap();
         tx.commit().await.unwrap();
     }
+    if seed_empty_ledger {
+        let mut tx = pool.begin().await.unwrap();
+        seed_agent_launch_binding(
+            &mut tx,
+            &f,
+            &start.binding,
+            &spec,
+            graph_profile.as_ref().unwrap(),
+        )
+        .await;
+        tx.commit().await.unwrap();
+    }
     let auth = context(&f).await;
     started::record(&f.state, &auth, &start).await.unwrap();
     let stop = native_started::stop_request(&start);
@@ -375,6 +389,37 @@ async fn prepare_on_checks(
     };
     result_record::validate_report(&report).unwrap();
     (f, start, report)
+}
+
+fn read_only_profile() -> serde_json::Value {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
+    ))
+    .unwrap();
+    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
+    profile["capabilities"] = json!(["read.get", "read.context"]);
+    profile
+}
+
+async fn seed_agent_launch_binding(
+    tx: &mut sqlx::PgConnection,
+    f: &Fixture,
+    launch: &aq_admission::LaunchBinding,
+    spec: &ProfiledExecutionSpec,
+    profile: &serde_json::Value,
+) {
+    let SessionIdentity::Remote {
+        node_id,
+        boot_id,
+        session_id,
+        ..
+    } = launch.session
+    else {
+        unreachable!()
+    };
+    let binding = json!({"task_id":spec.task.task_id,"attempt_id":launch.attempt_id,"session_id":session_id,"generation":launch.assignment_generation,"node_id":node_id,"boot_id":boot_id,"project_id":spec.lifecycle.project_id,"workspace_id":spec.task.workspace_id,"resolved_spec_digest":launch.execution_spec_digest,"profile_digest":aq_agent_api::digest(profile).unwrap(),"context_digest":f.profiled.graph.context_digest});
+    assert!(aq_agent_api::valid("Binding", &binding));
+    sqlx::query("INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context) VALUES($1,$2,$3,$4,'{}')").bind(launch.attempt_id).bind(node_id).bind(binding).bind(profile).execute(tx).await.unwrap();
 }
 
 #[path = "profiled_results/settlement_effects.rs"]

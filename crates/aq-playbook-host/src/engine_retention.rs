@@ -19,6 +19,12 @@ pub struct EngineRetention {
     pub history_keep: u64,
     /// How long administrative receipts are kept.
     pub audit_ms: u64,
+    /// How many activated artifacts of each source the engine keeps
+    /// installed for rollback (its rollback window). Older unreferenced
+    /// ones are disposed of; AQ keeps the bytes of recorded binding
+    /// rollback targets and installs them again when needed. Written back
+    /// at open, which also ends a wider window a stop left behind.
+    pub artifact_keep: usize,
 }
 impl Default for EngineRetention {
     fn default() -> Self {
@@ -29,17 +35,20 @@ impl Default for EngineRetention {
             replay_keep: p.replay_keep,
             history_keep: p.history_keep,
             audit_ms: p.audit_ms,
+            artifact_keep: p.artifact_keep,
         }
     }
 }
 impl EngineRetention {
-    /// What the engine itself requires: positive windows and `replay_keep`.
+    /// What the engine itself requires: positive windows, `replay_keep` and
+    /// `artifact_keep`.
     /// No upper bound.
     pub fn valid(&self) -> bool {
         self.event_replay_ms > 0
             && self.admission_replay_ms > 0
             && self.audit_ms > 0
             && self.replay_keep > 0
+            && self.artifact_keep > 0
     }
     /// The stored policy with these values, or `None` when it already has
     /// them. The per-commit bounds keep their stored values.
@@ -50,6 +59,7 @@ impl EngineRetention {
             replay_keep: self.replay_keep,
             history_keep: self.history_keep,
             audit_ms: self.audit_ms,
+            artifact_keep: self.artifact_keep,
             ..stored.clone()
         };
         let same = |a: &RetentionPolicy, b: &RetentionPolicy| {
@@ -59,12 +69,14 @@ impl EngineRetention {
                 a.replay_keep,
                 a.history_keep,
                 a.audit_ms,
+                a.artifact_keep,
             ) == (
                 b.event_replay_ms,
                 b.admission_replay_ms,
                 b.replay_keep,
                 b.history_keep,
                 b.audit_ms,
+                b.artifact_keep,
             )
         };
         (!same(&next, stored)).then_some(next)
@@ -82,6 +94,14 @@ mod tests {
         assert!(parsed.changed(&RetentionPolicy::default()).is_none());
         let zero: EngineRetention = serde_json::from_str(r#"{"replay_keep":0}"#).unwrap();
         assert!(!zero.valid());
+        let zero: EngineRetention = serde_json::from_str(r#"{"artifact_keep":0}"#).unwrap();
+        assert!(!zero.valid());
+        // A wider rollback window a stopped restore left is written back.
+        let wide = RetentionPolicy {
+            artifact_keep: 99,
+            ..RetentionPolicy::default()
+        };
+        assert_eq!(parsed.changed(&wide).unwrap().artifact_keep, 4);
     }
     #[test]
     fn a_configured_window_changes_only_its_own_values() {

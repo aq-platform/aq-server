@@ -2,6 +2,7 @@
 pub use aq_project_policy as domain;
 mod external;
 
+pub(crate) mod delete;
 pub(crate) mod pause;
 pub(crate) mod workspace;
 use crate::{AppState, authz::RequireOwner, error::AppError};
@@ -45,7 +46,7 @@ struct Page {
 pub fn admin_routes() -> Router<AppState> {
     let routes = Router::new().merge(workspace::owner_routes());
 
-    let routes = routes.merge(pause::routes());
+    let routes = routes.merge(pause::routes()).merge(delete::routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))
@@ -100,7 +101,7 @@ async fn admission_capacity(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Path(id): Path<Uuid>,
-) -> Result<Json<Option<aq_dashboard_contract::AdmissionCapacity>>> {
+) -> Result<Json<aq_dashboard_contract::AdmissionCapacity>> {
     let _project = current(&state, id).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sqlx::query("SET LOCAL statement_timeout='500ms'")
@@ -112,7 +113,7 @@ async fn admission_capacity(
             .await
             .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(Json(capacity.into_iter().next()))
+    Ok(Json(capacity.into_iter().next().ok_or(AppError::Internal)?))
 }
 async fn history(
     State(state): State<AppState>,
@@ -144,7 +145,8 @@ async fn list(
     if !(1..=100).contains(&limit) || page.after.is_some_and(|id| id.is_nil()) {
         return Err(bad("invalid project page"));
     }
-    let rows=sqlx::query("SELECT project_id,revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE ($1::uuid IS NULL OR project_id>$1) ORDER BY project_id LIMIT $2").bind(page.after).bind(limit as i64+1).fetch_all(&state.store.pool).await.map_err(db)?;
+    // A deleted project is not listed; `inspect` and `history` still read it by id.
+    let rows=sqlx::query(&format!("SELECT project_id,revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings b WHERE ($1::uuid IS NULL OR project_id>$1) AND {} ORDER BY project_id LIMIT $2",delete::NOT_DELETED)).bind(page.after).bind(limit as i64+1).fetch_all(&state.store.pool).await.map_err(db)?;
     let more = rows.len() > limit as usize;
     let items: Vec<_> = rows
         .into_iter()
@@ -348,7 +350,10 @@ async fn mutate(
         if row.get::<String,_>("payload_digest")!=digest{return Err(conflict("operation ID reused with changed content"));}
         return Ok(row.get("response"));
     }
-    let old=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+    let old=sqlx::query(&format!("SELECT revision,binding,validated_at_ms,binding_observation,NOT ({}) AS deleted FROM project_execution_bindings b WHERE project_id=$1 FOR UPDATE",delete::NOT_DELETED)).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+    if old.as_ref().is_some_and(|r| r.get::<bool, _>("deleted")) {
+        return Err(conflict(delete::DELETED));
+    }
     if old
         .as_ref()
         .map_or(0, |r| r.get::<i64, _>("revision") as u64)

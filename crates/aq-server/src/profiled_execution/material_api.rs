@@ -174,6 +174,23 @@ pub async fn fetch(
     {
         return Err(refused());
     }
+    if selected.choice.harness == "opencode" {
+        let registry = state.config.intelligence.as_ref().ok_or_else(refused)?;
+        let credential = registry
+            .credentials
+            .iter()
+            .find(|c| {
+                c.profile == lease.credential_profile && c.revision == lease.credential_revision
+            })
+            .ok_or_else(refused)?;
+        let route = aq_selection::harness_catalog::OpenCodeRoute::resolve(
+            lease.provider.as_str(),
+            credential.kind,
+        )
+        .map_err(|_| refused())?;
+        material::validate_opencode_material(route, version.is_some(), bytes.bytes())
+            .map_err(|_| refused())?;
+    }
     // The original expiry is immutable. Every retry charges time spent waiting
     // for node, hot, registry and lease locks before reporting its remaining TTL.
     let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| refused())?;

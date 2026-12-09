@@ -5,15 +5,6 @@ fn valid_binding(value: &str) -> bool {
 }
 impl Driver {
     pub async fn install(&self, artifact: aq_playbook_host::model::Artifact) -> Result<()> {
-        let event = crate::playbooks::review_domain::graph_operation_event();
-        let consumer = artifact.content.registry.events.get(&event.name) == Some(&event);
-        let completed = crate::playbooks::review_domain::task_completed_event();
-        let settlement_consumer =
-            artifact.content.registry.events.get(&completed.name) == Some(&completed);
-        let schedule_consumer = self.service.profile
-            == crate::playbooks::review_domain::CatalogProfile::Monitoring6
-            && artifact.content.registry.events.get("aq.signal.reported")
-                == self.service.registry().events.get("aq.signal.reported");
         let registered = artifact.clone();
         self.owner
             .call(
@@ -24,9 +15,24 @@ impl Driver {
             )
             .await
             .map_err(host_error)?;
+        self.installed(&registered).await;
+        Ok(())
+    }
+    /// What an install the engine committed means for the server: its
+    /// definition view and the event consumers it declares.
+    async fn installed(&self, artifact: &aq_playbook_host::model::Artifact) {
+        let event = crate::playbooks::review_domain::graph_operation_event();
+        let consumer = artifact.content.registry.events.get(&event.name) == Some(&event);
+        let completed = crate::playbooks::review_domain::task_completed_event();
+        let settlement_consumer =
+            artifact.content.registry.events.get(&completed.name) == Some(&completed);
+        let schedule_consumer = self.service.profile
+            == crate::playbooks::review_domain::CatalogProfile::Monitoring6
+            && artifact.content.registry.events.get("aq.signal.reported")
+                == self.service.registry().events.get("aq.signal.reported");
         // G11 X30/X32 read model only: a registry failure leaves the run's
         // definition view null and never refuses an owner-committed install.
-        if self.service.register_definition(&registered).await.is_err() {
+        if self.service.register_definition(artifact).await.is_err() {
             tracing::warn!(
                 "playbook definition registry write failed; definition view unavailable"
             );
@@ -43,7 +49,6 @@ impl Driver {
             self.settlement_consumer
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        Ok(())
     }
     pub async fn activate(
         &self,
@@ -52,26 +57,59 @@ impl Driver {
         grant: Uuid,
         revision: i64,
     ) -> Result<serde_json::Value> {
+        self.switch(binding, artifact, Vec::new(), (grant, revision))
+            .await
+    }
+    /// D9 binding rollback to an artifact the engine disposed of: install
+    /// `artifacts` again and activate `artifact` in one owner step.
+    pub(crate) async fn restore_activate(
+        &self,
+        binding: String,
+        artifact: String,
+        artifacts: Vec<aq_playbook_host::model::Artifact>,
+        grant: (Uuid, i64),
+    ) -> Result<serde_json::Value> {
+        self.switch(binding, artifact, artifacts, grant).await
+    }
+    async fn switch(
+        &self,
+        binding: String,
+        artifact: String,
+        artifacts: Vec<aq_playbook_host::model::Artifact>,
+        (grant, revision): (Uuid, i64),
+    ) -> Result<serde_json::Value> {
         let _guard = self.binding_gate.lock().await;
-        let active_authority = self
+        let authority = self
             .service
             .active_authority(&self.runtime, grant, revision)
             .await?;
+        let now_ms = self.service.current_time();
+        let request = if artifacts.is_empty() {
+            Request::ActivateAt {
+                binding: binding.clone(),
+                artifact,
+                authority,
+                now_ms,
+            }
+        } else {
+            Request::RestoreActivate {
+                artifacts: artifacts.clone(),
+                binding: binding.clone(),
+                artifact,
+                authority,
+                now_ms: Some(now_ms),
+            }
+        };
         self.owner
-            .call(
-                Request::ActivateAt {
-                    binding: binding.clone(),
-                    artifact,
-                    authority: active_authority,
-                    now_ms: self.service.current_time(),
-                },
-                self.deadline,
-            )
+            .call(request, self.deadline)
             .await
             .map_err(|error| match error {
                 aq_playbook_host::Error::Invalid => Error::Invalid,
                 other => host_error(other),
             })?;
+        for installed in &artifacts {
+            self.installed(installed).await;
+        }
         let current = Request::Binding {
             binding: binding.clone(),
         };
@@ -233,6 +271,22 @@ impl Driver {
             Err(aq_playbook_host::Error::Invalid) => Ok(None),
             Err(_) => Err(Error::Unknown),
         }
+    }
+    /// D9: the installed artifact with this digest; `None` when the engine
+    /// does not have it (never installed, or disposed of).
+    pub(crate) async fn installed_artifact(
+        &self,
+        digest: String,
+    ) -> Result<Option<aq_playbook_host::model::Artifact>> {
+        if !valid_binding(&digest) {
+            return Err(Error::Invalid);
+        }
+        let value = self
+            .owner
+            .call(Request::InstalledArtifact { digest }, self.deadline)
+            .await
+            .map_err(host_error)?;
+        Ok(serde_json::from_value(value)?)
     }
     /// The binding's full current activation; `None` if never activated.
     pub(crate) async fn binding_activation(

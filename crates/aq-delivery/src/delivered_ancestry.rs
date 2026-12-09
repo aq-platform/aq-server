@@ -62,6 +62,16 @@ struct Transition<'a> {
     moved: bool,
     edits: Option<TextEdits<'a>>,
 }
+
+impl Transition<'_> {
+    fn text_undone_by(&self, later: &Self) -> bool {
+        self.edits
+            .as_ref()
+            .zip(later.edits.as_ref())
+            .is_some_and(|(first, next)| first.undone_by(next))
+    }
+}
+
 /// One path as two sections, `away` (a deletion or rename away) then `into`
 /// (a creation there): a type change, or a new file at a moved path.
 fn compose<'a>(away: Transition<'a>, into: Transition<'a>) -> Option<Transition<'a>> {
@@ -420,6 +430,14 @@ fn transitions(patch: &[u8], intermediate: Intermediate) -> Result<Parsed<'_>, R
     Ok(paths)
 }
 
+/// Sorted raw paths pinned by a complete original patch. Renames contribute
+/// both endpoints, and a copy contributes its changed destination.
+pub(crate) fn changed_paths(patch: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+    transitions(patch, Intermediate::After)
+        .map(|parsed| parsed.paths.into_keys().collect())
+        .map_err(|(why, _)| why)
+}
+
 /// Require a shared changed path between the retained and amended task patches.
 pub(crate) fn related(original: &[u8], amended: &[u8]) -> bool {
     match (
@@ -618,13 +636,7 @@ pub(crate) fn reviewable_overlaps(
         match judge(then, next)? {
             Judged::Intact => {}
             Judged::Reverted => return Err("an original change was reverted"),
-            Judged::Ambiguous(_)
-                if then
-                    .edits
-                    .as_ref()
-                    .zip(next.edits.as_ref())
-                    .is_some_and(|(first, later)| first.undone_by(later)) =>
-            {
+            Judged::Ambiguous(_) if then.text_undone_by(next) => {
                 return Err("an original change was reverted");
             }
             Judged::Ambiguous(reason) if next.edits.is_some() => {
@@ -697,7 +709,18 @@ pub fn later_edits(original: &[u8], later: &[u8]) -> LaterEdits {
             Ok(Judged::Reverted) => {
                 reverted.get_or_insert_with(|| lossy(path));
             }
-            Ok(Judged::Ambiguous(why)) => ambiguous.push((lossy(path), why)),
+            Ok(Judged::Ambiguous(_)) if then.text_undone_by(after) => {
+                reverted.get_or_insert_with(|| lossy(path));
+            }
+            Ok(Judged::Ambiguous(why)) => {
+                let Ok(path) = std::str::from_utf8(path) else {
+                    return LaterEdits::Unreadable {
+                        path: None,
+                        why: "an overlapping path is not valid UTF-8",
+                    };
+                };
+                ambiguous.push((path.to_owned(), why));
+            }
             Ok(Judged::Intact) => {}
         }
     }

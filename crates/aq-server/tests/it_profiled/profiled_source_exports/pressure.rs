@@ -352,7 +352,9 @@ async fn a_live_owner_of_the_same_source_and_a_busy_bulk_slot_prevent_another_re
     let busy = another(&request);
     assert!(matches!(
         source_exports::reserve(&f.state, busy.clone()).await,
-        Err(AppError::UpdatesUnavailable(_))
+        Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::ExportCapacityBusy
+        ))
     ));
     let rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports WHERE operation_id=$1")

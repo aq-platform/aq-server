@@ -232,7 +232,7 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
         )),
         Outcome::Clarify => None,
     };
-    let recorded = match &answer {
+    let reply = match &answer {
         Some(text) => {
             let text = bounded(text, MAX_ANSWER_BYTES);
             let reply = match &checkpoint.options {
@@ -241,16 +241,7 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
                 }
                 None => Reply::Text(text),
             };
-            let (_, recorded) = questions::record_in(
-                state,
-                &mut tx,
-                comment.author,
-                DecisionRevision::new(d.decision_id, d.expected_revision),
-                d.operation_id,
-                reply,
-            )
-            .await?;
-            recorded
+            Some(reply)
         }
         None => {
             if !comment.thread_open {
@@ -260,7 +251,23 @@ pub async fn decide(state: &AppState, actor: Actor, d: Decision<'_>) -> Result<V
             None
         }
     };
+    // Keep the comment outcome available when the shared answer path queues the
+    // wake, including for a legacy question whose answer has no typed choice.
     let row = record(&mut tx, actor, &d, &comment, now).await?;
+    let recorded = if let Some(reply) = reply {
+        let (_, recorded) = questions::record_in(
+            state,
+            &mut tx,
+            comment.author,
+            DecisionRevision::new(d.decision_id, d.expected_revision),
+            d.operation_id,
+            reply,
+        )
+        .await?;
+        recorded
+    } else {
+        None
+    };
     tx.commit().await?;
     if let Some(recorded) = recorded {
         recorded.notify(state).await;

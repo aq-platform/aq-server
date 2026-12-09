@@ -109,10 +109,17 @@ impl GraphPayload for aq_human_work::TaskReopen {
         &self.expected_version
     }
     fn valid(&self) -> bool {
-        true
+        self.unretained_result_id.is_none_or(|id| !id.is_nil())
     }
     fn never_attempted() -> bool {
         true
+    }
+    fn reopen_unretained(&self) -> Option<Uuid> {
+        self.unretained_result_id
+    }
+    fn refusal(&self, c: &Current<'_>) -> Option<&'static str> {
+        (self.unretained_result_id.is_some() && c.node["task_state"] != "completed")
+            .then_some("task_not_completed")
     }
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
         if !matches!(

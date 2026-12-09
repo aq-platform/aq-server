@@ -261,6 +261,14 @@
           "format": "int64",
           "type": "integer"
         },
+        "recent_unattached_expires_at_ms": {
+          "description": "First millisecond when all currently recent unattached charges have expired.\nLive attempt and offer-stage pins can still keep those artifacts charged.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "server": {
           "$ref": "#/$defs/AdmissionBudget"
         },

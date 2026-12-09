@@ -196,11 +196,15 @@ impl Case {
                 patches.insert((names.0.to_owned(), names.1.to_owned()), bytes);
             }
         }
-        held.git
-            .ancestry
-            .lock()
-            .unwrap()
-            .insert((id.head.clone(), AMENDED.into()), false);
+        // The original, amended and unrelated commits are siblings of the same base.
+        // Record both directions so the peer answers the strict ancestry checks.
+        {
+            let mut ancestry = held.git.ancestry.lock().unwrap();
+            for sibling in [AMENDED, UNRELATED] {
+                ancestry.insert((id.head.clone(), sibling.into()), false);
+                ancestry.insert((sibling.into(), id.head.clone()), false);
+            }
+        }
 
         let failure = sqlx::query(&before).execute(&pool).await.unwrap_err();
         assert_eq!(

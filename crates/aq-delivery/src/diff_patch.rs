@@ -151,7 +151,7 @@ fn decode_reply(raw: &[u8], id: Uuid) -> Result<Value, PatchError> {
         Some(true) if v["result"].is_object() && v.get("error").is_none() => {
             Ok(v["result"].clone())
         }
-        Some(false) => Err(refusal(&v["error"])),
+        Some(false) if v.get("result").is_none() => Err(refusal(&v["error"])),
         _ => Err(PatchError::Protocol),
     }
 }
@@ -230,9 +230,10 @@ fn verify(result: &Value, range: CommitRange<'_>, limit: u64) -> Result<Patch, P
     {
         return Err(PatchError::Protocol);
     }
-    // An oversized claim is refused before decoding the (larger) text.
+    // An oversized success violates the protocol. Only an explicit refusal
+    // can establish an overflow and permit a bounded fallback.
     if size > limit {
-        return Err(PatchError::LimitExceeded { limit });
+        return Err(PatchError::Protocol);
     }
     let bytes = decode_patch(&result["patch"], size, sha256)?;
     Ok(Patch {
@@ -341,12 +342,10 @@ mod tests {
         );
     }
     #[test]
-    fn a_patch_over_the_bound_is_refused_before_it_is_decoded() {
+    fn a_success_over_the_bound_is_a_protocol_error() {
         assert_eq!(
             verify(&answer(PATCH), RANGE, PATCH.len() as u64 - 1),
-            Err(PatchError::LimitExceeded {
-                limit: PATCH.len() as u64 - 1
-            })
+            Err(PatchError::Protocol)
         );
         assert!(verify(&answer(PATCH), RANGE, PATCH.len() as u64).is_ok());
     }

@@ -4,7 +4,10 @@ use crate::{
     AppState,
     agent_access::scheduling::TaskContext,
     error::AppError,
-    profiled_execution::context_projection::{self, Projection},
+    profiled_execution::{
+        context_projection::{self, Projection},
+        policy_retry,
+    },
     project_bindings::domain::{EligibilityRequest, FrozenProjectBinding, ProjectRecord},
 };
 use aq_profiles::{
@@ -43,6 +46,7 @@ pub struct Compiled {
     pub route: Option<aq_routing::RouteLimits>,
     pub workspace_alternative: bool,
     pub integration: Option<aq_delivery::local_integration::Plan>,
+    pub policy_retry: Option<(policy_retry::Input, aq_admission::Digest)>,
 }
 impl Compiled {
     pub fn launch(&self) -> Result<roles::Launch<'_>, AppError> {
@@ -158,6 +162,15 @@ pub async fn compile(
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
     };
+    let policy_retry = if let Some(predecessor) = predecessor {
+        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?
+    } else {
+        None
+    };
+    if let Some((input, _)) = &policy_retry {
+        input.check_scope(binding, record.revision, context)?;
+    }
     if let Some(plan) = &integration {
         let raw = &context.context;
         let content = aq_profiled_state::task_content::of(
@@ -296,7 +309,10 @@ pub async fn compile(
         )
         .await?;
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
-        let startup = if let Some(plan) = &integration {
+        let startup = if let Some((input, _)) = &policy_retry {
+            let text = input.startup(admitted_startup_limit, startup.rendered.len())?;
+            startup.with_retry_evidence(|_| Some(text))
+        } else if let Some(plan) = &integration {
             let text = plan
                 .startup(limit, startup.rendered.len())
                 .ok_or_else(|| refused("retained integration input exceeds startup budget"))?;
@@ -355,6 +371,7 @@ pub async fn compile(
         workspace_alternative,
         snapshot: active,
         integration,
+        policy_retry,
     })
 }
 /// This node does not list `environment`: another node may take the task, or,

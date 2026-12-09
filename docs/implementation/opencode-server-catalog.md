@@ -25,6 +25,46 @@ introduce credentialless server selection: the existing authorized endpoint
 profile and availability checks still apply. Route names describe the worker's
 transport; they are not new `task.route.set` fields.
 
+## Docker-local result startup
+
+The server and worker pin this row for schema-3 long-phase execution with
+container confinement and terminal input disabled.
+
+| Harness | CLI | Adapter | Result profile | Recipe | Recipe version | Recipe SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `opencode` | `1.18.35` | `aq.opencode-result-local-adapter` | `opencode-1.18.35-docker-local-result-local-v1` | `aq.opencode-docker-local-result-local-recipe` | `1` | `e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93` |
+
+The adapter reference pins the digest of the retained canonical composite
+Definition bytes. The recipe reference in that Definition pins the recipe
+separately. The pinned profile and recipe enable the counted result startup
+instruction and the long phase.
+
+## Subscription material
+
+The `opencode` / `openai` / `subscription-login` route receives one
+`opencode_chatgpt_auth` login lease per attempt. The existing schema-1
+`MaterialLease` and `MaterialDelivery` envelopes carry the provider, binding,
+and material digest. The worker derives the login kind from the selected route.
+API-key and Ollama routes are ineligible for this login kind.
+
+Configure a protected OpenCode `auth.json` and a `material_store` for the
+subscription credential. Delivery returns the raw file as
+`application/octet-stream` with `aq-material-delivery` and
+`aq-material-version`. The configured base file is version 0. The byte bound
+is 65,536. The file must contain only an `openai` object with `type: "oauth"`,
+nonempty ASCII graphic `access`, `refresh`, and `accountId` values of at most
+16,384 bytes each, and a positive representable epoch-millisecond `expires`.
+`enterpriseUrl` may be absent or null.
+
+After proving stop, the worker posts refreshed bytes to
+`/v1/worker/profiled/material/refresh` with the schema-1
+`aq-material-refresh` header and the delivered base version. A same-account
+refresh with a strictly greater expiry advances version N to N+1. A stale
+base yields HTTP 409 with the current version. The next attempt leases the
+newest stored version.
+
+This matches aq-worker **59e4a16c** and installer **e414d18c**.
+
 ## Worker image authorization follow-up
 
 No released worker image digest containing launch slice **9a960ace** and template

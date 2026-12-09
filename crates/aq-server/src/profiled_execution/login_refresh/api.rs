@@ -112,25 +112,43 @@ pub async fn write_back(
         .await
         .map_err(db)?;
     crate::worker_api::lock_current_node(&mut tx, auth).await?;
-    let lease = admitted_lease(state, &mut tx, request, auth).await?;
+    let (lease, harness) = admitted_lease(state, &mut tx, request, auth).await?;
     let (index, lineage) =
         aq_login_store::refresh::writable_lineage(&mut tx, &registry, &lease, auth.id())
             .await?
             .ok_or_else(refused)?;
+    let opencode = harness == "opencode";
+    if opencode
+        && (lease.provider.as_str() != "openai"
+            || registry.credentials[index].provider != "openai"
+            || (request.base_version == super::head_version(&lineage)
+                && request.content_digest.as_str() == super::head_digest(&lineage)))
+    {
+        return Err(refused());
+    }
     match request.evaluate(&lineage, &lease) {
         RefreshDecision::Complete(outcome) => return Ok(outcome),
         RefreshDecision::Refused => return Err(refused()),
         RefreshDecision::Append => {}
     }
-    // A Codex login must be the stored one refreshed: same account, later.
-    if !super::refresh_of_head(
-        registry.clone(),
-        index,
-        lineage.head_source(&dir),
-        bytes.clone(),
-    )
-    .await?
-    {
+    let head = lineage.head_source(&dir);
+    let refreshed = if opencode {
+        if super::version_of(&lineage, lease.material_digest.as_str()) != Some(request.base_version)
+        {
+            return Err(refused());
+        }
+        aq_login_store::check_refresh_of_head(
+            registry.clone(),
+            index,
+            head,
+            bytes.clone(),
+            aq_login_store::opencode_chatgpt_auth::refreshed,
+        )
+        .await?
+    } else {
+        super::refresh_of_head(registry.clone(), index, head, bytes.clone()).await?
+    };
+    if !refreshed {
         return Err(refused());
     }
     let now = (state.clock)().timestamp_millis();
@@ -151,8 +169,10 @@ pub async fn write_back(
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    // The CLI that owns the login file keeps a refresh token the provider accepts.
-    aq_login_store::rotation::publish_refresh(registry, index, previous, shared).await;
+    if !opencode {
+        // Existing CLI-owned login files can adopt a successful refresh.
+        aq_login_store::rotation::publish_refresh(registry, index, previous, shared).await;
+    }
     Ok(RefreshOutcome {
         accepted: true,
         version,
@@ -171,7 +191,7 @@ async fn admitted_lease(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     request: &MaterialRefresh,
     auth: &AuthenticatedNode,
-) -> Result<MaterialLease, AppError> {
+) -> Result<(MaterialLease, String), AppError> {
     let view =
         authority::load_locked(state, tx, &request.binding.session, Policy::IdentityOnly).await?;
     if !bound_authority(&view, &request.binding) {
@@ -196,8 +216,8 @@ async fn admitted_lease(
     crate::intelligence::fence_current_registry(state, tx).await?;
     // Revocation (attempt closure, preparation revoke) moves the lease out of
     // `admitted`; lease expiry bounds delivery, not the running login.
-    let lease: Value = sqlx::query_scalar(
-        "SELECT m.lease FROM admission_material_leases m JOIN profiled_launch_materials l ON l.lease_id=m.lease_id AND l.attempt_id=$2 WHERE m.lease_id=$1 AND m.node_id=$3 AND m.boot_id=$4 AND m.admitted_attempt_id=$2 AND m.state='admitted' FOR UPDATE OF m",
+    let (lease, harness): (Value, String) = sqlx::query_as(
+        "SELECT m.lease, s.selection #>> '{choice,harness}' FROM admission_material_leases m JOIN profiled_launch_materials l ON l.lease_id=m.lease_id AND l.attempt_id=$2 JOIN intelligence_attempt_selections s ON s.attempt_id=l.attempt_id WHERE m.lease_id=$1 AND m.node_id=$3 AND m.boot_id=$4 AND m.admitted_attempt_id=$2 AND m.state='admitted' FOR UPDATE OF m",
     )
     .bind(request.lease_id)
     .bind(request.binding.attempt_id)
@@ -211,5 +231,5 @@ async fn admitted_lease(
     if lease.lease_id != request.lease_id || lease.binding != request.binding {
         return Err(refused());
     }
-    Ok(lease)
+    Ok((lease, harness))
 }

@@ -141,6 +141,7 @@ enum ReportSource {
     /// An enrolled attempt that reported without pushing its task ref and
     /// names no source receipt (its copy-back was refused).
     Unpushed,
+    UnverifiedReceipt(Uuid),
 }
 impl ReportSource {
     fn changed(&self) -> bool {
@@ -148,7 +149,7 @@ impl ReportSource {
             Self::Legacy { changed } => *changed,
             Self::Pushed { changed } => *changed,
             Self::LegacyAt(_) | Self::PushedAt(_) => true,
-            Self::Unpushed => false,
+            Self::Unpushed | Self::UnverifiedReceipt(_) => false,
         }
     }
 }
@@ -172,16 +173,20 @@ async fn finish_auto_env(
         ReportSource::PushedAt(ref head) => {
             Some(record_push(&mut f, &mut report, &auth, head).await)
         }
-        ReportSource::Unpushed => Some(record_unpushed(&mut f, &mut report, &auth).await),
+        ReportSource::Unpushed => Some(record_unpushed(&mut f, &mut report, &auth, None).await),
+        ReportSource::UnverifiedReceipt(id) => {
+            Some(record_unpushed(&mut f, &mut report, &auth, Some(id)).await)
+        }
         ReportSource::Legacy { .. } | ReportSource::LegacyAt(_) => None,
     };
     let source = match report_source {
         ReportSource::Legacy { .. } | ReportSource::LegacyAt(_) => {
             record_legacy(&f, &mut report, &auth).await
         }
-        ReportSource::Pushed { .. } | ReportSource::PushedAt(_) | ReportSource::Unpushed => {
-            report.report_id
-        }
+        ReportSource::Pushed { .. }
+        | ReportSource::PushedAt(_)
+        | ReportSource::Unpushed
+        | ReportSource::UnverifiedReceipt(_) => report.report_id,
     };
 
     let checkpoint = match report_source {
@@ -252,12 +257,13 @@ async fn record_unpushed(
     f: &mut Fixture,
     report: &mut ResultReport,
     auth: &aq_server::worker_api::AuthenticatedNode,
+    claimed_receipt: Option<Uuid>,
 ) -> super::pushed_ref::TaskRef {
     let task_ref = super::pushed_ref::task_ref(f, report).await;
+    report.source_receipt_ids.extend(claimed_receipt);
     results::record_pushed(&f.state, auth, report, &axum::http::HeaderMap::new())
         .await
         .unwrap();
-    assert!(report.source_receipt_ids.is_empty());
     assert_eq!(settlement_rows(f, report.report_id).await, 0);
     task_ref
 }

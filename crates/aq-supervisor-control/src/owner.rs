@@ -156,7 +156,7 @@ fn project_result_delivery(method: &Method, path: &str) -> bool {
             "revisions",
             _,
             "delivery",
-            "overlap",
+            "overlap" | "independent",
         ] => matches!(*method, Method::GET | Method::POST),
         _ => false,
     }
@@ -205,6 +205,10 @@ pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option
     let segments: Vec<&str> = path.split('/').collect();
     // project.set could repoint the binding at another project's workspace.
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
+        return false;
+    }
+    // project.delete is for the owner and the global supervisor only.
+    if method == Method::POST && matches!(segments[..], ["", "api", "projects", _, "delete"]) {
         return false;
     }
     // An unparsable id still counts as named, so it can only refuse.
@@ -315,6 +319,18 @@ mod tests {
         assert!(names_only(P, &Method::GET, &path, None));
     }
 
+    /// `pull_request.close` and `.dequeue` are for the owner and the global
+    /// supervisor: their path names no project, so a project supervisor is
+    /// refused even for a pull request of its own project.
+    #[test]
+    fn pull_request_interventions_refuse_every_project_supervisor() {
+        for path in ["/api/pull-requests/close", "/api/pull-requests/dequeue"] {
+            assert!(!names_only(P, &Method::POST, path, None));
+            assert!(!reads_own_project(P, &Method::POST, path));
+            assert!(!super::project_result_delivery(&Method::POST, path));
+        }
+    }
+
     #[test]
     fn project_storage_reads_skip_the_shared_workspace_check() {
         let own = format!("/api/projects/{P}");
@@ -380,6 +396,23 @@ mod tests {
                 assert!(!names_only(P, &method, &path, None), "{method} {path}");
             }
         }
+    }
+
+    /// `project.delete` is the owner's and the global supervisor's: a project
+    /// supervisor deletes no project, not even its own.
+    #[test]
+    fn project_supervisors_cannot_delete_a_project() {
+        for target in [P, Q] {
+            let path = format!("/api/projects/{target}/delete");
+            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
+        }
+        // Its own project's other mutations stay as they were.
+        assert!(names_only(
+            P,
+            &Method::POST,
+            &format!("/api/projects/{P}/disable"),
+            None
+        ));
     }
 
     /// `server.restart` and `server.deploy` name no project: only the owner and

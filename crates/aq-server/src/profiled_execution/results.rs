@@ -220,6 +220,23 @@ async fn record_only(
     if retry_chosen || report.supersedes != head {
         return Err(conflict());
     }
+    if !report.source_receipt_ids.is_empty() {
+        let missing: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM unnest($1::uuid[]) id
+             WHERE NOT EXISTS(SELECT 1 FROM source_transfers
+                 WHERE import_operation_id=id AND attempt_id=$2 AND node_id=$3)",
+        )
+        .bind(&report.source_receipt_ids)
+        .bind(binding.attempt_id)
+        .bind(node_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !missing.is_empty() {
+            tracing::warn!(report_id = %report.report_id, attempt_id = %binding.attempt_id,
+                source_receipt_ids = ?missing, "result names unknown source import operations");
+        }
+    }
     require_report_capacity_locked(&mut tx, binding.attempt_id, bytes.len()).await?;
     let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| conflict())?;
     let receipt = Receipt {

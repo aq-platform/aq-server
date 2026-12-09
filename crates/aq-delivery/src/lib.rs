@@ -26,8 +26,10 @@ pub use policy::{
     CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
     ComparedCommitMetadata,
 };
+pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
+pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
 pub mod result_patch;
@@ -40,8 +42,8 @@ pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
     BaseProtection, BranchDeletion, Checks, CommitPullRequest, GitHubRepository, MergeMethod,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueWait,
-    TaskPullRequest,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueRemoval,
+    QueueWait, RemovalProvenance, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,

@@ -42,7 +42,9 @@ pub struct DeliveryLimits {
     /// Settings stored before this field existed read as the default.
     #[serde(default = "check_log_bytes")]
     pub check_log_bytes: u64,
-    /// How long AQ waits before it offers a result again after a definitive
+    /// How long a delivery hold lasts: then the task returns to an agent on
+    /// its branch with current main merged in, told to test again. Also how
+    /// long AQ waits before it offers a result again after a definitive
     /// publication rejection, unless the result's facts change.
     #[serde(default = "hold_followup_interval_ms")]
     pub hold_followup_interval_ms: u64,

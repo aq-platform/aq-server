@@ -4026,6 +4026,102 @@
     {
       "cli": [
         "project",
+        "delete"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.delete",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:1153148abe37533c82b2e27b0762fb8bf305ee39af430dc946fb12932bfd7990",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why the project is deleted; recorded with who deleted it and when",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/delete"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:1153148abe37533c82b2e27b0762fb8bf305ee39af430dc946fb12932bfd7990",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why the project is deleted; recorded with who deleted it and when",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/delete"
+          }
+        }
+      },
+      "summary": "Delete a disabled project (owner or global supervisor): it leaves project.list, task.overview and the dashboard, and its project supervisor stops. Refused with typed blockers (project_enabled, live_attempts, held_attempts, pending_deliveries, open_operations) until none is left. Its task, result and audit history and its revisions stay readable by ID; the GitHub repository is never deleted. Retry with the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "disable"
       ],
       "grant": "project.admin",
@@ -4760,6 +4856,206 @@
         }
       },
       "summary": "Report that the provider refused a stored subscription login (refresh_token_reused or invalid_grant): the credential is marked needs_reload, shown in provider.accounts and the digest, and not selected until provider.credential.reload stores a newer login. Nothing is retried (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "pull-request",
+        "close"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.close",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/close"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/close"
+          }
+        }
+      },
+      "summary": "Close a pull request of the project's onboarded GitHub repository without merging it, with AQ's GitHub App; a close also takes it out of the merge queue. Give a reason: it is kept in the audit log and the receipt. An AQ publication the pull request backs is settled: its running pull request waits complete on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "pull-request",
+        "dequeue"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.dequeue",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/dequeue"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/dequeue"
+          }
+        }
+      },
+      "summary": "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
       }
@@ -9030,7 +9326,7 @@
           }
         }
       },
-      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "summary": "Recover a dispatched source import by transfer ID or import receipt ID",
       "target": {
         "rule": "own"
       }
@@ -9076,7 +9372,7 @@
           }
         }
       },
-      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
+      "summary": "Show source retention and the attempt's task hold by transfer ID or import receipt ID",
       "target": {
         "rule": "own"
       }
@@ -10982,7 +11278,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0928200865fb7da324c3e55a524a2f81a2f39241ee6f13aeed28e80c6894dabb",
+          "params_digest": "sha256:3305ac4637be2cdabc7efcd09d5af486744d8f175336730850d87abb33fa09d3",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.reopen"
           },
@@ -11002,7 +11298,7 @@
           }
         }
       },
-      "summary": "Make a completed or canceled task schedulable again, if it never had an attempt",
+      "summary": "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason",
       "target": {
         "rule": "subject"
       }
@@ -12498,6 +12794,101 @@
       "summary": "Stop a machine taking new work and let running attempts finish",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "slot",
+        "release"
+      ],
+      "grant": "worker.admin",
+      "kind": "mutation",
+      "name": "worker.slot.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-diagnostics/{node}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
+          }
+        }
+      },
+      "summary": "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
+      "target": {
+        "rule": "own"
       }
     },
     {

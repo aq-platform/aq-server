@@ -951,6 +951,8 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
         "result.delivery.correction.accept",
         "result.delivery.overlap.show",
         "result.delivery.overlap.accept",
+        "result.delivery.independent.show",
+        "result.delivery.independent.accept",
     ] {
         let c = r.get(name).unwrap();
         assert!(c.agent.is_none(), "no agent mutation capability is added");
@@ -1372,6 +1374,80 @@ fn credential_reload_command_reaches_owner_and_global_supervisor_with_its_operat
 }
 
 #[test]
+fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("project.delete").unwrap();
+    assert_eq!(command.kind, Kind::Mutation);
+    assert_eq!(command.grant, Some("project.admin"));
+    assert!(command.owner_only());
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert_eq!(
+        available(command, Some(Principal::Supervisor), None).is_ok(),
+        cfg!(feature = "supervisor_full_access")
+    );
+    // An agent is refused; a project supervisor reaches the owner bridge,
+    // which refuses the path (aq-supervisor-control `names_only`).
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    assert!(command.agent.is_none());
+    // aq_discover uses this discovery response through the host's commands tool.
+    for principal in [Principal::Owner, Principal::Supervisor, Principal::Agent] {
+        let discovered = registry.discovery(Some(principal), None, false);
+        assert_eq!(
+            discovered["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "project.delete"),
+            principal == Principal::Owner
+                || (principal == Principal::Supervisor && cfg!(feature = "supervisor_full_access")),
+            "{principal:?}"
+        );
+    }
+    let route = command.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/projects/{id}/delete")
+    );
+    if let Some(route) = command.supervisor {
+        assert_eq!(route.path, "/v1/supervisor/owner/api/projects/{id}/delete");
+    }
+    let schema = params_schema(&route, &BTreeMap::new(), command.name);
+    for key in ["project_id", "operation_id", "expected_revision", "reason"] {
+        assert!(
+            schema["required"].as_array().unwrap().contains(&json!(key)),
+            "{key}"
+        );
+    }
+    let project = Uuid::new_v4();
+    let params = json!({"project_id": project, "operation_id": Uuid::new_v4(),
+        "expected_revision": 2, "reason": "retired"});
+    let forwarded = command
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.uri, format!("/api/projects/{project}/delete"));
+    let mut body = params;
+    body.as_object_mut().unwrap().remove("project_id");
+    assert_eq!(forwarded.body, Some(body));
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        let generated = document(&registry, &BTreeMap::new());
+        let published: Value =
+            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
+                .unwrap();
+        let delete = |document: &Value| {
+            document["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|command| command["name"] == "project.delete")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(delete(&generated), delete(&published));
+    }
+}
+
+#[test]
 fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry
@@ -1388,6 +1464,52 @@ fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
         .forward(&route, &request(params.clone()), None)
         .unwrap();
     assert_eq!(forwarded.body, Some(params));
+}
+
+#[test]
+fn pull_request_interventions_reach_owner_and_global_supervisor_with_a_reason() {
+    let registry = Registry::new(&actions()).unwrap();
+    for (name, path) in [
+        ("pull_request.close", "/api/pull-requests/close"),
+        ("pull_request.dequeue", "/api/pull-requests/dequeue"),
+    ] {
+        let command = registry.get(name).unwrap();
+        assert_eq!(command.kind, Kind::Mutation);
+        assert!(command.owner_only(), "{name} is never granted to an agent");
+        assert!(available(command, Some(Principal::Owner), None).is_ok());
+        assert!(available(command, Some(Principal::Agent), None).is_err());
+        assert_eq!(
+            available(command, Some(Principal::Supervisor), None).is_ok(),
+            cfg!(feature = "supervisor_full_access")
+        );
+        let route = command.owner.unwrap();
+        assert_eq!((route.method, route.path), ("POST", path));
+        // The path names no project: the owner bridge refuses every project
+        // supervisor, so only the global supervisor reaches it.
+        assert!(!route.path.contains("projects"));
+        if let Some(route) = command.supervisor {
+            assert_eq!(route.path, format!("{OWNER_PREFIX}{path}"));
+        }
+        let schema = params_schema(&route, &BTreeMap::new(), name);
+        assert_eq!(
+            schema["required"],
+            json!(["operation_id", "project_id", "number", "reason"])
+        );
+        assert_eq!(schema["properties"]["reason"]["minLength"], 1);
+        // The outer operation ID and reason travel in the body.
+        let (operation, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut outer = request(json!({"project_id": project, "number": 615}));
+        outer.operation_id = Some(operation);
+        outer.reason = Some("duplicate of #614".into());
+        let forwarded = command.forward(&route, &outer, None).unwrap();
+        assert_eq!(
+            forwarded.body,
+            Some(
+                json!({"operation_id": operation, "project_id": project, "number": 615,
+                "reason": "duplicate of #614"})
+            )
+        );
+    }
 }
 
 #[test]

@@ -256,6 +256,7 @@ name = "aq-delivery"
 version = "0.1.0"
 dependencies = [
  "aq-admission 0.1.13",
+ "aq-agent-api",
  "aq-dashboard-contract",
  "aq-role-settings",
  "aq-worker-protocol",
@@ -265,6 +266,7 @@ dependencies = [
  "bytes",
  "chrono",
  "hex",
+ "hmac 0.12.1",
  "http",
  "http-body",
  "http-body-util",
@@ -1223,6 +1225,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.10.9",
  "sqlx",
  "sqlx-postgres",

@@ -2019,12 +2019,15 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
+        /// Whether the task's pull request was merged outside delivery.
+        pub merged: Mutex<bool>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
+                merged: Mutex::default(),
             }
         }
     }
@@ -2037,6 +2040,9 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
+        }
+        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
+            Ok(*self.merged.lock().unwrap())
         }
     }
 
@@ -3152,6 +3158,7 @@ mod delivery {
         use aq_server::playbooks::host_adapters::DeliveryOps;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod read_recovery;
+        mod retired_pr;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -3162,6 +3169,8 @@ mod delivery {
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
+            previous_pr: Mutex<Option<PullRequest>>,
+            comparisons: Mutex<usize>,
             mergeability: Mutex<Mergeability>,
             delete_unavailable: Mutex<bool>,
             merge_sha: Mutex<String>,
@@ -3218,7 +3227,7 @@ mod delivery {
                 _: &GitTarget,
                 reference: &str,
                 expected_old: Option<&str>,
-                _expected_source: Option<&str>,
+                expected_source: Option<&str>,
             ) -> std::result::Result<RefPublication, GitFailure> {
                 let lease = expected_old.unwrap_or("absent");
                 self.log
@@ -3233,7 +3242,8 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
-                Ok(RefPublication::Published { head: oid('a') })
+                let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
                 &self,
@@ -3297,16 +3307,41 @@ mod delivery {
                 self.log.lock().unwrap().push(format!("open {title}"));
                 Ok(pull(*self.pr_state.lock().unwrap()))
             }
+            async fn open_or_find_after(
+                &self,
+                repo: &GitHubRepository,
+                (head, base): (&str, &str),
+                (title, body): (&str, &str),
+                retired: &[u64],
+            ) -> GitHubResult<PullRequest> {
+                let previous = self.previous_pr.lock().unwrap().clone();
+                if let Some(previous) = previous {
+                    if !retired.contains(&previous.number) {
+                        return Ok(previous);
+                    }
+                    self.log.lock().unwrap().push(format!("open {title}"));
+                    return self.pull_request(repo, previous.number + 1).await;
+                }
+                self.open_or_find(repo, head, base, title, body).await
+            }
             async fn pull_request(
                 &self,
                 _: &GitHubRepository,
-                _: u64,
+                number: u64,
             ) -> GitHubResult<PullRequest> {
+                let mut current = pull(*self.pr_state.lock().unwrap());
+                if let Some(previous) = self.previous_pr.lock().unwrap().as_ref() {
+                    if previous.number == number {
+                        return Ok(previous.clone());
+                    }
+                    current.number = previous.number + 1;
+                    current.url = format!("https://example.test/pr/{}", current.number);
+                }
                 Ok(PullRequest {
                     mergeability: *self.mergeability.lock().unwrap(),
                     head_sha: self.pr_head.lock().unwrap().clone(),
                     base_sha: self.pr_base.lock().unwrap().clone(),
-                    ..pull(*self.pr_state.lock().unwrap())
+                    ..current
                 })
             }
             async fn checks(
@@ -3382,6 +3417,18 @@ mod delivery {
                     CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
                     ComparedCommitMetadata,
                 };
+                *self.comparisons.lock().unwrap() += 1;
+                if self.previous_pr.lock().unwrap().is_some()
+                    && base == oid('e')
+                    && head == oid('a')
+                {
+                    return Ok(CommitComparison {
+                        ahead_by: 0,
+                        behind_by: 2,
+                        merge_base_commit: CommitOid { sha: head.into() },
+                        commits: vec![],
+                    });
+                }
                 if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
                     return Err(aq_delivery::github::GitHubApiError::Unconfigured);
                 }
@@ -3486,6 +3533,8 @@ mod delivery {
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
+                previous_pr: Mutex::default(),
+                comparisons: Mutex::default(),
                 mergeability: Mutex::new(Mergeability::Clean),
                 delete_unavailable: Mutex::new(false),
                 merge_sha: Mutex::new(oid('d')),

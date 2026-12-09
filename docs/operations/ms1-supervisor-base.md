@@ -5,9 +5,14 @@ protected `refs/heads/main` push to `aq-platform/aq-server`. Both builds check
 out the full push SHA and use the production `CARGO_FEATURES` from the workflow.
 Once both builds succeed, CI pulls their reported digests, checks the revision
 and feature labels, checks the server state format, and runs an offline MCP ping
-and `aq-playbooks --help` in the base. The publishing job signs the receipt
-by digest with its GitHub Actions Sigstore identity. The job summary records
-both image digests, the features and the digest of the signed receipt.
+and `aq-playbooks --help` in the base. Before signing, the publishing job
+builds `Dockerfile.supervisor-fleet` from the pulled base digest with a fixture
+for the host-owned Claude executable. `verify-fleet` checks the base layers,
+launch configuration, both executable checksums and behavior, and the fixture
+checksum under the fleet's native UID. The qualification below checks the
+installed native closure on MS1. The publishing job signs the receipt by digest
+with its GitHub Actions Sigstore identity. The job summary records both image
+digests, the features and the digest of the signed receipt.
 
 The server remains at `ghcr.io/aq-platform/aq-server:sha-<full SHA>`. The
 supervisor's `ghcr.io/aq-platform/aq-supervisor-host:sha-<full SHA>` is an OCI

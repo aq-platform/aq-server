@@ -14,6 +14,7 @@ pub const FORMAT: u32 = 157;
 /// A binding change requires a new source admission.
 pub const HOLD: &str = "replacement_project_revision_changed";
 pub const UNPUBLISHED_HOLD: &str = "replacement_after_unpublished_delivery_needs_new_source";
+pub const UNRETAINED_COMPLETION: &str = "unretained_completion";
 
 pub fn supports(code: &str) -> bool {
     matches!(code, HOLD | UNPUBLISHED_HOLD)
@@ -33,7 +34,7 @@ pub struct FreshStart {
 
 impl FreshStart {
     fn valid(&self) -> bool {
-        supports(&self.hold_code)
+        (supports(&self.hold_code) || self.hold_code == UNRETAINED_COMPLETION)
             && holds::valid_owner_reason(&self.reason)
             && !self.actor.is_empty()
             && self.recorded_at_ms > 0

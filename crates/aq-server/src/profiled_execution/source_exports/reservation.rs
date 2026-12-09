@@ -118,8 +118,8 @@ pub(in crate::profiled_execution) async fn reserve_with_observation(
     // made while every bulk slot is busy stays pending, charged, until it is
     // reconciled (2026-12-07: 15 such reservations held a project).
     if runtime.bulk().available_permits() == 0 {
-        return Err(AppError::UpdatesUnavailable(
-            "source export capacity busy; no reservation made".into(),
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::ExportCapacityBusy,
         ));
     }
     if let Some(observation) = observation {

@@ -155,6 +155,15 @@ async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repai
     poll(&mock, current.clone(), retargeted, runs(&[]));
     assert!(poll_result(&delivery, 7, &sha('a')).await.is_none());
 
+    // A different head merged between the two reads. This wait is over.
+    let merged = pull(
+        7,
+        json!({"state":"closed","merged":true,"head":{"ref":format!("aq/{TASK}"),"sha":sha('b')}}),
+    );
+    poll(&mock, current.clone(), merged, runs(&[]));
+    let closed = poll_result(&delivery, 7, &sha('a')).await.unwrap();
+    assert_eq!((closed.outcome, closed.diagnostic), ("closed", None));
+
     let advanced = pull(7, json!({"base": {"ref": "main", "sha": sha('d')}}));
     poll(
         &mock,

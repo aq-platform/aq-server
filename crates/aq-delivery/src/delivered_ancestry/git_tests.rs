@@ -489,3 +489,27 @@ fn later_edits_name_each_ambiguous_path_and_a_revert_decides() {
         LaterEdits::Unreadable { .. }
     ));
 }
+
+#[test]
+fn alternate_review_refuses_overlapping_paths_that_cannot_be_named_exactly() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let repo = Repo::new();
+    let write = |content: &str| {
+        for name in [b"raw-\xff", b"raw-\xfe"] {
+            std::fs::write(repo.path().join(OsStr::from_bytes(name)), content).unwrap();
+        }
+        repo.commit()
+    };
+    let base = write("one\n");
+    let head = write("two\n");
+    let main = write("three\n");
+    let [(original, later), _] = repo.patches(&base, &head, &main);
+    assert_eq!(
+        later_edits(&original, &later),
+        LaterEdits::Unreadable {
+            path: None,
+            why: "an overlapping path is not valid UTF-8",
+        }
+    );
+}

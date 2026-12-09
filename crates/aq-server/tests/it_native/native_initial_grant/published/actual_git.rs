@@ -53,6 +53,17 @@ async fn rpc(socket: &Path, repo: Uuid, operation: &str, params: Value) -> Value
     assert_eq!(response["ok"], true, "{response}");
     response["result"].clone()
 }
+
+async fn wait_for_git(process: &mut tokio::process::Child, socket: &Path) {
+    for _ in 0..200 {
+        if tokio::net::UnixStream::connect(socket).await.is_ok() {
+            return;
+        }
+        assert!(process.try_wait().unwrap().is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("aq-git did not accept connections at {}", socket.display());
+}
 struct Actual {
     prepared: Prepared,
     process: tokio::process::Child,
@@ -99,14 +110,7 @@ async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
     .stdout(Stdio::null())
     .spawn()
     .unwrap();
-    for _ in 0..200 {
-        if socket.exists() {
-            break;
-        }
-        assert!(process.try_wait().unwrap().is_none());
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(socket.exists());
+    wait_for_git(&mut process, &socket).await;
     let repo = case.env.frozen.project.binding.repository_id;
     let mut binding = json!({"identity":"native-real-git-fixture","mode":"central","remote_url":seed,"allow_file_transport":true,"allowed_refs":["refs/heads/main"],"allowed_targets":["refs/heads/main"]});
     if task_prefix {

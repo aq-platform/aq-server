@@ -505,12 +505,15 @@ async fn supervisor_recovery() {
     assert_eq!(c.original_report().await, original);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
     assert!(!env.holds_task().await);
-    assert!(
+    let cleared =
         aq_swarm::admission::read(&mut c.pool.acquire().await.unwrap(), &[project], now, true)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .pop()
+            .unwrap();
+    assert_eq!(cleared.project.artifacts_needed, 0);
+    assert_eq!(cleared.server.artifacts_needed, 0);
+    assert!(cleared.candidates.is_empty());
 
     let (status, offered) = tokio::time::timeout(
         std::time::Duration::from_secs(10),

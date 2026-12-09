@@ -117,9 +117,11 @@ impl<'a> ActionOwner<'a> {
 }
 fn outcome(error: Error) -> Outcome {
     existing::disposition(match error {
-        Error::Invalid | Error::Forbidden | Error::DeadlineExpired | Error::DeadlineElapsed => {
-            Disposition::Rejected
-        }
+        Error::Invalid
+        | Error::Forbidden
+        | Error::DeadlineExpired
+        | Error::DeadlineElapsed
+        | Error::RollbackUnavailable(_) => Disposition::Rejected,
         Error::Conflict | Error::Fenced => Disposition::Conflict,
         Error::Overloaded | Error::Unknown => Disposition::Unknown,
     })
@@ -423,6 +425,10 @@ impl<const ROLLBACK: bool> ActionKind for UpdateBinding<ROLLBACK> {
             Ok(_) => changed(&self.0, &p.binding, &op).await,
             // No recorded revision to roll back to.
             Err(Error::Conflict) if ROLLBACK => rejected(),
+            // The recorded target can no longer be restored; nothing changed.
+            Err(Error::RollbackUnavailable(_)) => {
+                Outcome::refused("playbook_rollback_target_unavailable")
+            }
             Err(e) => outcome(e),
         }
     }

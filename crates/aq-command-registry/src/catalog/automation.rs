@@ -284,7 +284,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "source.transfer.show",
         "dashboard.read",
         TargetRule::Own,
-        "Show one source transfer's Server receipt and its attempt's current task hold",
+        "Show source retention and the attempt's task hold by transfer ID or import receipt ID",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project}/source-transfers/{transfer}",
@@ -293,7 +293,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.transfer.reconcile",
         "attempt.control",
-        "Recover one dispatched source import from its completed central Git operation and active retention",
+        "Recover a dispatched source import by transfer ID or import receipt ID",
         Route {
             method: "POST",
             ..Route::get(

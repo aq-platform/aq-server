@@ -140,6 +140,9 @@ pub enum Fit {
     Updated,
     /// A named PR on another branch carried the retained commit into main.
     AlternateBranch,
+    /// The task branch's own pull request merged at another head. Nothing
+    /// compared the merged change with the retained one ([`task_branch_merge`]).
+    TaskBranch,
 }
 
 /// A verified external merge of the exact retained result.
@@ -203,6 +206,27 @@ pub async fn verify(
         }
         Err((reason, detail)) => refused(reason, detail),
     }
+}
+
+/// The task branch's own pull request, merged into the protected base. A
+/// head other than the retained one is accepted as [`Fit::TaskBranch`]
+/// without proof that the retained change survived: whoever merged the
+/// task's pull request decided what the task delivers. For an expired
+/// delivery hold, which must not send merged work back to an agent.
+pub async fn task_branch_merge(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    id: &Identity,
+) -> Result<Verdict> {
+    Ok(match find(delivery, target, id, None).await? {
+        Verdict::Merged(mut merged) => {
+            if merged.pull_request_head != id.head {
+                merged.fit = Fit::TaskBranch;
+            }
+            Verdict::Merged(merged)
+        }
+        refusal => refusal,
+    })
 }
 
 /// Observe the scoped protected merge. Callers must prove which change it delivered.

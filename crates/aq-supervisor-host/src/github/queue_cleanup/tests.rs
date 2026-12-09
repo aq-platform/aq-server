@@ -484,3 +484,225 @@ async fn database_retains_one_intent_per_run_attempt_and_terminal_evidence() {
     assert_eq!(saved["normal"]["request_id"], "test-receipt");
     assert_eq!(saved["terminal"]["conclusion"], "cancelled");
 }
+
+// Responses recorded from api.github.com for aq-platform/aq-server on
+// 2026-12-09, when gh queue-cleanup refused with "malformed GitHub inventory":
+// run 48237296995 (pr-628, base 4d01703a) was left after #628 was removed
+// from the queue, and run 48238957467 (pr-627) was still queued. The run was
+// recorded after it was cancelled, so the inventory restores its in-progress
+// state. GraphQL needs a credential, so its page is built from the recorded
+// refs. The comparison of the obsolete run against the live queue head holds
+// patches with escaped source such as `token: format!(\"...`, which the
+// line-based credential scrubber cut into invalid JSON.
+mod recorded {
+    use super::*;
+    use crate::{
+        github::{execute_as, execute_raw},
+        subscription::Identity,
+    };
+
+    const REPO: &str = "aq-platform/aq-server";
+    const OBSOLETE: u64 = 48237296995;
+    const CANDIDATE: &str = "b68ef3093c23729f38e44a3986bc6356196c861d";
+    const QUEUE_HEAD: &str = "304f5fb02d0e10806a4c7ef9c5dac5c61fbf927b";
+    const MAIN_HEAD: &str = "4d01703a020614161d05bfad3bea51d7c10ddd2c";
+    const RUN: &str = include_str!("fixtures/run-48237296995.json");
+    const RUNS: &str = include_str!("fixtures/runs-in_progress.json");
+    const REFS: &str = include_str!("fixtures/matching-refs.json");
+    const COMPARE_QUEUE: &str = include_str!("fixtures/compare-b68ef309-304f5fb0.json");
+    const COMPARE_MAIN: &str = include_str!("fixtures/compare-b68ef309-4d01703a.json");
+
+    fn obsolete_in_progress() -> Value {
+        let mut run: Value = serde_json::from_str(RUN).unwrap();
+        run["status"] = json!("in_progress");
+        run["conclusion"] = Value::Null;
+        run
+    }
+
+    /// Serves the recorded bodies through the proxy's real child-process
+    /// path: `cat` of a file stands in for `gh api --include`.
+    struct Recorded {
+        dir: tempfile::TempDir,
+        old_scrub: bool,
+        cancelled: Mutex<bool>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Recorded {
+        fn new(old_scrub: bool) -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                old_scrub,
+                cancelled: Mutex::new(false),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn body(&self, method: &str, path: &str) -> (u16, String) {
+            let runs = format!("repos/{REPO}/actions/runs");
+            if path == "graphql" {
+                let refs: Value = serde_json::from_str(REFS).unwrap();
+                let mut nodes = vec![json!({"name":"main","target":{"oid":MAIN_HEAD}})];
+                for entry in refs.as_array().unwrap() {
+                    let name = entry["ref"].as_str().unwrap().strip_prefix("refs/heads/");
+                    nodes.push(json!({"name":name,"target":{"oid":entry["object"]["sha"]}}));
+                }
+                let id = obsolete_in_progress()["repository"]["id"].clone();
+                let page = json!({"data":{"repository":{
+                    "databaseId":id,"nameWithOwner":REPO,"defaultBranchRef":{"name":"main"},
+                    "refs":{"totalCount":nodes.len(),"nodes":nodes,
+                        "pageInfo":{"hasNextPage":false,"endCursor":null}},
+                }}});
+                (200, page.to_string())
+            } else if path.ends_with("/git/matching-refs/heads/gh-readonly-queue") {
+                (200, REFS.into())
+            } else if let Some(query) = path.strip_prefix(&format!("{runs}?")) {
+                if !query.contains("status=in_progress") {
+                    return (200, json!({"total_count":0,"workflow_runs":[]}).to_string());
+                }
+                let mut page: Value = serde_json::from_str(RUNS).unwrap();
+                page["workflow_runs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, obsolete_in_progress());
+                page["total_count"] = json!(2);
+                (200, page.to_string())
+            } else if path == format!("repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1")
+            {
+                (200, COMPARE_QUEUE.into())
+            } else if path == format!("repos/{REPO}/compare/{CANDIDATE}...{MAIN_HEAD}?per_page=1") {
+                (200, COMPARE_MAIN.into())
+            } else if path == format!("{runs}/{OBSOLETE}/cancel") {
+                assert_eq!(method, "POST");
+                *self.cancelled.lock().unwrap() = true;
+                (202, String::new())
+            } else if path == format!("{runs}/{OBSOLETE}")
+                || path == format!("{runs}/{OBSOLETE}/attempts/1")
+            {
+                if *self.cancelled.lock().unwrap() {
+                    (200, RUN.into())
+                } else {
+                    (200, obsolete_in_progress().to_string())
+                }
+            } else {
+                panic!("unexpected GitHub API call {method} {path}")
+            }
+        }
+    }
+
+    impl Gh for Recorded {
+        async fn call(&self, args: Vec<String>) -> Result<Reply> {
+            let (method, path) = (&args[5], &args[8]);
+            self.calls.lock().unwrap().push(format!("{method} {path}"));
+            let (status, body) = self.body(method, path);
+            let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
+            let file = self.dir.path().join("reply");
+            std::fs::write(
+                &file,
+                format!("HTTP/2.0 {status} OK\r\nDate: {date}\r\n\r\n{body}"),
+            )
+            .unwrap();
+            let args = [file.to_string_lossy().into_owned()];
+            let cat = Path::new("/bin/cat");
+            let token = "unused-test-token";
+            if self.old_scrub {
+                execute_as(cat, &args, token, Identity::current(), None).await
+            } else {
+                // The same call `Proxy` makes.
+                execute_raw(cat, &args, token, Identity::current(), None).await
+            }
+        }
+    }
+
+    fn forge(old_scrub: bool) -> Forge<Recorded> {
+        Forge {
+            gh: Recorded::new(old_scrub),
+            repo: REPO.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_obsolete_merge_group_run_is_cancelled() {
+        let forge = forge(false);
+        let journal = History::default();
+        let result = scan(&forge, &journal, false).await.unwrap();
+        assert_eq!(result["base"], "main");
+        let runs = result["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{result}");
+        assert_eq!(runs[0]["run_id"], OBSOLETE);
+        assert_eq!(runs[0]["cancellation"]["receipt"]["status"], 202);
+        assert_eq!(runs[0]["conclusion"], "cancelled");
+        assert_eq!(runs[1]["run_id"], 48238957467_u64);
+        assert_eq!(runs[1]["state"], "advertised_ref");
+        let calls = forge.gh.calls.lock().unwrap();
+        assert!(calls.contains(&format!(
+            "GET repos/{REPO}/compare/{CANDIDATE}...{QUEUE_HEAD}?per_page=1"
+        )));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.ends_with("/cancel"))
+                .collect::<Vec<_>>(),
+            [&format!("POST repos/{REPO}/actions/runs/{OBSOLETE}/cancel")]
+        );
+        let row = journal.0.lock().unwrap().values().next().unwrap().clone();
+        assert_eq!(
+            row["normal_evidence"]["absent_branch"],
+            obsolete_in_progress()["head_branch"]
+        );
+    }
+
+    // The root cause: the generic scrubber turned the recorded comparison into
+    // invalid JSON. The refusal now names the response and the field.
+    #[tokio::test]
+    async fn scrubbed_recorded_comparison_was_the_malformed_inventory() {
+        let error = scan(&forge(true), &History::default(), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!(
+                "malformed GitHub comparison {CANDIDATE}...{QUEUE_HEAD}: invalid JSON at `files` (line 420, column 2055)"
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn refusals_name_the_field_without_its_value() {
+        let http = |body: &str| {
+            forge::Http::from_reply(Reply {
+                stdout: format!("HTTP/2.0 200 OK\n\n{body}"),
+                stderr: String::new(),
+                code: 0,
+            })
+            .unwrap()
+        };
+        let mut run = obsolete_in_progress();
+        run["run_attempt"] = json!("private-value");
+        let error = http(&run.to_string())
+            .decode::<Run>("workflow run 1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("malformed GitHub workflow run 1: unexpected value at `run_attempt`"),
+            "{error}"
+        );
+        assert!(!error.contains("private-value"), "{error}");
+        run["run_attempt"] = json!(1);
+        run.as_object_mut().unwrap().remove("head_sha");
+        let error = http(&run.to_string())
+            .decode::<Run>("workflow run 1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("malformed GitHub workflow run 1: missing field `head_sha` at"),
+            "{error}"
+        );
+        let error = http(r#"{"total_count":1,"workflow_runs":[{"id":1}"#)
+            .decode::<Value>("workflow run inventory")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("truncated JSON"), "{error}");
+    }
+}

@@ -583,6 +583,11 @@ impl GitHubAdapter for GitHubApp {
         closed.pull()
     }
 
+    async fn dequeue(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
+        let s = Session::new(self, repo).await?;
+        queue::dequeue(&s, repo, pr_number(pr)?).await
+    }
+
     async fn branch_head(
         &self,
         repo: &GitHubRepository,

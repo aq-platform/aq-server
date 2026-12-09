@@ -133,6 +133,16 @@ async fn ask(e: &Env, signoff: questions::Signoff) -> (Uuid, Uuid, Value) {
     (id("decision_id"), id("wait_id"), asked)
 }
 
+async fn ask_legacy(e: &Env, signoff: questions::Signoff) -> (Uuid, Uuid, Value) {
+    let (decision, wait, asked) = ask(e, signoff).await;
+    sqlx::query("UPDATE question_decisions SET options=NULL WHERE decision_id=$1")
+        .bind(decision)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    (decision, wait, asked)
+}
+
 /// Comment on `report` at `revision` (the checkpoint's by default).
 async fn comment_on(e: &Env, (report, revision): (Uuid, &str), via: Via, body: &str) -> Uuid {
     let version: i64 = sqlx::query_scalar(
@@ -290,12 +300,9 @@ async fn owner_comment_approves_the_checkpoint_and_releases_the_wait_without_ano
     );
     let answered = question_state(&e, decision).await;
     assert_eq!(answered["state"], "answered");
-    assert!(
-        answered["answer"]
-            .as_str()
-            .unwrap()
-            .contains("Looks good to me!")
-    );
+    assert_eq!(answered["selected_option_id"], "approve");
+    assert_eq!(answered["answer"], "Approve");
+    assert!(wakes[0].contains("Checkpoint action: approve."));
     assert_eq!(
         answered["checkpoint"]["comment_answer"]["outcome"],
         "approved"
@@ -335,7 +342,7 @@ async fn owner_comment_approves_the_checkpoint_and_releases_the_wait_without_ano
         "question.answer",
         decision,
         "1",
-        json!({"operation_id":op,"expected_revision":"1","answer":"Approved"}),
+        json!({"operation_id":op,"expected_revision":"1","option_id":"approve"}),
     );
     let (_, out) = send(&e.app, "POST", "/api/v1/actions", Via::Browser, button).await;
     assert_eq!(out["data"]["disposition"], "conflict", "{out}");
@@ -351,7 +358,7 @@ async fn comment_decisions_check_origin_revision_freshness_and_intent() {
     // Feedback written before the checkpoint existed is not fresh.
     let early = comment(&e, Via::Browser, "LGTM").await;
     e.f().time.store((NOW + 1_000) as i64, Ordering::SeqCst);
-    let (decision, _, _) = ask(&e, questions::Signoff::Comment).await;
+    let (decision, _, _) = ask_legacy(&e, questions::Signoff::Comment).await;
     let state = &e.f().state;
     let supervisor = e.supervisor();
     let refused = |d| async move {
@@ -526,6 +533,13 @@ async fn comment_decisions_check_origin_revision_freshness_and_intent() {
         "{answer}"
     );
     assert!(answer.contains("Please fix the header first."), "{answer}");
+    let wake: String = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE starts_with(body, 'Checkpoint answer recorded')",
+    )
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert!(wake.contains("Checkpoint action: request_changes."));
     assert_eq!(
         answered["checkpoint"]["comment_answer"]["outcome"],
         "changes_requested"
@@ -543,7 +557,7 @@ async fn comment_decisions_check_origin_revision_freshness_and_intent() {
 #[tokio::test]
 async fn explicit_signoff_and_ordinary_questions_stay_with_the_owner() {
     let e = env().await;
-    let (decision, _, asked) = ask(&e, questions::Signoff::Explicit).await;
+    let (decision, _, asked) = ask_legacy(&e, questions::Signoff::Explicit).await;
     assert_eq!(asked["checkpoint"]["signoff"], "explicit");
     let said = comment(&e, Via::Browser, "Looks good to me!").await;
     let notice = &notices(&e, decision).await[0];
@@ -669,7 +683,7 @@ async fn queued_feedback_survives_restart_and_concurrent_answers_record_one() {
         "question.answer",
         decision,
         "1",
-        json!({"operation_id":op,"expected_revision":"1","answer":"Approved"}),
+        json!({"operation_id":op,"expected_revision":"1","option_id":"approve"}),
     );
     let approve = req(decision, said, Outcome::Approve);
     let second = req(decision, said, Outcome::Approve);

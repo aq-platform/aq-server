@@ -4,6 +4,7 @@
 use super::login_refresh::HeadSource;
 use crate::intelligence::config::LoadedRegistry;
 use aq_admission::{MaterialLease, SessionIdentity};
+use aq_selection::harness_catalog::OpenCodeRoute;
 use uuid::Uuid;
 
 pub use aq_intelligence_config::material::{MaterialError, ProtectedMaterial};
@@ -64,6 +65,21 @@ pub fn read_for_lease_from(
 
 pub(crate) use aq_intelligence_config::material::provisioning_bindings;
 pub(crate) use aq_login_store::source_or_configured;
+
+/// The worker derives the material kind from the sealed route. The schema-1
+/// lease carries the same model-authentication purpose for all three routes.
+pub(super) fn validate_opencode_material(
+    route: OpenCodeRoute,
+    versioned: bool,
+    bytes: &[u8],
+) -> Result<(), MaterialError> {
+    let login = aq_login_store::opencode_chatgpt_auth::valid(bytes);
+    let allowed = match route {
+        OpenCodeRoute::Subscription => versioned && login,
+        OpenCodeRoute::ResponsesProxy | OpenCodeRoute::Ollama => !login,
+    };
+    allowed.then_some(()).ok_or(MaterialError::Scope)
+}
 
 #[cfg(test)]
 mod tests {

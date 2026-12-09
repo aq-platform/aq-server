@@ -1,5 +1,6 @@
 //! Review delivery on protected main after a corrected revision, alternate-branch integration,
 //! or a fast-forward with overlapping edits.
+use super::super::managed_review;
 use super::*;
 use crate::{
     playbooks::host_adapters::{DeliveryOps, ServerDelivery},
@@ -10,10 +11,11 @@ use aq_delivery::{
     commands::{DeliveryTarget, GitTarget, onboarded_target},
     external_merge::CentralLineage,
     github::GitHubApp,
+    host_ci::VerifiedReceipt,
     local_integration::{self as ci, CiCommand},
     main_sync::{self, Scope},
     retained_publication::{self as publication, Identity},
-    reviewed_revision::{self, Candidate},
+    reviewed_revision::{self, Candidate, OverlapChecks},
 };
 use axum::extract::DefaultBodyLimit;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -54,12 +56,32 @@ struct Review {
 #[derive(PartialEq, Eq)]
 struct Frozen {
     project_revision: u64,
-    target: DeliveryTarget,
+    target: Target,
+    host_ci: Option<VerifiedReceipt>,
     head: String,
     retention_handle: Uuid,
     base: String,
     assignment_generation: u64,
     criteria_digest: Option<String>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum Target {
+    Onboarded(DeliveryTarget),
+    Managed {
+        git: GitTarget,
+        default_branch: String,
+    },
+}
+
+impl Target {
+    fn git(&self) -> &GitTarget {
+        match self {
+            Self::Onboarded(target) => &target.git,
+            Self::Managed { git, .. } => git,
+        }
+    }
 }
 
 pub(super) fn routes() -> Router<AppState> {
@@ -96,20 +118,21 @@ async fn inspect(
 ) -> Result<Json<Value>> {
     let _permit = budget.try_acquire().map_err(|_| AppError::Busy)?;
     let actor = ActorPin::observe(&state, &user).await?;
-    let id = identity(&state, &user, &key, q.repository_id).await?;
+    authorize(&state, &user, &key).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let (id, managed) = identity(&state, &mut tx, &key, q.repository_id).await?;
     if let Some(receipt) = reviewed_revision::receipt(&mut tx, id.report_id)
         .await
         .map_err(delivery_error)?
     {
-        match_kind(kind, &receipt)?;
+        match_receipt(kind, &receipt, &id, managed)?;
         actor.fence(&mut tx).await?;
         return Ok(Json(
             json!({"receipt":receipt,"settlement":status(&mut tx, id.report_id).await?}),
         ));
     }
-    let (_, r) = super::merged::eligible(&state, &mut tx, &id).await?;
-    let frozen = freeze(&state, &mut tx, &id, &r, kind).await?;
+    let r = eligible(&state, &mut tx, &id, managed).await?;
+    let frozen = freeze(&state, &mut tx, &id, &r, kind, managed).await?;
     tx.rollback().await.map_err(db)?;
     let (candidate, basis) = observe(&state, &id, &r, &frozen).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
@@ -146,7 +169,10 @@ async fn accept(
     if (kind == Kind::Overlap) != q.reviewed_paths.is_some() {
         return Err(refused("an overlap review requires explicit path evidence"));
     }
-    let id = identity(&state, &user, &key, q.repository_id).await?;
+    authorize(&state, &user, &key).await?;
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let (id, managed) = identity(&state, &mut tx, &key, q.repository_id).await?;
+    tx.rollback().await.map_err(db)?;
     let actor = ActorPin::observe(&state, &user).await?;
     let reviewer = match aq_supervisor_control::read::acting_supervisor() {
         Some(supervisor) => {
@@ -155,7 +181,16 @@ async fn accept(
         None => json!({"kind":"owner","id":actor.id()}),
     };
     let request = digest(&json!({"identity":id,"reviewer":reviewer,"review":q}))?;
-    let receipt = retain(&state, &actor, &id, &q, &reviewer, &request, kind).await?;
+    let receipt = retain(
+        &state,
+        &actor,
+        (&id, managed),
+        &q,
+        &reviewer,
+        &request,
+        kind,
+    )
+    .await?;
     let settlement =
         super::super::settlement::complete_reviewed_revision(&state, id.report_id, q.operation_id)
             .await?;
@@ -184,7 +219,7 @@ async fn accept(
     ))
 }
 
-async fn identity(state: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
+async fn authorize(state: &AppState, user: &User, key: &Key) -> Result<()> {
     if aq_supervisor_control::read::acting_supervisor()
         .and_then(|s| s.project_id)
         .is_some_and(|project| project != key.0)
@@ -193,14 +228,60 @@ async fn identity(state: &AppState, user: &User, key: &Key, repo: Uuid) -> Resul
             "supervisor is outside the project scope".into(),
         ));
     }
-    super::publication::identity(state, user, key, repo).await
+    super::publication::authorize(state, user, key).await
 }
 
-fn match_kind(kind: Kind, receipt: &Value) -> Result<()> {
+async fn identity(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    key: &Key,
+    repo: Uuid,
+) -> Result<(Identity, bool)> {
+    match publication::identity(&mut **tx, key.0, key.1, &key.2, repo).await {
+        Ok(id) => Ok((id, false)),
+        Err(DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
+            let r = super::super::results::load_locked(state, tx, key.1).await?;
+            let id = managed_review::identity(tx, &r, key.0, repo, &key.2).await?;
+            Ok((id, true))
+        }
+        Err(error) => Err(super::publication::error(error)),
+    }
+}
+
+async fn eligible(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    id: &Identity,
+    managed: bool,
+) -> Result<RecordedResult> {
+    if !managed {
+        return super::merged::eligible(state, tx, id).await.map(|(_, r)| r);
+    }
+    let r = super::super::results::load_locked(state, tx, id.report_id).await?;
+    if managed_review::identity(tx, &r, id.project_id, id.repository_id, &id.revision).await? != *id
+    {
+        return Err(refused(
+            "the retained result head or source receipt changed",
+        ));
+    }
+    super::merged::eligible_attempt(tx, id).await?;
+    managed_review::unsettled_source(tx, id).await?;
+    Ok(r)
+}
+
+fn match_receipt(kind: Kind, receipt: &Value, id: &Identity, managed: bool) -> Result<()> {
     if (kind == Kind::Overlap)
         != (receipt["basis"]["integration"]["kind"] == "fast_forward_overlap")
     {
         return Err(refused("a different kind of review was already recorded"));
+    }
+    if managed
+        != receipt["basis"]["integration"]
+            .get("host_ci_receipt")
+            .is_some()
+        || (managed && receipt["basis"]["identity"] != json!(id))
+    {
+        return Err(refused("the review belongs to another retained result"));
     }
     Ok(())
 }
@@ -220,7 +301,7 @@ async fn status(tx: &mut Transaction<'_, Postgres>, report: Uuid) -> Result<Opti
 async fn retain(
     state: &AppState,
     actor: &ActorPin,
-    id: &Identity,
+    (id, managed): (&Identity, bool),
     q: &Review,
     reviewer: &Value,
     request: &str,
@@ -229,13 +310,13 @@ async fn retain(
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     super::super::results::load_locked(state, &mut tx, id.report_id).await?;
     if let Some(receipt) = prior(&mut tx, id.report_id, request).await? {
-        match_kind(kind, &receipt)?;
+        match_receipt(kind, &receipt, id, managed)?;
         actor.fence(&mut tx).await?;
         return Ok(receipt);
     }
-    let (_, r) = super::merged::eligible(state, &mut tx, id).await?;
+    let r = eligible(state, &mut tx, id, managed).await?;
     validate_review(&r, q)?;
-    let frozen = freeze(state, &mut tx, id, &r, kind).await?;
+    let frozen = freeze(state, &mut tx, id, &r, kind, managed).await?;
     tx.rollback().await.map_err(db)?;
     let (_, basis) = observe(state, id, &r, &frozen).await?;
     if digest(&basis)? != q.review_digest {
@@ -251,7 +332,7 @@ async fn retain(
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     super::super::results::load_locked(state, &mut tx, id.report_id).await?;
     if let Some(receipt) = prior(&mut tx, id.report_id, request).await? {
-        match_kind(kind, &receipt)?;
+        match_receipt(kind, &receipt, id, managed)?;
         actor.fence(&mut tx).await?;
         return Ok(receipt);
     }
@@ -261,8 +342,8 @@ async fn retain(
     publication::lock_publication(&mut tx, id.report_id)
         .await
         .map_err(db)?;
-    let (_, r) = super::merged::eligible(state, &mut tx, id).await?;
-    if freeze(state, &mut tx, id, &r, kind).await? != frozen {
+    let r = eligible(state, &mut tx, id, managed).await?;
+    if freeze(state, &mut tx, id, &r, kind, managed).await? != frozen {
         return Err(refused(
             "the delivery target, assignment or synced main changed",
         ));
@@ -467,6 +548,7 @@ async fn freeze(
     id: &Identity,
     r: &RecordedResult,
     kind: Kind,
+    managed: bool,
 ) -> Result<Frozen> {
     let project = crate::project_bindings::current_locked(tx, id.project_id).await?;
     let binding = project.binding;
@@ -483,26 +565,40 @@ async fn freeze(
         repository_id: id.repository_id,
         binding_generation: id.binding_generation,
     };
-    let target = onboarded_target(&state.store.pool, id.project_id, git)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| refused("the project has no onboarded delivery target"))?;
-    let reference = format!("refs/heads/{}", target.default_branch);
-    let scope = Scope::new(
-        id.project_id,
-        id.repository_id,
-        id.binding_generation,
-        &reference,
-    );
-    if kind == Kind::Overlap {
-        if !binding
-            .publication
-            .is_some_and(|p| p.mode == PublicationMode::FastForward && p.target == reference)
+    let (target, scope) = if managed {
+        let scope = managed_review::scope(tx, id, &binding, r.spec.task.workspace_id).await?;
+        let default_branch = scope.reference["refs/heads/".len()..].to_owned();
+        (
+            Target::Managed {
+                git,
+                default_branch,
+            },
+            scope,
+        )
+    } else {
+        let target = onboarded_target(&state.store.pool, id.project_id, git)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| refused("the project has no onboarded delivery target"))?;
+        let reference = format!("refs/heads/{}", target.default_branch);
+        if kind == Kind::Overlap
+            && !binding
+                .publication
+                .is_some_and(|p| p.mode == PublicationMode::FastForward && p.target == reference)
         {
             return Err(refused(
                 "the project must fast-forward its onboarded default branch",
             ));
         }
+        let scope = Scope::new(
+            id.project_id,
+            id.repository_id,
+            id.binding_generation,
+            &reference,
+        );
+        (Target::Onboarded(target), scope)
+    };
+    if kind == Kind::Overlap {
         if !matches!(
             r.report.outcome,
             aq_admission::transport::ProcessOutcome::Success
@@ -527,6 +623,13 @@ async fn freeze(
                 .ok_or_else(|| refused("the task's source base is unavailable"))?,
             None,
         ),
+        Kind::Overlap if managed => (
+            aq_machine_control::lineage_base(tx, id.task_id, &r.spec.source.resolved_object.hex)
+                .await?
+                .filter(|base| base != &id.head)
+                .ok_or_else(|| refused("the retained source base is unavailable or unchanged"))?,
+            Some(digest(&json!(r.outcome.acceptance_criteria))?),
+        ),
         Kind::Overlap => {
             let work = aq_delivery::result_work::recorded(&mut **tx, id.report_id)
                 .await
@@ -543,7 +646,13 @@ async fn freeze(
             )
         }
     };
+    let host_ci = if managed {
+        Some(managed_review::checks(state, id, &sync).await?)
+    } else {
+        None
+    };
     Ok(Frozen {
+        host_ci,
         project_revision: project.revision,
         target,
         head: sync.head,
@@ -568,7 +677,7 @@ async fn observe(
         .git_socket;
     let lineage = CentralLineage {
         socket,
-        git: f.target.git.clone(),
+        git: f.target.git().clone(),
     };
     let mut basis = json!({"identity":id,"target":f.target,"project_revision":f.project_revision,
         "assignment_generation":f.assignment_generation,"main_retention_handle":f.retention_handle});
@@ -576,20 +685,51 @@ async fn observe(
         let task = super::super::settlement::observe_reviewed_overlap_task(state, r).await?;
         basis["task"] = json!(task);
         basis["acceptance_criteria_digest"] = json!(digest);
-        let github = state
-            .config
-            .delivery
-            .as_ref()
-            .and_then(|d| d.github.as_ref());
-        let forge = GitHubApp::from_config(github)
-            .map_err(|_| AppError::UpdatesUnavailable("protected main CI is unavailable".into()))?;
-        reviewed_revision::observe_overlap(&forge, &f.target, id, &f.base, &f.head, &lineage).await
+        match &f.target {
+            Target::Onboarded(target) => {
+                let github = state
+                    .config
+                    .delivery
+                    .as_ref()
+                    .and_then(|d| d.github.as_ref());
+                let forge = GitHubApp::from_config(github).map_err(|_| {
+                    AppError::UpdatesUnavailable("protected main CI is unavailable".into())
+                })?;
+                reviewed_revision::observe_overlap(
+                    OverlapChecks::Protected(&forge, target),
+                    id,
+                    &f.base,
+                    &f.head,
+                    &lineage,
+                )
+                .await
+            }
+            Target::Managed { .. } => {
+                let receipt = f
+                    .host_ci
+                    .as_ref()
+                    .ok_or_else(|| refused("host CI receipt is missing"))?;
+                reviewed_revision::observe_overlap(
+                    OverlapChecks::HostCi(receipt),
+                    id,
+                    &f.base,
+                    &f.head,
+                    &lineage,
+                )
+                .await
+            }
+        }
     } else {
+        let Target::Onboarded(target) = &f.target else {
+            return Err(refused(
+                "use an overlap review for AQ-managed fast-forward delivery",
+            ));
+        };
         let delivery = ServerDelivery::new(state.clone())
             .commands()
             .await
             .ok_or_else(|| AppError::UpdatesUnavailable("delivery unavailable".into()))?;
-        reviewed_revision::observe(&delivery, &f.target, id, &f.base, &f.head, &lineage).await
+        reviewed_revision::observe(&delivery, target, id, &f.base, &f.head, &lineage).await
     }
     .map_err(delivery_error)?;
     basis["integration"] = candidate.evidence.clone();
@@ -641,7 +781,7 @@ pub(crate) async fn alternate_review(
     {
         return Ok(Err("publication_in_flight".into()));
     }
-    let frozen = match freeze(state, &mut tx, &id, &r, Kind::Correction).await {
+    let frozen = match freeze(state, &mut tx, &id, &r, Kind::Correction, false).await {
         Ok(frozen) => frozen,
         Err(error) => return declined(error),
     };

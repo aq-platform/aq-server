@@ -164,6 +164,7 @@ impl Service {
             return Ok(0);
         };
         let pass = self.announce_results(host, owner, limit).await;
+        self.expire_hold().await;
         if let Err(error) = &pass
             && *error != Error::Overloaded
         {
@@ -171,6 +172,26 @@ impl Service {
                 %error, "delivery dispatch pass failed; aq.work.result_ready retried next pass");
         }
         pass
+    }
+    /// A delivery hold ends after `hold_followup_interval_ms`: its merged pull request is
+    /// recorded, or its task returns to an agent.
+    async fn expire_hold(&self) {
+        use aq_playbook_domain::delivery_decisions::expire_hold;
+        let Ok((limits, _)) = aq_role_settings::delivery_limits(&self.pool).await else {
+            return;
+        };
+        let Ok(now) = self.now() else { return };
+        let after = limits.hold_followup_interval_ms as i64;
+        let owner = self.namespace.owner_user_id;
+        match expire_hold(&*self.settlement, &self.pool, owner, now, after).await {
+            Ok(Some(task)) => {
+                tracing::info!(target: DISPATCH_TARGET, %task, "delivery hold expired; its merged pull request was recorded or the task returned to an agent")
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not ended")
+            }
+        }
     }
     async fn announce_results(
         &self,

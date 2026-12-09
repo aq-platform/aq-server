@@ -38,7 +38,7 @@ pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
         _ => AppError::Busy,
     }
 }
-async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()> {
+pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()> {
     let page = Page {
         profile: Some(ReadProfile::RecordedNativeV2),
         project_id: Some(key.0),

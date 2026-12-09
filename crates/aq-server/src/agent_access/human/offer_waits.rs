@@ -206,9 +206,9 @@ impl Sweep {
         if state.agent_access.is_none() || !crate::role_settings::tables(state) {
             return Ok(());
         }
-        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT task_id,project_id FROM task_offer_refusals
-             WHERE refusal->>'code'='delivery_ancestry_wait' AND ($1::uuid IS NULL OR task_id>$1)
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT task_id,project_id,refusal->>'code' FROM task_offer_refusals
+             WHERE refusal->>'code' IN ('delivery_ancestry_wait','source_observation') AND ($1::uuid IS NULL OR task_id>$1)
              ORDER BY task_id LIMIT 8",
         )
         .bind(self.after)
@@ -218,10 +218,15 @@ impl Sweep {
         if rows.is_empty() {
             self.after = None;
         }
-        for (task, project) in rows {
+        for (task, project, code) in rows {
             self.after = Some(task);
             let checked = async {
                 let record = crate::project_bindings::current(state, project).await?;
+                if code == "source_observation" {
+                    return super::source_waits::refresh(state, &record.binding, task, false)
+                        .await
+                        .map(|_| ());
+                }
                 let raw = context(state, record.binding.graph_workspace_id, task).await?;
                 refresh(state, &record.binding, task, &raw).await
             }

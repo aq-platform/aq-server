@@ -19,6 +19,7 @@ mod health;
 mod host_control;
 mod identity;
 mod manual_agents;
+mod pull_request_interventions;
 mod readiness;
 mod settings_commands;
 mod updates;

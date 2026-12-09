@@ -169,23 +169,18 @@ async fn reworked_writer_attempt_with_final_ledger_becomes_replaceable() {
 
 pub(super) async fn seed_agent_binding(env: &AutoEnv, profile: &Value) {
     let pool = env.f.db.pool().await;
-    let attempt = env.report.binding.attempt_id;
     let mut tx = pool.begin().await.unwrap();
     let recorded = results::load_locked(&env.f.state, &mut tx, env.report.report_id)
         .await
         .unwrap();
-    let SessionIdentity::Remote {
-        node_id,
-        boot_id,
-        session_id,
-        ..
-    } = env.report.binding.session
-    else {
-        unreachable!()
-    };
-    let binding = json!({"task_id":recorded.spec.task.task_id,"attempt_id":attempt,"session_id":session_id,"generation":env.report.binding.assignment_generation,"node_id":node_id,"boot_id":boot_id,"project_id":recorded.spec.lifecycle.project_id,"workspace_id":recorded.spec.task.workspace_id,"resolved_spec_digest":env.report.binding.execution_spec_digest,"profile_digest":aq_agent_api::digest(profile).unwrap(),"context_digest":env.f.profiled.graph.context_digest});
-    assert!(aq_agent_api::valid("Binding", &binding));
-    sqlx::query("INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context) VALUES($1,$2,$3,$4,'{}')").bind(attempt).bind(node_id).bind(&binding).bind(profile).execute(&mut *tx).await.unwrap();
+    seed_agent_launch_binding(
+        &mut tx,
+        &env.f,
+        &env.report.binding,
+        &recorded.spec,
+        profile,
+    )
+    .await;
     tx.commit().await.unwrap();
 }
 
@@ -207,7 +202,7 @@ async fn replacement_facts_are_never_recorded_for_a_confirmed_result() {
     let facts = settlement::record_replacement_facts(&env.f.state, env.report.report_id)
         .await
         .unwrap();
-    assert!(!facts.changed && !facts.source_retained && !facts.effects_quiescent);
+    assert!(!facts.changed && facts.source_retained && facts.effects_quiescent);
     let v: Value =
         sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
             .bind(env.report.binding.attempt_id)
@@ -215,8 +210,8 @@ async fn replacement_facts_are_never_recorded_for_a_confirmed_result() {
             .await
             .unwrap();
     let hot: aq_server::execution::authority::hot::HotState = serde_json::from_value(v).unwrap();
-    assert!(matches!(hot.retention, Retention::Pending));
-    assert!(matches!(hot.effects, Effects::Unknown));
+    assert!(matches!(hot.retention, Retention::Retained { .. }));
+    assert!(matches!(hot.effects, Effects::Quiescent { .. }));
 }
 
 fn writer_profile() -> Value {

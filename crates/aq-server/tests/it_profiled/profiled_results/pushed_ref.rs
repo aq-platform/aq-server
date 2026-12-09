@@ -387,22 +387,33 @@ fn diff_patch_peer(
             reader.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
             record.lock().unwrap().push(request.clone());
-            let result = match request["operation"].as_str().unwrap() {
+            let result: Result<Value, Value> = match request["operation"].as_str().unwrap() {
                 "capabilities" if older => {
-                    json!({"operations": ["capabilities", "diff"], "limits": {}})
+                    Ok(json!({"operations": ["capabilities", "diff"], "limits": {}}))
                 }
-                "capabilities" => {
-                    json!({"operations": ["capabilities", "diff", "diff.patch"], "limits": {"diff_patch_bytes": 4194304}})
+                "capabilities" => Ok(
+                    json!({"operations": ["capabilities", "diff", "diff.patch"], "limits": {"diff_patch_bytes": 4194304}}),
+                ),
+                "diff.patch"
+                    if patch.len() as u64 > request["params"]["max_bytes"].as_u64().unwrap() =>
+                {
+                    Err(
+                        json!({"code": "limit_exceeded", "message": "Patch exceeds the byte limit; no partial patch is returned", "details": {"max_bytes": request["params"]["max_bytes"]}}),
+                    )
                 }
-                "diff.patch" => json!({
+                "diff.patch" => Ok(json!({
                     "format": "git_diff_binary_full_index_v1",
                     "base": request["params"]["base"], "target": request["params"]["target"],
                     "size": patch.len(), "sha256": hex::encode(Sha256::digest(patch)),
                     "patch": {"encoding": "base64", "value": base64::engine::general_purpose::STANDARD.encode(patch)},
-                }),
+                })),
                 other => panic!("unexpected aq-git operation {other}"),
             };
-            let reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
+            let mut reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": result.is_ok()});
+            match result {
+                Ok(value) => reply["result"] = value,
+                Err(error) => reply["error"] = error,
+            }
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();

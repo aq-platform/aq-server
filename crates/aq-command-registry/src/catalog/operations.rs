@@ -1,6 +1,10 @@
 //! Owner administration commands.
 use super::*;
 
+/// `pull_request.close` and `pull_request.dequeue` params. The route names no
+/// project in its path, so the owner bridge refuses a project supervisor.
+const PULL_REQUEST_INTERVENTION: &str = r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"}}}"#;
+
 pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.exports.orphans",
@@ -31,6 +35,18 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             &[],
             r#"{"type":"object","additionalProperties":false,"required":["credential","revision","provider_message"],"properties":{"credential":{"type":"string","minLength":3,"maxLength":1100,"pattern":"@","description":"The credential profile as id@version"},"revision":{"type":"integer","minimum":1},"provider_message":{"type":"string","minLength":1,"maxLength":4096,"description":"The provider's answer or the CLI's error line; only refresh_token_reused and invalid_grant are accepted, and the text is not stored"},"version":{"type":"integer","minimum":0,"description":"The stored version the refusal was seen on; omitted: the newest"}}}"#,
         ),
+    ),
+    owner_write(
+        "pull_request.close",
+        "pull_request.admin",
+        "Close a pull request of the project's onboarded GitHub repository without merging it, with AQ's GitHub App; a close also takes it out of the merge queue. Give a reason: it is kept in the audit log and the receipt. An AQ publication the pull request backs is settled: its running pull request waits complete on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+        post_route("/api/pull-requests/close", &[], PULL_REQUEST_INTERVENTION),
+    ),
+    owner_write(
+        "pull_request.dequeue",
+        "pull_request.admin",
+        "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+        post_route("/api/pull-requests/dequeue", &[], PULL_REQUEST_INTERVENTION),
     ),
     read(
         "performance.delivery.show",
@@ -70,6 +86,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{id}/disable",
             &[("id", "project_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.delete",
+        "project.admin",
+        "Delete a disabled project (owner or global supervisor): it leaves project.list, task.overview and the dashboard, and its project supervisor stops. Refused with typed blockers (project_enabled, live_attempts, held_attempts, pending_deliveries, open_operations) until none is left. Its task, result and audit history and its revisions stay readable by ID; the GitHub repository is never deleted. Retry with the same operation_id",
+        post_route(
+            "/api/projects/{id}/delete",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is deleted; recorded with who deleted it and when"}}}"#,
         ),
     ),
     owner_write(
@@ -250,6 +276,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/v1/operations/{id}/acknowledge",
             &[("id", "operation")],
             r#"{"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","format":"uuid","description":"The operation ID, as operation.show shows it"}}}"#,
+        ),
+    ),
+    owner_write(
+        "worker.slot.release",
+        "worker.admin",
+        "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
+        post_route(
+            "/api/worker-diagnostics/{node}",
+            &[("node", "node_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["node_id","operation_id","kind","slot"],"properties":{"node_id":{"type":"string","format":"uuid","description":"The worker node, as worker.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"kind":{"const":"slot_release_v1"},"slot":{"type":"integer","minimum":1,"maximum":1024,"description":"The held slot's number on that node"}}}"#,
         ),
     ),
     owner_write(

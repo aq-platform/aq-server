@@ -57,8 +57,8 @@ pub struct TaskComplete {
     pub expected_version: String,
 }
 
-/// `task.reopen`: a completed or canceled task that never had an attempt
-/// becomes schedulable again.
+/// `task.reopen`: reopen a completed or canceled task. Recovery of an
+/// attempted task additionally pins its confirmed, unretained result.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskReopen {
@@ -66,6 +66,8 @@ pub struct TaskReopen {
     pub project_id: Uuid,
     #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
     pub expected_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unretained_result_id: Option<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]

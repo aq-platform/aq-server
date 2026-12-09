@@ -123,6 +123,7 @@ pub(super) async fn verify(
     root: &std::path::Path,
     identity: &aq_admission::transport::WorkerIdentity,
     result: &Value,
+    journal_format: u64,
 ) {
     let q: AcceptRequest = serde_json::from_value(result["request"].clone()).unwrap();
     let p: Proposal = serde_json::from_value(result["proposal"].clone()).unwrap();
@@ -153,8 +154,8 @@ pub(super) async fn verify(
     assert_eq!(result["first_history"], result["history"]);
     let snapshot: Value =
         serde_json::from_slice(&std::fs::read(root.join("journal/journal.json")).unwrap()).unwrap();
-    assert_eq!(snapshot["state"]["format"], super::JOURNAL_FORMAT);
-    assert_eq!(result["journal_format"], super::JOURNAL_FORMAT);
+    assert_eq!(snapshot["state"]["format"], journal_format);
+    assert_eq!(result["journal_format"], journal_format);
     let attempt =
         &snapshot["state"]["attempts"][q.original.acceptance.binding.attempt_id.to_string()];
     assert_eq!(attempt[ACCEPTANCE]["request"], result["request"]);

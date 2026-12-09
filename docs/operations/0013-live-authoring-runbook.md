@@ -233,7 +233,7 @@ facts restarts) are not file keys: they are the Settings value
 | `[playbooks]` | `request_bytes` (262144; 1024 to 1048576) | The largest request to the engine owner. An install carries its whole artifact: raise it when the routing artifact does not install. |
 | `[playbooks]` | `installation_routing` (false) | See 3.3. |
 | `[playbooks.retention]` | `keep_finished` (10000), `delete_batch` (500) | Rolling deletion of the server's finished playbook bridge rows, per table. |
-| `[playbooks.engine_retention]` | `event_replay_ms` (86400000), `admission_replay_ms` (604800000), `replay_keep` (256), `history_keep` (10000), `audit_ms` (604800000) | The engine's replay windows and rolling sizes, applied when the engine opens. |
+| `[playbooks.engine_retention]` | `event_replay_ms` (86400000), `admission_replay_ms` (604800000), `replay_keep` (256), `history_keep` (10000), `audit_ms` (604800000), `artifact_keep` (4) | The engine's replay windows and rolling sizes, applied when the engine opens. `artifact_keep` is the per-source rollback window of installed artifacts. |
 | `[playbooks.engine_timeouts]` | `statement_ms` (30000), `lock_ms` (500), `open_ms` (30000) | One engine statement, one lock wait, and one attempt to open the engine. Raise `open_ms` when the first open of a large namespace is abandoned and retried. |
 | `[workers.heartbeat_log]` | `keep` (256), `delete_batch` (4096) | Rolling deletion of the worker heartbeat log. |
 

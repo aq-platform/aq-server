@@ -1,0 +1,495 @@
+//! Task 98fd1031, the Dashboard #174 shape: a Git-granted attempt stopped
+//! with a failed result and still holds its task. The work was recovered and
+//! merged through another change, and protected main passed CI. A supervised
+//! decision on that independent evidence completes the task once, records the
+//! attempt's disposition with the completion and keeps the failed report.
+//! Git patches are real `git diff` output; Graph and aq-git are scripted peers.
+use super::*;
+use aq_playbook_domain::delivery_decisions::{Settled, undeliverable_completions};
+use axum::http::StatusCode;
+
+/// The recovered change (Dashboard #174's merge), already in [`MAIN`].
+const DELIVERED: &str = "174a174a174a174a174a174a174a174a174a174a";
+
+struct Case {
+    held: Held,
+    pool: sqlx::PgPool,
+    forge: followthrough::Forge,
+    machine: axum::Router,
+    token: String,
+    subject: Value,
+    task: Uuid,
+}
+
+impl Case {
+    async fn new() -> Self {
+        let mut held = Box::pin(granted_profiled(
+            fixture().await,
+            transport::ProcessOutcome::Failed,
+            Some(read_only_profile()),
+        ))
+        .await;
+        let pool = held.env.f.db.pool().await;
+        let repo = Repo::new();
+        let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
+        let delivered = repo.write("dashboard.sql", "SELECT true;\n").commit();
+        let main = repo.write("README", "later unrelated edit\n").commit();
+        let (change, later) = repo.history(&base, &delivered, &main);
+        {
+            let mut patches = held.git.patches.lock().unwrap();
+            patches.insert((held.base.clone(), DELIVERED.into()), change);
+            patches.insert((DELIVERED.into(), MAIN.into()), later);
+        }
+        let report = held.env.report.report_id;
+        let revision: String = sqlx::query_scalar(
+            "SELECT report_digest FROM profiled_result_reports WHERE report_id=$1",
+        )
+        .bind(report)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let forge = followthrough::forge(&mut held, &pool).await;
+        *forge.head.lock().unwrap() = MAIN.into();
+        *forge.status_head.lock().unwrap() = MAIN.into();
+        let project = held.env.f.selection.lineage.project_id;
+        let state = &held.env.f.state;
+        let token = common::supervisor::supervisor_token(state, &pool, Some(project)).await;
+        let owner = aq_server::build_admin_router(state.clone());
+        let machine = aq_server::build_worker_router_with_owner_app(state.clone(), owner);
+        let subject = json!({"project_id":project,"report_id":report,"revision":revision});
+        let task = held.env.f.selection.lineage.task_id;
+        Self {
+            held,
+            pool,
+            forge,
+            machine,
+            token,
+            subject,
+            task,
+        }
+    }
+
+    async fn call(&self, input: Option<Value>) -> (StatusCode, Value) {
+        let mut params = self.subject.clone();
+        let command = if let Some(input) = input {
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            "result.delivery.independent.accept"
+        } else {
+            "result.delivery.independent.show"
+        };
+        common::supervisor::supervised(&self.machine, &self.token, command, params).await
+    }
+
+    async fn show(&self) -> Value {
+        let (status, shown) = self.call(None).await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        shown
+    }
+
+    fn decision(&self, basis: &Value) -> Value {
+        let acceptance: serde_json::Map<_, _> = basis["acceptance_criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap().to_owned(),
+                    json!("Dashboard #174 merged the recovered change; the first-attempt regression passes on protected main."),
+                )
+            })
+            .collect();
+        json!({"operation_id":Uuid::new_v4(),"repository_id":basis["repository_id"],
+            "attempt_id":basis["attempt_id"],"assignment_generation":basis["assignment_generation"],
+            "task_version":basis["task_version"],"published_head":MAIN,
+            "delivered_base":self.held.base,"delivered_head":DELIVERED,
+            "commands":[{"command":"npm test -- first-attempt regression","exit_code":0},
+                {"command":"playwright shard 1/2 and 2/2","exit_code":0}],
+            "acceptance":acceptance,
+            "reason":"The failed attempt cannot certify success; independent CI on protected main covers every criterion."})
+    }
+
+    async fn original(&self) -> (Vec<u8>, Value) {
+        sqlx::query_as(
+            "SELECT r.report_bytes,to_jsonb(p) FROM profiled_result_reports r
+             JOIN delivery_pushed_results p USING(report_id) WHERE r.report_id=$1",
+        )
+        .bind(self.held.env.report.report_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn decisions(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM independent_delivery_decisions")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn hold(&self) {
+        let env = &self.held.env;
+        sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'held for the owner',to_timestamp($5))")
+            .bind(Uuid::new_v4()).bind(self.task).bind(env.f.selection.lineage.project_id)
+            .bind(env.report.binding.attempt_id).bind(NOW as f64 / 1000.0)
+            .execute(&self.pool).await.unwrap();
+    }
+
+    async fn clear_hold(&self) {
+        sqlx::query(
+            "UPDATE task_holds SET cleared_at=now(),cleared_by='task_closed' WHERE task_id=$1",
+        )
+        .bind(self.task)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn advance_to_next_check(&self) {
+        let env = &self.held.env;
+        let next: i64 = sqlx::query_scalar(
+            "SELECT next_graph_check_at_ms FROM profiled_auto_settlements WHERE report_id=$1",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        env.f.time.store(next, Ordering::SeqCst);
+    }
+
+    /// Refused with `reason`, and nothing recorded, sent or released.
+    async fn refuses(&self, decision: Value, reason: &str) {
+        let (status, out) = self.call(Some(decision)).await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::CONFLICT | StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE
+            ),
+            "{reason}: {status} {out}"
+        );
+        assert!(out.to_string().contains(reason), "{reason}: {out}");
+        assert_eq!(self.decisions().await, 0);
+        assert_eq!(self.held.env.writes.load(Ordering::SeqCst), 0);
+        assert!(self.held.env.holds_task().await);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_holding_attempt_is_superseded_by_independent_delivery_once() {
+    let c = Box::pin(Case::new()).await;
+    let env = &c.held.env;
+    let state = &env.f.state;
+    let original = c.original().await;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    // The original attempt cannot certify success: its playbook holds it.
+    assert_eq!(
+        settlement::complete_by_playbook(state, env.report.report_id)
+            .await
+            .unwrap(),
+        Settled::NotDeliverable
+    );
+    assert!(env.holds_task().await);
+
+    let shown = c.show().await;
+    let basis = &shown["basis"];
+    assert_eq!(basis["original_outcome"], "failed", "{shown}");
+    assert_eq!(basis["published_head"], MAIN);
+    assert_eq!(basis["attempt_id"], json!(env.report.binding.attempt_id));
+    assert_eq!(basis["effects_quiescent"], true);
+    assert_eq!(c.decisions().await, 0, "show records nothing");
+    let dependent_task = aq_admission::TaskRevision {
+        workspace_id: env.f.selection.lineage.workspace_id,
+        task_id: Uuid::new_v4(),
+        version: 1,
+        content_revision: 1,
+    };
+    let graph = state.agent_access.as_ref().unwrap();
+    let blocked = graph.scheduling_readiness(&dependent_task).await.unwrap();
+    assert_eq!(blocked.unsatisfied, [c.task]);
+
+    // Graph is unavailable for the first send: the decision is durable, the
+    // claim stays held and no replacement can start meanwhile.
+    env.recovery.write_status.store(503, Ordering::SeqCst);
+    let decision = c.decision(basis);
+    let (a, b) = tokio::join!(
+        c.call(Some(decision.clone())),
+        c.call(Some(decision.clone()))
+    );
+    assert_eq!(a.0, StatusCode::OK, "{a:?}");
+    assert_eq!(b.0, StatusCode::OK, "{b:?}");
+    let receipt = a.1["receipt"].clone();
+    assert_eq!(receipt, b.1["receipt"]);
+    assert_eq!(
+        receipt["attempt_disposition"],
+        "superseded_by_independent_delivery"
+    );
+    assert_eq!(receipt["original"]["outcome"], "failed");
+    assert_eq!(receipt["reviewer"]["kind"], "supervisor");
+    assert_eq!(receipt["provenance"]["delivered_head"], DELIVERED);
+    assert_eq!(
+        receipt["provenance"]["required_ci"]["checks"],
+        json!(["tests"])
+    );
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(
+        env.writes.load(Ordering::SeqCst),
+        1,
+        "one completion was sent"
+    );
+    assert_eq!(c.show().await["settlement"]["disposition"], "possible");
+    assert!(
+        env.holds_task().await,
+        "the claim waits for the Graph receipt"
+    );
+    assert_eq!(
+        replacement::assess_task(state, c.task, NOW).await.unwrap(),
+        replacement::Assessment::Blocked("independent_delivery_pending")
+    );
+    let original_fact =
+        |name: &str| serde_json::from_value(receipt["original"][name]["receipt"].clone()).unwrap();
+    let selected_before_decision = replacement::Replacement {
+        predecessor: env.report.binding.attempt_id,
+        attempts_started: 1,
+        exempt_attempts: 0,
+        elapsed_ms: 0,
+        stop_receipt: original_fact("stop"),
+        retained_source_receipt: original_fact("retention"),
+        effect_reconciliation_receipt: original_fact("effects"),
+        needs_release: true,
+    };
+    let refused = replacement::release(state, c.task, &selected_before_decision)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_api_error().message,
+        "independent_delivery_pending"
+    );
+    assert!(env.holds_task().await);
+    // The playbook's own replay drives the same frozen intent, never a hold.
+    assert_eq!(
+        settlement::complete_by_playbook(state, env.report.report_id)
+            .await
+            .unwrap(),
+        Settled::Pending
+    );
+    assert_eq!(
+        settlement::return_by_playbook(state, env.report.report_id, "checks_failed")
+            .await
+            .unwrap(),
+        Settled::Stale
+    );
+
+    // On restart, an intervening owner hold prevents a fresh Graph send.
+    c.hold().await;
+    c.advance_to_next_check().await;
+    env.recovery.write_status.store(200, Ordering::SeqCst);
+    let mut restarted = state.clone();
+    restarted.store = aq_server::store::Store::connect_with(env.f.db.options())
+        .await
+        .unwrap();
+    let error =
+        aq_server::profiled_execution::expiry::check_graph_completion(&restarted, &mut None)
+            .await
+            .unwrap_err();
+    assert!(
+        error
+            .to_api_error()
+            .message
+            .contains("an owner decision is pending")
+    );
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(env.holds_task().await);
+
+    // The durable completion remains runnable once the gate is cleared.
+    c.clear_hold().await;
+    c.advance_to_next_check().await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    let mut after = None;
+    aq_server::profiled_execution::expiry::check_graph_completion(&restarted, &mut after)
+        .await
+        .unwrap();
+    assert_eq!(after, Some(env.report.report_id));
+    assert!(
+        !env.holds_task().await,
+        "the Graph receipt released the claim"
+    );
+    let seen = c.show().await;
+    assert_eq!(seen["receipt"], receipt);
+    assert_eq!(seen["settlement"]["disposition"], "confirmed", "{seen}");
+    assert!(seen["settlement"]["graph_receipt"].is_object());
+    let ready = graph.scheduling_readiness(&dependent_task).await.unwrap();
+    assert!(ready.ready);
+    assert_eq!(ready.satisfied, 1);
+    let decided: String =
+        sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+            .bind(env.report.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        decided, "completed",
+        "the delivery hold ended with the completion"
+    );
+    {
+        let bodies = env.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1], "the same payload was replayed");
+    }
+
+    // A replay answers the receipt without Git reads; another request is refused.
+    let reads = c.held.git.operations();
+    let (status, replayed) = c.call(Some(decision.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["receipt"], receipt);
+    assert_eq!(c.held.git.operations(), reads);
+    let mut other = decision;
+    other["operation_id"] = json!(Uuid::new_v4());
+    let (status, out) = c.call(Some(other)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert!(out.to_string().contains("a different decision"), "{out}");
+
+    // The failed report and its pushed source are kept as they were, and the
+    // completion is not reported as an undeliverable one.
+    assert_eq!(c.original().await, original);
+    let audit = undeliverable_completions(&mut c.pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        audit
+            .iter()
+            .all(|row| row.report_id != env.report.report_id),
+        "{audit:?}"
+    );
+
+    // A dependent task's base must contain the delivered change.
+    let git = aq_delivery::commands::GitTarget {
+        repository_id: serde_json::from_value(basis["repository_id"].clone()).unwrap(),
+        binding_generation: basis["binding_generation"].as_u64().unwrap(),
+    };
+    let dependent =
+        main_sync::OfferAncestry::of_completed(&c.pool, git, dependent_task.task_id, vec![c.task])
+            .await
+            .unwrap();
+    assert!(dependent.pending_delivery().is_none());
+    let follow = main_sync::MainFollower::new(
+        &c.pool,
+        &state.source_retention.as_ref().unwrap().config.git_socket,
+        || NOW,
+    );
+    assert!(
+        dependent
+            .verify_or_refresh(&follow, MAIN, None)
+            .await
+            .is_ok()
+    );
+    c.held
+        .git
+        .ancestry
+        .lock()
+        .unwrap()
+        .insert((DELIVERED.into(), c.held.base.clone()), false);
+    assert!(
+        dependent
+            .verify_or_refresh(&follow, &c.held.base, None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
+    let c = Box::pin(Case::new()).await;
+    let env = &c.held.env;
+    let basis = c.show().await["basis"].clone();
+    let decision = c.decision(&basis);
+    // The forge reports CI for another commit despite the submitted head and commands.
+    *c.forge.status_head.lock().unwrap() = "6".repeat(40);
+    c.refuses(decision.clone(), "required CI evidence is unavailable")
+        .await;
+    *c.forge.status_head.lock().unwrap() = MAIN.into();
+    assert_eq!(basis["effects_quiescent"], false);
+    c.refuses(decision.clone(), "effects_unknown").await;
+    for (key, value, reason) in [
+        (
+            "assignment_generation",
+            json!(basis["assignment_generation"].as_u64().unwrap() + 1),
+            "assignment_generation",
+        ),
+        (
+            "attempt_id",
+            json!(Uuid::new_v4()),
+            "is not the report's attempt",
+        ),
+        ("repository_id", json!(Uuid::new_v4()), "repository_id"),
+        (
+            "published_head",
+            json!("6".repeat(40)),
+            "is not the latest synced main",
+        ),
+        (
+            "commands",
+            json!([{"command":"npm test","exit_code":1}]),
+            "must have passed",
+        ),
+        (
+            "acceptance",
+            json!({"comment":"Approved"}),
+            "each pinned acceptance criterion",
+        ),
+        (
+            "task_version",
+            json!(basis["task_version"].as_u64().unwrap() + 1),
+            "task_version",
+        ),
+    ] {
+        let mut wrong = decision.clone();
+        wrong[key] = value;
+        c.refuses(wrong, reason).await;
+    }
+    // Unrelated work: the delivered change never reached protected main.
+    let pair = (DELIVERED.to_owned(), MAIN.to_owned());
+    c.held
+        .git
+        .ancestry
+        .lock()
+        .unwrap()
+        .insert(pair.clone(), false);
+    c.refuses(decision.clone(), "original_head_not_in_published_main")
+        .await;
+    c.held.git.ancestry.lock().unwrap().remove(&pair);
+    // Reverted work: main later undid the delivered change.
+    let repo = Repo::new();
+    let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
+    let delivered = repo.write("dashboard.sql", "SELECT true;\n").commit();
+    let reverted = repo.write("dashboard.sql", "SELECT false;\n").commit();
+    let (_, later) = repo.history(&base, &delivered, &reverted);
+    let key = (DELIVERED.to_owned(), MAIN.to_owned());
+    let kept = c
+        .held
+        .git
+        .patches
+        .lock()
+        .unwrap()
+        .insert(key.clone(), later);
+    c.refuses(decision.clone(), "delivered_change_reverted")
+        .await;
+    c.held
+        .git
+        .patches
+        .lock()
+        .unwrap()
+        .insert(key, kept.unwrap());
+    // An outstanding human gate is never decided for the owner.
+    c.hold().await;
+    c.refuses(decision.clone(), "the task has an owner hold")
+        .await;
+    c.clear_hold().await;
+    // A content edit of the task after the attempt pinned it is stale evidence.
+    env.recovery.edit_task(|node| {
+        node["acceptance_criteria"] = json!("A newly required behavior");
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    c.refuses(decision, "pinned acceptance basis changed").await;
+}

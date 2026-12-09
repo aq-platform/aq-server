@@ -2,7 +2,7 @@
 mod forge;
 mod journal;
 
-use super::{GITHUB_IDENTITY, Reply, execute_as, scrub};
+use super::{GITHUB_IDENTITY, Reply, execute_raw, scrub};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use forge::{Forge, Gh, Heads, Run, RunKey};
@@ -93,8 +93,10 @@ fn valid_repo(value: &str) -> bool {
 struct Proxy<'a>(&'a str);
 
 impl Gh for Proxy<'_> {
+    // Inventories are parsed here and never shown raw, so stdout must stay
+    // byte-exact JSON: only the selected token is removed (see `execute_raw`).
     async fn call(&self, args: Vec<String>) -> Result<Reply> {
-        execute_as(
+        execute_raw(
             Path::new("/usr/local/libexec/gh"),
             &args,
             self.0,

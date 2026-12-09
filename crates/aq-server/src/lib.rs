@@ -36,6 +36,7 @@ pub mod profiled_execution;
 pub mod project_bindings;
 pub mod protected_storage;
 pub mod provider_accounts;
+mod pull_request_interventions;
 pub use aq_human_http::read_gate;
 pub mod readiness;
 pub mod repository_onboarding;
@@ -309,6 +310,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
         .merge(credential_reload::routes())
+        .merge(pull_request_interventions::routes())
         .merge(notifications::api::routes(state.clone()))
         .merge(observations::api::admin_routes(state.clone()))
         .merge(terminal::api::human_routes(state.clone()))
