@@ -2,6 +2,7 @@
 //! and automatic loop with the same limits, protected storage, and fixture peers.
 use super::*;
 use aq_playbook_host::drive::{self, Backoff};
+use aq_playbook_host::runner::Storage;
 use aq_routing::classify::Offer;
 use sqlx::Row;
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ fn routing_draft() -> Value {
     draft
 }
 
-fn with_scope_branch(mut draft: Value) -> Value {
+pub(super) fn with_scope_branch(mut draft: Value) -> Value {
     draft["entries"]["main"]["start"] = json!("scope");
     draft["steps"]["scope"] = json!({
         "op": {"kind":"decide", "predicate":{"op":"literal","value":true}},
@@ -102,9 +103,40 @@ struct Sample {
     read_dispatches: i64,
 }
 
-// Read once after the loop stops. A single SQL snapshot sees runs either in the
-// live projection or in history, including runs with no first intent yet.
+// Routing events retain their destinations in the engine's replay window.
+// Read that mapping after the driver stops so cohort assignment has no effect
+// on timing and works even for runs that never reached work.read.
+async fn routing_projects(h: &D) -> BTreeMap<String, Uuid> {
+    let url = engine_database(h);
+    let namespace = h.service.namespace.engine_namespace();
+    let state = tokio::task::spawn_blocking(move || {
+        engine_storage(&url)
+            .unwrap()
+            .load(&namespace)
+            .unwrap()
+            .state
+    })
+    .await
+    .unwrap();
+    let located = h.routing.located.lock().unwrap();
+    let mut projects = BTreeMap::new();
+    for event in state.events.values() {
+        if event.envelope.contract.name != "aq.work.route_needed" {
+            continue;
+        }
+        let task = Uuid::parse_str(event.envelope.subject.as_deref().unwrap()).unwrap();
+        let (_, project) = located[&task];
+        for run in event.destinations.iter().filter_map(|d| d.run.as_ref()) {
+            projects.insert(run.clone(), project);
+        }
+    }
+    projects
+}
+
+// A single SQL snapshot sees runs either in the live projection or in history,
+// including runs with no first intent yet.
 async fn samples(h: &D, pool: &sqlx::PgPool, routing: &str) -> Vec<Sample> {
+    let routed = json!(routing_projects(h).await);
     sqlx::query(
         "WITH delivery AS (
            SELECT jsonb_array_elements_text(engine_receipt->'runs') AS run_id,
@@ -116,16 +148,11 @@ async fn samples(h: &D, pool: &sqlx::PgPool, routing: &str) -> Vec<Sample> {
            SELECT run_id,kind,public_value FROM aq_playbooks.run_history WHERE namespace=$1
          )
          SELECT r.run_id, (CASE WHEN d.run_id IS NULL THEN 'routing' ELSE 'delivery' END) ||
-           (CASE WHEN COALESCE(d.project, routed.project_id::text)=$4 THEN '/home'
-                 WHEN COALESCE(d.project, routed.project_id::text) IS NULL THEN '/unknown'
+           (CASE WHEN COALESCE(d.project, $5::jsonb->>r.run_id)=$4 THEN '/home'
+                 WHEN COALESCE(d.project, $5::jsonb->>r.run_id) IS NULL THEN '/unknown'
                  ELSE '/other' END) AS cohort,
            (r.public_value->>'admitted_at_ms')::bigint AS admitted, times.*
          FROM rows r LEFT JOIN delivery d USING(run_id)
-         LEFT JOIN LATERAL (
-           SELECT re.project_id FROM playbook_effects e JOIN route_needed_emissions re
-             ON re.task_id::text=e.receipt#>>'{subject,id}'
-           WHERE e.namespace_id=$2 AND e.generation=1 AND e.run_id=r.run_id AND e.command_name='work.read' LIMIT 1
-         ) routed ON true
          CROSS JOIN LATERAL (
            SELECT min((public_value->>'at_ms')::bigint) FILTER (WHERE public_value->>'kind'='branch') AS branch,
              min((public_value->>'at_ms')::bigint) FILTER (WHERE public_value->>'kind'='intent') AS intent,
@@ -143,6 +170,7 @@ async fn samples(h: &D, pool: &sqlx::PgPool, routing: &str) -> Vec<Sample> {
     .bind(h.service.namespace.namespace_id)
     .bind(routing)
     .bind(h.scope.project_id.to_string())
+    .bind(routed)
     .map(|row| Sample {
         run: row.get("run_id"),
         cohort: row.get("cohort"),
@@ -177,7 +205,10 @@ fn report(samples: &[Sample]) {
         .max()
         .unwrap_or(0);
     println!("peak pre-intent runnable backlog={peak} (admissions ordered first at equal ms)");
+    let without_intent = samples.iter().filter(|s| s.intent.is_none()).count();
+    println!("admitted without first intent at observation end={without_intent}");
     for (group, runs) in groups {
+        println!("{group} admitted={}", runs.len());
         let statistics = |label: &str, elapsed: Vec<Option<i64>>| {
             let mut observed: Vec<_> = elapsed.into_iter().flatten().collect();
             observed.sort_unstable();
@@ -192,6 +223,16 @@ fn report(samples: &[Sample]) {
                 quantile(9)
             );
         };
+        statistics(
+            "admission→branch",
+            runs.iter()
+                .map(|r| r.branch.map(|at| at - r.admitted))
+                .collect(),
+        );
+        statistics(
+            "branch→intent",
+            runs.iter().map(|r| Some(r.intent? - r.branch?)).collect(),
+        );
         statistics(
             "admission→intent",
             runs.iter()
@@ -323,13 +364,18 @@ async fn mixed_automatic_driver_first_dispatch() {
         println!("delivery receipt timestamps (fixture epoch {initial} = {start_utc}): {first:?}");
     }
     assert_eq!(samples.len(), 4 * PER_PROJECT);
-    assert_eq!(
-        samples
-            .iter()
-            .filter(|s| s.cohort.ends_with("/other"))
-            .count(),
-        2 * PER_PROJECT
-    );
+    for cohort in [
+        "delivery/home",
+        "delivery/other",
+        "routing/home",
+        "routing/other",
+    ] {
+        assert_eq!(
+            samples.iter().filter(|s| s.cohort == cohort).count(),
+            PER_PROJECT,
+            "{cohort}"
+        );
+    }
     for s in &samples {
         assert!(s.admitted <= s.branch.unwrap());
         assert!(s.branch.unwrap() <= s.intent.unwrap());

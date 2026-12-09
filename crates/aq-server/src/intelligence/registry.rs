@@ -47,10 +47,15 @@ pub(super) async fn register(state: &AppState) -> Result<()> {
         .map_err(db)?;
     let previous=sqlx::query("SELECT revision,config_revision,config_digest,credentials,private_fingerprints FROM intelligence_registry WHERE singleton=TRUE FOR UPDATE").fetch_optional(&mut *tx).await.map_err(db)?;
     let revision = if let Some(row) = previous {
-        if row.get::<String, _>("config_digest") == digest.as_str() {
+        let installed: &str = row.get("config_digest");
+        if installed == digest.as_str() {
             return Ok(());
         }
-        if registry.config.revision <= row.get::<i64, _>("config_revision") as u64 {
+        if registry.config.revision <= row.get::<i64, _>("config_revision") as u64
+            && !registry
+                .matches_legacy_digest(installed)
+                .map_err(|_| AppError::Internal)?
+        {
             return Err(conflict(
                 "intelligence configuration revision must increase; restart after rotating credentials",
             ));
@@ -104,11 +109,12 @@ async fn current(state: &AppState, tx: &mut Transaction<'_, Postgres>, lock: &st
         .await
         .map_err(db)?
         .ok_or_else(|| conflict("intelligence registry has not been installed"))?;
-    if row.get::<String, _>("config_digest")
-        != loaded(state)?
-            .digest()
+    let registry = loaded(state)?;
+    let installed: &str = row.get("config_digest");
+    if registry.digest().map_err(|_| AppError::Internal)?.as_str() != installed
+        && !registry
+            .matches_legacy_digest(installed)
             .map_err(|_| AppError::Internal)?
-            .as_str()
     {
         return Err(conflict("daemon intelligence configuration is stale"));
     }

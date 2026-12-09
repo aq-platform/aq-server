@@ -294,6 +294,43 @@ mod tests {
         }
     }
     #[test]
+    fn opencode_docker_local_requires_the_worker_profile_and_recipe_for_long_phase() {
+        let sandbox = DOCKER_LOCAL_PROFILES
+            .iter()
+            .find(|p| p.harness == "opencode")
+            .unwrap();
+        let adapter = reference("aq.opencode-result-local-adapter");
+        let profile = "opencode-1.18.35-docker-local-result-local-v1";
+        let recipe_id = "aq.opencode-docker-local-result-local-recipe";
+        let digest = "e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93";
+        assert_eq!(sandbox.cli_version, "1.18.35");
+        assert_eq!(sandbox.adapter, adapter.id.as_str());
+        assert_eq!(sandbox.profile, profile);
+        assert_eq!(sandbox.recipe_id, recipe_id);
+        assert_eq!(sandbox.recipe_digest, Some(digest));
+
+        let mut value = body();
+        value["profile"] = json!(profile);
+        value["recipe"] = json!(public_reference(recipe_id, digest).unwrap());
+        let (adapter, defs) = selected(adapter, &value);
+        let reporting = from_definitions(&adapter, &defs).unwrap().unwrap();
+        assert!(reporting.long_phase);
+        assert!(!reporting.interactive);
+        for (field, bad) in [
+            ("profile", json!("wrong-profile")),
+            (
+                "recipe",
+                json!(public_reference("wrong-recipe", digest).unwrap()),
+            ),
+            ("recipe", json!(reference(recipe_id))),
+        ] {
+            let mut changed = value.clone();
+            changed[field] = bad;
+            let (adapter, defs) = selected(adapter.clone(), &changed);
+            assert!(from_definitions(&adapter, &defs).is_err(), "{field}");
+        }
+    }
+    #[test]
     fn interactive_profile_requires_its_exact_public_recipe_and_keeps_counted_startup() {
         let mut value = interactive_body();
         let (adapter, defs) = definitions(value.clone());

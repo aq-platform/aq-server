@@ -69,6 +69,7 @@ impl Selected {
         // this named ref. Without one, obtain a fresh repository observation.
         if !enrolled {
             let repository = reader.repository();
+            reader.waiting_for("published source head");
             let head = crate::profiled_execution::settlement::publication::current_head(
                 &reader.state.store.pool,
                 reader.project.project.binding.project_id,
@@ -98,6 +99,7 @@ impl Selected {
         reference: &str,
     ) -> Result<ObjectId, AppError> {
         let repository = reader.repository();
+        reader.waiting_for("repo.observation");
         let response = read(
             reader.state,
             repository,
@@ -124,6 +126,7 @@ impl Selected {
         object: &ObjectId,
     ) -> Result<(), AppError> {
         let repository = reader.repository();
+        reader.waiting_for("inspect");
         let inspected = read(
             reader.state,
             repository,
@@ -135,6 +138,7 @@ impl Selected {
             return Err(Failure(SourceFailure::CommitMismatch));
         }
         self.evidence.insert("commit_inspection", inspected);
+        reader.waiting_for("retention.inspect");
         let retained = read(
             reader.state,
             repository,
@@ -176,6 +180,7 @@ impl Selected {
             state: _,
             project,
             policy,
+            ..
         } = reader;
         let binding = &project.project.binding;
         let now = reader.now()?;
@@ -272,6 +277,7 @@ impl Selected {
             _ => None,
         };
         let follower = reader.follower()?;
+        reader.waiting_for("prerequisite ancestry");
         let verified = async {
             let check_landing =
                 !cfg!(feature = "research_loops") || !self.evidence.contains_key("research_base");
@@ -388,6 +394,7 @@ async fn sync_current(
     // A supervisor's repo.sync can advance central Git without changing the
     // follower's cache. Local worker admission must retain the remote now.
     let refreshed = if refresh {
+        reader.waiting_for("delivery limits");
         let limits = aq_delivery::main_sync::limits(pool)
             .await
             .map_err(git_error)?;
@@ -396,6 +403,7 @@ async fn sync_current(
         None
     };
     if let Some(offer) = offer {
+        reader.waiting_for("retained main and prerequisite ancestry");
         let task = offer.revision.task_id;
         let required = offer_ancestry(state, (&scope).into(), offer, true).await;
         let synced = match required {
@@ -409,7 +417,10 @@ async fn sync_current(
     } else {
         match refreshed {
             Some(synced) => Ok(synced),
-            None => follower.current(&scope).await.map_err(git_error),
+            None => {
+                reader.waiting_for("retained main");
+                follower.current(&scope).await.map_err(git_error)
+            }
         }
     }
 }

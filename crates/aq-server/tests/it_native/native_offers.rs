@@ -38,6 +38,8 @@ mod placement;
 mod project_execution;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/source_export_pressure.rs"]
+mod source_export_pressure;
 #[path = "native_offers/truncated_context.rs"]
 mod truncated_context;
 

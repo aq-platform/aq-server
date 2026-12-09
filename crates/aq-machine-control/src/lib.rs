@@ -13,6 +13,7 @@ pub mod allocation;
 pub mod attempts;
 pub mod closed_launch;
 pub mod connections;
+pub mod failed_checkpoint;
 pub mod fresh;
 mod handoffs;
 pub mod hold_memo;
@@ -34,6 +35,7 @@ pub mod offer_assembly;
 pub mod owner_retry;
 pub mod platform_retry;
 pub mod recent;
+pub mod skip_memo;
 pub mod slots;
 
 /// First `state_format_version` with these tables.

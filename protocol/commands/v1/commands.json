@@ -4026,6 +4026,102 @@
     {
       "cli": [
         "project",
+        "delete"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.delete",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:1153148abe37533c82b2e27b0762fb8bf305ee39af430dc946fb12932bfd7990",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why the project is deleted; recorded with who deleted it and when",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/delete"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:1153148abe37533c82b2e27b0762fb8bf305ee39af430dc946fb12932bfd7990",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why the project is deleted; recorded with who deleted it and when",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/delete"
+          }
+        }
+      },
+      "summary": "Delete a disabled project (owner or global supervisor): it leaves project.list, task.overview and the dashboard, and its project supervisor stops. Refused with typed blockers (project_enabled, live_attempts, held_attempts, pending_deliveries, open_operations) until none is left. Its task, result and audit history and its revisions stay readable by ID; the GitHub repository is never deleted. Retry with the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "disable"
       ],
       "grant": "project.admin",
@@ -4979,6 +5075,206 @@
     },
     {
       "cli": [
+        "pull-request",
+        "close"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.close",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/close"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/close"
+          }
+        }
+      },
+      "summary": "Close a pull request of the project's onboarded GitHub repository without merging it, with AQ's GitHub App; a close also takes it out of the merge queue. Give a reason: it is kept in the audit log and the receipt. An AQ publication the pull request backs is settled: its running pull request waits complete on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "pull-request",
+        "dequeue"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.dequeue",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/dequeue"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:7a099858259cfd7d5da4d5b346028bfce61d5dc30a84e8b2c161e54ecf92ca2d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/dequeue"
+          }
+        }
+      },
+      "summary": "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "question",
         "answer"
       ],
@@ -5065,6 +5361,13 @@
                 "items": {
                   "additionalProperties": false,
                   "properties": {
+                    "checkpoint_action": {
+                      "description": "Meaning of this choice for the bound checkpoint. Each action may appear once.",
+                      "enum": [
+                        "approve",
+                        "request_changes"
+                      ]
+                    },
                     "label": {
                       "description": "Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen",
                       "maxLength": 200,
@@ -5374,6 +5677,308 @@
         }
       },
       "summary": "A result's comment threads",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "delivery",
+        "overlap",
+        "accept"
+      ],
+      "grant": "result.delivery.overlap.accept",
+      "kind": "mutation",
+      "name": "result.delivery.overlap.accept",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:733f640f6e66a92db7d7a1427628f8718690561e936353bff01b25a7f6f6e4bb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "commands": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "command": {
+                      "maxLength": 2048,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "exit_code": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "command",
+                    "exit_code"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "review_digest": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id",
+              "review_digest",
+              "acceptance",
+              "commands",
+              "reviewed_paths"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:733f640f6e66a92db7d7a1427628f8718690561e936353bff01b25a7f6f6e4bb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptance": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "commands": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "command": {
+                      "maxLength": 2048,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "exit_code": {
+                      "const": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "command",
+                    "exit_code"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "review_digest": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id",
+              "operation_id",
+              "review_digest",
+              "acceptance",
+              "commands",
+              "reviewed_paths"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        }
+      },
+      "summary": "Record fulfillment evidence for every pinned criterion and overlapping path on exact fast-forward main with passing behavior tests and trusted main CI",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "result",
+        "delivery",
+        "overlap",
+        "show"
+      ],
+      "grant": "result.read",
+      "kind": "read",
+      "name": "result.delivery.overlap.show",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6febb2805f9c84f3302939b64495d07adbef6544770024566906d449f6f20d7d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "report_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6febb2805f9c84f3302939b64495d07adbef6544770024566906d449f6f20d7d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "report_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "revision": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "report_id",
+              "revision",
+              "repository_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap"
+          }
+        }
+      },
+      "summary": "Read the original retained patch, later patch, exact overlapping paths, pinned criteria and current main CI for a fast-forward review, or its recorded settlement",
       "target": {
         "rule": "own"
       }
@@ -7496,6 +8101,76 @@
     {
       "cli": [
         "settings",
+        "get"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.get",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:a785ef1ee17e1b62c6cf9287b635772dfd1ea8d85b448995561f25e5ff85194b",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Journal page cursor from the previous settings.get",
+                "pattern": "^[1-9][0-9]*$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/v1/settings/value"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:a785ef1ee17e1b62c6cf9287b635772dfd1ea8d85b448995561f25e5ff85194b",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Journal page cursor from the previous settings.get",
+                "pattern": "^[1-9][0-9]*$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/settings/value"
+          }
+        }
+      },
+      "summary": "Read the value and revision of one settings key",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
         "global-supervisor-document",
         "set"
       ],
@@ -7615,6 +8290,106 @@
         }
       },
       "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
+        "list"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "settings.list",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:dfa2b69ccf6cdc7dbe222c843864815705a036c1fbb15f702c692c3dfd437380",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "depth": {
+                "default": "units",
+                "enum": [
+                  "units",
+                  "fields"
+                ]
+              },
+              "limit": {
+                "default": 100,
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "prefix": {
+                "default": "",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/v1/settings/list"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:dfa2b69ccf6cdc7dbe222c843864815705a036c1fbb15f702c692c3dfd437380",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "depth": {
+                "default": "units",
+                "enum": [
+                  "units",
+                  "fields"
+                ]
+              },
+              "limit": {
+                "default": 100,
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "prefix": {
+                "default": "",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/settings/list"
+          }
+        }
+      },
+      "summary": "List readable settings keys and their revisions",
       "target": {
         "rule": "own"
       }
@@ -8254,6 +9029,100 @@
     {
       "cli": [
         "settings",
+        "set"
+      ],
+      "grant": "settings.admin",
+      "kind": "mutation",
+      "name": "settings.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:6b3f2ffa73558db4bac56d0b7005f1368b77ec68b30a460fbf5ce8a9ef0e39fb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by settings.get, or 0 to create a collection member",
+                "pattern": "^(0|[1-9][0-9]{0,18})$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "key",
+              "value",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/api/v1/settings/value"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:6b3f2ffa73558db4bac56d0b7005f1368b77ec68b30a460fbf5ce8a9ef0e39fb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_revision": {
+                "description": "Revision returned by settings.get, or 0 to create a collection member",
+                "pattern": "^(0|[1-9][0-9]{0,18})$",
+                "type": "string"
+              },
+              "key": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "key",
+              "value",
+              "expected_revision",
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "PUT",
+            "path": "/v1/supervisor/settings/value"
+          }
+        }
+      },
+      "summary": "Set a key at its expected revision and retain an idempotent receipt",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "settings",
         "source-retention-limits",
         "set"
       ],
@@ -8670,7 +9539,7 @@
           }
         }
       },
-      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "summary": "Recover a dispatched source import by transfer ID or import receipt ID",
       "target": {
         "rule": "own"
       }
@@ -8716,7 +9585,69 @@
           }
         }
       },
-      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
+      "summary": "Show source retention and the attempt's task hold by transfer ID or import receipt ID",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "activity"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "supervisor.activity",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/activity"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/activity"
+          }
+        }
+      },
+      "summary": "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
       "target": {
         "rule": "own"
       }
@@ -10560,7 +11491,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0928200865fb7da324c3e55a524a2f81a2f39241ee6f13aeed28e80c6894dabb",
+          "params_digest": "sha256:3305ac4637be2cdabc7efcd09d5af486744d8f175336730850d87abb33fa09d3",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.reopen"
           },
@@ -10580,7 +11511,7 @@
           }
         }
       },
-      "summary": "Make a completed or canceled task schedulable again, if it never had an attempt",
+      "summary": "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason",
       "target": {
         "rule": "subject"
       }
@@ -12076,6 +13007,101 @@
       "summary": "Stop a machine taking new work and let running attempts finish",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "slot",
+        "release"
+      ],
+      "grant": "worker.admin",
+      "kind": "mutation",
+      "name": "worker.slot.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-diagnostics/{node}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
+          }
+        }
+      },
+      "summary": "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
+      "target": {
+        "rule": "own"
       }
     },
     {
