@@ -4,7 +4,7 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub const HELD_SLOT_DIAGNOSIS_FORMAT: u32 = 243;
+pub const HELD_SLOT_DIAGNOSIS_FORMAT: u32 = 245;
 
 pub async fn available(conn: &mut PgConnection) -> Result<bool, Error> {
     Ok(schema_version(conn).await? >= 135)
@@ -286,7 +286,7 @@ pub async fn validate(conn: &mut PgConnection, supported: u32) -> Result<(), Err
     let hibernation =
         include_str!("../../aq-server/migrations/0230_hibernation_compute_release.sql");
     let available_diagnosis =
-        include_str!("../../aq-server/migrations/0243_available_slot_diagnostics.sql");
+        include_str!("../../aq-server/migrations/0245_available_slot_diagnostics.sql");
     let current = if supported >= 185 { allocation } else { slots };
     let proof = if supported >= HELD_SLOT_DIAGNOSIS_FORMAT {
         available_diagnosis
