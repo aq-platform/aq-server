@@ -23,6 +23,7 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod hold_observation;
 mod offer_waits;
 
 #[derive(Clone, Default)]
@@ -249,8 +250,12 @@ async fn graph_runtime(url: String, dir: &tempfile::TempDir) -> Runtime {
     .unwrap()
 }
 async fn setup() -> Fixture {
-    let mut f = common::profiled::fixture().await;
+    let f = common::profiled::fixture().await;
     common::profiled::insert(&f).await;
+    setup_graph(f).await
+}
+
+async fn setup_graph(mut f: common::profiled::Fixture) -> Fixture {
     let graph = Graph::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -877,6 +882,10 @@ async fn history_pages_graph_entries_and_attempts_with_bound_cursor() {
     assert_eq!(h["items"][0]["sequence"], "2");
     assert_eq!(h["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(h["attempts"][0]["holds_task"], true);
+    // Task e3a91f5c: every attempt names what started it.
+    let started = &h["attempts"][0]["started_by"];
+    assert!(started["mechanism"].is_string(), "{h}");
+    assert!(started.get("predecessor_attempt_id").is_some(), "{h}");
     let cursor = h["next_cursor"].as_str().unwrap();
     assert_ne!(cursor, "upstream-page-2");
     let next = x

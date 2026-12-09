@@ -554,7 +554,9 @@ dependencies = [
  "aq-project-policy",
  "aq-role-settings",
  "aq-session-protocol",
+ "aq-settings",
  "aq-swarm-settings",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -564,6 +566,7 @@ dependencies = [
  "sqlx",
  "sqlx-postgres",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1270,12 +1273,15 @@ version = "0.1.0"
 dependencies = [
  "aq-profiles",
  "aq-selection",
+ "aq-settings",
+ "async-trait",
  "axum",
  "serde",
  "serde_json",
  "sqlx",
  "sqlx-postgres",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 

@@ -98,6 +98,17 @@ impl Service {
         .map(|v| v as u64)
     }
     pub async fn set_route(&self, actor: Uuid, request: RouteRequest) -> Result<Value> {
+        let mut tx = self.pool.begin().await?;
+        let response = Self::set_route_in(&mut tx, actor, request).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    /// The route save in the caller's transaction, which commits it.
+    pub(crate) async fn set_route_in(
+        tx: &mut Transaction<'_, Postgres>,
+        actor: Uuid,
+        request: RouteRequest,
+    ) -> Result<Value> {
         request.route.validate()?;
         revision(request.route.revision)?;
         if request.expected_revision.checked_add(1) != Some(request.route.revision) {
@@ -109,19 +120,18 @@ impl Service {
             id: request.operation_id,
             hash: &hash,
         };
-        let mut tx = self.pool.begin().await?;
-        lock_budget(&mut tx).await?;
-        scope(&mut tx, &request.route.scope).await?;
-        owner(&mut tx, actor).await?;
-        recipient(&mut tx, request.route.recipient_user_id).await?;
-        if let Some(response) = operation.replay(&mut tx).await? {
+        lock_budget(tx).await?;
+        scope(tx, &request.route.scope).await?;
+        owner(tx, actor).await?;
+        recipient(tx, request.route.recipient_user_id).await?;
+        if let Some(response) = operation.replay(tx).await? {
             return Ok(response);
         }
         let old: Option<Value> = sqlx::query_scalar(
             "SELECT definition FROM notification_routes WHERE route_id=$1 FOR UPDATE",
         )
         .bind(request.route.route_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let previous: Option<Route> = old
             .as_ref()
@@ -137,13 +147,12 @@ impl Service {
         Reservation::Route {
             created: old.is_none(),
         }
-        .reserve(&mut tx)
+        .reserve(tx)
         .await?;
         sqlx::query("INSERT INTO notification_routes(route_id,project_id,workspace_id,recipient_user_id,revision,definition,digest,endpoint_key,endpoint_revision,enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(route_id) DO UPDATE SET revision=EXCLUDED.revision,definition=EXCLUDED.definition,digest=EXCLUDED.digest,endpoint_key=EXCLUDED.endpoint_key,endpoint_revision=EXCLUDED.endpoint_revision,enabled=EXCLUDED.enabled")
-            .bind(request.route.route_id).bind(request.route.scope.project_id).bind(request.route.scope.workspace_id).bind(request.route.recipient_user_id).bind(revision(request.route.revision)?).bind(value).bind(digest(&request.route)?).bind(&request.route.endpoint_key).bind(revision(request.route.endpoint_revision)?).bind(request.route.enabled).execute(&mut *tx).await?;
+            .bind(request.route.route_id).bind(request.route.scope.project_id).bind(request.route.scope.workspace_id).bind(request.route.recipient_user_id).bind(revision(request.route.revision)?).bind(value).bind(digest(&request.route)?).bind(&request.route.endpoint_key).bind(revision(request.route.endpoint_revision)?).bind(request.route.enabled).execute(&mut **tx).await?;
         let response = json!({"route_id":request.route.route_id,"revision":request.route.revision});
-        operation.record(&mut tx, &response).await?;
-        tx.commit().await?;
+        operation.record(tx, &response).await?;
         Ok(response)
     }
 }

@@ -549,3 +549,98 @@ async fn notice_page_uses_the_inbox_byte_bound_and_skips_acknowledged_mail() {
         ((expected.owner_cursor as u128) << 64 | expected.inbox_cursor as u128).to_string()
     );
 }
+
+/// Durable messages with `message_id` in the store.
+async fn stored(f: &Fixture, message: &Value) -> i64 {
+    let id: Uuid = message.as_str().unwrap().parse().unwrap();
+    sqlx::query_scalar("SELECT count(*) FROM mailbox_messages WHERE message_id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+/// c4da946d: an accepted send whose answer is lost, followed by a restart
+/// with a fresh credential, is resolved by resubmitting the exact retained
+/// request. Exactly one durable message remains, and a retained identity
+/// reused with other bytes is refused, for global and project supervisors.
+#[tokio::test]
+async fn a_send_whose_answer_was_lost_is_recorded_once_when_resubmitted() {
+    for project in [None, Some(Uuid::new_v4())] {
+        let (f, token) = running(project).await;
+        // supervisor.post: the answer is lost (dropped), then the session restarts.
+        let operation = Uuid::new_v4();
+        let post = json!({"operation_id":operation,"body":"The release is green."});
+        let (status, lost) = f
+            .post("/v1/supervisor/post", Some(&token), post.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{lost}");
+        let restarted = f.token().await;
+        let (status, receipt) = f
+            .post("/v1/supervisor/post", Some(&restarted), post.clone())
+            .await;
+        assert_eq!(
+            (status, &receipt),
+            (StatusCode::OK, &lost),
+            "the original receipt"
+        );
+        let message = &receipt["message_id"];
+        assert_eq!(stored(&f, message).await, 1);
+        let posts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM supervisor_posts WHERE conversation_id=$1 AND message_id=$2",
+        )
+        .bind(f.conversation)
+        .bind(message.as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(posts, 1);
+        // Changed bytes under the retained identity are refused.
+        let changed = json!({"operation_id":operation,"body":"The release is red."});
+        let (status, _) = f
+            .post("/v1/supervisor/post", Some(&restarted), changed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let renamed = json!({"operation_id":Uuid::new_v4(),"message_id":message,"body":"The release is green."});
+        let (status, _) = f
+            .post("/v1/supervisor/post", Some(&restarted), renamed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&f, message).await, 1);
+
+        // message.send to the supervisor's own inbox, the same way.
+        let inbox = inbox_thread(&f, f.conversation).await;
+        let before = count(&f, inbox).await;
+        let operation = Uuid::new_v4();
+        let message = json!(Uuid::new_v4());
+        let mail = json!({"operation_id":operation,"message_id":message,"thread_id":f.conversation,"recipient":mailbox(f.conversation),"body":"Checked: no stuck work."});
+        let (status, lost) = f
+            .post(
+                "/v1/supervisor/messages/send",
+                Some(&restarted),
+                mail.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{lost}");
+        let again = f.token().await;
+        let (status, receipt) = f
+            .post("/v1/supervisor/messages/send", Some(&again), mail.clone())
+            .await;
+        assert_eq!((status, &receipt), (StatusCode::OK, &lost));
+        assert_eq!(stored(&f, &message).await, 1);
+        let mut changed = mail.clone();
+        changed["body"] = json!("Checked: one stuck task.");
+        let (status, _) = f
+            .post("/v1/supervisor/messages/send", Some(&again), changed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut renamed = mail.clone();
+        renamed["operation_id"] = json!(Uuid::new_v4());
+        let (status, _) = f
+            .post("/v1/supervisor/messages/send", Some(&again), renamed)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(&f, &message).await, 1);
+        assert_eq!(count(&f, inbox).await, before + 1);
+    }
+}
