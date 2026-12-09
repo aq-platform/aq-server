@@ -125,11 +125,21 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             let id = self.payload.operation_id();
             let bytes = self.body(id, &operations)?;
             let service = settlement_service_identity(graph, subject.workspace)?;
-            if !(journal::Admission {
+            let recovery = self
+                .payload
+                .reopen_unretained()
+                .map(|report| journal::Reopen {
+                    task: subject.id,
+                    report,
+                    content_revision: subject.node["content_revision"].as_u64(),
+                    reason: self.request.reason.as_deref().unwrap_or_default(),
+                });
+            if let Some(reason) = (journal::Admission {
                 id,
                 record: &record,
                 service: &service,
                 body: &bytes,
+                recovery,
                 #[cfg(feature = "project_environments")]
                 needs_task: (P::KIND == needs::ACTION).then_some((
                     subject.id,
@@ -139,7 +149,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             .retain(self.state, self.user)
             .await?
             {
-                return Ok(Outcome::refused("needs_not_writable"));
+                return Ok(Outcome::refused(reason));
             }
             // After retaining the intent, a transport failure leaves the effect unknown.
             let posted = tokio::time::timeout(
@@ -215,17 +225,18 @@ impl<P: GraphPayload> Dispatch<'_, P> {
     /// Why the action is refused before Graph is called, as a reason code (11ea08ad:
     /// a `task.complete` refused while a new attempt holds the task said nothing).
     async fn blocked(&self, subject: Uuid) -> Result<Option<&'static str>> {
-        if P::never_attempted() || P::not_held() {
+        let never_attempted = P::never_attempted() && self.payload.reopen_unretained().is_none();
+        if never_attempted || P::not_held() {
             let attempted: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$1 AND ($2 OR holds_task))",
             )
             .bind(subject)
-            .bind(P::never_attempted())
+            .bind(never_attempted)
             .fetch_one(&self.state.store.pool)
             .await
             .map_err(|_| AppError::Internal)?;
             if attempted {
-                return Ok(Some(if P::never_attempted() {
+                return Ok(Some(if never_attempted {
                     "task_has_attempts"
                 } else {
                     "task_held_by_attempt"
