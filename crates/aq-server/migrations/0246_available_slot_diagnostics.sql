@@ -78,4 +78,4 @@ CREATE TRIGGER held_slot_compute_refresh AFTER INSERT ON held_slot_stop_proofs
  FOR EACH ROW EXECUTE FUNCTION execution_attempt_compute_refresh();
 
 RESET lock_timeout;
-UPDATE meta SET value='245' WHERE key='state_format_version';
+UPDATE meta SET value='246' WHERE key='state_format_version';
