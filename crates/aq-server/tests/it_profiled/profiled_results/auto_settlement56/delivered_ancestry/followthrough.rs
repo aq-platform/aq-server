@@ -715,6 +715,9 @@ impl AdmissionListeners {
             self.http
                 .post(format!("{}/v1/worker/diagnostics", self.worker))
                 .bearer_auth(credential)
+                .header("x-aq-receiver-id", "hosted")
+                .header("x-aq-receiver-version", "2")
+                .header("x-aq-receiver-features", "receiver_update_v1")
                 .json(&body),
         )
         .await
