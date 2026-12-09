@@ -67,7 +67,7 @@ async fn a_new_result_on_a_branch_whose_pull_request_merged_publishes_and_opens_
     assert_eq!(push["params"]["expected_old"]["hex"], sha('5'));
     assert_eq!(push["params"]["update"], "replace");
 
-    // pull_request.open skips #442 and opens a new pull request for the branch.
+    // Even a request frozen with the stale cached number must skip #442.
     mock.reply(200, vec![], json!([merged_442()]));
     mock.reply(201, vec![], pull(443, json!({})));
     let opened = done(
@@ -78,7 +78,7 @@ async fn a_new_result_on_a_branch_whose_pull_request_merged_publishes_and_opens_
                 OpenPullRequest {
                     title: "Task",
                     body: "Report",
-                    known_pr: None,
+                    known_pr: Some(442),
                     retired: &[442],
                 },
             )

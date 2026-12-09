@@ -100,7 +100,7 @@ async fn admission_capacity(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Path(id): Path<Uuid>,
-) -> Result<Json<Option<aq_dashboard_contract::AdmissionCapacity>>> {
+) -> Result<Json<aq_dashboard_contract::AdmissionCapacity>> {
     let _project = current(&state, id).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sqlx::query("SET LOCAL statement_timeout='500ms'")
@@ -112,7 +112,7 @@ async fn admission_capacity(
             .await
             .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(Json(capacity.into_iter().next()))
+    Ok(Json(capacity.into_iter().next().ok_or(AppError::Internal)?))
 }
 async fn history(
     State(state): State<AppState>,

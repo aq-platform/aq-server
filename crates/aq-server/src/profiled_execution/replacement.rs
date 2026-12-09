@@ -249,6 +249,17 @@ pub async fn release_as(
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
 ) -> Result<(), AppError> {
+    release_with_policy_input(state, task, replacement, fresh, owner_operation, None).await
+}
+
+pub(crate) async fn release_with_policy_input(
+    state: &AppState,
+    task: Uuid,
+    replacement: &Replacement,
+    fresh: Option<&aq_machine_control::fresh::FreshStart>,
+    owner_operation: Option<Uuid>,
+    policy_input: Option<&super::policy_retry::Input>,
+) -> Result<(), AppError> {
     if !replacement.needs_release && fresh.is_none() && owner_operation.is_none() {
         return Ok(());
     }
@@ -326,6 +337,16 @@ pub async fn release_as(
     }
     if let Some(plan) = &integration {
         super::local_integration::record(&mut tx, plan).await?;
+    }
+    if fresh.is_none() {
+        super::policy_retry::record(
+            state,
+            &mut tx,
+            (task, locked.predecessor),
+            owner_operation,
+            policy_input,
+        )
+        .await?;
     }
     if locked.needs_release {
         sql::record_release(&mut tx, task, &locked, now)

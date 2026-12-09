@@ -715,6 +715,9 @@ impl AdmissionListeners {
             self.http
                 .post(format!("{}/v1/worker/diagnostics", self.worker))
                 .bearer_auth(credential)
+                .header("x-aq-receiver-id", "hosted")
+                .header("x-aq-receiver-version", "2")
+                .header("x-aq-receiver-features", "receiver_update_v1")
                 .json(&body),
         )
         .await
@@ -916,12 +919,15 @@ async fn admission_relief() {
     assert!(!env.holds_task().await);
     assert_eq!(held.decision().await.as_deref(), Some("completed"));
     assert_eq!(held.receipts().await, 1);
-    assert!(
+    let cleared =
         aq_swarm::admission::read(&mut pool.acquire().await.unwrap(), &[project], now, true)
             .await
             .unwrap()
-            .is_empty()
-    );
+            .pop()
+            .unwrap();
+    assert_eq!(cleared.project.artifacts_needed, 0);
+    assert_eq!(cleared.server.artifacts_needed, 0);
+    assert!(cleared.candidates.is_empty());
     let saved = ledger(&pool).await;
     let actions: Vec<_> = saved.findings.values().flat_map(|f| &f.actions).collect();
     assert_eq!(actions.len(), 1);
