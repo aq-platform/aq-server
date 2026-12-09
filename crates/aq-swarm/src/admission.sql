@@ -19,7 +19,7 @@ WITH pins AS MATERIALIZED (
     FROM admission_offer_stages s JOIN admission_offer_stage_pins p USING(stage_id)
     WHERE s.closed_at_ms IS NULL AND s.expires_at_ms > $2
 ), charged AS MATERIALIZED (
-    SELECT a.artifact_id, a.owner_key, a.bytes, s.attempt_pins, s.recent, s.staged
+    SELECT a.artifact_id, a.owner_key, a.bytes, a.created_at_ms, s.attempt_pins, s.recent, s.staged
     FROM (
         SELECT artifact_id, sum(attempt_pins) AS attempt_pins,
                bool_or(recent) AS recent, bool_or(staged) AS staged
@@ -27,13 +27,14 @@ WITH pins AS MATERIALIZED (
     ) s JOIN LATERAL (
         -- Fetch metadata by the live ID. PostgreSQL can read a bytea datum's
         -- length without fetching its TOAST body. OFFSET keeps the key lookup.
-        SELECT artifact_id, owner_key, octet_length(body)::bigint AS bytes
+        SELECT artifact_id, owner_key, octet_length(body)::bigint AS bytes, created_at_ms
         FROM admission_artifacts WHERE artifact_id=s.artifact_id OFFSET 0
     ) a ON true
 ), totals AS (
     SELECT owner_key, grouping(owner_key) AS global_total, count(*) AS charged_artifacts,
            coalesce(sum(bytes),0)::bigint AS charged_bytes,
            count(*) FILTER(WHERE recent) AS recent_unattached,
+           max(created_at_ms + 600001) FILTER(WHERE recent) AS recent_unattached_expires_at_ms,
            count(*) FILTER(WHERE staged) AS live_offer_stage,
            count(*) FILTER(WHERE attempt_pins > 1) AS shared_between_attempts
     FROM charged GROUP BY GROUPING SETS ((owner_key),())
@@ -52,14 +53,18 @@ WITH pins AS MATERIALIZED (
     LEFT JOIN totals t ON t.owner_key=requested.project_id::text
     CROSS JOIN sealed_history_limits()
     WHERE kind='admission_artifacts' AND scope='project'
-), held AS MATERIALIZED (
+), snapshots AS MATERIALIZED (
     SELECT p.project_id, to_jsonb(p)-'project_id' AS project, to_jsonb(s) AS server,
            coalesce(t.recent_unattached,0) AS recent_unattached,
+           t.recent_unattached_expires_at_ms,
            coalesce(t.live_offer_stage,0) AS live_offer_stage,
            coalesce(t.shared_between_attempts,0) AS shared_between_attempts
     FROM project_budgets p CROSS JOIN server_budget s
     LEFT JOIN totals t ON t.owner_key=p.project_id::text
-    WHERE p.artifacts_needed > 0 OR p.bytes_needed > 0 OR s.artifacts_needed > 0 OR s.bytes_needed > 0
+), held AS (
+    SELECT * FROM snapshots
+    WHERE (project->>'artifacts_needed')::bigint > 0 OR (project->>'bytes_needed')::bigint > 0
+       OR (server->>'artifacts_needed')::bigint > 0 OR (server->>'bytes_needed')::bigint > 0
 ), yields AS (
     SELECT h.project_id, p.attempt_id, count(*) AS charged_artifacts,
            count(*) FILTER(WHERE c.attempt_pins=1 AND NOT c.staged) AS releasable_artifacts,
@@ -152,5 +157,5 @@ WITH pins AS MATERIALIZED (
 SELECT to_jsonb(h) || jsonb_build_object(
     'candidate_count', coalesce(c.candidate_count,0),
     'candidates', coalesce(d.candidates,'[]'::jsonb))
-FROM held h LEFT JOIN detail d USING(project_id) LEFT JOIN candidate_counts c USING(project_id)
+FROM snapshots h LEFT JOIN detail d USING(project_id) LEFT JOIN candidate_counts c USING(project_id)
 ORDER BY h.project_id

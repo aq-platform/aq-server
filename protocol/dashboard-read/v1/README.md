@@ -227,8 +227,21 @@ stop and claim state, recorded protected delivery evidence, and current hold
 references. The supervisor can advance a stopped Git-granted result through
 ancestry settlement when the existing protected delivery checks pass. Worker
 polls still decide when a new offer fits.
-`project.admission.capacity` returns this view for one project, or null when
-neither admission artifact cap holds it.
+`project.admission.capacity` always returns this numeric view for one project.
+When neither admission artifact cap holds it, both budgets have zero
+`artifacts_needed` and `bytes_needed`, and the candidate list is empty. A poll's
+previous `project_history_capacity_hold` decision can outlive that pressure;
+the next poll evaluates the current usage. That reason also covers other history
+caps; this view reports admission artifacts only.
+
+`recent_unattached` counts uploads with no launch link, for ten minutes from
+their creation (inclusive at the ten-minute boundary). When nonzero,
+`recent_unattached_expires_at_ms` gives the first millisecond when all those
+current uploads age out. Reads and task completion do not restart the window.
+Artifacts linked only to settled attempts stop counting immediately; any live
+attempt or unexpired open offer stage keeps its pins charged independently.
+These are accounting rules: bytes and retention receipts are not deleted or
+released, and preserved or owner-held artifacts retain their existing protection.
 `history_rate_limited` is unused: no server sends it since the offer and worker report
 rate limits were removed on 2026-11-13. It stays in the schema for compatibility.
 `tasks_held` (R6, `waiting.reasons` only) says a project has tasks that a server-side hold

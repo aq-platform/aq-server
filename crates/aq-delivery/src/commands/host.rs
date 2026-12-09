@@ -204,10 +204,9 @@ pub async fn frozen_request(
             request["pull_request"] = json!(known.as_ref().map(number));
             if let Some(task) = task {
                 let retired = super::retired::retired_numbers(pool, task).await?;
-                if known
-                    .as_ref()
-                    .is_some_and(|k| k.1 != "open" && retired.contains(&number(k)))
-                {
+                // Publication reads the forge. The cached PR may still say open
+                // after an external merge.
+                if known.as_ref().is_some_and(|k| retired.contains(&number(k))) {
                     request["pull_request"] = Value::Null;
                 }
                 if !retired.is_empty() {
@@ -334,6 +333,8 @@ impl Accepting<'_> {
         request["queue_deadline_at_ms"] =
             json!(now_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)));
         request["check_log_bytes"] = json!(self.check_log_bytes.unwrap_or(0));
+        // AQ's own App, so that a queue removal it made can be told apart.
+        request["pr_head_owner_id"] = json!(self.pr_head_owner_id);
         Ok(Ok(()))
     }
 }
@@ -627,7 +628,9 @@ pub async fn run_step(
                 record_refresh(db, frozen, (project, task, target), refreshed, now_ms).await?;
             }
             if let (Some(task), Some(seen)) = (task, &run.observed) {
-                record_pull_request(pool, task, seen, now_ms).await?;
+                // A wait polls its frozen PR number. If a newer PR replaced it,
+                // the old observation must not replace the current row.
+                record_pull_request(pool, task, seen, now_ms, true).await?;
             }
             run.step
         }
@@ -663,7 +666,7 @@ pub async fn run_step(
         completion = Completion::pull_request_validation_failed();
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
-        record_pull_request(pool, task, seen, now_ms).await?;
+        record_pull_request(pool, task, seen, now_ms, false).await?;
     }
     // A close or the publication of another head ends the branch's refresh.
     // A merge keeps it, so that a replay still accepts the merged head;
@@ -847,7 +850,7 @@ impl MergeStep<'_> {
         let sha = match delivery
             .merge_on_github(
                 target,
-                pr,
+                (self.frozen.operation, pr),
                 MergeGuard {
                     method: merge_method(method),
                     expected_head: pin,
@@ -872,6 +875,12 @@ impl MergeStep<'_> {
             super::MergeAttempt::Unconfirmed(step) => {
                 return Ok(std::ops::ControlFlow::Break(Some(step)));
             }
+            super::MergeAttempt::Enqueued(enqueued_at_ms) => {
+                self.record_enqueue(pool, (pr, pin), enqueued_at_ms).await?;
+                return Ok(std::ops::ControlFlow::Break(Some(Step::Retry(
+                    "enqueued in the merge queue".into(),
+                ))));
+            }
         };
         let number = i64::try_from(pr).map_err(|_| DeliveryError::InvalidInput("number"))?;
         let evidence = MergeEvidence {
@@ -886,6 +895,32 @@ impl MergeStep<'_> {
         } else {
             std::ops::ControlFlow::Break(None)
         })
+    }
+    /// Keeps this operation's own enqueue with the operation, so that it
+    /// survives a restart: GitHub's enqueue time for the entry at exactly the
+    /// pinned head. Later looks count queue events from it on GitHub's clock
+    /// ([`FrozenCommand::queue_wait`]) and prove a removal of that entry by
+    /// AQ's App to be AQ's own.
+    async fn record_enqueue(
+        &self,
+        pool: &PgPool,
+        (pr, head): (u64, &str),
+        enqueued_at_ms: i64,
+    ) -> Result<(), DeliveryError> {
+        let operation = self.frozen.operation;
+        let record = json!({
+            "operation": operation,
+            "pull_request": pr,
+            "head": head,
+            "enqueued_at_ms": enqueued_at_ms,
+            "recorded_at_ms": self.now_ms,
+        });
+        sqlx::query("UPDATE playbook_host_operations SET request=request||jsonb_build_object('queue_enqueue',$2::jsonb) WHERE operation_id=$1 AND status='running'")
+            .bind(operation)
+            .bind(record)
+            .execute(pool)
+            .await?;
+        Ok(())
     }
     async fn record(
         &self,
@@ -952,6 +987,7 @@ async fn record_pull_request(
     task: Uuid,
     seen: &PullRequestObserved,
     now_ms: i64,
+    preserve_other_number: bool,
 ) -> Result<(), DeliveryError> {
     let number = i64::try_from(seen.number).map_err(|_| DeliveryError::InvalidInput("number"))?;
     let failed = json!(seen.checks_failed);
@@ -964,8 +1000,8 @@ async fn record_pull_request(
     // The head `checks_state` was evaluated on; none when this command did not evaluate checks.
     let checks_head = seen.checks_head.as_deref();
     let query = match &seen.url {
-        Some(url) => sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(task_id) DO UPDATE SET number=$2,url=$3,state=$4,mergeable=$5,checks_state=$6,checks_failed=$7,checks_head=$8,checks_log_head=$9,checks_log_tail=$10,updated_at_ms=$11")
-            .bind(task).bind(number).bind(url.clone()).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms),
+        Some(url) => sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(task_id) DO UPDATE SET number=$2,url=$3,state=$4,mergeable=$5,checks_state=$6,checks_failed=$7,checks_head=$8,checks_log_head=$9,checks_log_tail=$10,updated_at_ms=$11 WHERE NOT $12 OR delivery_pull_requests.number=EXCLUDED.number")
+            .bind(task).bind(number).bind(url.clone()).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms).bind(preserve_other_number),
         None => sqlx::query("UPDATE delivery_pull_requests SET state=$3,mergeable=$4,checks_state=$5,checks_failed=$6,checks_head=$7,checks_log_head=$8,checks_log_tail=$9,updated_at_ms=$10 WHERE task_id=$1 AND number=$2")
             .bind(task).bind(number).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms),
     };

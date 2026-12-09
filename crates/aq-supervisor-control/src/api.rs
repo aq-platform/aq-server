@@ -186,6 +186,14 @@ async fn control(
             "Supervisor settings changed; refresh before retrying",
         ));
     }
+    // `project.delete` stopped the supervisor of a deleted project for good.
+    let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_supervisor_conversations p JOIN project_execution_bindings b USING(project_id) WHERE p.conversation_id=$1 AND to_jsonb(b)->>'deleted' IS NOT NULL)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if v.enabled && deleted {
+        return Err(conflict("The supervisor's project is deleted"));
+    }
     let profile = resolve_control_profile(&s.pool, &v, &current).await?;
     if v.enabled && profile.is_null() {
         return Err(invalid("Choose a supervisor intelligence profile"));

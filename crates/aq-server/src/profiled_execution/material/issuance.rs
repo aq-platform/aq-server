@@ -4,6 +4,7 @@ use super::{MaterialError, source_or_configured};
 use crate::intelligence::config::LoadedRegistry;
 use crate::profiled_execution::login_refresh::HeadSource;
 use aq_admission::{Digest, Label, LaunchBinding, MaterialLease, SessionIdentity};
+use aq_selection::harness_catalog::OpenCodeRoute;
 use aq_selection::{ExecutionTarget, ResolvedSelection};
 use uuid::Uuid;
 
@@ -48,7 +49,22 @@ pub fn issue_for_selection_from(
         return Err(MaterialError::Scope);
     }
     let (index, credential) = credential_for_selection(registry, selection, node_id, backend_kind)?;
+    let opencode_route = if selection.choice.harness == "opencode" {
+        Some(
+            OpenCodeRoute::resolve(&credential.provider, credential.kind)
+                .map_err(|_| MaterialError::Scope)?,
+        )
+    } else {
+        None
+    };
     let material = source_or_configured(registry, index, head)?;
+    if let Some(route) = opencode_route {
+        super::validate_opencode_material(
+            route,
+            registry.config.material_store.is_some(),
+            material.bytes(),
+        )?;
+    }
     let lease = MaterialLease {
         schema_version: 1,
         lease_id,
