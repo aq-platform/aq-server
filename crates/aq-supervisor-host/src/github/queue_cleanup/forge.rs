@@ -62,7 +62,7 @@ impl<G: Gh> Forge<G> {
             }
             let http = self.api("POST", "graphql", &fields).await?;
             http.check_read()?;
-            let page: GraphReply = http.decode()?;
+            let page: GraphReply = http.decode("GraphQL ref inventory")?;
             ensure!(page.errors.is_empty(), "GitHub GraphQL returned errors");
             let repo = page.data.repository;
             ensure!(
@@ -128,7 +128,7 @@ impl<G: Gh> Forge<G> {
             !http.has_next(),
             "GitHub matching refs inventory is paginated"
         );
-        let refs: Vec<GitRef> = http.decode()?;
+        let refs: Vec<GitRef> = http.decode("matching refs inventory")?;
         let mut queue = BTreeMap::new();
         for entry in refs {
             let name = entry
@@ -161,7 +161,8 @@ impl<G: Gh> Forge<G> {
                 let http = self.get(&format!(
                     "actions/runs?event=merge_group&status={status}&per_page={PAGE_SIZE}&page={page}"
                 )).await?;
-                let reply: RunsPage = http.decode()?;
+                let reply: RunsPage =
+                    http.decode(&format!("{status} workflow run inventory page {page}"))?;
                 // Filtered Actions searches return at most 1,000 records.
                 ensure!(
                     reply.total_count < PAGE_SIZE * MAX_PAGES
@@ -210,14 +211,16 @@ impl<G: Gh> Forge<G> {
         if exact_attempt {
             endpoint.push_str(&format!("/attempts/{}", key.run_attempt));
         }
-        self.get(&endpoint).await?.decode()
+        self.get(&endpoint)
+            .await?
+            .decode(&format!("workflow run {}", key.id))
     }
 
     pub async fn reachable(&self, candidate: &str, head: &str) -> Result<bool> {
         let comparison: Comparison = self
             .get(&format!("compare/{candidate}...{head}?per_page=1"))
             .await?
-            .decode()?;
+            .decode(&format!("comparison {candidate}...{head}"))?;
         ensure!(
             comparison.base_commit.sha == candidate && commit_id(&comparison.merge_base_commit.sha),
             "GitHub comparison did not identify the expected commits"
@@ -248,7 +251,7 @@ impl<G: Gh> Forge<G> {
     }
 }
 
-struct Http {
+pub(super) struct Http {
     status: u16,
     headers: String,
     body: String,
@@ -257,7 +260,7 @@ struct Http {
 }
 
 impl Http {
-    fn from_reply(reply: Reply) -> Result<Self> {
+    pub(super) fn from_reply(reply: Reply) -> Result<Self> {
         let Some((headers, body)) = reply
             .stdout
             .split_once("\r\n\r\n")
@@ -323,18 +326,47 @@ impl Http {
             self.status,
             self.header("x-github-request-id")
                 .unwrap_or("no request id"),
-            bounded(if self.stderr.is_empty() {
+            // The body is unscrubbed (see `Proxy`), so scrub what is kept.
+            aq_server::platform_diagnostics::scrub(bounded(if self.stderr.is_empty() {
                 &self.body
             } else {
                 &self.stderr
-            })
+            }))
         )
     }
 
-    fn decode<T: DeserializeOwned>(&self) -> Result<T> {
-        // Keep malformed payloads out of the audit. GitHub data can contain secrets.
-        serde_json::from_str(&self.body).map_err(|_| anyhow::anyhow!("malformed GitHub inventory"))
+    /// Decodes the body of the response named `what`. A refusal names the
+    /// response and the field path, never a value: GitHub data can contain
+    /// secrets, and the refusal is kept in the audit.
+    pub(super) fn decode<T: DeserializeOwned>(&self, what: &str) -> Result<T> {
+        let mut body = serde_json::Deserializer::from_str(&self.body);
+        let value = serde_path_to_error::deserialize(&mut body)
+            .map_err(|error| malformed(what, &error.path().to_string(), error.inner()))?;
+        body.end()
+            .map_err(|error| malformed(what, "after the document", &error))?;
+        Ok(value)
     }
+}
+
+fn malformed(what: &str, path: &str, error: &serde_json::Error) -> anyhow::Error {
+    use serde_json::error::Category;
+    let message = error.to_string();
+    let problem = match error.classify() {
+        Category::Syntax => "invalid JSON",
+        Category::Eof => "truncated JSON",
+        Category::Io => "unreadable body",
+        // serde names a missing field from our own schema; other data errors
+        // can quote the received value, so only their kind is kept.
+        Category::Data => match message.split_once(" at line ") {
+            Some((missing, _)) if missing.starts_with("missing field `") => missing,
+            _ => "unexpected value",
+        },
+    };
+    anyhow::anyhow!(
+        "malformed GitHub {what}: {problem} at `{path}` (line {}, column {})",
+        error.line(),
+        error.column()
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -371,12 +403,48 @@ pub(super) struct RepositoryId {
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(from = "RunFields")]
 pub(super) struct Run {
     #[serde(flatten)]
     pub key: RunKey,
     pub status: String,
     pub conclusion: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// `Run` as GitHub sends it. Deserializing without `flatten` keeps the field
+/// path, so a refusal can name the malformed field.
+#[derive(Deserialize)]
+struct RunFields {
+    id: u64,
+    run_attempt: u64,
+    event: String,
+    head_branch: Option<String>,
+    head_sha: String,
+    repository: RepositoryId,
+    head_repository: Option<RepositoryId>,
+    status: String,
+    conclusion: Option<String>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<RunFields> for Run {
+    fn from(run: RunFields) -> Self {
+        Self {
+            key: RunKey {
+                id: run.id,
+                run_attempt: run.run_attempt,
+                event: run.event,
+                head_branch: run.head_branch,
+                head_sha: run.head_sha,
+                repository: run.repository,
+                head_repository: run.head_repository,
+            },
+            status: run.status,
+            conclusion: run.conclusion,
+            updated_at: run.updated_at,
+        }
+    }
 }
 
 impl Run {
