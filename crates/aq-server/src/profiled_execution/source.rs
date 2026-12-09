@@ -534,20 +534,11 @@ impl<'a> Observer<'a> {
         if offer.is_some() && !binding_current_at(self.project, self.now()?) {
             renewed = Some(self.refresh_binding().await?);
         }
-<<<<<<< HEAD
-        let reader = Observer::new(
-            self.state,
-            renewed.as_ref().unwrap_or(self.project),
-            self.policy,
-        );
-        reader.admit().await?;
-=======
         let reader = Observer {
             project: renewed.as_ref().unwrap_or(self.project),
             ..self
         };
-        reader.admit()?;
->>>>>>> refs/remotes/central/main
+        reader.admit().await?;
         #[cfg(feature = "research_loops")]
         let fixed = match offer {
             Some(context) => selection::research_base(reader, context.revision.task_id)

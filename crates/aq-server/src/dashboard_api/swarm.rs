@@ -45,20 +45,11 @@ pub(super) async fn timed<T>(
     result
 }
 
-<<<<<<< HEAD
-pub(super) async fn swarm(request: &DashboardRequest, scope: Scope) -> Result<Envelope<Swarm>> {
-=======
-fn projects_of(state: &AppState) -> Vec<Uuid> {
-    (state.config.profiled_execution.as_ref())
-        .map(|c| c.enabled_projects())
-        .unwrap_or_default()
-}
 pub(super) async fn swarm(
     request: &DashboardRequest,
     scope: Scope,
     deadline: Instant,
 ) -> Result<Envelope<Swarm>> {
->>>>>>> refs/remotes/central/main
     let (state, runtime, user) = request.parts();
     let a = auth(state, runtime, user).await?;
     if !a.owner {

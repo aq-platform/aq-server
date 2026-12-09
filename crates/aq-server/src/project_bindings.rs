@@ -46,13 +46,9 @@ struct Page {
 pub fn admin_routes() -> Router<AppState> {
     let routes = Router::new().merge(workspace::owner_routes());
 
-<<<<<<< HEAD
-    let routes = routes.merge(pause::routes());
+    let routes = routes.merge(pause::routes()).merge(delete::routes());
     #[cfg(feature = "research_loops")]
     let routes = routes.merge(crate::profiled_execution::project_execution::admin_routes());
-=======
-    let routes = routes.merge(pause::routes()).merge(delete::routes());
->>>>>>> refs/remotes/central/main
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))

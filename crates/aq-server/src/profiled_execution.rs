@@ -44,12 +44,9 @@ pub mod material_api;
 pub mod no_grant;
 pub mod placement;
 pub mod policies;
-<<<<<<< HEAD
+pub(crate) mod policy_retry;
 #[cfg(feature = "research_loops")]
 pub(crate) mod project_execution;
-=======
-pub(crate) mod policy_retry;
->>>>>>> refs/remotes/central/main
 pub mod replacement;
 
 pub mod phase_terminal;
