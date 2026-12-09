@@ -36,7 +36,24 @@ fn refused() -> AppError {
     AppError::Conflict("pinned phase execution inputs changed".into())
 }
 fn unavailable() -> AppError {
-    AppError::UpdatesUnavailable("fresh phase execution owner observation unavailable".into())
+    AppError::PhasePrepareUnavailable {
+        stage: "observation_freshness",
+        cause: "observation_expired_or_clock_invalid",
+    }
+}
+fn at_stage(error: AppError, stage: &'static str) -> AppError {
+    if error.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+        AppError::PhasePrepareUnavailable {
+            stage,
+            cause: if matches!(error, AppError::Busy) {
+                "database_contention"
+            } else {
+                "observation_unavailable"
+            },
+        }
+    } else {
+        error
+    }
 }
 fn now(state: &AppState) -> Result<u64, AppError> {
     u64::try_from((state.clock)().timestamp_millis())
@@ -243,22 +260,36 @@ fn same_content(original: &Value, current: &Value) -> bool {
 fn exact_body(expected: &Digest, reported: &str, raw: &str) -> bool {
     reported == expected.as_str() && Digest::of(raw.as_bytes()) == *expected
 }
-fn read_error(error: crate::agent_access::scheduling::SchedulingReadError) -> AppError {
+fn read_error(
+    error: crate::agent_access::scheduling::SchedulingReadError,
+    stage: &'static str,
+) -> AppError {
     match error {
-        crate::agent_access::scheduling::SchedulingReadError::Unavailable => unavailable(),
+        crate::agent_access::scheduling::SchedulingReadError::Unavailable => {
+            AppError::PhasePrepareUnavailable {
+                stage,
+                cause: "observation_unavailable",
+            }
+        }
         _ => refused(),
     }
 }
 async fn graph(state: &AppState, input: &Input) -> Result<ReadProvenance, AppError> {
-    let graph = state.agent_access.as_ref().ok_or_else(unavailable)?;
+    let graph = state
+        .agent_access
+        .as_ref()
+        .ok_or(AppError::PhasePrepareUnavailable {
+            stage: "graph_ready",
+            cause: "graph_not_configured",
+        })?;
     let ready = graph
         .scheduling_task_ready_current(&input.spec.task, state.clock.as_ref())
         .await
-        .map_err(read_error)?;
+        .map_err(|error| read_error(error, "graph_ready"))?;
     let context = graph
         .scheduling_context_current(&input.spec.task, 1, 1_048_576, state)
         .await
-        .map_err(read_error)?;
+        .map_err(|error| read_error(error, "graph_context"))?;
     if !exact_body(
         &input.full_context_digest,
         &context.stamp.response_digest,
@@ -303,7 +334,18 @@ async fn graph(state: &AppState, input: &Input) -> Result<ReadProvenance, AppErr
 /// No SQL locks are held by this read owner. Cancellation of the private read
 /// retains its existing bounded worker ownership through I/O and zeroization.
 pub(super) async fn collect(state: &AppState, input: &Input) -> Result<Observed, AppError> {
-    collect_with_lane(state, input, false).await
+    match collect_with_lane(state, input, false).await {
+        Err(AppError::PhasePrepareUnavailable {
+            stage: "source_retention",
+            cause,
+        }) => {
+            // The failed operation was an exact, read-only retention.inspect.
+            // Resample the other owners too so no fact ages across the retry.
+            tracing::warn!(attempt_id = %input.offer.offered.offer.binding.attempt_id, stage = "source_retention", cause, "retrying phase Prepare observation");
+            collect_with_lane(state, input, false).await
+        }
+        result => result,
+    }
 }
 pub(super) async fn collect_continuing(
     state: &AppState,
@@ -359,14 +401,38 @@ async fn collect_with_lane(
         if identity != input.source.token().request().logical_identity {
             return Err(refused());
         }
-        profiled_base::inspect_retained(state, input.source.token(), input.source.fact()).await
+        if continuing {
+            profiled_base::inspect_retained(state, input.source.token(), input.source.fact()).await
+        } else {
+            profiled_base::inspect_retained_for_prepare(
+                state,
+                input.source.token(),
+                input.source.fact(),
+            )
+            .await
+        }
     };
     let (binding, graph, source, (file, file_started_at_ms, file_received_at_ms)) =
         tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::try_join!(binding(state, input), graph(state, input), source, file)
+            tokio::try_join!(
+                async {
+                    binding(state, input)
+                        .await
+                        .map_err(|error| at_stage(error, "project_binding"))
+                },
+                graph(state, input),
+                source,
+                async {
+                    file.await
+                        .map_err(|error| at_stage(error, "private_material"))
+                },
+            )
         })
         .await
-        .map_err(|_| unavailable())??;
+        .map_err(|_| AppError::PhasePrepareUnavailable {
+            stage: "owner_observation",
+            cause: "observation_deadline",
+        })??;
     let observed = Observed {
         association,
         binding,
