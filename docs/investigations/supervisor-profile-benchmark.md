@@ -13,10 +13,17 @@ has no route to run or observe a supervisor:
 * `aq commands` (2026-12-08) lists task, knowledge, mail, question and result
   reads only. There is no `session.events`, `session.usage`,
   `platform.diagnostics`, `supervisor.inspect`, settings read or profile read.
-* There is no supervisor host, harness CLI, model credential or non-production
-  supervisor conversation in the sandbox, and `DATABASE_URL` is unset.
-* Running candidates against the production supervisors would require
-  switching their profile, which the acceptance criteria forbid.
+* `DATABASE_URL` is unset. On the latest 2026-12-09 re-check,
+  `command -v aq-supervisor-host claude codex opencode gemini` found Claude
+  and Codex executables, but no supervisor-host executable. This corrects the
+  earlier claim that no harness CLI was installed; model access was not tested.
+* `/opt/aq/bin/aq task workspace targets` succeeded on that re-check and listed
+  only the aq-dashboard checkout. It offered no supervisor benchmark target.
+  The resolved control profile and a non-production supervisor conversation
+  remain unavailable through the scoped interface; installed harness CLIs
+  alone do not supply those benchmark inputs.
+* Switching production supervisor profiles to run the comparison would violate
+  the acceptance criteria, so it was not attempted.
 
 Re-checked twice on 2026-12-09, each time after current main was merged into this branch:
 `aq commands` still lists no session telemetry or profile read, and
