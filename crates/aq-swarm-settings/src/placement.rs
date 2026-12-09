@@ -81,10 +81,16 @@ async fn select_with_capacity(
         }
     }
     capacity.measure(input);
+    let policy = route_policy(input);
+    let required = policy
+        .map(|p| p.required_harnesses.clone())
+        .unwrap_or_default();
     let mut unavailable = BTreeMap::new();
     let mut first = None;
     let mut wait = None;
-    for candidate in &launch.candidates {
+    // A candidate the route excludes is refused by the route, not by capacity:
+    // its full cell is no reason for this task to wait.
+    for candidate in launch.candidates.iter().filter(|c| routed(policy, c)) {
         let cell = Cell {
             provider: candidate.provider.clone(),
             intelligence_class: input.project.intelligence_profile.clone(),
@@ -98,9 +104,19 @@ async fn select_with_capacity(
         }
     }
     let mut outcome = rank(launch, input, &unavailable)?;
-    if outcome.resolved.is_some() {
-        wait = None;
-    } else if let Some(reason) = wait {
+    let missing = match outcome.resolved {
+        Some(_) => None,
+        None => admission::unadvertised(&mut tx, &required, input.now_ms as i64).await?,
+    };
+    let recorded = admission::placement_wait(outcome.resolved.is_some(), missing.as_deref(), wait);
+    if missing.is_some() {
+        // No node anywhere can serve the route, whatever slots are free.
+        first.get_or_insert_with(|| Cell {
+            provider: (launch.candidates.iter().find(|c| routed(policy, c)))
+                .map_or_else(|| "unknown".into(), |c| c.provider.clone()),
+            intelligence_class: input.project.intelligence_profile.clone(),
+        });
+    } else if let (None, Some(reason)) = (&outcome.resolved, wait) {
         outcome.reason_codes = vec![reason.into()];
     }
     admission::record_wait(
@@ -108,9 +124,30 @@ async fn select_with_capacity(
         input.project.lineage.task_id,
         first.as_ref(),
         input.now_ms as i64,
-        wait,
+        recorded.as_deref(),
     )
     .await?;
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// The balancing policy ranking applies: the route's, else the Settings policy.
+fn route_policy(input: &SelectionInputs) -> Option<&aq_selection::BalancingPolicy> {
+    (input.route.as_ref().and_then(|r| r.balancing.as_ref()))
+        .or_else(|| input.balancing.as_ref().map(|s| &s.policy))
+}
+/// Whether the route's required harnesses and providers admit `candidate`.
+fn routed(
+    policy: Option<&aq_selection::BalancingPolicy>,
+    candidate: &aq_profiles::roles::Candidate,
+) -> bool {
+    policy.is_none_or(|p| {
+        (p.required_harnesses.is_empty()
+            || candidate
+                .harnesses
+                .iter()
+                .any(|h| p.required_harnesses.contains(h)))
+            && (p.required_providers.is_empty()
+                || p.required_providers.contains(&candidate.provider))
+    })
 }

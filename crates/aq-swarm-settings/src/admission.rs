@@ -10,6 +10,10 @@ use uuid::Uuid;
 pub const CEILING: &str = "swarm_concurrency_limit_reached";
 pub const PROVIDER_REMOVED: &str = "provider_removed";
 pub const UNCLASSIFIED: &str = "swarm_intelligence_class_unavailable";
+/// No enrolled node with a current inventory advertises any harness the task's
+/// route requires, so no slot anywhere can serve it. Recorded as
+/// `no_capable_node:<harness>,<harness>` so readiness can name them.
+pub const NO_CAPABLE_NODE: &str = "no_capable_node";
 pub fn is_wait_reason(reason: &str) -> bool {
     matches!(reason, CEILING | UNCLASSIFIED | PROVIDER_REMOVED)
 }
@@ -126,7 +130,7 @@ pub async fn counts_at(conn: &mut PgConnection, now: i64) -> Result<Vec<Count>, 
             count.0 = count.0.saturating_add(1);
         }
     }
-    let waits:Vec<(String,String,i64)>=sqlx::query_as("SELECT provider,intelligence_class,count(*) FROM swarm_waiting w WHERE expires_at_ms>$1 AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=w.task_id AND a.holds_task) GROUP BY provider,intelligence_class").bind(now).fetch_all(&mut *conn).await?;
+    let waits:Vec<(String,String,i64)>=sqlx::query_as("SELECT provider,intelligence_class,count(*) FROM swarm_waiting w WHERE expires_at_ms>$1 AND split_part(reason,':',1)<>'no_capable_node' AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=w.task_id AND a.holds_task) GROUP BY provider,intelligence_class").bind(now).fetch_all(&mut *conn).await?;
     for (provider, intelligence_class, n) in waits {
         let c = counts
             .entry(Cell {
@@ -335,12 +339,67 @@ pub async fn observe(
     Ok(reason)
 }
 
+/// The route's required harnesses, sorted, when no enrolled node with an
+/// unexpired inventory advertises any of them; `None` when one does or the
+/// route requires none.
+pub fn no_capable_node(required: &[String], advertised: &[String]) -> Option<Vec<String>> {
+    if required.is_empty() || required.iter().any(|h| advertised.contains(h)) {
+        return None;
+    }
+    let mut missing = required.to_vec();
+    missing.sort();
+    missing.dedup();
+    Some(missing)
+}
+/// The stored wait reason for [`NO_CAPABLE_NODE`], naming the missing harnesses.
+pub fn no_capable_node_reason(missing: &[String]) -> String {
+    format!("{NO_CAPABLE_NODE}:{}", missing.join(","))
+}
+/// The wait a placement pass records for its task: none once a candidate
+/// resolved; a missing route harness before any capacity ceiling, because no
+/// slot anywhere could serve the task; else the capacity refusal, if any.
+pub fn placement_wait(
+    resolved: bool,
+    no_capable: Option<&[String]>,
+    capacity: Option<&str>,
+) -> Option<String> {
+    if resolved {
+        return None;
+    }
+    match no_capable {
+        Some(missing) => Some(no_capable_node_reason(missing)),
+        None => capacity.map(str::to_owned),
+    }
+}
+/// [`no_capable_node`] against the inventories of enrolled (unrevoked) nodes.
+pub async fn unadvertised(
+    conn: &mut PgConnection,
+    required: &[String],
+    now: i64,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    if required.is_empty() {
+        return Ok(None);
+    }
+    let advertised: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT h->>'harness' FROM intelligence_node_snapshots s
+         JOIN nodes n ON n.id=s.node_id
+         CROSS JOIN LATERAL jsonb_array_elements(s.snapshot->'harnesses') h
+         WHERE n.revoked_at IS NULL AND (s.snapshot->>'expires_at_ms')::bigint>$1
+           AND h->>'harness'=ANY($2)",
+    )
+    .bind(now)
+    .bind(required)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(no_capable_node(required, &advertised))
+}
+
 pub(crate) async fn record_wait(
     conn: &mut PgConnection,
     task: Uuid,
     cell: Option<&Cell>,
     now: i64,
-    reason: Option<&'static str>,
+    reason: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     // Observations are a short-lived projection, including tasks cancelled or
     // removed from the graph since their last poll. Reclaim expired rows on
@@ -379,21 +438,34 @@ pub async fn show_task_wait(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((code, provider, class)) = wait {
-        let message = match code.as_str() {
-            CEILING => format!(
-                "Waiting for a {provider} {class} slot. AQ will retry automatically when capacity is available."
-            ),
-            PROVIDER_REMOVED => {
-                format!("The {provider} provider is unavailable for the {class} route.")
-            }
-            _ => format!(
-                "AQ could not admit the {provider} {class} route. The scheduler reported {code}."
-            ),
-        };
         readiness["state"] = Value::from("waiting");
-        readiness["reasons"] = serde_json::json!([{"code":code,"provider":provider,"intelligence_class":class,"message":message}]);
+        readiness["reasons"] = serde_json::json!([wait_reason_view(&code, &provider, &class)]);
     }
     Ok(())
+}
+/// The readiness reason for a stored wait row.
+pub fn wait_reason_view(code: &str, provider: &str, class: &str) -> Value {
+    if let Some(missing) = (code.strip_prefix(NO_CAPABLE_NODE)).and_then(|h| h.strip_prefix(':')) {
+        let harnesses: Vec<&str> = missing.split(',').filter(|h| !h.is_empty()).collect();
+        let message = format!(
+            "No enrolled node advertises the {} harness this task's route requires, so no slot can serve it. AQ will offer the task when a node advertises one.",
+            harnesses.join(" or ")
+        );
+        return serde_json::json!({"code":NO_CAPABLE_NODE,"harnesses":harnesses,
+            "intelligence_class":class,"message":message});
+    }
+    let message = match code {
+        CEILING => format!(
+            "Waiting for a {provider} {class} slot. AQ will retry automatically when capacity is available."
+        ),
+        PROVIDER_REMOVED => {
+            format!("The {provider} provider is unavailable for the {class} route.")
+        }
+        _ => format!(
+            "AQ could not admit the {provider} {class} route. The scheduler reported {code}."
+        ),
+    };
+    serde_json::json!({"code":code,"provider":provider,"intelligence_class":class,"message":message})
 }
 
 pub async fn clear_waiting(conn: &mut PgConnection, task: Uuid) -> Result<(), sqlx::Error> {
@@ -439,4 +511,57 @@ pub async fn supervisor_check(
     Ok((total.is_some_and(|limit| active.len() >= limit as usize)
         || provider_limit.is_some_and(|limit| running >= limit as usize))
     .then_some(CEILING))
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn no_capable_node_names_the_missing_harnesses_not_a_slot() {
+        let required = names(&["opencode", "antigravity"]);
+        let missing = no_capable_node(&required, &names(&["codex", "claude"])).unwrap();
+        assert_eq!(missing, names(&["antigravity", "opencode"]));
+        // A full provider cell does not hide that no node can serve the route.
+        let reason = placement_wait(false, Some(&missing), Some(CEILING)).unwrap();
+        let view = wait_reason_view(&reason, "openai", "standard-medium");
+        assert_eq!(view["code"], NO_CAPABLE_NODE);
+        assert_eq!(
+            view["harnesses"],
+            serde_json::json!(["antigravity", "opencode"])
+        );
+        let message = view["message"].as_str().unwrap();
+        assert!(message.contains("antigravity or opencode"), "{message}");
+        assert!(!message.contains("slot."), "{message}");
+    }
+    #[test]
+    fn capable_node_with_full_slots_waits_for_the_ceiling() {
+        let required = names(&["codex"]);
+        let advertised = names(&["codex", "claude"]);
+        assert_eq!(no_capable_node(&required, &advertised), None);
+        let reason = placement_wait(false, None, Some(CEILING)).unwrap();
+        assert_eq!(reason, CEILING);
+        let view = wait_reason_view(&reason, "openai", "standard-medium");
+        assert_eq!(view["code"], CEILING);
+        assert!(
+            view["message"]
+                .as_str()
+                .unwrap()
+                .contains("openai standard-medium slot")
+        );
+    }
+    #[test]
+    fn capable_node_with_a_free_slot_records_no_wait() {
+        assert_eq!(
+            no_capable_node(&names(&["codex"]), &names(&["codex"])),
+            None
+        );
+        // Placed, or unplaced for a reason that is neither capacity nor capability.
+        assert_eq!(placement_wait(true, None, None), None);
+        assert_eq!(placement_wait(false, None, None), None);
+        // A route that requires no harness never reports a missing one.
+        assert_eq!(no_capable_node(&[], &[]), None);
+    }
 }
