@@ -332,6 +332,9 @@ pub(super) async fn work(
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;
     task.add_routing(&mut data, &raw["node"]).await;
+    if open && let Some(assembly) = aq_machine_control::offer_assembly::current(p, id) {
+        data["readiness"]["offer_assembly"] = json!(assembly);
+    }
     finish(&s, &r, a, data).await
 }
 

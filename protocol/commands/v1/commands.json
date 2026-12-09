@@ -4852,6 +4852,13 @@
                 "items": {
                   "additionalProperties": false,
                   "properties": {
+                    "checkpoint_action": {
+                      "description": "Meaning of this choice for the bound checkpoint. Each action may appear once.",
+                      "enum": [
+                        "approve",
+                        "request_changes"
+                      ]
+                    },
                     "label": {
                       "description": "Button text, at most 200 UTF-8 bytes; recorded as the answer when chosen",
                       "maxLength": 200,
@@ -9023,7 +9030,7 @@
           }
         }
       },
-      "summary": "Recover one dispatched source import from its completed central Git operation and active retention",
+      "summary": "Recover a dispatched source import by transfer ID or import receipt ID",
       "target": {
         "rule": "own"
       }
@@ -9069,7 +9076,69 @@
           }
         }
       },
-      "summary": "Show one source transfer's Server receipt and its attempt's current task hold",
+      "summary": "Show source retention and the attempt's task hold by transfer ID or import receipt ID",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "activity"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "supervisor.activity",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/activity"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/activity"
+          }
+        }
+      },
+      "summary": "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
       "target": {
         "rule": "own"
       }
@@ -10913,7 +10982,7 @@
       "principals": {
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:0928200865fb7da324c3e55a524a2f81a2f39241ee6f13aeed28e80c6894dabb",
+          "params_digest": "sha256:3305ac4637be2cdabc7efcd09d5af486744d8f175336730850d87abb33fa09d3",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.reopen"
           },
@@ -10933,7 +11002,7 @@
           }
         }
       },
-      "summary": "Make a completed or canceled task schedulable again, if it never had an attempt",
+      "summary": "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason",
       "target": {
         "rule": "subject"
       }

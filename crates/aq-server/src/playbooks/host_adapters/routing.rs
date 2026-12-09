@@ -2,6 +2,7 @@
 //! and `work.unroutable`. One final effect row per intent; the pure parts
 //! are `aq_playbook_domain::host9`.
 use super::*;
+use aq_playbook_domain::host_rejection::classify;
 use aq_playbook_domain::host9::{self, Provenance, WorkFacts};
 #[cfg(feature = "project_environments")]
 use aq_playbook_domain::host10;
@@ -99,6 +100,56 @@ impl RoutingPort for ServerRouting {
 }
 
 impl Service {
+    /// Keep the host's definite refusal before the engine can finish and
+    /// archive the run. An unknown dispatch still needs retained lookup.
+    pub(in crate::playbooks) async fn retain_read_refusal(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+        received_ms: i64,
+        error: &Error,
+    ) -> Result<HostResult> {
+        let reason = error.to_string();
+        let cause = classify(Some(&reason));
+        let refusal = host_result(
+            "refused",
+            json!({
+                "host_refusal": reason,
+                "cause": cause.receipt(),
+                "received_ms": received_ms,
+                "answered_ms": self.current_time(),
+                "deadline_at_ms": command.intent.deadline_at_ms,
+            }),
+        );
+        // Historical validation is sufficient to record a refusal, even if
+        // the deadline or the original grant expired. It cannot issue a read.
+        let (mut tx, stage, identity) = self.begin(None, command).await?;
+        self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+        if let Some(stage) = stage {
+            let Stage::Retained(retained) = stage else {
+                return Err(Error::Unknown);
+            };
+            tx.commit().await?;
+            return Ok(retained);
+        }
+        Effects(&self.namespace)
+            .insert(
+                &mut tx,
+                EffectRecord {
+                    effect: command.retained(&identity),
+                    receipt: EffectReceipt::new(&refusal.outcome, &refusal.output),
+                },
+                || self.now(),
+            )
+            .await?;
+        if !cause.recoverable() {
+            self.record_refusal_notice(&mut tx, command.intent, &cause)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(refusal)
+    }
+
     pub(super) async fn work_routing(
         &self,
         owner: &RuntimeOwner,

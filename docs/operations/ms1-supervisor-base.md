@@ -72,26 +72,54 @@ adapter update, restore the saved `release.py`.
 
 ## Production qualification
 
-1. Record the successful protected push run ID, SHA, both build job wall times
-   and the summary's server, base and receipt digests. On MS1, run the installed
-   `supervisor-base` command with the summary's pinned server and compare its
-   output with the base digest. With a different server digest or features it
-   should exit nonzero before overlay composition.
+1. Use `aq --json server release-checks --commit "$sha"` to select a qualified
+   main revision that advances the live release. From `checks[]`, take the
+   `server-image.yml` push run ID and attempt. With the Actions-read identity,
+   download its exact artifact and retain the JSON with the rollout evidence.
+
+   ```sh
+   receipt_dir=$(mktemp -d)
+   gh run download "$run_id" --repo aq-platform/aq-server \
+     --name "ms1-release-$sha-$run_attempt" --dir "$receipt_dir"
+   cat "$receipt_dir/ms1-release.json"
+   ```
+
+   For a text-only client, the successful `build and publish` job's check
+   annotation also records the uploaded JSON. Use that job's check run ID.
+
+   ```sh
+   gh api "repos/aq-platform/aq-server/check-runs/$publish_check_id/annotations" \
+     --jq '.[] | select(.title == "MS1 release image digests") | .message'
+   ```
+
+   Record the run ID, attempt, SHA, both build job wall times, the artifact's
+   `server_digest` and `supervisor_digest`, and the signed OCI receipt digest
+   from the job summary. On MS1, pass `ghcr.io/aq-platform/aq-server@<server_digest>`
+   as `--server-image` to the installed `supervisor-base` command. Confirm
+   that it returns `ghcr.io/aq-platform/aq-supervisor-host@<supervisor_digest>`.
+   With a different server digest or features it should exit nonzero before
+   overlay composition.
 2. Save evidence of the currently functioning server and fleet image IDs,
    configuration and native digests. Confirm the prior images and saved
    configuration are available to the existing rollback command.
 3. Have the global supervisor request `server.deploy` for the qualified SHA
-   after `server.release_checks` reports it ready. Record the operation ID and
-   successful receipt. Check the server's `/readyz` source revision and the
-   fleet image's revision and feature labels. Run the existing native preflight
-   against the composed image, including the Claude digest/version and all four
-   Codex closure digests for the configured harnesses. Verify the managed fleet
-   is healthy and can run a turn with its prior tools, and reconfirm that the
-   saved previous release is available for rollback.
-4. Record the host log timestamps for digest verification/pulls, native overlay
-   composition and activation through server and fleet health. The preparation
-   log must show the receipt and overlay commands with no Cargo build. Compare
-   the host times with operation `243752c8` on `0a2378c3`, which spent over ten
-   minutes in `prepare_fleet` compiling `aq-server` and `aq-supervisor-host`
-   even though the server image was published and 4,798 cached input paths were
-   unchanged. Record CI wall time separately from production activation time.
+   once `server.release_checks` reports `ready_to_deploy: true`. Record the
+   operation ID and successful receipt. Require the server's readiness
+   `source_revision` and the live fleet image's OCI revision to equal the
+   requested SHA. Compare the fleet image's feature label with the receipt.
+   Run [`verify-fleet`](host-control.md#ms1-immutable-image-preparation) using
+   the pulled base and composed image IDs and the approved native manifest.
+   Run the existing native preflight, including the Claude digest and version
+   and all four Codex closure digests for the configured harnesses. Verify the
+   managed fleet is healthy and can run a turn with its prior tools. Confirm
+   that rollback can still use the saved previous release.
+4. Record host start and finish times for receipt verification and pulls,
+   native overlay composition, and activation through server readiness and
+   fleet health. Keep the complete host command log and plain BuildKit output
+   with the operation receipt. They must show the verified base digest used
+   as `FROM`, the native-only overlay, and pinned-image activation (`docker
+   compose up --no-build --pull never` when Compose is used). Check those logs
+   for any build of `Dockerfile.supervisor-host` or invocation of `cargo` or
+   `rustc`. Compare the host times with operation `243752c8` on `0a2378c3`,
+   which spent over ten minutes in `prepare_fleet` compiling `aq-server` and
+   `aq-supervisor-host`. Record CI wall time separately from host times.

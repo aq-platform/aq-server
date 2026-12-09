@@ -25,6 +25,7 @@ const EDITED: &str = "one\nTwo, again\nthree\nfour\nfive\nsix\nseven\neight\nnin
 /// The forge: commit association, protection and check reads only.
 struct Forge {
     listed: Vec<CommitPullRequest>,
+    prior_task_head: Option<String>,
     protected: bool,
     pull_ci: ChecksState,
     main_ci: ChecksState,
@@ -36,6 +37,7 @@ impl Forge {
     fn new(listed: Vec<CommitPullRequest>, main: &str) -> Self {
         Self {
             listed,
+            prior_task_head: None,
             protected: true,
             pull_ci: ChecksState::Passed,
             main_ci: ChecksState::Passed,
@@ -120,11 +122,14 @@ impl GitHubAdapter for Forge {
     async fn merged_task_pull_request(
         &self,
         _: &GitHubRepository,
-        _: &str,
+        branch: &str,
         _: &str,
     ) -> GitHubResult<Option<TaskPullRequest>> {
-        // The task branch itself was never merged.
-        Ok(None)
+        Ok(self.prior_task_head.as_ref().map(|head| TaskPullRequest {
+            pull_request: pull(442, branch, head, head).pull_request,
+            head_branch: branch.into(),
+            merge_sha: Some(head.clone()),
+        }))
     }
     async fn commit_pull_requests(
         &self,
@@ -159,6 +164,7 @@ fn identity(task: u128, head: &str) -> Identity {
         report_id: Uuid::from_u128(task + 2),
         revision: "d".repeat(64),
         head: head.into(),
+        checkpoint: None,
     }
 }
 const ORIGINAL: u128 = 0xc7a1_e3f0;
@@ -244,6 +250,48 @@ fn pr438() -> Pr438 {
 }
 
 #[tokio::test]
+async fn an_earlier_merged_task_pr_does_not_hide_the_retained_integration() {
+    let c = pr438();
+    let id = identity(ORIGINAL, &c.retained);
+    let mut forge = Forge::new(
+        vec![pull(557, "recover/later", &c.verify, &c.merge)],
+        &c.merge,
+    );
+    forge.prior_task_head = Some(c.initial.clone());
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let candidate =
+        reviewed_revision::observe(&delivery, &target(), &id, &c.initial, &c.merge, &c.repo)
+            .await
+            .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 557);
+    assert_eq!(candidate.evidence["retained_head"], c.retained);
+}
+
+#[tokio::test]
+async fn a_task_pr_from_before_the_attempt_base_cannot_hide_a_recovery_pr() {
+    let repo = Repo::new();
+    repo.write("file.rs", FILE).commit();
+    let earlier = repo
+        .on("original-task")
+        .write("earlier.rs", "earlier\n")
+        .commit();
+    let base = repo.switch("main").write("base.rs", "base\n").commit();
+    let retained = repo.on("recover").write("file.rs", CHANGED).commit();
+    repo.switch("main");
+    repo.merge("original-task");
+    let main = repo.merge("recover");
+    let mut forge = Forge::new(vec![pull(564, "recover", &retained, &main)], &main);
+    forge.prior_task_head = Some(earlier);
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let id = identity(ORIGINAL, &retained);
+    let candidate = reviewed_revision::observe(&delivery, &target(), &id, &base, &main, &repo)
+        .await
+        .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 564);
+    assert_eq!(candidate.evidence["retained_head"], retained);
+}
+
+#[tokio::test]
 async fn a_verification_branch_integration_of_the_retained_head_is_verified() {
     let c = pr438();
     let id = identity(ORIGINAL, &c.retained);
@@ -292,6 +340,179 @@ async fn a_verification_branch_integration_of_the_retained_head_is_verified() {
     assert_eq!(candidate.evidence, found.evidence);
     assert_eq!(candidate.change.sha256, found.original.sha256);
     assert_eq!(candidate.correction.sha256, found.later.sha256);
+}
+
+const ORIGINAL_PATHS: [&str; 3] = ["host_rejection.rs", "integration_tests.rs", "routing.md"];
+
+struct LimitedRepo<'a> {
+    fixture: &'a Pr438,
+    supports_selection: bool,
+}
+
+#[async_trait::async_trait]
+impl Lineage for LimitedRepo<'_> {
+    async fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.fixture.repo.contains(ancestor, descendant).await
+    }
+
+    async fn patch(&self, base: &str, target: &str) -> std::result::Result<Patch, PatchError> {
+        let patch = self.fixture.repo.patch(base, target).await?;
+        let limit = crate::diff_patch::MAX_PATCH_BYTES;
+        if patch.size > limit {
+            return Err(PatchError::LimitExceeded { limit });
+        }
+        Ok(patch)
+    }
+
+    async fn original_paths_patch(
+        &self,
+        original: &Patch,
+        target: &str,
+    ) -> std::result::Result<(Patch, String), PatchError> {
+        use sha2::{Digest, Sha256};
+        if !self.supports_selection {
+            return Err(PatchError::Unsupported);
+        }
+        let fixture = self.fixture;
+        assert_eq!(
+            original,
+            &fixture
+                .repo
+                .patch(&fixture.initial, &fixture.retained)
+                .await?
+        );
+        let mut paths = ORIGINAL_PATHS;
+        paths.sort_unstable();
+        assert_eq!(
+            crate::delivered_ancestry::changed_paths(&original.bytes).unwrap(),
+            paths.map(|path| path.as_bytes().to_vec())
+        );
+        let diff = std::process::Command::new("git")
+            .current_dir(fixture.repo.path())
+            .args([
+                "--literal-pathspecs",
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                &original.target,
+                target,
+                "--",
+            ])
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(diff.status.success());
+        assert!(diff.stdout.len() as u64 <= crate::diff_patch::MAX_PATCH_BYTES);
+        Ok((
+            Patch {
+                base: original.target.clone(),
+                target: target.into(),
+                size: diff.stdout.len() as u64,
+                sha256: hex::encode(Sha256::digest(&diff.stdout)),
+                bytes: diff.stdout,
+            },
+            hex::encode(Sha256::digest(
+                b"host_rejection.rs\0integration_tests.rs\0routing.md\0",
+            )),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn oversized_history_preserves_review_and_refuses_a_revert() {
+    let repo = Repo::new();
+    let initial = repo
+        .write("host_rejection.rs", FILE)
+        .write("integration_tests.rs", FILE)
+        .write("routing.md", FILE)
+        .commit();
+    let retained = repo
+        .on("aq/task")
+        .write("host_rejection.rs", CHANGED)
+        .write("integration_tests.rs", CHANGED)
+        .write("routing.md", CHANGED)
+        .commit();
+    repo.switch("main");
+    let unrelated = "unrelated content\n".repeat(250);
+    for index in 0..1169 {
+        repo.write(&format!("unrelated-{index}"), &unrelated);
+    }
+    repo.commit();
+    repo.switch("aq/task").on("verify/449148a");
+    let verify = repo.merge("main");
+    let merge = repo.switch("main").merge("verify/449148a");
+    let c = Pr438 {
+        repo,
+        initial,
+        retained,
+        verify,
+        merge,
+    };
+    let original = c.repo.patch(&c.initial, &c.retained).await.unwrap();
+    assert!(
+        c.repo.patch(&c.retained, &c.verify).await.unwrap().size
+            > crate::diff_patch::MAX_PATCH_BYTES
+    );
+
+    let restored_with_other_edit = FILE.replace("ten", "different ten");
+    for content in [EDITED, FILE, &restored_with_other_edit] {
+        let main = c.repo.write("host_rejection.rs", content).commit();
+        let forge = Arc::new(Forge::new(
+            vec![pull(438, "verify/449148a", &c.verify, &c.merge)],
+            &main,
+        ));
+        let delivery = Delivery::new(Arc::new(NoGit), forge);
+        let result = observe(
+            &delivery,
+            &target(),
+            &identity(ORIGINAL, &c.retained),
+            &c.initial,
+            &main,
+            &LimitedRepo {
+                fixture: &c,
+                supports_selection: true,
+            },
+        )
+        .await;
+        if content == EDITED {
+            let found = result.unwrap();
+            assert_eq!(found.original, original);
+            assert_eq!(found.review.len(), 1);
+            assert_eq!(found.review[0].0, "host_rejection.rs");
+            assert_eq!(found.evidence["head_branch"], "verify/449148a");
+            assert_eq!(found.evidence["main_ci"], "passed");
+            let selections = &found.evidence["original_paths_selection_sha256"];
+            assert!(selections["later"].is_string());
+            assert_eq!(selections["later"], selections["carried"]);
+        } else {
+            assert_eq!(refusal(result), REVERTED);
+        }
+    }
+
+    let forge = Arc::new(Forge::new(
+        vec![pull(438, "verify/449148a", &c.verify, &c.merge)],
+        &c.merge,
+    ));
+    let delivery = Delivery::new(Arc::new(NoGit), forge);
+    assert_eq!(
+        refusal(
+            observe(
+                &delivery,
+                &target(),
+                &identity(ORIGINAL, &c.retained),
+                &c.initial,
+                &c.merge,
+                &LimitedRepo {
+                    fixture: &c,
+                    supports_selection: false
+                },
+            )
+            .await
+        ),
+        UNREADABLE
+    );
 }
 
 /// The production refusal: a later edit of a file the result changed. It is

@@ -26,6 +26,7 @@ pub use policy::{
     CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
     ComparedCommitMetadata,
 };
+pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
 mod reconcile;
@@ -78,6 +79,12 @@ pub enum DeliveryError {
     Protocol,
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
+    #[error("aq-git temporarily refused the main read")]
+    GitReadBusy,
+    #[error("aq-git refused the main read")]
+    GitReadRefused,
+    #[error("retained main observation expired before use")]
+    ObservationExpired,
     #[error("delivery database error")]
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]

@@ -200,14 +200,20 @@ project; the global supervisor has access to every AQ command. Tools check
 the current owner identity, enabled control, session credential and scope.
 The owner bridge admits a project supervisor's request only when it names that
 project (a `/projects/{id}/` path segment, `payload.project_id` or a project
-subject), or a resource the bridge maps to it (for example `attempt.cancel` and
-`attempt.abandon` on an attempt launched in it). A read whose path names only
-a task does neither, so it is refused with `403 manual_session_refused`
-("Project supervisor can act only on its own project").
-`task.route.history` (`GET /api/tasks/{id}/routes`) is such a read: project
-supervisors cannot use it, while the owner and the global supervisor can. A
-project supervisor sees a task's current route in the `routing` object of
-`task.work` (with `prefer_harnesses` and `prefer_providers`) instead.
+subject), or a resource the bridge maps to it. For example, a project
+supervisor can use `attempt.cancel` or `attempt.abandon` on an attempt its
+project launched.
+
+For `task.route.history` (`GET /api/tasks/{id}/routes`), the bridge checks
+the task's recorded launches. A project supervisor can read the history if
+there is at least one launch and all recorded launches belong to its project.
+Retained and stopped attempts count. With no recorded launch, the bridge
+returns 403 and explains that route history requires a task the project
+launched. A launch from another project also causes a 403. To inspect the
+current route, including `prefer_harnesses` and `prefer_providers`, read the
+`routing` object in `task.work`. The owner and global supervisor can read
+route history across projects.
+
 Discover schemas with
 `aq-supervisor-host tool commands [NAME]`; invoke NAME with one CommandRequest
 JSON on stdin. Files attached to an owner message are read with
@@ -309,6 +315,14 @@ reported:
 - `preserved`: Git reports it indeterminate, failed, foreign or under a
   changed binding, or Git cannot be reached.
 - `preserved_export_pending`: the replay did not finish.
+
+A task can report `source_observation` with reason `export_unavailable`
+before the project reaches a quota limit. Inspect the same project read in
+that case. If reconciliation times out or returns 503, re-read the operation
+before acting again. Central Git can finish the export after the HTTP request
+ends. Reuse the existing operation ID if its action is still `reconcile`.
+After verification, check the task's readiness and look for a worker start or
+another admission constraint.
 
 A Git journal that is missing is reported as `not_journaled`. That alone is
 never a reason to release the export. While a live owner exports a source, the
@@ -613,6 +627,10 @@ server-recorded worker starts.
 ```sh
 cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
 ```
+
+## Answer implementation questions
+
+Answer routine implementation questions within the approved project scope using question.answer and the current decision revision. Check the acceptance criteria and runtime contract, then record the choice and rationale. If the asking worker stopped, verify custody of its partial work, supply the exact retained patch to the successor when its checkout starts from main, use task.retry when eligible, and verify a fresh Started receipt. Escalate changes to owner requirements, permissions or human signoffs.
 
 ## Relay technical evidence
 

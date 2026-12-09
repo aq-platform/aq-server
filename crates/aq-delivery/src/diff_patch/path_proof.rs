@@ -1,11 +1,90 @@
 //! Compare the complete set of paths touched by a bounded original patch.
-//! aq-git's non-renaming diff lists both sides of a move. Complete directory
-//! reads establish absence as well as exact object identity and executable mode.
+//! The selected patch uses the original patch's own path inventory. Complete
+//! directory reads establish absence as well as exact object identity and
+//! executable mode for the unchanged-path proof.
 use super::*;
+use crate::delivered_ancestry::changed_paths;
 use std::collections::BTreeMap;
 
 const MAX_PATHS: usize = 128;
 const MAX_TREE_READS: usize = 256;
+
+/// Select every path changed by the original commits, including both sides of a move.
+pub(crate) async fn selected_patch(
+    socket: &Path,
+    repo: Repository,
+    original: &Patch,
+    published: &str,
+) -> Result<(Patch, String), PatchError> {
+    const OP: &str = "diff.patch.paths";
+    if !hex40(published) {
+        return Err(PatchError::Protocol);
+    }
+    let capabilities = call(socket, None, "capabilities", json!({})).await?;
+    let limit = supported_limit(&capabilities)?;
+    if !capabilities["operations"]
+        .as_array()
+        .is_some_and(|ops| ops.iter().any(|op| op == OP))
+    {
+        return Err(PatchError::Unsupported);
+    }
+    let advertised = |name: &str| {
+        capabilities["limits"][name]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or(PatchError::Unsupported)
+    };
+    let max_paths = advertised("diff_patch_max_paths")?;
+    let max_bytes = advertised("diff_patch_path_bytes")?;
+    let (wire, selection) = path_selection(&original.bytes, max_paths, max_bytes)?;
+    let range = CommitRange {
+        base: &original.target,
+        target: published,
+    };
+    let result = call(
+        socket,
+        Some(repo),
+        OP,
+        json!({
+            "base":typed(range.base),"target":typed(range.target),"max_bytes":limit,
+            "paths":wire,"selection_sha256":selection
+        }),
+    )
+    .await?;
+    verify_selection(&result, repo, &selection)?;
+    Ok((verify(&result, range, limit)?, selection))
+}
+
+fn verify_selection(result: &Value, repo: Repository, selection: &str) -> Result<(), PatchError> {
+    if result["repository_id"] != json!(repo.repository_id)
+        || result["binding_generation"] != repo.binding_generation
+        || result["selection_sha256"] != selection
+    {
+        return Err(PatchError::Protocol);
+    }
+    Ok(())
+}
+
+fn path_selection(
+    original: &[u8],
+    max_paths: u64,
+    max_bytes: u64,
+) -> Result<(Vec<Value>, String), PatchError> {
+    let paths = changed_paths(original).map_err(|_| PatchError::Protocol)?;
+    let path_bytes = paths.iter().map(|p| p.len() as u64 + 1).sum::<u64>();
+    if paths.is_empty() || paths.len() as u64 > max_paths || path_bytes > max_bytes {
+        return Err(PatchError::Protocol);
+    }
+    let mut digest = Sha256::new();
+    let mut wire = Vec::with_capacity(paths.len());
+    for path in paths {
+        validate_path(&path)?;
+        digest.update(&path);
+        digest.update([0]);
+        wire.push(json!({"encoding":"hex","value":hex::encode(path)}));
+    }
+    Ok((wire, hex::encode(digest.finalize())))
+}
 
 fn entries(reply: &Value, max: usize) -> Result<&Vec<Value>, PatchError> {
     reply["entries"]
@@ -22,6 +101,11 @@ fn path_bytes(entry: &Value) -> Result<Vec<u8>, PatchError> {
         Some("hex") => hex::decode(value).map_err(|_| PatchError::Protocol)?,
         _ => return Err(PatchError::Protocol),
     };
+    validate_path(&bytes)?;
+    Ok(bytes)
+}
+
+fn validate_path(bytes: &[u8]) -> Result<(), PatchError> {
     if bytes.len() > 4096
         || bytes.contains(&0)
         || bytes
@@ -30,7 +114,7 @@ fn path_bytes(entry: &Value) -> Result<Vec<u8>, PatchError> {
     {
         return Err(PatchError::Protocol);
     }
-    Ok(bytes)
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
@@ -162,6 +246,46 @@ mod tests {
     fn reply(mode: &str, kind: &str) -> Value {
         json!({"truncated":false,"entries":[{"path":{"encoding":"hex","value":"ff2a"},"mode":mode,
               "type":kind,"oid":typed(&"a".repeat(40))}]})
+    }
+
+    #[test]
+    fn path_selection_requires_the_complete_raw_path_set() {
+        let original =
+            b"diff --git \"a/\\377\" b/a\nsimilarity index 100%\nrename from \"\\377\"\nrename to a\n";
+        let (wire, digest) = path_selection(original, 2, 4).unwrap();
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["value"], "61");
+        assert_eq!(wire[1]["value"], "ff");
+        assert_eq!(digest, hex::encode(Sha256::digest([b'a', 0, 255, 0])));
+        assert!(path_selection(original, 2, 3).is_err());
+        assert!(path_selection(original, 1, 4).is_err());
+        assert!(
+            path_selection(&original[..original.len() - b"rename to a\n".len()], 2, 4).is_err()
+        );
+        assert!(path_selection(b"", 2, 4).is_err());
+    }
+
+    #[test]
+    fn patch_response_must_match_repository_generation_and_selection() {
+        let repo = Repository {
+            repository_id: Uuid::from_u128(17),
+            binding_generation: 3,
+        };
+        let digest = "a".repeat(64);
+        let reply = json!({"selection_sha256":digest,"repository_id":repo.repository_id,"binding_generation":3});
+        assert!(verify_selection(&reply, repo, &digest).is_ok());
+        for (key, wrong) in [
+            ("repository_id", json!(Uuid::nil())),
+            ("binding_generation", json!(2)),
+            ("selection_sha256", json!("b".repeat(64))),
+        ] {
+            let mut bad = reply.clone();
+            bad[key] = wrong;
+            assert_eq!(
+                verify_selection(&bad, repo, &digest),
+                Err(PatchError::Protocol)
+            );
+        }
     }
 
     #[test]

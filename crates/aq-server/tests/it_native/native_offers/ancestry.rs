@@ -31,6 +31,11 @@ const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const SECOND_MERGE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const UNRELATED: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
+enum RetainPause {
+    ObserveBeforeWait,
+    ObserveAfterWait,
+}
+
 struct Fixture {
     case: Case,
     remote: Arc<Mutex<&'static str>>,
@@ -41,7 +46,7 @@ struct Fixture {
     unavailable_on_old_base: Arc<AtomicBool>,
     blockers: [Uuid; 6],
     retention_fault: Arc<AtomicU8>,
-    pause_retain: Arc<AtomicBool>,
+    pause_retain: Arc<Mutex<Option<RetainPause>>>,
     retain_entered: Arc<tokio::sync::Notify>,
     retain_resume: Arc<tokio::sync::Notify>,
     task_heads: Arc<Mutex<BTreeMap<String, String>>>,
@@ -207,7 +212,7 @@ impl Fixture {
         let peer_heads = task_heads.clone();
         let unavailable_on_old_base = Arc::new(AtomicBool::new(false));
         let retention_fault = Arc::new(AtomicU8::new(0));
-        let pause_retain = Arc::new(AtomicBool::new(false));
+        let pause_retain = Arc::new(Mutex::new(None));
         let retain_entered = Arc::new(tokio::sync::Notify::new());
         let retain_resume = Arc::new(tokio::sync::Notify::new());
         let (peer_fault, peer_pause, peer_entered, peer_resume) = (
@@ -264,12 +269,18 @@ impl Fixture {
                     "repo.retain_ref" => {
                         assert_eq!(params, &json!({"ref":"refs/heads/main"}));
                         let head = *peer_remote.lock().unwrap();
-                        if peer_pause.swap(false, Ordering::SeqCst) {
+                        let pause = peer_pause.lock().unwrap().take();
+                        let before = clock().timestamp_millis();
+                        if pause.is_some() {
                             peer_entered.notify_one();
                             peer_resume.notified().await;
                         }
+                        let observed = match pause {
+                            Some(RetainPause::ObserveBeforeWait) => before,
+                            _ => clock().timestamp_millis(),
+                        };
                         json!({"ref":"refs/heads/main","head":oid(head),
-                            "retention_handle":handle(repository, head),"synced_at_ms":clock().timestamp_millis()})
+                            "retention_handle":handle(repository, head),"synced_at_ms":observed})
                     }
                     "contains" => {
                         assert_eq!(request["repository_id"], json!(repository));
@@ -875,6 +886,7 @@ async fn source_recovery_stops_scanning_when_the_shared_git_socket_is_unavailabl
 
 enum RetainRace {
     Unchanged,
+    ExpiredObservation,
     BindingChanged,
     PolicyChanged,
 }
@@ -889,8 +901,13 @@ async fn delayed_main_retain(race: RetainRace) {
         .bind(json!({"mode":"fast_forward","target":"refs/heads/main"}))
         .execute(pool).await.unwrap();
     f.insert_merges(true).await;
-    *f.remote.lock().unwrap() = NEW;
-    f.pause_retain.store(true, Ordering::SeqCst);
+    let expired = matches!(race, RetainRace::ExpiredObservation);
+    *f.remote.lock().unwrap() = if expired { OLD } else { NEW };
+    *f.pause_retain.lock().unwrap() = Some(if expired {
+        RetainPause::ObserveBeforeWait
+    } else {
+        RetainPause::ObserveAfterWait
+    });
     let (status, body) = poll(&f.case).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["body"]["offers"], json!([]));
@@ -900,6 +917,36 @@ async fn delayed_main_retain(race: RetainRace) {
     )
     .await
     .expect("the offer must reach Git retention");
+    if expired {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let task = f.case.env.lineage.task_id;
+        let readiness = super::holds::work(&f.case, task).await;
+        let assembly = &readiness["offer_assembly"];
+        assert_eq!(
+            assembly["owner_node"],
+            json!(f.case.request.identity.node_id)
+        );
+        assert_eq!(assembly["owner_slot"], 1);
+        assert_eq!(
+            assembly["poll_operation_id"],
+            json!(f.case.request.operation_id)
+        );
+        assert_eq!(assembly["stage"], "initial source read");
+        assert_eq!(assembly["waiting_for"], "repo.retain_ref");
+        let retain_operation: Uuid = {
+            let requests = f.requests.lock().unwrap();
+            let request = requests
+                .iter()
+                .find(|r| r["operation"] == "repo.retain_ref")
+                .unwrap();
+            serde_json::from_value(request["operation_id"].clone()).unwrap()
+        };
+        assert_eq!(assembly["git_operation_id"], json!(retain_operation));
+        assert!(assembly["wait_ms"].as_u64().unwrap() > 0);
+        assert!(assembly["stage_ms"].as_u64() >= assembly["wait_ms"].as_u64());
+        assert_eq!(f.affected_attempts().await, 0);
+        *f.remote.lock().unwrap() = NEW;
+    }
     if matches!(race, RetainRace::BindingChanged) {
         sqlx::query(
             "UPDATE project_execution_bindings SET revision=revision+1, binding=jsonb_set(binding,'{repository_binding_generation}','2') WHERE project_id=$1",
@@ -952,13 +999,44 @@ async fn delayed_main_retain(race: RetainRace) {
     assert_eq!(status, 200, "{body}");
     f.retain_resume.notify_one();
     assembled(&f.case).await;
-    assert_eq!(
-        f.operations("repo.retain_ref").len(),
-        1,
-        "one remote retain"
-    );
+    let retains: Vec<_> = f
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["operation"] == "repo.retain_ref")
+        .cloned()
+        .collect();
+    let expected = if expired { 2 } else { 1 };
+    assert_eq!(retains.len(), expected);
+    if expired {
+        let ids: Vec<Uuid> = retains
+            .iter()
+            .map(|r| serde_json::from_value(r["operation_id"].clone()).unwrap())
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+        assert!(
+            retains[1]["deadline_ms"].as_u64().unwrap()
+                < retains[0]["deadline_ms"].as_u64().unwrap()
+        );
+        let requests = f.requests.lock().unwrap();
+        let relevant: Vec<_> = requests
+            .iter()
+            .filter_map(|request| request["operation"].as_str())
+            .filter(|operation| {
+                matches!(
+                    *operation,
+                    "repo.retain_ref" | "contains" | "artifact.export"
+                )
+            })
+            .collect();
+        assert!(
+            relevant.starts_with(&["repo.retain_ref", "repo.retain_ref", "contains"]),
+            "{relevant:?}"
+        );
+    }
     let refusal = match race {
-        RetainRace::Unchanged => None,
+        RetainRace::Unchanged | RetainRace::ExpiredObservation => None,
         RetainRace::BindingChanged => Some("binding_changed"),
         RetainRace::PolicyChanged => Some("policy_changed"),
     };
@@ -986,7 +1064,7 @@ async fn delayed_main_retain(race: RetainRace) {
         .await;
         assert_eq!(
             f.operations("repo.retain_ref").len(),
-            1,
+            expected,
             "recheck and accept reuse the verified head"
         );
     }
@@ -995,6 +1073,11 @@ async fn delayed_main_retain(race: RetainRace) {
 #[tokio::test]
 async fn source_recovery_accepts_one_delayed_retain_with_a_renewed_unchanged_binding() {
     delayed_main_retain(RetainRace::Unchanged).await;
+}
+
+#[tokio::test]
+async fn source_recovery_retries_an_expired_retain_before_exporting() {
+    delayed_main_retain(RetainRace::ExpiredObservation).await;
 }
 
 #[tokio::test]

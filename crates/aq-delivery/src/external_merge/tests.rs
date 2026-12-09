@@ -248,6 +248,7 @@ fn identity(head: &str) -> Identity {
         report_id: Uuid::from_u128(5),
         revision: "d".repeat(64),
         head: head.into(),
+        checkpoint: None,
     }
 }
 fn target() -> DeliveryTarget {

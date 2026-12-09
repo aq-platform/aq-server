@@ -278,10 +278,13 @@ impl Case {
         }
     }
     async fn verify(&self, head: &str, lineage: &dyn Lineage) -> Verdict {
+        self.verify_at(head, &"42c80caf".repeat(5), lineage).await
+    }
+    async fn verify_at(&self, head: &str, synced: &str, lineage: &dyn Lineage) -> Verdict {
         let claim = Claim {
             identity: &self.id,
             source_base: Some("base"),
-            synced_main: Some(&"42c80caf".repeat(5)),
+            synced_main: Some(synced),
             pull_request: Some(32),
         };
         let forge = Forge {
@@ -606,3 +609,6 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
     .unwrap();
     assert_eq!(count, 0);
 }
+
+#[path = "external_merge/renumbered.rs"]
+mod renumbered;

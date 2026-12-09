@@ -95,6 +95,25 @@ impl Service {
         tx.commit().await?;
         Ok(())
     }
+    /// Why [`Self::initialize`] refuses this namespace for its owner or its
+    /// project's execution binding, said for the operator; `None` when
+    /// neither refuses it.
+    pub async fn initialize_refusal(&self) -> Result<Option<String>> {
+        let owner = self.namespace.owner_user_id;
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id=$1")
+            .bind(owner)
+            .fetch_optional(&self.pool)
+            .await?;
+        if role.as_deref() != Some("owner") {
+            return Ok(Some(format!(
+                "playbook namespace \"{}\" ({}) is refused: its owner_user_id {owner} is not an owner; name an owner in [playbooks.namespace]",
+                self.namespace.name, self.namespace.namespace_id
+            )));
+        }
+        aq_playbook_domain::host_operations::Operations(&self.namespace)
+            .binding_refusal(&self.pool, self.installation_routing)
+            .await
+    }
     pub async fn runtime_revision(&self) -> Result<i64> {
         let mut tx = self.tx().await?;
         let row = self.namespace_locked(&mut tx).await?;

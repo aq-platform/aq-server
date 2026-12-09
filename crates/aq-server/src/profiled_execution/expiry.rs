@@ -73,6 +73,22 @@ impl ReworkSweep {
         Ok(progress)
     }
 }
+
+/// Backfill one completed attempt per tick. The report cursor supplies no proof.
+pub async fn check_completed_facts(
+    state: &AppState,
+    after: &mut Option<Uuid>,
+) -> Result<(), AppError> {
+    let report = super::settlement::delivered_without_facts(state, *after, 1)
+        .await?
+        .into_iter()
+        .next();
+    *after = report;
+    if let Some(report) = report {
+        super::settlement::record_delivered_facts(state, report).await?;
+    }
+    Ok(())
+}
 /// B5b/AQ-08: settles held granted attempts the worker closed before Started
 /// (`LaunchClosedAwaitingSettlement`). The closure settlement owner re-checks
 /// everything under its locks; this cursor supplies no proof.
@@ -165,6 +181,7 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     let mut closures = ClosureSweep::default();
     let mut offer_waits = crate::agent_access::human::offer_waits::Sweep::default();
     let mut graph_completion = None;
+    let mut completed_facts = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
     let retry_reads = crate::agent_access::human::ReadRuntime::new(&state);
     let mut uncertain = crate::dashboard_api::actions::settle::Sweep::default();
@@ -194,6 +211,13 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 tracing::debug!(?error, "owner task retry check deferred");
             }
         }
+        if retry_checks && (tick_count == 1 || tick_count.is_multiple_of(30)) {
+            let recovery =
+                crate::agent_access::human::task_execution::recovery_notice::deliver(&state);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), recovery).await {
+                tracing::warn!(?error, "held attempt recovery handoff deferred");
+            }
+        }
         if tick_count.is_multiple_of(UNCERTAIN_SWEEP_EVERY) {
             let settle = tokio::time::timeout(Duration::from_secs(8), uncertain.tick(&state));
             if let Ok(Err(error)) = settle.await {
@@ -215,6 +239,14 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             let _ = tokio::time::timeout(Duration::from_secs(4), terminations.tick(&state)).await;
         }
         if tick_count.is_multiple_of(REWORK_SWEEP_EVERY) {
+            if let Ok(Err(error)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                check_completed_facts(&state, &mut completed_facts),
+            )
+            .await
+            {
+                tracing::debug!(?error, "completed attempt facts deferred");
+            }
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|value| *value) => return,

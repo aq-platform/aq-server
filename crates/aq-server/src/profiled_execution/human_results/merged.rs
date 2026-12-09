@@ -173,18 +173,34 @@ pub(super) async fn eligible(
             "the attempt has no delivery grant; use result.delivery.ancestry",
         ));
     }
-    let held: Option<bool> = sqlx::query_scalar(
-        "SELECT a.holds_task AND ah.state#>>'{stop,kind}'='stopped'
-           AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
+    eligible_attempt(tx, id).await.map(|reason| (reason, r))
+}
+
+pub(super) async fn eligible_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    id: &Identity,
+) -> Result<Option<String>> {
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+           WHEN a.holds_task IS NOT TRUE THEN 'the attempt no longer holds its task'
+           WHEN (ah.state#>>'{stop,kind}') IS DISTINCT FROM 'stopped'
+             THEN 'the attempt has no confirmed stop'
+           WHEN ah.state->'revoked'='true'::jsonb THEN 'the attempt authority was revoked'
+           WHEN (ah.state->'revoked') IS DISTINCT FROM 'false'::jsonb
+             THEN 'the authority record has no valid revocation state'
+           WHEN ah.state->>'cancellation_id' IS NOT NULL
+             THEN 'the attempt has a cancellation request'
+         END
          FROM execution_attempts a JOIN profiled_authority_hot ah USING(attempt_id)
          WHERE a.attempt_id=$1",
     )
     .bind(id.attempt_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(db)?;
-    if held != Some(true) {
-        return Err(refused("the attempt no longer holds its task"));
+    .map_err(db)?
+    .ok_or_else(|| refused("the attempt or its authority record is missing"))?;
+    if let Some(reason) = refusal {
+        return Err(refused(&reason));
     }
     let decision: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
@@ -193,8 +209,8 @@ pub(super) async fn eligible(
             .await
             .map_err(db)?;
     match decision {
-        None => Ok((None, r)),
-        Some((decision, reason)) if decision == "held" => Ok((reason, r)),
+        None => Ok(None),
+        Some((decision, reason)) if decision == "held" => Ok(reason),
         Some(_) => Err(refused("the result already has a delivery decision")),
     }
 }

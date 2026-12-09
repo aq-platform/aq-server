@@ -178,6 +178,18 @@ pub async fn inspect_aq_effects_locked(
     {
         return Err(refused());
     }
+    inspect_current_aq_effects_locked(tx, &current).await
+}
+
+/// For settlement callers holding the exact current result's B1, stop and
+/// attempt locks from `results::load_locked` in this transaction.
+pub(super) async fn inspect_current_aq_effects_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    current: &results::RecordedResult,
+) -> Result<AqEffectsSnapshot, AppError> {
+    if !current.is_current_report_head {
+        return Err(refused());
+    }
     let attempt = current.report.binding.attempt_id;
     // B1's owner load has acquired common node/attempt/hot locks and verified
     // actual stopped history. A separate GraphActive check could not succeed
@@ -192,7 +204,7 @@ pub async fn inspect_aq_effects_locked(
     .ok_or_else(|| refused())?;
     let binding: Value = launch.get("binding");
     let profile: Value = launch.get("profile");
-    let node_id = validate_launch_binding(&current, &binding, &profile)?;
+    let node_id = validate_launch_binding(current, &binding, &profile)?;
     // Lock metadata first: JSON/TOAST payloads are not fetched until total bytes
     // have been checked. Existing attempt admission and these row locks keep the
     // subsequent bounded payload read on this exact stable retained set.
@@ -229,9 +241,9 @@ pub async fn inspect_aq_effects_locked(
     }
     let disposition = verdict(mailed, &profile, terminal);
     Ok(AqEffectsSnapshot {
-        report: current.receipt_artifact,
-        stopped: current.receipt.stopped_receipt,
-        profile: current.spec.graph_access_profile.digest,
+        report: current.receipt_artifact.clone(),
+        stopped: current.receipt.stopped_receipt.clone(),
+        profile: current.spec.graph_access_profile.digest.clone(),
         ledger: Digest::of(&hasher.finalize()),
         count: metadata.len(),
         bytes,
