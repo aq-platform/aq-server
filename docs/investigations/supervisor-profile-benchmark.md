@@ -18,6 +18,14 @@ has no route to run or observe a supervisor:
 * Running candidates against the production supervisors would require
   switching their profile, which the acceptance criteria forbid.
 
+Re-checked on 2026-12-09, after current main was merged into this branch:
+`aq commands` still lists no session telemetry or profile read, and
+`DATABASE_URL` is still unset. The source references in this document
+(`launch.rs` `profile["reasoning"]`, `harness_supports`, `context::tokens`
+and its Claude cache fields, the `Stage::Warn`/`Wait`/`Due` renewal running
+before `deliver` in `session/mod.rs`, and the `aq-role-settings` defaults of
+150,000 renew tokens and 65,536 notes bytes) all still match the merged tree.
+
 So no latency, tool count, cache-usage or quality number is reported here, and
 **no profile change is recommended**: the quality gate below has not been
 passed. The rest of this document is the executable protocol, plus the notes
@@ -30,7 +38,7 @@ runtime. The session launch reads `profile["reasoning"]`
 (`crates/aq-supervisor-host/src/session/launch.rs`) and the accepted values are
 `harness_supports` in `crates/aq-profiles/src/roles/mod.rs`
 (claude: `default off low medium high xhigh max`; codex/opencode:
-`default low medium high`).
+`default low medium high`; gemini/antigravity: `default` only).
 
 * **A (control):** the selected `supervisor-medium` revision exactly as
   resolved: harness, model, `reasoning` (expected `medium`). Record the
