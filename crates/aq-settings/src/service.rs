@@ -130,6 +130,11 @@ pub trait Backend: Sync {
     async fn list(&self, pattern: &Pattern) -> Result<Vec<Unit>, Error>;
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error>;
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error>;
+    /// The class of a field key when it differs from its unit's and, for a
+    /// read-only field, the command that changes it.
+    fn field(&self, _member: &Member<'_>) -> Option<(Class, Option<&'static str>)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -150,32 +155,66 @@ pub struct List {
     pub limit: Option<usize>,
 }
 
-pub struct Service<'a, B> {
-    backend: B,
+/// The settings service over every registered backend. Each key resolves
+/// against the first backend whose catalog has it.
+pub struct Service<'a> {
+    backends: Vec<Box<dyn Backend + Send + 'a>>,
     pool: &'a PgPool,
+    global_conversation: Option<Uuid>,
 }
 
-impl<'a, B: Backend> Service<'a, B> {
-    pub fn new(pool: &'a PgPool, backend: B) -> Self {
-        Self { pool, backend }
-    }
-
-    fn member<'k>(&self, key: &'k str) -> Option<Member<'k>> {
-        resolve(self.backend.patterns(), key)
-    }
-
-    /// The class of any key: its unit's, unless the field is owner-write.
-    fn class(&self, key: &str) -> Class {
-        if key == JOURNAL_KEY {
-            Class::ReadOnly
-        } else {
-            let unit = self.member(key).map_or(Class::Global, |m| m.pattern.class);
-            field_class(key, unit, None)
+impl<'a> Service<'a> {
+    pub fn new(pool: &'a PgPool) -> Self {
+        Self {
+            backends: Vec::new(),
+            pool,
+            global_conversation: None,
         }
     }
 
+    pub fn with(mut self, backend: impl Backend + Send + 'a) -> Self {
+        self.backends.push(Box::new(backend));
+        self
+    }
+
+    /// The global supervisor's conversation: its own `global.supervisors`
+    /// entry is owner-write (design §6.3).
+    pub fn global_conversation(mut self, conversation: Option<Uuid>) -> Self {
+        self.global_conversation = conversation;
+        self
+    }
+
+    fn member<'k>(&self, key: &'k str) -> Option<(&(dyn Backend + Send + 'a), Member<'k>)> {
+        self.backends.iter().find_map(|backend| {
+            resolve(backend.patterns(), key).map(|member| (backend.as_ref(), member))
+        })
+    }
+
+    /// The class of any key: its unit's or the backend's for the field,
+    /// unless the key is owner-write; and for a read-only field, the command
+    /// that changes it.
+    fn classify(&self, key: &str, fallback: Class) -> (Class, Option<&'static str>) {
+        if key == JOURNAL_KEY {
+            return (Class::ReadOnly, None);
+        }
+        let (unit, use_command) = match self.member(key) {
+            Some((backend, member)) => backend
+                .field(&member)
+                .unwrap_or((member.pattern.class, None)),
+            None => (fallback, None),
+        };
+        (
+            field_class(key, unit, self.global_conversation),
+            use_command,
+        )
+    }
+
+    fn class(&self, key: &str) -> Class {
+        self.classify(key, Class::Global).0
+    }
+
     fn entry(&self, caller: Caller, pattern: &Pattern, key: &str, kind: &str) -> Option<Value> {
-        let class = field_class(key, pattern.class, None);
+        let class = self.classify(key, pattern.class).0;
         let access = class.access(&Key::parse(key)?, caller);
         let mut entry = json!({
             "key": key, "kind": kind, "class": class, "access": access,
@@ -206,9 +245,36 @@ impl<'a, B: Backend> Service<'a, B> {
                 "access": {"read": true, "write": false},
             }));
         }
-        for pattern in self.backend.patterns() {
+        for backend in &self.backends {
+            for pattern in backend.patterns() {
+                self.pattern_entries(
+                    &mut entries,
+                    backend.as_ref(),
+                    caller,
+                    pattern,
+                    prefix,
+                    depth,
+                )
+                .await?;
+            }
+        }
+        entries.sort_unstable_by(|a, b| entry_key(a).cmp(entry_key(b)));
+        Ok(entries)
+    }
+
+    /// The collection, unit and (with `depth=fields`) field entries of one pattern.
+    async fn pattern_entries(
+        &self,
+        entries: &mut Vec<Value>,
+        backend: &(dyn Backend + Send + 'a),
+        caller: Caller,
+        pattern: &'static Pattern,
+        prefix: &str,
+        depth: Depth,
+    ) -> Result<(), Error> {
+        {
             if !(under(pattern.key, prefix) || under(prefix, pattern.key)) {
-                continue;
+                return Ok(());
             }
             if pattern.shape == Shape::Collection && under(pattern.key, prefix) {
                 let mut collection = self
@@ -217,7 +283,7 @@ impl<'a, B: Backend> Service<'a, B> {
                 collection["access"]["write"] = json!(false);
                 entries.push(collection);
             }
-            for unit in self.backend.list(pattern).await? {
+            for unit in backend.list(pattern).await? {
                 let key = pattern.unit_key(&unit.id);
                 if under(&key, prefix)
                     && let Some(mut entry) = self.entry(caller, pattern, &key, "unit")
@@ -235,7 +301,7 @@ impl<'a, B: Backend> Service<'a, B> {
                         key: &key,
                         field: None,
                     };
-                    let Some(read) = self.backend.read(member).await? else {
+                    let Some(read) = backend.read(member).await? else {
                         continue;
                     };
                     let mut fields = Vec::new();
@@ -252,8 +318,7 @@ impl<'a, B: Backend> Service<'a, B> {
                 }
             }
         }
-        entries.sort_unstable_by(|a, b| entry_key(a).cmp(entry_key(b)));
-        Ok(entries)
+        Ok(())
     }
 
     pub async fn list(&self, caller: Caller, query: &List) -> Result<Value, Error> {
@@ -293,7 +358,7 @@ impl<'a, B: Backend> Service<'a, B> {
     }
 
     fn authorized<'k>(&self, caller: Caller, text: &'k str, write: bool) -> Result<Key<'k>, Error> {
-        let class = self.class(text);
+        let (class, use_command) = self.classify(text, Class::Global);
         if matches!(caller, Caller::ProjectSupervisor(_)) {
             return Err(Error::forbidden(text, class));
         }
@@ -302,7 +367,7 @@ impl<'a, B: Backend> Service<'a, B> {
         if write {
             match class {
                 Class::Secret => return Err(Error::Secret(text.into())),
-                Class::ReadOnly => return Err(Error::ReadOnly(text.into())),
+                Class::ReadOnly => return Err(Error::read_only(text, use_command)),
                 _ => {}
             }
         }
@@ -325,13 +390,12 @@ impl<'a, B: Backend> Service<'a, B> {
         if after.is_some() {
             return Err(Error::Request("after applies to the settings journal."));
         }
-        let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
+        let (backend, member) = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
         let unit = Member {
             field: None,
             ..member
         };
-        let read = self
-            .backend
+        let read = backend
             .read(unit)
             .await?
             .ok_or_else(|| Error::Unknown(key.into()))?;
@@ -384,10 +448,10 @@ impl<'a, B: Backend> Service<'a, B> {
         {
             return Err(Error::Request("reason must be between 1 and 1024 bytes."));
         }
-        let member = self
+        let (backend, member) = self
             .member(&set.key)
             .ok_or_else(|| Error::Unknown(set.key.clone()))?;
-        self.backend
+        backend
             .write(WriteRequest {
                 member,
                 set,

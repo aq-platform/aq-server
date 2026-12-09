@@ -573,4 +573,5 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod settings_sources;
 mod supersession;

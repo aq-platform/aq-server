@@ -8,7 +8,7 @@ mod service;
 pub mod transport;
 
 pub use error::{Error, Problem};
-pub use key::{Key, under};
+pub use key::{Key, decode_segment, encode_segment, under};
 pub use merge::{authorize_changes, changed_fields, merge_field};
 pub use scope::{Access, Actor, Caller, Class, OWNER_WRITE_KEYS, field_class};
 pub use service::{

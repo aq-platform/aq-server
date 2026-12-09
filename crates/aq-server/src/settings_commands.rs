@@ -154,20 +154,38 @@ async fn run(
         .ok()
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
-    let service = Service::new(
-        pool,
-        aq_role_settings::settings_backend::RoleStore::new(
+    // Fails closed: without it, the global supervisor's own control is not owner-write.
+    let global = aq_supervisor_control::settings_backend::global_conversation(pool).await;
+    let service = Service::new(pool)
+        .with(aq_role_settings::settings_backend::RoleStore::new(
             pool,
             crate::project_bindings::role_references,
-        ),
-    );
-    let response = match request {
-        Ok(request) => {
+        ))
+        .with(aq_internal_work::settings_backend::InternalWork::new(pool))
+        .with(aq_playbook_authoring::settings_backend::Routing::new(pool))
+        .with(aq_playbook_authoring::settings_backend::Sources::new(state))
+        .with(aq_supervisor_control::settings_backend::Supervisors::new(
+            pool,
+        ))
+        .with(aq_machine_control::settings_backend::OwnerSwitch::new(pool))
+        .global_conversation(global.as_ref().ok().copied().flatten());
+    let response = match (request, global) {
+        (Ok(request), Ok(_)) => {
             request
                 .run(&service, actor, (state.clock)().timestamp_millis())
                 .await
         }
-        Err(error) => Err(error),
+        (Err(error), _) => Err(error),
+        (_, Err(error)) => Err(error.into()),
+    };
+    let nearest = match &response {
+        Err(Error::Unknown(key)) => Some(
+            service
+                .nearest(actor.caller, key)
+                .await
+                .unwrap_or_else(|_| json!({"prefix": "", "children": []})),
+        ),
+        _ => None,
     };
     let grant = if command == transport::SET {
         "settings.admin"
@@ -206,24 +224,15 @@ async fn run(
                 {
                     aq_playbook_authoring::author_saved(state, path).await;
                 }
+                if let Ok(receipt) = serde_json::from_value(value.clone()) {
+                    aq_playbook_authoring::settings_backend::after_set(state, &receipt).await;
+                }
             }
             ([("Cache-Control", "no-store")], Json(value)).into_response()
         }
-        Err(error) => {
-            let nearest = if let Error::Unknown(key) = &error {
-                Some(
-                    service
-                        .nearest(actor.caller, key)
-                        .await
-                        .unwrap_or_else(|_| json!({"prefix": "", "children": []})),
-                )
-            } else {
-                None
-            };
-            preserve_error_contract(transport::respond(
-                error.refusal(command, request_id),
-                error.details(nearest),
-            ))
-        }
+        Err(error) => preserve_error_contract(transport::respond(
+            error.refusal(command, request_id),
+            error.details(nearest),
+        )),
     }
 }

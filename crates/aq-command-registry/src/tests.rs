@@ -738,9 +738,10 @@ fn playbook_owner_mutations_forward_the_declared_method_and_path() {
         (f.method, f.uri.as_str()),
         ("PUT", "/api/playbooks/sources/routing/markdown")
     );
+    // The edit takes the request's operation ID, so a retry replays it.
     assert_eq!(
         f.body.unwrap(),
-        json!({"markdown":"# m","expected_revision":3})
+        json!({"markdown":"# m","expected_revision":3,"operation_id":Uuid::from_u128(9)})
     );
     let f = owner_mutation(
         "playbook.source.remove",
