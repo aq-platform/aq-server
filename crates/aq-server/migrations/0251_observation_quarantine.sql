@@ -49,4 +49,4 @@ CREATE TABLE observation_quarantine_recoveries (
 CREATE TRIGGER observation_quarantine_recovery_immutable BEFORE UPDATE OR DELETE ON observation_quarantine_recoveries
  FOR EACH ROW EXECUTE FUNCTION refuse_observation_history_mutation();
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='235' WHERE key='state_format_version';
+UPDATE meta SET value='251' WHERE key='state_format_version';
