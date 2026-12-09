@@ -1387,6 +1387,20 @@ fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
     // which refuses the path (aq-supervisor-control `names_only`).
     assert!(available(command, Some(Principal::Agent), None).is_err());
     assert!(command.agent.is_none());
+    // aq_discover uses this discovery response through the host's commands tool.
+    for principal in [Principal::Owner, Principal::Supervisor, Principal::Agent] {
+        let discovered = registry.discovery(Some(principal), None, false);
+        assert_eq!(
+            discovered["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "project.delete"),
+            principal == Principal::Owner
+                || (principal == Principal::Supervisor && cfg!(feature = "supervisor_full_access")),
+            "{principal:?}"
+        );
+    }
     let route = command.owner.unwrap();
     assert_eq!(
         (route.method, route.path),
