@@ -233,6 +233,13 @@ fn decode_poll(body: &Value) -> Vec<aq_admission::startup::NativeOffer> {
 
 #[tokio::test]
 async fn phase_prepare_failure_keeps_a_sibling_task_eligible_for_execution() {
+    // Native control deliberately redacts internal errors on the wire. Retain
+    // the server's warning diagnostics when this regression fails in CI.
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .finish();
+    let _diagnostics = tracing::subscriber::set_default(subscriber);
     let f = Box::pin(terminal::prepared_terminal_over_http()).await;
     let state = &f.c.env.env.state;
     let pool = &f.c.env.env.pool;
@@ -282,8 +289,14 @@ async fn phase_prepare_failure_keeps_a_sibling_task_eligible_for_execution() {
             .body(Body::from(serde_json::to_vec(&poll).unwrap()))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         decode_poll(&serde_json::from_slice(&bytes).unwrap())
     };
     let sibling = tokio::time::timeout(std::time::Duration::from_secs(30), async {
