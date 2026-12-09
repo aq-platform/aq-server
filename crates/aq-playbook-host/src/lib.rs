@@ -266,6 +266,22 @@ pub enum Request {
     Binding {
         binding: String,
     },
+    /// Install `artifacts` and activate `artifact` for `binding` as one owner
+    /// step, so the engine's cleanup cannot dispose of them in between (a
+    /// binding rollback to an artifact the engine disposed of).
+    RestoreActivate {
+        artifacts: Vec<Artifact>,
+        binding: String,
+        artifact: String,
+        authority: Authority,
+        #[serde(default)]
+        now_ms: Option<i64>,
+    },
+    /// The installed artifact with this digest, `null` when the engine does
+    /// not have it (never installed, or disposed of).
+    InstalledArtifact {
+        digest: String,
+    },
     Runs {
         after: Option<String>,
         limit: usize,
@@ -519,6 +535,13 @@ impl Owner {
         request.validate()?;
         if let Request::Install { artifact } = &request
             && !accepts(&self.shared.registry, &artifact.content.registry)
+        {
+            return Err(Error::Invalid);
+        }
+        if let Request::RestoreActivate { artifacts, .. } = &request
+            && !artifacts
+                .iter()
+                .all(|a| accepts(&self.shared.registry, &a.content.registry))
         {
             return Err(Error::Invalid);
         }

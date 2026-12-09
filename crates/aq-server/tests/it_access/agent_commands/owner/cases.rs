@@ -67,6 +67,11 @@ pub(super) fn mutations(project: &str) -> Vec<(&'static str, String, Value)> {
             json!({"project_id":project,"expected_revision":999_999}),
         ),
         (
+            "project.delete",
+            format!("/api/projects/{project}/delete"),
+            json!({"project_id":project,"expected_revision":999_999,"reason":"test"}),
+        ),
+        (
             "attempt.cancel",
             format!("/api/execution/attempts/{}/cancel", Uuid::from_u128(77)),
             json!({"attempt_id":Uuid::from_u128(77),"reason":"test"}),

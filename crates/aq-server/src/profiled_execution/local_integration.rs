@@ -22,7 +22,7 @@ async fn available(db: &mut PgConnection) -> Result<bool, AppError> {
             .map_err(crate::error::db)?;
     Ok(version.parse::<u32>().map_err(|_| AppError::Internal)? >= 217)
 }
-fn canonical(value: &Value) -> Result<Vec<u8>, AppError> {
+pub(super) fn canonical(value: &Value) -> Result<Vec<u8>, AppError> {
     let mut value = value.clone();
     value.sort_all_objects();
     serde_json::to_vec(&value).map_err(|_| AppError::Internal)
@@ -160,20 +160,37 @@ pub(super) async fn record(
     if head != Some(plan.report) {
         return Err(refused());
     }
-    let body = json!(plan);
-    let digest = Digest::of(&canonical(&body)?);
+    record_input(
+        tx,
+        (
+            plan.operation,
+            plan.predecessor,
+            plan.report,
+            plan.task.task_id,
+        ),
+        &json!(plan),
+    )
+    .await
+}
+
+pub(super) async fn record_input(
+    tx: &mut Transaction<'_, Postgres>,
+    (operation, predecessor, report, task): (Uuid, Uuid, Uuid, Uuid),
+    body: &Value,
+) -> Result<(), AppError> {
+    let digest = Digest::of(&canonical(body)?);
     sqlx::query("INSERT INTO retained_local_integrations(operation_id,predecessor,report_id,task_id,plan,plan_digest) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-        .bind(plan.operation).bind(plan.predecessor).bind(plan.report).bind(plan.task.task_id).bind(&body).bind(digest.as_str())
+        .bind(operation).bind(predecessor).bind(report).bind(task).bind(body).bind(digest.as_str())
         .execute(&mut **tx).await.map_err(db)?;
     let saved: Option<Value> = sqlx::query_scalar(
         "SELECT plan FROM retained_local_integrations WHERE operation_id=$1 AND predecessor=$2",
     )
-    .bind(plan.operation)
-    .bind(plan.predecessor)
+    .bind(operation)
+    .bind(predecessor)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    if saved != Some(body) {
+    if saved.as_ref() != Some(body) {
         return Err(refused());
     }
     Ok(())
