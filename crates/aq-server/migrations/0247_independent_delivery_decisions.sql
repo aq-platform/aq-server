@@ -29,4 +29,4 @@ CREATE TRIGGER independent_delivery_decision_no_truncate
     BEFORE TRUNCATE ON independent_delivery_decisions
     FOR EACH STATEMENT EXECUTE FUNCTION delivery_immutable();
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='248' WHERE key='state_format_version';
+UPDATE meta SET value='247' WHERE key='state_format_version';
