@@ -139,7 +139,13 @@
         "attempt_id": "00000000-0000-0000-0000-000000000004",
         "session_id": "00000000-0000-0000-0000-000000000005",
         "holds_task": true,
-        "status": "finished"
+        "status": "finished",
+        "started_by": {
+          "mechanism": "hold_expiry",
+          "actor": "aq.swarm",
+          "reason": "hold_expired",
+          "predecessor_attempt_id": "00000000-0000-0000-0000-000000000006"
+        }
       }
     ],
     "attempts_truncated": false

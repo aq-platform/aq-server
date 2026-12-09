@@ -223,6 +223,7 @@ impl Service {
                 state.store.pool.clone(),
             )),
             settlement: Arc::new(host::ServerSettlement(state.clone())),
+            holds_watched_since: Arc::default(),
         })
     }
     /// Replaces the delivery port of a freshly built host service (tests).

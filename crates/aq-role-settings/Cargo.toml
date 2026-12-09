@@ -22,4 +22,5 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aq-command-registry = { path = "../aq-command-registry" }
 aq-task-thread = { path = "../aq-task-thread" }

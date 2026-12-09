@@ -71,7 +71,7 @@ These additions serve the dashboard Work view. Counts are decimal strings.
 
   `held` and `reasons` were added on 2026-11-06 (QA P1-01). A reader that does not know `held` should show the task as not running.
 - **Attached execution (X12).** `execution`, and each entry of a task page's `executions`, is `{task_id,attempt_id,session_id,status,node_id,last_event_at_ms,assignment_generation}` (`assignment_generation` added 2026-12-07: the generation of the attempt's launch binding, the value `result.delivery.ancestry` and `result.delivery.merged` name for the attempt's result, `null` only when the attempt's record carries none; `node_id` and `last_event_at_ms` added 2026-11-30: the node the attempt runs on, and the epoch-millisecond time the server last recorded an observation event of the attempt, `null` when none has arrived, so a silent granted attempt can be read as a hung launch or a quiet run; the stall ladder stops a session with an expected observation source that records nothing for the policy's `silence_bound_ms`, 60 minutes) with, since 2026-11-16 (spec 0014 §7.1), an optional `ran_with` `{role,level,provider,model,reasoning,harness,execution_profile,snapshot_digest}`: what the attempt ran with. For an attempt recorded before roles and profiles it is filled from the launch record and `snapshot_digest` is `null`; it is absent when the attempt has no such record. It is that object for the `profiled_v1` attempt holding the task in this project. Pages list only tasks that have one.
-- **History timeline (X13).** History data is `{task_id,items,next_cursor,attempts,attempts_truncated}`. Each entry of `attempts` is `{attempt_id,session_id,holds_task,status}` with the same optional `ran_with` as an attached execution. `items` are Graph history entries (25 per page): sequence, entry id, category, operation, actor, reason, time and `change`, with the entry payload excluded.
+- **History timeline (X13).** History data is `{task_id,items,next_cursor,attempts,attempts_truncated}`. Each entry of `attempts` is `{attempt_id,session_id,holds_task,status}` with the same optional `ran_with` as an attached execution. Since 2026-12-09 (task e3a91f5c) an entry also has `started_by` `{mechanism,actor,reason,predecessor_attempt_id}`: what started the attempt, read from the records of the attempt launched before it on the task. `mechanism` is `first_attempt` (the scheduler admitted the ready task), `wait_resume` (a hibernated predecessor's handoff), `task_retry` (`actor` is the principal whose `task.retry` named the predecessor), `hold_expiry` (a delivery hold ended and returned the predecessor's result, `actor` `aq.swarm`), `delivery_return` (the delivery playbook's `work.return`), `settlement_rework` (the default settlement policy refused the result), `automatic_replacement` (the scheduler replaced an ended attempt) or `unknown` (no launch record; `actor` is `null`). `reason` is the predecessor's rework reason for `hold_expiry`, `delivery_return` and `settlement_rework`, else `null`. `items` are Graph history entries (25 per page): sequence, entry id, category, operation, actor, reason, time and `change`, with the entry payload excluded.
   - **Actor.** Graph records AQ's one mutation identity as the actor of every AQ write. When an owner's journalled operation confirmed the entry's Graph change set (a dashboard action, or a human task create), or the entry is the creation of a task whose ID is an owner's operation ID, `actor_id` carries that owner's email instead. Other actors are unchanged.
   - **Change.** `change` is null when AQ cannot describe the entry, otherwise `{summary,fields,edge,complete}`, derived from the Graph payload. `summary` is a short text (at most 512 characters), such as `active → completed`, `priority 0 → 5; title` or `added blocks from 3f2a1b9c`. `fields` lists `{field,from,to}` for each changed field (`title`, `body`, `acceptance_criteria`, `labels`, `priority` for metadata `aq:priority`, `role` for metadata `aq:role`, `metadata` for any other key, `task_state`, `provenance`, `content_type`, `retired`, `retirement_reason`, `successor_id`, `valid_from`, `valid_until`, `review_at`, `deleted`). `from` and `to` are strings for task state, priority, role (null when the task names none), content type, retired and deleted, and null otherwise, so record text never appears there. Lifecycle entries give the state `from` and `to`. Edge entries set `edge` to `{edge_type,direction,node_id}`: `incoming` when the task is the edge target (for `blocks`, the task is blocked by `node_id`), `outgoing` when it is the source. Revision entries compare the snapshot with the task's previous revision: from the same page, or read from Graph (`/revisions/{n}`) for the page's oldest one. When that read fails, `complete` is false and `fields` is empty. The cursor is the same encrypted, bound cursor that lists use. `attempts` holds up to 16 of the task's recorded attempts, with the holding attempt first. Validated result bodies and the latest result stay with the G6 Results feed (`GET /api/v1/results?task_id=`).
 - **Per-scope completion (X11).** Summary data is `{task_id,scope:"descendants",implementation:{total,by_state,complete},delivery}`. It counts the live task descendants in a bounded Graph tree (depth 5, limit 200, 1 MiB). `complete` is false when any level was truncated. Delivery belongs to D1, and until D1 has a human read model it is reported as `{state:"unavailable",owner:"D1"}`.
@@ -89,3 +89,38 @@ These additions serve the dashboard Work view. Counts are decimal strings.
 - `next_cursor` is the same encrypted, bound cursor as lists (actor, project, project revision, workspace, task and limit). Because comment pages are keyset positions, a comment cursor expires after 10 minutes instead of 30 seconds; it still becomes invalid after a server restart or project binding change (409: restart from the first page).
 - The read does not consult Graph: an unknown task returns an empty thread.
 - Writes are `dashboard-actions-1` kinds `task.comment.add`, `task.comment.edit` and `task.comment.delete` (see that contract). Agents add and read their own task's thread through `protocol/agent-comments/v1`.
+
+## Work hold observation
+
+The owner Work response can include `data.hold_observation`, an optional
+`HumanHoldObservation` in `HumanWork`. Treat absence as unavailable and
+continue to use the existing readiness state, reasons and blockers. The
+observation describes the action currently gating progress. A confirmed
+missing branch supersedes prior check or queue evidence, and an outstanding
+owner decision supersedes automatic work waiting for that decision.
+
+Delivery evidence is scoped to the current result and holding attempt, the
+project and repository binding, and the tracked PR and head. The delivery
+driver records checks and queue entries on its existing polling path. A branch
+loss requires a successful forge ref read confirming absence. The Work
+endpoint reads the retained evidence locally in one read-only query, with a
+500 ms budget for the optional projection. Live forge observations expire
+after one minute or at the command deadline if it comes sooner. A failed
+revalidation marks retained facts stale and keeps their original event
+timestamp and deadline. Merge queue check counts are the last counts observed
+on the same PR head. Queue position is optional.
+
+A started replacement uses its recorded start time and the earlier of its
+grant and execution deadlines. Launch backoff supplies a retry time only
+while that time is in the future. An owner retry reconciliation can supply a
+check time while result capture is pending. Stalled recovery confirms that a
+retry is unscheduled and supplies `"next_retry_at_ms": null`. A missing
+schedule key means AQ has no schedule evidence to show. Result capture and
+delivery use the recorded stop and result event times. The envelope timestamp
+dates the response. AQ uses the read time for a dependency derived from that
+read's Graph context.
+
+The [pinned Work examples](examples/work-hold-observations.json) cover the
+delivery, decision, capture and recovery transitions, including expired
+evidence and a response with no observation. They use the
+[`human-graph-1` schema](schema.json).

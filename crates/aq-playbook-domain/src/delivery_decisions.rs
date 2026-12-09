@@ -192,7 +192,17 @@ pub async fn settle(
 /// The reason of the return that ends an expired hold.
 pub const HOLD_EXPIRED: &str = "hold_expired";
 
-/// No hold is kept for good. The oldest hold that has lasted `after_ms` ends. If the task's
+/// The latest `decided_at_ms` of a hold that ends at `now_ms`, or `None` when no hold
+/// can end yet. Only time held while this server watches holds (`watched_since_ms`, when
+/// the running server first looked) counts: a restart or deploy never ends a hold at once,
+/// however long ago it was placed (task e3a91f5c).
+pub fn hold_expiry_cutoff(now_ms: i64, after_ms: i64, watched_since_ms: i64) -> Option<i64> {
+    let cutoff = now_ms.saturating_sub(after_ms);
+    (cutoff >= watched_since_ms).then_some(cutoff)
+}
+
+/// No hold is kept for good. The oldest hold that has lasted `after_ms` while this server
+/// watched it ([`hold_expiry_cutoff`]) ends. If the task's
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
 /// main merged in, told to test again. One per call. A result that can go neither way now
@@ -202,8 +212,11 @@ pub async fn expire_hold(
     pool: &PgPool,
     owner: Uuid,
     now_ms: i64,
-    after_ms: i64,
+    (after_ms, watched_since_ms): (i64, i64),
 ) -> Result<Option<Uuid>> {
+    let Some(cutoff) = hold_expiry_cutoff(now_ms, after_ms, watched_since_ms) else {
+        return Ok(None);
+    };
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
@@ -212,7 +225,7 @@ pub async fn expire_hold(
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
     )
-    .bind(now_ms.saturating_sub(after_ms))
+    .bind(cutoff)
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -611,6 +624,55 @@ pub async fn record_told(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: i64 = 86_400_000;
+
+    /// Panics if the expiry reaches the settlement: nothing may be returned.
+    struct NoSettlement;
+    #[async_trait::async_trait]
+    impl DeliverySettlement for NoSettlement {
+        async fn complete(&self, _: Uuid) -> Result<Settled> {
+            panic!("completed after a restart")
+        }
+        async fn send_back(&self, _: Uuid, _: &str) -> Result<Settled> {
+            panic!("a held result was sent back after a restart")
+        }
+        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
+            panic!("a held result was looked at after a restart")
+        }
+    }
+
+    // Task e3a91f5c: holds placed more than a day before the 25ca6e63 boot all
+    // expired into automatic retries within minutes of it.
+    #[test]
+    fn a_hold_counts_only_the_time_this_server_has_watched_it() {
+        let boot = 10 * DAY;
+        // Right after a restart, and until a whole interval has passed, no hold ends.
+        for now in [boot, boot + 1, boot + DAY - 1] {
+            assert_eq!(hold_expiry_cutoff(now, DAY, boot), None, "{now}");
+        }
+        // Then holds placed before the restart end with those placed after it.
+        assert_eq!(hold_expiry_cutoff(boot + DAY, DAY, boot), Some(boot));
+        assert_eq!(
+            hold_expiry_cutoff(boot + 3 * DAY, DAY, boot),
+            Some(boot + 2 * DAY)
+        );
+        // A server that has watched for longer ends a hold after the interval, as before.
+        assert_eq!(hold_expiry_cutoff(boot, DAY, 0), Some(boot - DAY));
+    }
+
+    #[tokio::test]
+    async fn no_held_task_is_returned_to_an_agent_across_a_restart() {
+        // No database is reached: the pool is never connected.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://aq@127.0.0.1:1/none")
+            .unwrap();
+        let boot = 10 * DAY;
+        for now in [boot, boot + DAY - 1] {
+            let ended = expire_hold(&NoSettlement, &pool, Uuid::nil(), now, (DAY, boot)).await;
+            assert_eq!(ended.unwrap(), None);
+        }
+    }
 
     #[test]
     fn delivery_notice_preserves_context_evidence_and_retry_guidance() {

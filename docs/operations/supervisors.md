@@ -221,7 +221,10 @@ JSON on stdin. Files attached to an owner message are read with
 the mailbox read). It returns the extracted text, or `text: null` with an
 explicit state and message. Only files of messages received by that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
-identities and receipts are retained across uncertain responses.
+identities and receipts are retained across uncertain responses. A
+`supervisor.post` or `message.send` without a definite answer reports
+`outcome_unknown` with the exact request to resubmit; see
+[Reconciling an uncertain supervisor send](supervisor-send-reconciliation.md).
 
 ### Checking a worker attempt before recovering a stall
 

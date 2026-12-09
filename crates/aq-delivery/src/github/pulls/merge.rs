@@ -55,14 +55,21 @@ impl MergeTarget<'_> {
     /// A refusal that the head's required checks explain (none failed, one
     /// has not concluded) waits for them until the merge wait ends; any other
     /// refusal, or one whose checks cannot be read, is `NotMergeable`.
-    pub(super) async fn refused(&self, s: &Session<'_>, message: String) -> MergeOutcome {
-        let pending = s.checks_pending(self.base, self.head).await;
-        match pending {
-            Ok(true) if self.queue.give_up => MergeOutcome::NotMergeable {
+    pub(super) async fn refused(
+        &self,
+        s: &Session<'_>,
+        message: String,
+        observation: &mut MergeObservation,
+    ) -> MergeOutcome {
+        match s.pending_checks(self.base, self.head).await {
+            Ok((true, _)) if self.queue.give_up => MergeOutcome::NotMergeable {
                 message: format!("required checks did not conclude in the merge wait: {message}"),
             },
-            Ok(true) => MergeOutcome::ChecksPending { message },
-            Ok(false) | Err(_) => MergeOutcome::NotMergeable { message },
+            Ok((true, progress)) => {
+                observation.required_progress = progress;
+                MergeOutcome::ChecksPending { message }
+            }
+            Ok((false, _)) | Err(_) => MergeOutcome::NotMergeable { message },
         }
     }
     fn after_refusal(&self, current: WirePull) -> Option<MergeOutcome> {
@@ -81,13 +88,15 @@ impl MergeTarget<'_> {
         s: &Session<'_>,
         pr: u64,
         method: MergeMethod,
+        observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         let pull = s.pull(pr).await?;
+        observation.pull = pull.pull().ok();
         if let Some(outcome) = self.inspect(&pull)? {
             return Ok(outcome);
         }
         // Behind is no obstacle to a merge queue: it merges onto the base it builds.
-        if let Some(outcome) = self.through_queue(s, &pull).await? {
+        if let Some(outcome) = self.through_queue(s, &pull, observation).await? {
             return Ok(outcome);
         }
         if pull.mergeability(PullRequestState::Open) == Mergeability::Behind {
@@ -106,7 +115,7 @@ impl MergeTarget<'_> {
         let current = s.pull(pr).await.ok();
         match current.and_then(|current| self.after_refusal(current)) {
             Some(outcome) => Ok(outcome),
-            None => Ok(self.refused(s, message).await),
+            None => Ok(self.refused(s, message, observation).await),
         }
     }
 }

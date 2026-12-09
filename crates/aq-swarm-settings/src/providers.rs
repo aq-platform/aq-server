@@ -53,7 +53,7 @@ pub async fn codex_login_max_age_days(
         .fetch_one(conn)
         .await
 }
-fn snapshot(
+pub(crate) fn snapshot(
     revision: i64,
     stored: Option<Vec<String>>,
     max_age: Option<i32>,
@@ -102,10 +102,21 @@ pub async fn save(
     request: SaveRequest,
     available: &[Provider],
 ) -> Result<Value> {
-    let expected = request.expected_revision()?;
-    let digest = aq_profiles::digest(&serde_json::to_value(&request).map_err(|_| Error::Internal)?)
-        .map_err(|_| Error::Internal)?;
     let mut tx = pool.begin().await?;
+    let response = save_in(&mut tx, actor, &request, available).await?;
+    tx.commit().await?;
+    Ok(response)
+}
+/// The provider save inside the caller's transaction, which commits it.
+pub(crate) async fn save_in(
+    tx: &mut PgConnection,
+    actor: Uuid,
+    request: &SaveRequest,
+    available: &[Provider],
+) -> Result<Value> {
+    let expected = request.expected_revision()?;
+    let digest = aq_profiles::digest(&serde_json::to_value(request).map_err(|_| Error::Internal)?)
+        .map_err(|_| Error::Internal)?;
     sqlx::query("SET LOCAL lock_timeout='1s'")
         .execute(&mut *tx)
         .await?;
@@ -113,7 +124,7 @@ pub async fn save(
         .execute(&mut *tx)
         .await?;
     // Same order as admission: swarm, then provider membership. Running agents are untouched.
-    crate::lock(&mut tx).await?;
+    crate::lock(&mut *tx).await?;
     let row =
         sqlx::query("SELECT revision,providers,codex_login_max_age_days FROM provider_settings WHERE singleton FOR UPDATE")
             .fetch_one(&mut *tx)
@@ -126,7 +137,7 @@ pub async fn save(
         return Ok(receipt.get("response"));
     }
     let (revision, max_age, response) = request.apply(&row, expected, available)?;
-    check_receipt_capacity(&mut tx, &response).await?;
+    check_receipt_capacity(&mut *tx, &response).await?;
     sqlx::query("UPDATE provider_settings SET revision=$1,providers=$2,codex_login_max_age_days=$3 WHERE singleton")
         .bind(revision)
         .bind(json!(request.providers))
@@ -135,11 +146,10 @@ pub async fn save(
         .await?;
     sqlx::query("INSERT INTO provider_settings_operations(actor_id,operation_id,payload_digest,response) VALUES($1,$2,$3,$4)")
         .bind(actor).bind(request.operation_id).bind(digest).bind(&response).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(response)
 }
 impl SaveRequest {
-    fn expected_revision(&self) -> Result<i64> {
+    pub(crate) fn expected_revision(&self) -> Result<i64> {
         let expected = self
             .expected_revision
             .parse::<i64>()

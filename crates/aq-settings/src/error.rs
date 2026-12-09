@@ -3,6 +3,13 @@ use aq_agent_grants::{Refusal, RefusalCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// One validation problem: the full key of the failing field or document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub key: String,
+    pub message: String,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Unknown(String),
@@ -17,10 +24,8 @@ pub enum Error {
         unit: String,
         current_revision: String,
     },
-    Invalid {
-        key: String,
-        messages: Vec<String>,
-    },
+    /// Every problem found, each naming the full key of what failed.
+    Invalid(Vec<Problem>),
     Conflict(Uuid),
     ReadOnly(String),
     Request(&'static str),
@@ -29,10 +34,10 @@ pub enum Error {
 
 impl Error {
     pub fn invalid(key: &str, message: impl Into<String>) -> Self {
-        Self::Invalid {
+        Self::Invalid(vec![Problem {
             key: key.into(),
-            messages: vec![message.into()],
-        }
+            message: message.into(),
+        }])
     }
 
     pub fn forbidden(key: &str, class: Class) -> Self {
@@ -63,7 +68,7 @@ impl Error {
                 RefusalCode::StaleRevision,
                 "Read the setting again and use its current revision.",
             ),
-            Self::Invalid { .. } => (
+            Self::Invalid(_) => (
                 RefusalCode::InvalidSetting,
                 "The setting did not pass validation.",
             ),
@@ -92,10 +97,10 @@ impl Error {
             } => {
                 json!({"key": key, "unit": unit, "current_revision": current_revision})
             }
-            Self::Invalid { key, messages } => {
-                let problems = messages
+            Self::Invalid(problems) => {
+                let problems = problems
                     .iter()
-                    .map(|message| json!({"key": key, "message": message}))
+                    .map(|problem| json!({"key": problem.key, "message": problem.message}))
                     .collect::<Vec<_>>();
                 json!({"problems": problems})
             }

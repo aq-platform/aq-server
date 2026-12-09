@@ -1718,3 +1718,46 @@ fn owner_escalation_commands_reach_the_owner_and_the_global_supervisor_bridge() 
         format!("/api/owner-escalations/{decision}/revisions/2")
     );
 }
+
+/// Increment 2 of the settings commands: every legacy `settings.<group>.*`
+/// entry names the `settings.*` command and key that replace it. That the
+/// key resolves is checked against the role store's settings catalog
+/// (aq-role-settings `legacy_settings_commands_name_keys_the_catalog_resolves`).
+#[test]
+fn every_legacy_settings_command_names_its_replacement() {
+    let registry = Registry::new(&actions()).unwrap();
+    let legacy: Vec<_> = registry
+        .commands()
+        .iter()
+        .filter(|c| {
+            c.name.starts_with("settings.")
+                && !matches!(c.name, "settings.list" | "settings.get" | "settings.set")
+        })
+        .collect();
+    assert_eq!(legacy.len(), 24);
+    let published = document(&registry, &BTreeMap::new());
+    for command in legacy {
+        let replaced = command
+            .replaced_by
+            .unwrap_or_else(|| panic!("{} has no replaced_by", command.name));
+        let expected = match command.kind {
+            Kind::Read => "settings.get",
+            Kind::Mutation => "settings.set",
+        };
+        assert_eq!(replaced.command, expected, "{}", command.name);
+        assert!(replaced.key.starts_with("global."), "{}", command.name);
+        let entry = published["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == command.name)
+            .unwrap();
+        assert_eq!(
+            entry["replaced_by"],
+            json!({"command": expected, "key": replaced.key})
+        );
+    }
+    for name in ["settings.list", "settings.get", "settings.set"] {
+        assert!(registry.get(name).unwrap().replaced_by.is_none());
+    }
+}

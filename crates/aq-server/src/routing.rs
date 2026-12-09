@@ -71,6 +71,13 @@ async fn store(
     if !aq_routing::may_replace(stored.as_ref(), by) {
         return Ok(Written::Stale);
     }
+    // A required harness is never swapped for one that cannot satisfy the task (e3a91f5c).
+    let next = route.map(|r| r.compact(0)).transpose();
+    let next = next.map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if !aq_routing::keeps_required_harnesses(stored.as_ref(), by, next.as_ref()) {
+        tracing::info!(%task, "route write refused: it would drop the task's required harness");
+        return Ok(Written::Stale);
+    }
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(db)?;
     let inserted = sqlx::query_scalar::<_, i64>(
