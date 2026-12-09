@@ -56,6 +56,7 @@ fn register_action(commands: &mut Vec<CommandSpec>, a: &ActionSpec) -> Result<()
             owner: Some(Route::action()),
             supervisor: None,
             agent: None,
+            replaced_by: None,
         }),
     }
     Ok(())

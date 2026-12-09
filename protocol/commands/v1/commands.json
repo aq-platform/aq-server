@@ -7581,6 +7581,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.authoring_limits"
+      },
       "summary": "Set Settings authoring-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -7627,6 +7631,10 @@
             "path": "/v1/supervisor/owner/api/settings/authoring-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.authoring_limits"
       },
       "summary": "Read Settings authoring-limits and its revision (owner or global supervisor)",
       "target": {
@@ -7707,6 +7715,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.delivery"
+      },
       "summary": "Set Settings delivery-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -7753,6 +7765,10 @@
             "path": "/v1/supervisor/owner/api/settings/delivery-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.delivery"
       },
       "summary": "Read Settings delivery-document and its revision (owner or global supervisor)",
       "target": {
@@ -7833,6 +7849,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.delivery_limits"
+      },
       "summary": "Set Settings delivery-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -7879,6 +7899,10 @@
             "path": "/v1/supervisor/owner/api/settings/delivery-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.delivery_limits"
       },
       "summary": "Read Settings delivery-limits and its revision (owner or global supervisor)",
       "target": {
@@ -8029,6 +8053,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.global_supervisor"
+      },
       "summary": "Set Settings global-supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8075,6 +8103,10 @@
             "path": "/v1/supervisor/owner/api/settings/global-supervisor-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.global_supervisor"
       },
       "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
       "target": {
@@ -8255,6 +8287,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.node_limits"
+      },
       "summary": "Set Settings node-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8301,6 +8337,10 @@
             "path": "/v1/supervisor/owner/api/settings/node-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.node_limits"
       },
       "summary": "Read Settings node-limits and its revision (owner or global supervisor)",
       "target": {
@@ -8381,6 +8421,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.observation_limits"
+      },
       "summary": "Set Settings observation-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8427,6 +8471,10 @@
             "path": "/v1/supervisor/owner/api/settings/observation-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.observation_limits"
       },
       "summary": "Read Settings observation-limits and its revision (owner or global supervisor)",
       "target": {
@@ -8508,6 +8556,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.store_limits"
+      },
       "summary": "Set Settings profiles/limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8555,6 +8607,10 @@
             "path": "/v1/supervisor/owner/api/settings/profiles/limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.store_limits"
       },
       "summary": "Read Settings profiles/limits and its revision (owner or global supervisor)",
       "target": {
@@ -8635,6 +8691,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.routing"
+      },
       "summary": "Set Settings routing-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8681,6 +8741,10 @@
             "path": "/v1/supervisor/owner/api/settings/routing-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.routing"
       },
       "summary": "Read Settings routing-document and its revision (owner or global supervisor)",
       "target": {
@@ -8761,6 +8825,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.selection_defaults"
+      },
       "summary": "Set Settings selection-defaults at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -8807,6 +8875,10 @@
             "path": "/v1/supervisor/owner/api/settings/selection-defaults"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.selection_defaults"
       },
       "summary": "Read Settings selection-defaults and its revision (owner or global supervisor)",
       "target": {
@@ -8981,6 +9053,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.source_retention_limits"
+      },
       "summary": "Set Settings source-retention-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9027,6 +9103,10 @@
             "path": "/v1/supervisor/owner/api/settings/source-retention-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.source_retention_limits"
       },
       "summary": "Read Settings source-retention-limits and its revision (owner or global supervisor)",
       "target": {
@@ -9107,6 +9187,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.documents.project_supervisor"
+      },
       "summary": "Set Settings supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9153,6 +9237,10 @@
             "path": "/v1/supervisor/owner/api/settings/supervisor-document"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.project_supervisor"
       },
       "summary": "Read Settings supervisor-document and its revision (owner or global supervisor)",
       "target": {
@@ -9233,6 +9321,10 @@
           }
         }
       },
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.supervisor_limits"
+      },
       "summary": "Set Settings supervisor-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
@@ -9279,6 +9371,10 @@
             "path": "/v1/supervisor/owner/api/settings/supervisor-limits"
           }
         }
+      },
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.supervisor_limits"
       },
       "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
       "target": {

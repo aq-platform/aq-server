@@ -929,6 +929,7 @@ dependencies = [
 name = "aq-role-settings"
 version = "0.1.0"
 dependencies = [
+ "aq-command-registry",
  "aq-profiles",
  "aq-settings",
  "aq-task-thread",
