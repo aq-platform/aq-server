@@ -252,6 +252,25 @@ async fn owner_comment_approves_the_checkpoint_and_releases_the_wait_without_ano
         receipt,
         "a retried operation returns its first receipt"
     );
+    let task = e.f().selection.lineage.task_id;
+    let prefix =
+        format!("Checkpoint answer recorded for task {task}, decision {decision}, revision 2.");
+    let wakes: Vec<String> =
+        sqlx::query_scalar("SELECT body FROM mailbox_messages WHERE starts_with(body, $1)")
+            .bind(&prefix)
+            .fetch_all(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        wakes.len(),
+        1,
+        "replaying the approval leaves one supervisor wake"
+    );
+    assert!(wakes[0].contains(&format!(
+        "Reviewed report {}, revision {}",
+        e.report(),
+        e.revision
+    )));
     // Who said what, on which revision, who acted and the outcome are retained.
     let (author, acting, supervisor, report, revision): (Uuid, Uuid, Option<Uuid>, Uuid, String) =
         sqlx::query_as("SELECT author_id,acting_user_id,supervisor_actor_id,report_id,report_revision FROM checkpoint_comment_outcomes WHERE decision_id=$1")
@@ -538,6 +557,29 @@ async fn explicit_signoff_and_ordinary_questions_stay_with_the_owner() {
         .await
         .unwrap_err();
     assert_eq!(error.0, "explicit_signoff_required");
+    let rollback_op = Uuid::new_v4();
+    let mut tx = e.pool.begin().await.unwrap();
+    questions::answer_in(
+        state,
+        &mut tx,
+        e.f().actor,
+        questions::DecisionRevision::new(decision, 1),
+        questions::Submission::new(rollback_op, "Request changes"),
+    )
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    let task = e.f().selection.lineage.task_id;
+    let wake_prefix =
+        format!("Checkpoint answer recorded for task {task}, decision {decision}, revision 2.");
+    let wakes = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mailbox_messages WHERE starts_with(body, $1)",
+        )
+        .bind(&wake_prefix)
+        .fetch_one(&e.pool)
+    };
+    assert_eq!(wakes().await.unwrap(), 0);
     // The owner signs off directly; a later comment decision changes nothing.
     let op = Uuid::new_v4();
     let button = action(
@@ -548,6 +590,7 @@ async fn explicit_signoff_and_ordinary_questions_stay_with_the_owner() {
     );
     let (_, out) = send(&e.app, "POST", "/api/v1/actions", Via::Browser, button).await;
     assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
+    assert_eq!(wakes().await.unwrap(), 1);
     let mut late = req(decision, said, Outcome::ChangesRequested);
     late.expected_revision = 2;
     assert_eq!(

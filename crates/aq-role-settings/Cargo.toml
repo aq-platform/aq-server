@@ -9,7 +9,9 @@ publish.workspace = true
 project_environments = ["aq-profiles/project_environments"]
 
 [dependencies]
+aq-settings = { path = "../aq-settings" }
 aq-profiles = { path = "../aq-profiles" }
+async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

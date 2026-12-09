@@ -155,7 +155,7 @@ async fn reconcile(
         grants: commands::grants(&actors, state.config.playbooks.is_some()),
         ..Default::default()
     };
-    let ancestry = observe::read(state, graph, &ledger, &mut obs).await?;
+    let prepared = observe::read(state, graph, &ledger, &mut obs).await?;
     engine::step(&mut ledger, &obs, &Policy::v1());
     let mut tx = pool.begin().await?;
     save(&mut tx, &ledger, ledger.next_wake_ms(&obs), None).await?;
@@ -177,7 +177,7 @@ async fn reconcile(
             };
             // One slow owner command must not use up the whole sweep: the
             // others and their settlement would never run.
-            let run = Box::pin(commands::run(state, owner, &effect, current, &ancestry));
+            let run = Box::pin(commands::run(state, owner, &effect, current, &prepared));
             match tokio::time::timeout(COMMAND_BOUND, run).await {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {

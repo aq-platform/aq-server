@@ -394,7 +394,7 @@ async fn other_projects_and_manual_sessions(c: &Case) {
     assert_eq!(body["attempts"], json!([]));
     let (status, body) = c.read(json!({"project_id": other})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "manual_session_refused");
+    assert_eq!(body["error"], "supervisor_refused", "{body}");
 
     // The other project's supervisor reads its own attempt, and only it.
     let token = common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(other)).await;

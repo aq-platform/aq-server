@@ -90,6 +90,13 @@ fn credential_for_selection<'a>(
         .credentials
         .get(index)
         .ok_or(MaterialError::Unavailable)?;
+    if selection.choice.harness == "antigravity" {
+        aq_selection::harness_catalog::AntigravityRoute::resolve(
+            &credential.provider,
+            configured.kind,
+        )
+        .map_err(|_| MaterialError::Scope)?;
+    }
     if !credential.enabled
         || !credential.provisionable
         || credential.material_owner.is_none()

@@ -212,7 +212,8 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         "git_transfer_timeout_ms": 600000, "max_push_bytes": 268435456,
         "require_landed_results": true, "check_log_bytes": 16384,
         "hold_followup_interval_ms": 86400000, "longest_merge_queue_wait_ms": 14400000,
-        "github_poll_interval_ms": 30000, "publication_refusal_limit": 5});
+        "github_poll_interval_ms": 30000, "publication_refusal_limit": 5,
+        "pr_head_owner_id": null});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
@@ -222,6 +223,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     let mut changed = defaults.clone();
     changed["main_sync_interval_ms"] = json!(15000);
     changed["github_poll_interval_ms"] = json!(120000);
+    changed["pr_head_owner_id"] = json!(1234);
     let put = json!({"limits": changed, "expected_revision": "0",
         "operation_id": Uuid::new_v4()});
     let (status, body) = f.viewer().put(PATH, put.clone()).await;
@@ -240,6 +242,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     let (limits, revision) = settings::delivery_limits(&f.pool).await.unwrap();
     assert_eq!(limits.main_sync_interval_ms, 15000);
     assert_eq!(limits.github_poll_interval_ms, 120000);
+    assert_eq!(limits.pr_head_owner_id, Some(1234));
     assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
     // The store's own limits keep their revision.
     let (_, own) = f.owner().get("/api/settings/profiles/limits").await;
@@ -276,6 +279,10 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         .as_object_mut()
         .unwrap()
         .remove("github_poll_interval_ms");
+    old_client
+        .as_object_mut()
+        .unwrap()
+        .remove("pr_head_owner_id");
     old_client["main_sync_interval_ms"] = json!(16000);
     let old_put = json!({"limits": old_client, "expected_revision": expected,
         "operation_id": Uuid::new_v4()});
@@ -284,6 +291,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     let (_, old_read) = f.owner().get(PATH).await;
     assert_eq!(old_read["limits"]["main_sync_interval_ms"], 16000);
     assert_eq!(old_read["limits"]["github_poll_interval_ms"], 120000);
+    assert_eq!(old_read["limits"]["pr_head_owner_id"], 1234);
 
     changed["github_poll_interval_ms"] = json!(180000);
     let new_put = json!({"limits": changed, "expected_revision": old_saved["revision"],
@@ -318,6 +326,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
             "longest_merge_queue_wait_ms",
             "github_poll_interval_ms",
             "publication_refusal_limit",
+            "pr_head_owner_id",
         ]
         .contains(&field.as_str())
         {

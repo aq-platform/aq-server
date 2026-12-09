@@ -194,6 +194,13 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
                 tracing::debug!(?error, "owner task retry check deferred");
             }
         }
+        if retry_checks && (tick_count == 1 || tick_count.is_multiple_of(30)) {
+            let recovery =
+                crate::agent_access::human::task_execution::recovery_notice::deliver(&state);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), recovery).await {
+                tracing::warn!(?error, "held attempt recovery handoff deferred");
+            }
+        }
         if tick_count.is_multiple_of(UNCERTAIN_SWEEP_EVERY) {
             let settle = tokio::time::timeout(Duration::from_secs(8), uncertain.tick(&state));
             if let Ok(Err(error)) = settle.await {
@@ -202,6 +209,14 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
         }
         if !profiled {
             continue;
+        }
+        // Results waiting on a publication destination another operation held:
+        // resumed (detached) once it is released, and after a restart.
+        if let Some(delivery) = state.delivery() {
+            let resume = super::settlement::publication::resume_waiters(&state, &delivery);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), resume).await {
+                tracing::debug!(?error, "publication destination waiter sweep deferred");
+            }
         }
         if tick_count.is_multiple_of(3) {
             let _ = tokio::time::timeout(Duration::from_secs(4), terminations.tick(&state)).await;

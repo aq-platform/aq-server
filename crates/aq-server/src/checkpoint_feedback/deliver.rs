@@ -1,5 +1,8 @@
 //! Durable delivery of queued owner feedback to the project supervisor.
-use crate::AppState;
+use crate::{
+    AppState,
+    agent_access::{questions::QuestionError, supervisor_conversation::system_message_in},
+};
 use aq_wait_engine::question::comment_intent;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -14,7 +17,34 @@ pub(crate) async fn settle_answered(
     tx: &mut Transaction<'_, Postgres>,
     decision: Uuid,
     at_ms: u64,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), QuestionError> {
+    let checkpoint = sqlx::query(
+        "SELECT d.project_id,d.task_id,d.decision_revision,c.report_id,c.report_revision
+         FROM question_checkpoints c JOIN question_decisions d USING(decision_id)
+         WHERE c.decision_id=$1 AND d.state='answered'",
+    )
+    .bind(decision)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(checkpoint) = checkpoint else {
+        return Ok(());
+    };
+    let task: Uuid = checkpoint.get("task_id");
+    let revision: i64 = checkpoint.get("decision_revision");
+    let report: Uuid = checkpoint.get("report_id");
+    let result_revision: String = checkpoint.get("report_revision");
+    let body = format!(
+        "Checkpoint answer recorded for task {task}, decision {decision}, revision {revision}. \
+         Reviewed report {report}, revision {result_revision}. Read the recorded answer and current task claim. \
+         Apply the answer to that reviewed revision. Route requested changes to the current holder. \
+         If a stopped attempt still holds the task, reconcile its effects and retained source before settlement or continuation."
+    );
+    // The caller holds the decision row lock. Replays return the original answer
+    // before this point, and a transaction rollback removes the wake as well.
+    system_message_in(tx, Some(checkpoint.get("project_id")), &body, at_ms)
+        .await
+        .map_err(|_| QuestionError("internal"))?;
+
     sqlx::query("UPDATE checkpoint_feedback_deliveries SET state='skipped',settled_at_ms=$2 WHERE decision_id=$1 AND state='queued'")
         .bind(decision)
         .bind(i64::try_from(at_ms).unwrap_or(i64::MAX))
@@ -98,7 +128,6 @@ pub async fn deliver_pending(
             && u64::try_from(row.get::<i64, _>("expires_at_ms")).is_ok_and(|e| e > at)
             && row.get::<i64, _>("current_revision") == row.get::<i64, _>("comment_revision");
         let message = if current {
-            use crate::agent_access::supervisor_conversation::system_message_in;
             let project: Uuid = row.get("project_id");
             Some(system_message_in(&mut tx, Some(project), &notice(&row), at).await?)
         } else {

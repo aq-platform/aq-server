@@ -654,6 +654,15 @@ routed: with routing on, ready tasks show "Waiting for routing". If it lasts,
 read the reason (it names the failed step), fix the cause (database, engine
 role, keyring, or raise `open_ms`), or switch routing off so tasks are placed
 without routes. This state is not on the dashboard attention list (see 10).
+A namespace refused for its owner or its project's execution binding says so
+with the namespace name, ID and generation, the binding revision and what to
+change. Pausing the host project (binding `enabled=false`) does not refuse an
+`installation_routing = true` namespace: its driver keeps serving the other
+projects, while the host project's own tasks, delivery and decision answers
+stay paused until the binding is enabled again. A project-scoped namespace
+(`installation_routing = false`) is refused while its project is disabled.
+`ms1-deploy.py` checks the installation driver after each server release when
+`[deploy] playbook_namespace` is set.
 
 9.6. **Other signs.** Internal-work host log lines (`claim failed`,
 `run failed`, `a transcript was not recorded`, `login refresh was not copied

@@ -133,6 +133,7 @@ enum ReportSource {
     Legacy {
         changed: bool,
     },
+    LegacyAt(String),
     Pushed {
         changed: bool,
     },
@@ -146,7 +147,7 @@ impl ReportSource {
         match self {
             Self::Legacy { changed } => *changed,
             Self::Pushed { changed } => *changed,
-            Self::PushedAt(_) => true,
+            Self::LegacyAt(_) | Self::PushedAt(_) => true,
             Self::Unpushed => false,
         }
     }
@@ -172,16 +173,21 @@ async fn finish_auto_env(
             Some(record_push(&mut f, &mut report, &auth, head).await)
         }
         ReportSource::Unpushed => Some(record_unpushed(&mut f, &mut report, &auth).await),
-        ReportSource::Legacy { .. } => None,
+        ReportSource::Legacy { .. } | ReportSource::LegacyAt(_) => None,
     };
     let source = match report_source {
-        ReportSource::Legacy { .. } => record_legacy(&f, &mut report, &auth).await,
+        ReportSource::Legacy { .. } | ReportSource::LegacyAt(_) => {
+            record_legacy(&f, &mut report, &auth).await
+        }
         ReportSource::Pushed { .. } | ReportSource::PushedAt(_) | ReportSource::Unpushed => {
             report.report_id
         }
     };
 
-    let checkpoint = retained_checkpoint(&f, &report, source, changed).await;
+    let checkpoint = match report_source {
+        ReportSource::LegacyAt(head) => retained_checkpoint_at(&f, &report, source, &head).await,
+        _ => retained_checkpoint(&f, &report, source, changed).await,
+    };
     let pool = &f.db.pool().await;
     let mut tx = pool.begin().await.unwrap();
     let recorded = results::load_locked(&f.state, &mut tx, report.report_id)
@@ -285,20 +291,30 @@ async fn retained_checkpoint(
     source: Uuid,
     changed: bool,
 ) -> String {
-    // Synthetic retained-source owner row (validation only, not real Git).
+    let head = if changed {
+        "4".repeat(40)
+    } else {
+        f.profiled.source.base.hex.clone()
+    };
+    retained_checkpoint_at(f, report, source, &head).await
+}
+
+async fn retained_checkpoint_at(
+    f: &Fixture,
+    report: &ResultReport,
+    source: Uuid,
+    head: &str,
+) -> String {
+    // Synthetic retained-source owner row.
     let pool = &f.db.pool().await;
     let transfer_id = Uuid::new_v4();
     let artifact_id = Uuid::new_v4();
     let manifest = aq_worker_protocol::TransferManifest {
         transfer_id,
         role: aq_worker_protocol::SourceRole::Checkpoint,
-        checkpoint: if changed {
-            aq_worker_protocol::ObjectId {
-                algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
-                hex: "4".repeat(40),
-            }
-        } else {
-            f.profiled.source.base.clone()
+        checkpoint: aq_worker_protocol::ObjectId {
+            algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
+            hex: head.into(),
         },
         attempt: aq_worker_protocol::AttemptRef {
             attempt_id: report.binding.attempt_id,

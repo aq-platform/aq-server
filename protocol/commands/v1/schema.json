@@ -98,7 +98,14 @@
         "unauthorized",
         "internal",
         "overloaded",
-        "unsupported_api_version"
+        "unsupported_api_version",
+        "unknown_setting",
+        "setting_forbidden",
+        "secret_setting",
+        "stale_revision",
+        "invalid_setting",
+        "operation_conflict",
+        "read_only_setting"
       ]
     },
     "Refusal": {
@@ -160,6 +167,74 @@
               "type": "null"
             }
           ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "nearest": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "prefix": {
+              "type": "string"
+            },
+            "children": {
+              "type": "array",
+              "maxItems": 5,
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "class": {
+          "enum": [
+            "delegable",
+            "project",
+            "global",
+            "owner_write",
+            "secret",
+            "read_only"
+          ]
+        },
+        "needs": {
+          "enum": [
+            "owner",
+            "global_supervisor"
+          ]
+        },
+        "use": {
+          "type": "string"
+        },
+        "unit": {
+          "type": "string"
+        },
+        "current_revision": {
+          "type": "string"
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "message"
+            ],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "operation_id": {
+          "type": "string",
+          "format": "uuid"
         }
       }
     },

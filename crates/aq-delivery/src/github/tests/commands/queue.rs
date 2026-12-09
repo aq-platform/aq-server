@@ -36,16 +36,11 @@ fn removed(mock: &Mock, reason: &'static str) {
         Some(("RemovedFromMergeQueueEvent", reason, AFTER)),
     );
 }
-fn mutation(mock: &Mock, entry: &str) {
-    let name = if entry == "dequeue" {
-        "dequeuePullRequest"
-    } else {
-        "enqueuePullRequest"
-    };
+fn enqueue(mock: &Mock) {
     mock.reply(
         200,
         vec![],
-        json!({"data": {name: {"mergeQueueEntry": {"state": "QUEUED"}}}}),
+        json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
     );
 }
 fn graphql_bodies(mock: &Mock) -> Vec<Value> {
@@ -63,7 +58,7 @@ async fn a_merge_queue_merge_is_enqueued_at_the_head_and_completes_when_github_m
     // Behind is no obstacle: the queue builds onto main itself.
     mock.reply(200, vec![], pull(7, json!({"mergeable_state": "behind"})));
     mock.reply(200, vec![], queue_look(true, None, None));
-    mutation(&mock, "enqueue");
+    enqueue(&mock);
     assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
     let enqueue = graphql_bodies(&mock)[1].clone();
     assert!(
@@ -118,17 +113,16 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
     // No failed checks recorded: the delivery playbook returns it as a merge conflict.
     assert!(c.pull_request.is_none());
     removed(&mock, "manual");
-    assert_eq!(
-        done(merge(&delivery, false, 0).await).outcome,
-        "not_mergeable"
-    );
+    let manual = done(merge(&delivery, false, 0).await);
+    assert_eq!(manual.outcome, "not_mergeable");
+    assert_eq!(manual.diagnostic, Some("merge_queue_manual_removal"));
     // A removal before this merge began is an earlier merge's: enqueue again.
     queued(
         &mock,
         None,
         Some(("RemovedFromMergeQueueEvent", "manual", BEFORE)),
     );
-    mutation(&mock, "enqueue");
+    enqueue(&mock);
     assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
     // GitHub refuses the enqueue (a required check has not passed).
     queued(&mock, None, None);
@@ -224,38 +218,28 @@ async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() 
 }
 
 #[tokio::test]
-async fn a_merge_past_its_queue_deadline_is_taken_out_unless_github_is_merging_it() {
+async fn a_merge_past_its_deadline_observes_existing_entries_without_mutating_the_queue() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
-    queued(
-        &mock,
-        Some("QUEUED"),
-        Some(("AddedToMergeQueueEvent", "", AFTER)),
-    );
-    mutation(&mock, "dequeue");
-    assert_eq!(
-        done(merge(&delivery, true, 0).await).outcome,
-        "not_mergeable"
-    );
-    assert_eq!(graphql_bodies(&mock)[1]["variables"], json!({"id": "PR_7"}));
-    // Already being merged: GitHub refuses the dequeue and the merge is looked at again.
-    queued(
-        &mock,
-        Some("LOCKED"),
-        Some(("AddedToMergeQueueEvent", "", AFTER)),
-    );
-    mock.reply(
-        200,
-        vec![],
-        json!({"errors": [{"type": "UNPROCESSABLE", "message": "cannot dequeue a locked entry"}]}),
-    );
-    assert!(matches!(merge(&delivery, true, 0).await, Step::Retry(_)));
+    for state in ["QUEUED", "AWAITING_CHECKS", "LOCKED"] {
+        queued(
+            &mock,
+            Some(state),
+            Some(("AddedToMergeQueueEvent", "", AFTER)),
+        );
+        assert!(matches!(merge(&delivery, true, 0).await, Step::Retry(_)));
+    }
     // Not in the queue: nothing is enqueued once the wait is over.
     queued(&mock, None, None);
     assert_eq!(
         done(merge(&delivery, true, 0).await).outcome,
         "not_mergeable"
     );
-    assert_eq!(graphql_bodies(&mock).len(), 5);
+    assert_eq!(graphql_bodies(&mock).len(), 4);
+    assert!(
+        graphql_bodies(&mock)
+            .iter()
+            .all(|body| body["query"].as_str().unwrap().starts_with("query"))
+    );
     assert!(git.operations().is_empty());
 }

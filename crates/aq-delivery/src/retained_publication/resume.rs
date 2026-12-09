@@ -41,12 +41,16 @@ fn bound(
     lease: Option<&str>,
 ) -> bool {
     let branch = task_branch(identity.task_id);
+    let source_bound = match identity.candidate() {
+        Some(candidate) => journal["candidate_id"] == json!(candidate.id),
+        None => journal["source_ref"] == json!(branch),
+    };
     journal["operation_id"] == json!(operation)
         && journal["repository_id"] == json!(target.git.repository_id)
         && journal["binding_generation"] == json!(target.git.binding_generation)
         && target.git.repository_id == identity.repository_id
         && target.git.binding_generation == identity.binding_generation
-        && journal["source_ref"] == json!(branch)
+        && source_bound
         && journal["target"] == json!(branch)
         && journal["expected_source"] == json!(identity.head)
         && journal["expected_old"] == json!(lease)
@@ -107,9 +111,7 @@ pub(super) async fn bound_dispatch(
         return Ok(None);
     }
     let lease = request["expected_old"].as_str();
-    let inspect = |operation| {
-        delivery.inspect_publication(target, operation, identity.task_id, lease, &identity.head)
-    };
+    let inspect = |operation| identity.inspect_publisher(delivery, target, operation, &request);
     // The durable request may predate another recovery of this dispatch.
     // Check its live journal under the attempt lock before issuing a side effect.
     let journal = if dispatch == selected && !pre_dispatch_intent(selected_journal) {
@@ -137,10 +139,11 @@ pub(super) async fn bound_dispatch(
     }
     // The original aq-git request, under its own operation UUID and lease.
     let _ = delivery
-        .branch_publish(
+        .branch_publish_from(
             TaskOperation::new(dispatch, target, identity.task_id),
             lease,
             Some(&identity.head),
+            identity.candidate(),
         )
         .await;
     let after = inspect(dispatch).await;
@@ -178,13 +181,16 @@ async fn others_settled(
         let Some(head) = request["result_head"].as_str() else {
             return Ok(false);
         };
+        let candidate = identity.candidate();
+        if candidate.is_some_and(|candidate| candidate.head != head) {
+            return Ok(false);
+        }
         let journal = delivery
-            .inspect_publication(
-                target,
-                operation,
-                identity.task_id,
+            .inspect_publication_from(
+                TaskOperation::new(operation, target, identity.task_id),
                 request["expected_old"].as_str(),
                 head,
+                candidate,
             )
             .await;
         if !settled_elsewhere(&journal) {
@@ -209,6 +215,7 @@ mod tests {
             report_id: Uuid::from_u128(6),
             revision: "c".repeat(64),
             head: "a".repeat(40),
+            checkpoint: None,
         };
         let target = DeliveryTarget {
             git: GitTarget {
@@ -270,6 +277,21 @@ mod tests {
         let mut moved = target.clone();
         moved.git.binding_generation = 4;
         assert!(!bound(&journal, operation, &moved, &identity, None));
+    }
+
+    #[test]
+    fn checkpoint_intent_requires_the_exact_candidate() {
+        let (mut identity, target, operation, mut journal) = fixture();
+        identity.checkpoint = Some(super::super::RetainedCheckpoint {
+            receipt_id: Uuid::from_u128(8),
+            retention_handle: Uuid::from_u128(9),
+        });
+        assert!(!bound(&journal, operation, &target, &identity, None));
+        journal.as_object_mut().unwrap().remove("source_ref");
+        journal["candidate_id"] = json!(Uuid::from_u128(10));
+        assert!(!bound(&journal, operation, &target, &identity, None));
+        journal["candidate_id"] = json!(identity.candidate().unwrap().id);
+        assert!(bound(&journal, operation, &target, &identity, None));
     }
 
     #[test]

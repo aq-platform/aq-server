@@ -1,13 +1,13 @@
 use super::*;
 
-fn sandbox_placement(input: &SelectionInputs, harness_version: &str) -> Placement {
+pub(super) fn sandbox_placement(input: &SelectionInputs, harness_version: &str) -> Placement {
     let template = input.node.harnesses[0].environment.digest.clone();
     Placement {
         capabilities: vec!["vm-isolation".into()],
         required_capabilities: vec![],
         templates: vec![AdvertisedTemplate {
             digest: template.clone(),
-            harnesses: ["codex", "opencode"]
+            harnesses: ["codex", "gemini"]
                 .map(|harness| AdvertisedHarness {
                     harness: harness.into(),
                     version: harness_version.into(),

@@ -16,6 +16,7 @@ struct Forge {
     pull: Value,
     main: String,
     fail: Option<String>,
+    missing_checks: bool,
 }
 
 async fn forge(held: &mut Held, pull: Value) -> Arc<Mutex<Forge>> {
@@ -23,17 +24,21 @@ async fn forge(held: &mut Held, pull: Value) -> Arc<Mutex<Forge>> {
         pull,
         main: MAIN.into(),
         fail: None,
+        missing_checks: false,
     }));
     let checks = |State(peer): State<Arc<Mutex<Forge>>>,
                   axum::extract::Path(sha): axum::extract::Path<String>| async move {
         let peer = peer.lock().unwrap();
+        if peer.missing_checks {
+            return Json(json!({"check_runs":[]}));
+        }
         let conclusion = if peer.fail.as_deref() == Some(&sha) {
             "failure"
         } else {
             "success"
         };
         Json(
-            json!({"check_runs":[{"name":"tests","status":"completed","conclusion":conclusion,"app":{"id":8}}]}),
+            json!({"check_runs":[{"name":"tests","status":"completed","conclusion":conclusion,"head_sha":sha,"app":{"id":8}}]}),
         )
     };
     let app = Router::new()
@@ -53,7 +58,9 @@ async fn forge(held: &mut Held, pull: Value) -> Arc<Mutex<Forge>> {
             Json(peer.lock().unwrap().pull.clone())
         }))
         .route("/repos/aq/fixture/commits/{sha}/check-runs", get(checks))
-        .route("/repos/aq/fixture/commits/{sha}/status", get(|| async {Json(json!({"statuses":[]}))}))
+        .route("/repos/aq/fixture/commits/{sha}/status", get(|axum::extract::Path(sha): axum::extract::Path<String>| async move {
+            Json(json!({"sha":sha,"statuses":[]}))
+        }))
         .with_state(peer.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -97,11 +104,11 @@ struct Case {
     target: DeliveryTarget,
     forge: Arc<Mutex<Forge>>,
     statement: String,
+    route: &'static str,
 }
 
 impl Case {
-    async fn new() -> Self {
-        let mut held = Box::pin(granted_with(transport::ProcessOutcome::Failed)).await;
+    async fn bound(held: &Held) -> (sqlx::PgPool, Identity, DeliveryTarget) {
         let env = &held.env;
         let pool = env.f.db.pool().await;
         let source = admitted(env).await;
@@ -127,7 +134,6 @@ impl Case {
             binding_generation: id.binding_generation,
         };
         let actor = env.f.actor;
-        let node = env.f.node.node_id;
         sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
             .bind(Uuid::new_v4()).bind(actor).bind(id.project_id).bind(id.repository_id)
             .bind(json!({"binding_generation":id.binding_generation,"default_branch":"main",
@@ -137,7 +143,13 @@ impl Case {
             .await
             .unwrap()
             .unwrap();
+        (pool, id, target)
+    }
 
+    async fn new() -> Self {
+        let mut held = Box::pin(granted_with(transport::ProcessOutcome::Failed)).await;
+        let (pool, id, target) = Self::bound(&held).await;
+        let node = held.env.f.node.node_id;
         let repo = Repo::new();
         let initial = repo.write("fixture.sql", "-- seed node fixture\n").commit();
         let statement = |slot| {
@@ -219,6 +231,7 @@ impl Case {
             target,
             forge,
             statement: after,
+            route: "correction",
         }
     }
 
@@ -251,7 +264,7 @@ impl Case {
     }
 
     async fn inspect(&self) -> Value {
-        let path = self.path("correction", self.id.project_id, &self.id.revision);
+        let path = self.path(self.route, self.id.project_id, &self.id.revision);
         let (status, out) = self
             .call(
                 &format!("{path}?repository_id={}", self.id.repository_id),
@@ -272,7 +285,7 @@ impl Case {
 
     async fn accept(&self, review: Value) -> (StatusCode, Value) {
         self.call(
-            &self.path("correction", self.id.project_id, &self.id.revision),
+            &self.path(self.route, self.id.project_id, &self.id.revision),
             Some(review),
         )
         .await
@@ -305,6 +318,275 @@ impl Case {
         assert_eq!(self.held.env.writes.load(Ordering::SeqCst), 0);
         assert!(self.held.env.holds_task().await);
     }
+}
+
+const REVIEWER_PATH: &str = "reviewer/actions.sql";
+const STANDBY_PATH: &str = "standby-premium.sql";
+
+struct OverlapFixture {
+    case: Case,
+    repo: Repo,
+    base: String,
+    original: String,
+    main: String,
+}
+
+impl OverlapFixture {
+    // Small independent fixtures for the two overlap shapes. The production
+    // Marketplace source and CI logs are outside this test repository.
+    async fn new(path: &str) -> Self {
+        let mut held = Box::pin(granted()).await;
+        let (pool, id, target) = Case::bound(&held).await;
+        let repo = Repo::new();
+        std::fs::create_dir(repo.0.path().join("reviewer")).unwrap();
+        let (first, later) = if path == REVIEWER_PATH {
+            (
+                "SELECT true;\n",
+                "SELECT 'reviewer' = ANY(ARRAY['owner', 'reviewer']);\n",
+            )
+        } else {
+            ("SELECT 200 = 200;\n", "SELECT (100 + 100) = 200;\n")
+        };
+        let base = if path == REVIEWER_PATH {
+            repo.write(path, "SELECT false;\n").commit()
+        } else {
+            repo.write("README", "SQL fixtures\n").commit()
+        };
+        let original = repo.write(path, first).commit();
+        let main = repo.write(path, later).commit();
+        let statement = std::fs::read_to_string(repo.0.path().join(path)).unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>(&statement)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        );
+        held.history(repo.history(&base, &original, &main));
+        let forge = forge(&mut held, Value::Null).await;
+        Self {
+            case: Case {
+                held,
+                pool,
+                id,
+                target,
+                forge,
+                statement,
+                route: "overlap",
+            },
+            repo,
+            base,
+            original,
+            main,
+        }
+    }
+
+    fn review(&self, shown: &Value) -> Value {
+        let mut review = self.case.review(shown);
+        for value in review["acceptance"].as_object_mut().unwrap().values_mut() {
+            *value = json!("Executing the reviewed SQL on synced main returned true.");
+        }
+        let paths: serde_json::Map<_, _> = shown["basis"]["integration"]["overlaps"]
+            .as_array().unwrap().iter().map(|overlap| (
+                overlap["path"].as_str().unwrap().to_owned(),
+                json!("The later edit still enables the retained behavior, verified by the main behavior check."),
+            )).collect();
+        review["reviewed_paths"] = json!(paths);
+        review
+    }
+}
+
+#[tokio::test]
+async fn reviewed_overlap_reviewer_and_standby_fixtures_settle_with_concurrency_and_graph_retry() {
+    for (path, retry) in [(REVIEWER_PATH, false), (STANDBY_PATH, true)] {
+        let f = Box::pin(OverlapFixture::new(path)).await;
+        let c = &f.case;
+        let env = &c.held.env;
+        let original = c.original().await;
+        let shown = c.inspect().await;
+        let evidence = &shown["basis"]["integration"];
+        assert_eq!(evidence["original_head"], c.id.head);
+        assert_eq!(evidence["main_head"], MAIN);
+        assert_eq!(evidence["required_checks"], json!(["tests"]));
+        let reason = if path == REVIEWER_PATH {
+            "the same file changed again later"
+        } else {
+            "a created file changed later"
+        };
+        assert_eq!(evidence["overlaps"], json!([{"path":path,"reason":reason}]));
+        let (first, later) = f.repo.history(&f.base, &f.original, &f.main);
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        assert_eq!(shown["patches"]["original"], STANDARD.encode(first));
+        assert_eq!(shown["patches"]["later"], STANDARD.encode(later));
+
+        if retry {
+            env.recovery.write_status.store(503, Ordering::SeqCst);
+        }
+        let review = f.review(&shown);
+        let (a, b) = tokio::join!(c.accept(review.clone()), c.accept(review.clone()));
+        assert_eq!(a.0, StatusCode::OK, "{a:?}");
+        assert_eq!(b.0, StatusCode::OK, "{b:?}");
+        let receipt = &a.1["receipt"];
+        assert_eq!(*receipt, b.1["receipt"]);
+        assert_eq!(receipt["basis"], shown["basis"]);
+        assert_eq!(receipt["reviewed_paths"], review["reviewed_paths"]);
+        assert_eq!(receipt["original_outcome"], "success");
+        assert_eq!(c.original().await, original);
+        let reads = c.held.git.operations();
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        if retry {
+            assert_eq!(c.inspect().await["settlement"]["disposition"], "possible");
+            assert!(env.holds_task().await);
+            let next = sqlx::query_scalar(
+                "SELECT next_graph_check_at_ms FROM profiled_auto_settlements WHERE report_id=$1",
+            )
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+            env.f.time.store(next, Ordering::SeqCst);
+            env.recovery.write_status.store(200, Ordering::SeqCst);
+        }
+        let (status, replay) = c.accept(review).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["receipt"], *receipt);
+        assert_eq!(replay["settlement"]["disposition"], "confirmed");
+        assert!(replay["settlement"]["graph_receipt"].is_object());
+        assert!(!env.holds_task().await);
+        assert_eq!(c.held.git.operations(), reads);
+        let mut different = f.review(&shown);
+        different["reviewed_paths"][path] = json!("different request");
+        assert_eq!(c.accept(different).await.0, StatusCode::CONFLICT);
+        let writes = env.bodies.lock().unwrap();
+        assert_eq!(writes.len(), if retry { 2 } else { 1 });
+        if retry {
+            assert_eq!(writes[0], writes[1]);
+            assert_eq!(env.recovery.lookups.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reviewed_overlap_refuses_stale_or_incomplete_evidence() {
+    let f = Box::pin(OverlapFixture::new(REVIEWER_PATH)).await;
+    let c = &f.case;
+    let shown = c.inspect().await;
+    let review = f.review(&shown);
+    for (key, value, reason) in [
+        (
+            "acceptance",
+            json!({"comment":"Approved"}),
+            "every pinned acceptance criterion",
+        ),
+        (
+            "reviewed_paths",
+            json!({"wrong.ts":"Approved"}),
+            "every exact overlapping path",
+        ),
+        ("commands", json!([]), "passing applicable CI commands"),
+        (
+            "commands",
+            json!([{"command":"behavior check","exit_code":1}]),
+            "passing applicable CI commands",
+        ),
+        (
+            "review_digest",
+            json!("0".repeat(64)),
+            "review evidence is stale",
+        ),
+    ] {
+        let mut wrong = review.clone();
+        wrong[key] = value;
+        c.refuses(wrong, reason).await;
+    }
+    let mut generic = review.clone();
+    generic.as_object_mut().unwrap().remove("reviewed_paths");
+    c.refuses(generic, "explicit path evidence").await;
+
+    c.forge.lock().unwrap().main = "f".repeat(40);
+    c.refuses(review.clone(), "branch head changed").await;
+    c.forge.lock().unwrap().main = MAIN.into();
+    c.forge.lock().unwrap().missing_checks = true;
+    c.refuses(review.clone(), "required main CI is missing")
+        .await;
+    c.forge.lock().unwrap().missing_checks = false;
+    c.forge.lock().unwrap().fail = Some(MAIN.into());
+    c.refuses(review.clone(), "required main CI failed").await;
+    c.forge.lock().unwrap().fail = None;
+
+    let ancestry = (c.id.head.clone(), MAIN.to_owned());
+    c.held
+        .git
+        .ancestry
+        .lock()
+        .unwrap()
+        .insert(ancestry.clone(), false);
+    c.refuses(review.clone(), "must descend from the exact original head")
+        .await;
+    c.held.git.ancestry.lock().unwrap().remove(&ancestry);
+
+    let original_key = (c.held.base.clone(), c.id.head.clone());
+    let original_patch = c
+        .held
+        .git
+        .patches
+        .lock()
+        .unwrap()
+        .remove(&original_key)
+        .unwrap();
+    c.refuses(review.clone(), "exact patch evidence is unavailable")
+        .await;
+    c.held
+        .git
+        .patches
+        .lock()
+        .unwrap()
+        .insert(original_key, original_patch);
+
+    f.repo.git(&["rm", REVIEWER_PATH]);
+    let removed = f.repo.commit();
+    c.held
+        .history(f.repo.history(&f.base, &f.original, &removed));
+    c.refuses(review.clone(), "an original path was removed")
+        .await;
+    c.held
+        .history(f.repo.history(&f.base, &f.original, &f.base));
+    c.refuses(review.clone(), "an original change was reverted")
+        .await;
+    let broken = "SELECT 'reviewer' = 'owner';\n";
+    std::fs::create_dir(f.repo.0.path().join("reviewer")).unwrap();
+    let regression = f.repo.write(REVIEWER_PATH, broken).commit();
+    c.held
+        .history(f.repo.history(&f.base, &f.original, &regression));
+    let mut broken_review = f.review(&c.inspect().await);
+    let passed: bool = sqlx::query_scalar(broken).fetch_one(&c.pool).await.unwrap();
+    assert!(!passed);
+    broken_review["commands"] = json!([{"command":broken,"exit_code":i32::from(!passed)}]);
+    c.refuses(broken_review, "passing applicable CI commands")
+        .await;
+    c.held
+        .history(f.repo.history(&f.base, &f.original, &f.main));
+
+    sqlx::query("UPDATE project_execution_bindings SET revision=revision+1 WHERE project_id=$1")
+        .bind(c.id.project_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    c.refuses(review, "review evidence is stale").await;
+    let review = f.review(&c.inspect().await);
+    let graph = &c.held.env.recovery;
+    graph.edit_task(|node| {
+        node["acceptance_criteria"] = json!("A newly required behavior");
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    c.refuses(review.clone(), "pinned acceptance basis changed")
+        .await;
+    sqlx::query("DELETE FROM delivery_pushed_results WHERE report_id=$1")
+        .bind(c.id.report_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(c.accept(review).await.0, StatusCode::BAD_REQUEST);
+    c.unsettled().await;
 }
 
 #[tokio::test]
@@ -341,7 +623,7 @@ async fn corrected_467_settles_once_without_changing_the_failed_result() {
             vec![c.id.task_id],
         )
     };
-    assert!(prerequisite().await.is_err());
+    assert!(prerequisite().await.unwrap().pending_delivery().is_some());
     let shown = c.inspect().await;
     assert_eq!(shown["basis"]["integration"]["amended_head"], AMENDED);
     assert_eq!(shown["basis"]["integration"]["merge_sha"], MAIN);
@@ -491,6 +773,12 @@ async fn reviewed_correction_refuses_wrong_scope_revision_and_evidence() {
 async fn reviewed_correction_waits_for_an_explicit_owner_decision() {
     let c = Box::pin(Case::new()).await;
     let review = c.review(&c.inspect().await);
+    pending_question(&c).await;
+    c.refuses(review, "explicit owner decision is required")
+        .await;
+}
+
+async fn pending_question(c: &Case) {
     let r = &c.held.env.report.binding;
     let workspace = c.held.env.f.selection.lineage.workspace_id;
     sqlx::query("INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,
@@ -502,8 +790,101 @@ async fn reviewed_correction_waits_for_an_explicit_owner_decision() {
         .bind(r.assignment_generation as i64).bind(&c.id.revision)
         .bind(NOW as i64 + 10_000).bind(Uuid::new_v4()).bind(NOW as i64)
         .execute(&c.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewed_overlap_keeps_pending_workspace_checkpoint_and_publication() {
+    let f = Box::pin(OverlapFixture::new(STANDBY_PATH)).await;
+    let c = &f.case;
+    let review = f.review(&c.inspect().await);
+    publication::authorize_redispatch(&c.pool, &c.id, Uuid::new_v4(), c.held.env.f.actor)
+        .await
+        .unwrap();
+    c.refuses(review.clone(), "publication_in_flight").await;
+    sqlx::query(
+        "INSERT INTO task_workspace_services
+         (home_project_id,task_id,service,requested_attempt_id) VALUES ($1,$2,'postgres',$3)",
+    )
+    .bind(c.id.project_id)
+    .bind(c.id.task_id)
+    .bind(c.id.attempt_id)
+    .execute(&c.pool)
+    .await
+    .unwrap();
     c.refuses(review, "explicit owner decision is required")
         .await;
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn reviewed_overlap_requires_supervisor_project_scope() {
+    use crate::common::supervisor::{supervised, supervisor_token};
+    let f = Box::pin(OverlapFixture::new(REVIEWER_PATH)).await;
+    let c = &f.case;
+    let state = &c.held.env.f.state;
+    // The bridge can use the exact result's project pin with a shared Graph
+    // workspace, where arbitrary owner actions would be refused.
+    sqlx::query(
+        "INSERT INTO project_execution_bindings
+        (project_id,revision,binding,validated_at_ms,binding_observation)
+        SELECT $2,revision,binding,validated_at_ms,binding_observation
+        FROM project_execution_bindings WHERE project_id=$1",
+    )
+    .bind(c.id.project_id)
+    .bind(Uuid::new_v4())
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let token = supervisor_token(state, &c.pool, Some(c.id.project_id)).await;
+    let worker = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state.clone()),
+    );
+    let binding = json!({"project_id":c.id.project_id,"repository_id":c.id.repository_id,
+        "report_id":c.id.report_id,"revision":c.id.revision});
+    let mut other = binding.clone();
+    other["project_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        supervised(
+            &worker,
+            &token,
+            "result.delivery.overlap.show",
+            other.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, shown) = supervised(
+        &worker,
+        &token,
+        "result.delivery.overlap.show",
+        binding.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    let mut wrong = f.review(&shown);
+    wrong
+        .as_object_mut()
+        .unwrap()
+        .extend(other.as_object().unwrap().clone());
+    assert_eq!(
+        supervised(&worker, &token, "result.delivery.overlap.accept", wrong)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    c.unsettled().await;
+    let mut review = f.review(&shown);
+    review
+        .as_object_mut()
+        .unwrap()
+        .extend(binding.as_object().unwrap().clone());
+    let (status, answer) =
+        supervised(&worker, &token, "result.delivery.overlap.accept", review).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["receipt"]["reviewer"]["kind"], "supervisor");
+    assert_eq!(answer["settlement"]["disposition"], "confirmed");
 }
 
 #[cfg(feature = "supervisor_full_access")]

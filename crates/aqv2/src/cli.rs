@@ -92,6 +92,9 @@ pub enum Command {
     /// Inspect an operation by ID after an uncertain outcome.
     #[command(subcommand)]
     Operation(crate::typed::Operation),
+    /// Read and change revisioned settings.
+    #[command(subcommand)]
+    Settings(crate::typed::Settings),
     /// Try an environment recipe of your project on a builder (spec 0017).
     #[cfg(feature = "project_environments")]
     #[command(subcommand)]

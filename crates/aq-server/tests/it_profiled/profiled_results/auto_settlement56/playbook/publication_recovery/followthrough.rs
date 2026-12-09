@@ -197,13 +197,7 @@ async fn stalled_repair_survives_restart_and_closes_after_three_worker_starts() 
         let observed = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let found = finding(&c.pool).await;
-                if found
-                    .affected
-                    .values()
-                    .filter(|a| a.picked_up_at_ms.is_some())
-                    .count()
-                    == picked_up
-                {
+                if found.affected.len() == 3 - picked_up {
                     break found;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -212,6 +206,11 @@ async fn stalled_repair_survives_restart_and_closes_after_three_worker_starts() 
         .await
         .expect("worker start wakes follow-through");
         assert_eq!(observed.id, opened.id);
+        assert!(
+            !observed
+                .affected
+                .contains_key(&worker.selection.lineage.task_id)
+        );
         assert_eq!(
             matches!(observed.status, Status::Resolved { .. }),
             picked_up == 3

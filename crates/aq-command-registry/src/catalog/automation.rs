@@ -303,6 +303,28 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         },
     ),
     read(
+        "source.exports.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "Show which quota holds one project's new work and each pending source export charged to it: age, reservation, base, link, live owner and its central Git receipt",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project}/source-exports",
+        &[("project", "project_id")],
+    ))),
+    owner_write(
+        "source.export.reconcile",
+        "attempt.control",
+        "Recover one exact pending source export of a project by replaying its original Git export under the same operation ID and recording it as verified; a live, linked, uncertain or changed-binding operation is left pending, and nothing is released",
+        Route {
+            method: "POST",
+            ..Route::get(
+                "/api/projects/{project}/source-exports/{operation}/reconcile",
+                &[("project", "project_id"), ("operation", "operation_id")],
+            )
+        },
+    ),
+    read(
         "supervisor.operation.show",
         "dashboard.read",
         TargetRule::Own,

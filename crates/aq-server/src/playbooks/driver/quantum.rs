@@ -292,8 +292,19 @@ impl Driver {
         let table = self
             .pruned
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Deletion runs after the tick and its failure is only reported:
+        // it never holds back deciding results (task 5d1e2f30).
         let pruned = self.service.prune(&self.runtime, &self.retention, table);
-        partial.defer("deleting finished rows", pruned.await);
+        match pruned.await {
+            Ok(_) => {}
+            Err(failure) if failure.error == Error::Overloaded => partial.overloaded = true,
+            Err(failure) => {
+                tracing::warn!(%failure, "deleting finished playbook rows failed");
+                partial
+                    .reasons
+                    .push(format!("deleting finished rows from {failure}"));
+            }
+        }
     }
     /// One outbox row. A row the engine has accepted is never sent as a new
     /// event again; it only continues its fan-out. An accepted event the

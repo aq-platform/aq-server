@@ -1,10 +1,12 @@
-//! Read and verify the integrated revision of an amended task branch.
+//! Review delivery on protected main after a corrected revision, alternate-branch integration,
+//! or a fast-forward with overlapping edits.
 use crate::{
-    ChecksState, DeliveryError, PullRequestState, Result,
+    ChecksState, DeliveryError, PullRequestState, Result, alternate_integration,
     commands::{Delivery, DeliveryTarget},
     delivered_ancestry::{self, Survival},
-    diff_patch::Patch,
+    diff_patch::{Patch, PatchError},
     external_merge::{self, Lineage, Verdict},
+    github::{GitHubApp, ProtectedChecks},
     retained_publication::Identity,
 };
 use serde_json::{Value, json};
@@ -21,8 +23,65 @@ fn invalid(reason: &'static str) -> DeliveryError {
     DeliveryError::InvalidInput(reason)
 }
 
+fn patch_error(error: PatchError) -> DeliveryError {
+    match error {
+        PatchError::Unavailable => DeliveryError::Transport,
+        _ => invalid("exact patch evidence is unavailable"),
+    }
+}
+
+/// Observe fast-forward delivery with later overlapping edits. The exact
+/// original and later patches are inputs to the review, not proof of delivery.
+pub async fn observe_overlap(
+    forge: &GitHubApp,
+    target: &DeliveryTarget,
+    identity: &Identity,
+    base: &str,
+    main: &str,
+    lineage: &dyn Lineage,
+) -> Result<Candidate> {
+    let head = &identity.head;
+    if head == main || !lineage.contains(head, main).await? || !lineage.contains(base, head).await?
+    {
+        return Err(invalid(
+            "synced main must descend from the exact original head and base",
+        ));
+    }
+    let original = lineage.patch(base, head).await.map_err(patch_error)?;
+    let later = lineage.patch(head, main).await.map_err(patch_error)?;
+    let paths =
+        delivered_ancestry::reviewable_overlaps(&original.bytes, &later.bytes).map_err(invalid)?;
+    let checks = match forge
+        .protected_checks(&target.github, &target.default_branch, main)
+        .await
+        .map_err(|_| DeliveryError::Transport)?
+    {
+        ProtectedChecks::Passed(checks) => checks,
+        ProtectedChecks::HeadMoved => return Err(invalid("the protected branch head changed")),
+        ProtectedChecks::Failed(_) => return Err(invalid("required main CI failed")),
+        ProtectedChecks::Pending | ProtectedChecks::NoRequiredChecks => {
+            return Err(invalid("required main CI is missing or pending"));
+        }
+        ProtectedChecks::Unprotected => return Err(invalid("the default branch is unprotected")),
+    };
+    let evidence = json!({
+        "kind":"fast_forward_overlap","source_base":base,"original_head":head,"main_head":main,
+        "merge_sha":main,"original_patch_sha256":original.sha256,"later_patch_sha256":later.sha256,
+        "overlaps":paths,"required_checks":checks,"main_ci":"passed"
+    });
+    Ok(Candidate {
+        change: original,
+        correction: later,
+        evidence,
+    })
+}
+
 /// Verify protection, distinct commits from the task base, survival on the
 /// protected branch, and forge CI on both the amended PR and integrated main.
+/// Without a merged pull request of the task branch, verify an integration
+/// of the exact retained commit through another branch instead: its
+/// `reviewed` patch is then the original change and its `correction` patch
+/// every later edit on synced main.
 pub async fn observe(
     delivery: &Delivery,
     target: &DeliveryTarget,
@@ -31,11 +90,26 @@ pub async fn observe(
     main: &str,
     lineage: &dyn Lineage,
 ) -> Result<Candidate> {
-    let Verdict::Merged(merged) = external_merge::find(delivery, target, identity, None).await?
-    else {
-        return Err(invalid(
-            "no scoped pull request merged into the protected branch",
-        ));
+    let merged = match external_merge::find(delivery, target, identity, None).await? {
+        Verdict::Merged(merged) => merged,
+        Verdict::Refused {
+            reason: external_merge::NO_MERGED_PULL_REQUEST,
+            ..
+        } => {
+            let found =
+                alternate_integration::observe(delivery, target, identity, base, main, lineage)
+                    .await?;
+            return Ok(Candidate {
+                change: found.original,
+                correction: found.later,
+                evidence: found.evidence,
+            });
+        }
+        Verdict::Refused { .. } => {
+            return Err(invalid(
+                "no scoped pull request merged into the protected branch",
+            ));
+        }
     };
     let head = merged.pull_request_head.as_str();
     if head == identity.head || !lineage.contains(base, head).await? {
@@ -44,13 +118,15 @@ pub async fn observe(
     if !lineage.contains(&merged.merge_sha, main).await? {
         return Err(invalid("the protected merge is absent from synced main"));
     }
-    let patch = |err| match err {
-        crate::diff_patch::PatchError::Unavailable => DeliveryError::Transport,
-        _ => invalid("exact patch evidence is unavailable"),
-    };
-    let original = lineage.patch(base, &identity.head).await.map_err(patch)?;
-    let change = lineage.patch(base, head).await.map_err(patch)?;
-    let correction = lineage.patch(&identity.head, head).await.map_err(patch)?;
+    let original = lineage
+        .patch(base, &identity.head)
+        .await
+        .map_err(patch_error)?;
+    let change = lineage.patch(base, head).await.map_err(patch_error)?;
+    let correction = lineage
+        .patch(&identity.head, head)
+        .await
+        .map_err(patch_error)?;
     if correction.bytes.is_empty() || !delivered_ancestry::related(&original.bytes, &change.bytes) {
         return Err(invalid(
             "the amended head does not correct the retained change",
@@ -59,7 +135,7 @@ pub async fn observe(
     // A squash or rebase can carry the amended patch without its head in
     // main's ancestry. Compare the exact amended patch against both trees.
     if head != main {
-        let integrated = lineage.patch(head, main).await.map_err(patch)?;
+        let integrated = lineage.patch(head, main).await.map_err(patch_error)?;
         if delivered_ancestry::survival(&change.bytes, &integrated.bytes) != Survival::Intact {
             return Err(invalid("the amended change did not survive on synced main"));
         }
@@ -68,7 +144,7 @@ pub async fn observe(
         let at_merge = lineage
             .patch(head, &merged.merge_sha)
             .await
-            .map_err(patch)?;
+            .map_err(patch_error)?;
         if delivered_ancestry::survival(&change.bytes, &at_merge.bytes) != Survival::Intact {
             return Err(invalid(
                 "the amended change did not survive its protected merge",

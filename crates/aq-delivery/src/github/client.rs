@@ -113,7 +113,17 @@ impl GitHubClient {
         &self.base
     }
     fn url(&self, path: &str) -> GitHubResult<Url> {
-        let escapes_path = path.contains("..") || path.contains(['?', '#']);
+        // GitHub's compare route uses a literal three-dot separator between
+        // object IDs. Continue to reject dot sequences in every other part.
+        let checked_path = path
+            .rsplit_once("/compare/")
+            .and_then(|(prefix, pair)| {
+                let (base, head) = pair.split_once("...")?;
+                (crate::commands::object_id(base) && crate::commands::object_id(head))
+                    .then_some(prefix)
+            })
+            .unwrap_or(path);
+        let escapes_path = checked_path.contains("..") || path.contains(['?', '#']);
         if !path.starts_with('/') || escapes_path {
             return Err(GitHubApiError::InvalidInput("invalid API path"));
         }
@@ -132,19 +142,68 @@ impl GitHubClient {
         if !api.query.is_empty() {
             url.query_pairs_mut().extend_pairs(api.query);
         }
+        let quota = match &auth {
+            Auth::Installation(token) => Some(super::rest_quota::budget(
+                self.base.as_str(),
+                token.installation_id,
+            )),
+            Auth::App(_) => None,
+        };
+        let mut budget = match &quota {
+            Some(quota) => Some(quota.lock().await),
+            None => None,
+        };
+        let cache_key = url.to_string();
+        let get = api.method == Method::GET;
+        if let Some(budget) = &mut budget {
+            budget.admit(Utc::now())?;
+            budget.sent(&api.path);
+        }
         let authorization = auth.header()?;
         let mut request = self
             .http
             .request(api.method, url)
             .header(AUTHORIZATION, authorization);
+        if get && let Some((etag, _)) = budget.as_ref().and_then(|b| b.cache.get(&cache_key)) {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         if let Some(body) = api.body {
             request = request.json(body);
         }
         let response = request.send().await.map_err(transport)?;
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = response.bytes().await.map_err(transport)?;
-        if status.is_success() {
+        if let Some(budget) = &mut budget {
+            budget.observe(&headers, status.as_u16(), Utc::now());
+        }
+        let mut bytes = response.bytes().await.map_err(transport)?.to_vec();
+        if let Some(budget) = &mut budget {
+            if status == StatusCode::NOT_MODIFIED {
+                bytes = budget
+                    .cache
+                    .get(&cache_key)
+                    .ok_or_else(|| GitHubApiError::Protocol("304 without cached REST body".into()))?
+                    .1
+                    .clone();
+            } else if get && status.is_success() {
+                budget.cache.remove(&cache_key);
+                // Retain only bounded, validated JSON responses with validators.
+                if bytes.len() <= 256 * 1024
+                    && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok()
+                    && let Some(etag) = headers
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    if budget.cache.len() >= 256 {
+                        budget.cache.clear();
+                    }
+                    budget.cache.insert(cache_key, (etag.into(), bytes.clone()));
+                }
+            } else if !get {
+                budget.cache.clear();
+            }
+        }
+        if status.is_success() || status == StatusCode::NOT_MODIFIED {
             let bytes: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
             // serde's message can quote body values (a token); keep only
             // the error class and position.
@@ -157,7 +216,11 @@ impl GitHubClient {
                 ))
             });
         }
-        Err(map_error(status, &headers, &bytes, Utc::now()))
+        let error = map_error(status, &headers, &bytes, Utc::now());
+        if let (Some(budget), GitHubApiError::Retryable { reset_at }) = (&mut budget, &error) {
+            budget.retry_after(*reset_at, Utc::now());
+        }
+        Err(error)
     }
 }
 
@@ -230,6 +293,21 @@ impl GitHubClient {
         mut line: impl FnMut(&str),
     ) -> GitHubResult<()> {
         let url = self.url(path)?;
+        let quota = match &auth {
+            Auth::Installation(token) => Some(super::rest_quota::budget(
+                self.base.as_str(),
+                token.installation_id,
+            )),
+            Auth::App(_) => None,
+        };
+        let mut budget = match &quota {
+            Some(quota) => Some(quota.lock().await),
+            None => None,
+        };
+        if let Some(budget) = &mut budget {
+            budget.admit(Utc::now())?;
+            budget.sent(path);
+        }
         let authorization = auth.header()?;
         let first = self
             .http
@@ -238,6 +316,10 @@ impl GitHubClient {
             .send()
             .await
             .map_err(transport)?;
+        if let Some(budget) = &mut budget {
+            budget.observe(first.headers(), first.status().as_u16(), Utc::now());
+        }
+        drop(budget);
         let mut response = if first.status().is_redirection() {
             let target = redirect_target(&first, &url)?;
             self.http.get(target).send().await.map_err(transport)?
@@ -308,7 +390,7 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// When GitHub says the limit resets: `retry-after` (seconds) takes
 /// precedence, then `x-ratelimit-reset` (epoch seconds).
-fn reset_at(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub(super) fn reset_at(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if let Some(secs) = header(headers, "retry-after").and_then(|v| v.parse::<i64>().ok()) {
         return Some(now + chrono::Duration::seconds(secs.max(0)));
     }

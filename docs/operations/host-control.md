@@ -199,6 +199,87 @@ host that runs them apart). Migrations are additive, so the previous build
 still reads a database a newer build migrated; if a particular deploy cannot
 promise that, take a backup in `build` and restore it in `rollback`.
 
+## MS1 immutable image preparation
+
+The protected `server-image.yml` push run builds the server image and the
+supervisor base on parallel runners. After both image checks succeed, it
+uploads `ms1-release-<full SHA>-<run attempt>` with both OCI digests, the
+revision, the production feature string and the workflow run identity. The
+supervisor base contains `aq-supervisor-host` and the vendored `aq-playbooks`
+CLI. The MS1 fleet composition supplies the installed native executables and
+their helper files. The `sha-<full SHA>` tags are for discovery and the older
+server-only timer uses `:main`.
+
+The MS1 `release.py` adapter lives on the deployment host. To install the
+preparation change, use a qualified main checkout and the **host service's**
+existing GitHub and GHCR read identities. The GitHub identity needs Actions
+read access to `aq-platform/aq-server`. The host needs Python 3, `gh` and Docker.
+Back up the existing adapter before editing it.
+
+```sh
+HC=~/.local/share/aq-ms1/deploy/host-control
+cp -p "$HC/release.py" "$HC/release.py.before-immutable-images"
+install -m 0644 scripts/ms1-release.py "$HC/ms1-release.py"
+```
+
+In the adapter's `prepare` step, retain the main-ancestry check, release
+lock and state-format checks. Replace server tag resolution and the
+`Dockerfile.supervisor-host` build with this call, using the requested full
+`AQ_HOST_COMMIT` and the adapter's expected production feature string.
+
+```python
+helper = Path(__file__).with_name('ms1-release.py')
+pair = json.loads(subprocess.check_output([
+    'python3', '-I', str(helper), 'pull', commit, features,
+]))
+```
+
+Use `pair['server_ref']` for the server and `pair['supervisor_base_ref']` as
+`SUPERVISOR_BASE_IMAGE` in the existing native-tools composition. The base
+reference includes the OCI digest. Use the same approved files, permissions
+and Docker paths from the installed fleet. Keep the build context limited to
+those native files. The no-network native overlay can still use Docker build.
+
+Before marking the staged pair ready, inspect the composed image for its
+Docker image ID and verify it against the pulled base. `native_manifest` is
+the path to a host-maintained JSON object mapping each approved executable's
+absolute container path to its lowercase SHA-256 checksum. For Codex include
+the CLI, `codex-code-mode-host`, `codex-path/rg` and `codex-resources/bwrap`.
+For Claude include `/opt/claude/claude`. Take the paths and checksums from the
+installed fleet's approved closure.
+
+```python
+subprocess.run([
+    'python3', '-I', str(helper), 'verify-fleet',
+    pair['supervisor_base_id'], fleet_id, str(native_manifest),
+], check=True)
+```
+
+The verification compares executable bytes, the supervisor MCP handshake and
+tool list, and the playbooks CLI help against the pulled base. It checks the
+native closure using the fleet's native UID. Propagate any helper failure as
+a failed prepare. Write the staged pair atomically after verification and
+the existing prepare checks succeed, with the receipt and both local image
+IDs in the release metadata. Keep the existing preflight in its current
+phase. Require those prepared values in the normal activation path and
+discard any stale ready marker for the target before preparing.
+A missing or expired receipt, an unsuccessful workflow, and revision,
+feature or digest mismatches must fail preparation. Keep the previous approved
+pair for the existing rollback path, including releases prepared before
+immutable images were available. If the activation command uses
+`docker compose up`, pass `--no-build` so it starts the prepared images.
+
+For qualification, select a real main push that `server.release_checks`
+reports as qualified and capture its run URL, receipt and both image digests.
+Request that commit with `server.deploy` through the global supervisor and
+retain the operation ID and host logs. Record `pair['pull_seconds']`, time the
+native Docker composition separately and record activation wall time through
+the readiness and fleet checks. Confirm the live server `source_revision`,
+the live supervisor image revision label and fleet health. Keep the full
+prepare log and plain BuildKit output for that operation so the pull and
+native-only composition are visible. Rehearse the existing preflight and
+rollback against the retained previous pair before promoting the change.
+
 ## Related
 
 `docs/operations/ms1-automated-deploy.md` describes the aq-ms1 timer that

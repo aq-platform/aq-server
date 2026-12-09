@@ -20,6 +20,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 fn credential() -> AuthorizedCredential {
     AuthorizedCredential {
+        kind: Default::default(),
         profile: ArtifactRef {
             id: Text::new("fixture-account").unwrap(),
             version: Text::new("1").unwrap(),

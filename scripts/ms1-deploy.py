@@ -22,7 +22,7 @@ script owns; the last Compose env file wins. `state.json` keeps the current and 
 release and the in-flight deploy, so a run cut short is finished or rolled back by the next.
 
 Exit status: 0 done or nothing to do; 1 failed (rolled back, or needs an operator);
-2 configuration error; 75 deferred (busy, or never quiet within quiet_timeout_secs).
+2 configuration error; 75 deferred (busy, allocation evidence unavailable, or never quiet).
 """
 import argparse
 import contextlib
@@ -49,6 +49,7 @@ REVISION = "org.opencontainers.image.revision"
 STATE_FORMAT = "io.agent-q.state-format"
 # The Compose server image exposes its worker HTTP listener here.
 WORKER_PORT = "8081/tcp"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 PG_ENV = 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec "$@"'
 
 
@@ -77,6 +78,7 @@ class Config:
     project_dir: Path
     files: tuple
     env_files: tuple
+    playbook_namespace: str = ""
 
     @staticmethod
     def load(path):
@@ -94,7 +96,10 @@ class Config:
             backup_timeout_secs=deploy.get("backup_timeout_secs", 1800),
             project_name=compose["project_name"], project_dir=Path(compose["project_dir"]),
             files=tuple(compose["files"]), env_files=tuple(compose.get("env_files", ())),
+            playbook_namespace=deploy.get("playbook_namespace", ""),
         )
+        if cfg.playbook_namespace and not re.fullmatch(UUID, cfg.playbook_namespace):
+            raise ValueError("playbook_namespace must be the installation playbook namespace's UUID")
         if cfg.backups_keep < 1:
             raise ValueError("backups_keep must be at least 1: the newest backup is the rollback")
         if not cfg.state_dir.is_absolute() or not cfg.project_dir.is_absolute():
@@ -312,8 +317,23 @@ class Host:
         out = self.run(["curl", "-fsS", "--max-time", "20", self.cfg.origin + "/api/v1/swarm"], read=True)
         return json.loads(out, strict=False)["data"]
 
+    def allocations(self):
+        path = "/api/v1/swarm/allocations"
+        out = self.run(["curl", "-sS", "--max-time", "5", "--write-out", "\n%{http_code}",
+                        self.cfg.origin + path])
+        body, _, status = out.rpartition("\n")
+        if status == "404":
+            return None
+        if status != "200":
+            raise Failure(f"{path}: HTTP {status}")
+        return json.loads(body)
+
     def supervisors(self):
         return self.aq("supervisor", "list")["supervisors"]
+
+    def playbook_status(self):
+        # A refused owner startup answers 503; its message (in the error) names the namespace and remedy.
+        return self.aq("playbook", "status")
 
     def set_availability(self, available, generation):
         self.aq("swarm", "availability", "set", "--available", str(available).lower(),
@@ -325,6 +345,9 @@ class Host:
 
     def clock(self):
         return time.monotonic()
+
+    def utc_now(self):
+        return datetime.now(timezone.utc)
 
 
 def eventually(host, timeout, check, what):
@@ -369,7 +392,11 @@ class Deployer:
     # ------------------------------------------------------- availability
 
     def availability(self):
-        value = self.host.swarm()["server"]["owner_availability"]
+        snapshot = self.host.allocations()
+        if snapshot is None:  # Recovery can be running against the previous server image.
+            value = self.host.swarm()["server"]["owner_availability"]
+        else:
+            value = snapshot["data"]["owner_availability"]
         return value["state"], int(value["generation"])
 
     def set_availability(self, on):
@@ -412,8 +439,54 @@ class Deployer:
         return not any(s["enabled"] and s["phase"] == "working" for s in self.host.supervisors())
 
     def online_workers(self):
-        return {n["node"]["id"]: n["last_seen_at"] for m in self.host.swarm()["machines"]
-                for n in m["nodes"] if n.get("health") == "online"}
+        snapshot = self.host.allocations()
+        if snapshot is None:
+            return {n["node"]["id"]: n["last_seen_at"] for m in self.host.swarm()["machines"]
+                    for n in m["nodes"] if n.get("health") == "online"}
+        return {n["node_id"]: n["last_seen_at"] for m in snapshot["data"]["machines"]
+                for n in m["nodes"] if n["health"] == "online"}
+
+    def rollout_workers(self):
+        """Read fresh evidence immediately before admitting a server rollout."""
+        try:
+            snapshot = self.host.allocations()
+            if snapshot is None or snapshot["coverage"]["state"] != "complete":
+                raise Failure("allocation snapshot unavailable")
+            now = max(self.host.utc_now(), timestamp(snapshot["server_time"]))
+            if timestamp(snapshot["observation"]["fresh_until"]) <= now:
+                raise Failure("allocation snapshot expired")
+            workers = {}
+            for machine in snapshot["data"]["machines"]:
+                for node in machine["nodes"]:
+                    if node["health"] != "online":
+                        continue
+                    allocation, journal = node["allocation"], node["slot_availability"]
+                    if (allocation is None or allocation["schema_version"] != 1
+                            or allocation["observed_at"] != snapshot["observation"]["observed_at"]
+                            or not node["boot_id"] or journal["state"] != "fresh"
+                            or journal["report"]["node_id"] != node["node_id"]
+                            or journal["report"]["boot_id"] != node["boot_id"]
+                            or timestamp(node["fresh_until"]) <= now
+                            or any(type(allocation[k]) is not int or allocation[k] < 0
+                                   for k in ("compute_claims", "manual_sessions"))):
+                        raise Failure(f"worker {node['node_id']} has no fresh allocation evidence")
+                    timestamp(node["last_seen_at"])
+                    workers[node["node_id"]] = node["last_seen_at"]
+            return workers
+        except (Failure, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired) as error:
+            raise Deferred(f"deployment deferred ({error}); trying again on the next run") from None
+
+    def installation_driver_ready(self):
+        """The installation playbook namespace is served and its automatic driver is active."""
+        expected = self.cfg.playbook_namespace
+        status = self.host.playbook_status()
+        found = (status.get("namespace") or {}).get("namespace_id")
+        if found != expected:
+            raise Failure(f"playbook status names namespace {found}, not the installation namespace {expected}")
+        driver = status.get("automatic_driver_state")
+        if driver != "active":
+            raise Failure(f"installation playbook driver is {driver}: {status.get('automatic_driver_reason')}")
+        return True
 
     def ready(self, rel):
         if self.host.running_image() != rel["id"]:
@@ -428,6 +501,10 @@ class Deployer:
         while True:
             eventually(self.host, self.cfg.ready_timeout_secs, lambda: self.ready(rel), f"readiness of {rel['revision'][:12]}")
             log(f"server ready at {rel['revision'][:12]}, state format {rel['state_format']}")
+            if self.cfg.playbook_namespace:
+                eventually(self.host, self.cfg.ready_timeout_secs, self.installation_driver_ready,
+                           f"installation playbook driver of {self.cfg.playbook_namespace}")
+                log("installation playbook driver active")
             try:
                 eventually(self.host, self.cfg.ready_timeout_secs,
                            lambda: self.host.worker_listener_ready(rendered), "host-published worker listener")
@@ -543,6 +620,7 @@ class Deployer:
             state["failed"][target["image"]] = refusal
             self.save(state)
             raise Failure(refusal)
+        self.rollout_workers()
         log(f"deploying {target['revision'][:12]} ({target['image']}) over {current['revision'][:12]}")
         state["paused"] = self.pause()
         self.save(state)
@@ -551,12 +629,12 @@ class Deployer:
         except Failure:
             self.resume(state)
             raise Deferred("supervisors stayed busy; trying again on the next run") from None
-        workers = self.online_workers()
         self.cfg.backups.mkdir(mode=0o700, parents=True, exist_ok=True)
         backup = self.cfg.backups / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{current['revision'][:12]}.dump"
         try:
             self.host.backup(backup)
-        except Failure:
+            workers = self.rollout_workers()
+        except (Failure, Deferred):
             backup.unlink(missing_ok=True)
             self.resume(state)
             raise

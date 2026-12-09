@@ -12,6 +12,11 @@ async fn publish_env() -> PublishEnv {
 }
 async fn publish_env_with(outcome: Option<aq_admission::transport::ProcessOutcome>) -> PublishEnv {
     let env = auto_env_with("required", axum::http::StatusCode::OK, true, outcome).await;
+    accept(&env, outcome.is_none()).await;
+    publish_on(env).await
+}
+/// The required check passes, so D3 holds the result only on delivery.
+async fn accept(env: &AutoEnv, held: bool) {
     let (checkpoint, validator) = (env.checkpoint.clone(), env.validator.clone());
     env.check(
         CheckedSource {
@@ -23,10 +28,13 @@ async fn publish_env_with(outcome: Option<aq_admission::transport::ProcessOutcom
     )
     .await;
     let s = env.settle().await;
-    if outcome.is_none() {
+    if held {
         env.assert_not_completed(&s, AutoDisposition::Held, "delivery_evidence_missing")
             .await;
     }
+}
+/// The project publishes fast-forward to `refs/heads/main` through a central aq-git socket.
+async fn publish_on(env: AutoEnv) -> PublishEnv {
     let pool = env.f.db.pool().await;
     let project = admitted(&env).await.project_id;
     sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
@@ -93,6 +101,8 @@ pub(crate) async fn head_of(
 
 #[path = "publication/cancellation.rs"]
 mod cancellation;
+#[path = "publication/destination_waiters.rs"]
+mod destination_waiters;
 #[path = "publication/retained.rs"]
 mod retained;
 #[path = "publication/rework.rs"]

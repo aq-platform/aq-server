@@ -391,3 +391,101 @@ fn insertion_boundaries_preserve_added_lines_but_do_not_prove_deleted_text_staye
         Survival::Unverifiable { .. }
     ));
 }
+
+#[test]
+fn overlap_review_lists_all_and_only_precise_paths_and_refuses_a_revert() {
+    let repo = Repo::new();
+    std::fs::create_dir(repo.path().join("reviewer")).unwrap();
+    let files = ["reviewer/actions.ts", "standby-premium.test.ts"];
+    let keep = "keep.ts";
+    let document: String = (1..=16).map(|line| format!("line {line}\n")).collect();
+    for path in files.into_iter().chain([keep]) {
+        repo.write(path, &document);
+    }
+    let base = repo.commit();
+    let retained = document.replace("line 2\n", "retain behavior\n");
+    for path in files.into_iter().chain([keep]) {
+        repo.write(path, &retained);
+    }
+    let head = repo.commit();
+    let later = retained.replace("retain behavior\n", "keep behavior with a later edit\n");
+    for path in files {
+        repo.write(path, &later);
+    }
+    let other_tail = |doc: &str| doc.replace("line 16\n", "adjust the tail\n");
+    let main = repo.write(keep, &other_tail(&retained)).commit();
+    for (first, second) in repo.patches(&base, &head, &main) {
+        assert_eq!(
+            reviewable_overlaps(&first, &second)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.path)
+                .collect::<Vec<_>>(),
+            files
+        );
+        assert!(matches!(
+            survival(&first, &second),
+            Survival::Unverifiable { .. }
+        ));
+        assert!(reviewable_overlaps(&first, &second[..second.len() - 1]).is_err());
+    }
+    // A same-file edit can restore the original hunk while retaining an
+    // unrelated edit elsewhere in that file. The full blob then differs.
+    let reverted = repo.write(files[0], &other_tail(&document)).commit();
+    let undone = repo.diff(&head, &reverted, false);
+    assert_eq!(
+        reviewable_overlaps(&repo.diff(&base, &head, false), &undone),
+        Err("an original change was reverted")
+    );
+}
+
+/// Task 27bbf312: every ambiguous later edit is named for review; an exact
+/// revert anywhere still decides, and untouched or disjoint paths stay intact.
+#[test]
+fn later_edits_name_each_ambiguous_path_and_a_revert_decides() {
+    let repo = Repo::new();
+    let lines: String = (1..=30).map(|n| format!("{n}\n")).collect();
+    let lines = lines.as_str();
+    let base = repo
+        .write("a.rs", lines)
+        .write("b.rs", lines)
+        .write("c.rs", lines)
+        .commit();
+    let head = repo
+        .write("a.rs", &lines.replace("2\n", "two\n"))
+        .write("b.rs", &lines.replace("2\n", "two\n"))
+        .write("c.rs", &lines.replace("2\n", "two\n"))
+        .commit();
+    let edited = repo
+        .write("a.rs", &lines.replace("2\n", "TWO\n"))
+        .write("b.rs", &lines.replace("2\n", "Two\n"))
+        .write(
+            "c.rs",
+            &lines
+                .replace("2\n", "two\n")
+                .replace("28\n", "twenty-eight\n"),
+        )
+        .commit();
+    let original = repo.diff(&base, &head, true);
+    assert_eq!(
+        later_edits(&original, &repo.diff(&head, &edited, true)),
+        LaterEdits::Ambiguous {
+            paths: vec![
+                ("a.rs".into(), "the same file changed again later"),
+                ("b.rs".into(), "the same file changed again later"),
+            ]
+        }
+    );
+    assert_eq!(later_edits(&original, b""), LaterEdits::Intact);
+    let reverted = repo.write("c.rs", lines).commit();
+    assert_eq!(
+        later_edits(&original, &repo.diff(&head, &reverted, true)),
+        LaterEdits::Reverted {
+            path: "c.rs".into()
+        }
+    );
+    assert!(matches!(
+        later_edits(b"not a patch", b""),
+        LaterEdits::Unreadable { .. }
+    ));
+}

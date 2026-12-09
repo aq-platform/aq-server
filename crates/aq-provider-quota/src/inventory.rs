@@ -109,6 +109,7 @@ mod tests {
         provisionable: bool,
     ) -> AuthorizedCredential {
         AuthorizedCredential {
+            kind: Default::default(),
             profile: ArtifactRef {
                 id: Text::new("profile").unwrap(),
                 version: Text::new("1").unwrap(),

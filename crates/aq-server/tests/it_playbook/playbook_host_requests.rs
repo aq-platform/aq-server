@@ -985,6 +985,7 @@ pub(crate) async fn internal_work(
             kind: CredentialKind::ApiKey,
             allowed_backends: aq_selection::default_allowed_backends(),
             credential: AuthorizedCredential {
+                kind: Default::default(),
                 profile: common::profiled::artifact("fixture-a-key", b"fixture-a-key"),
                 provider: "fixture-a".into(),
                 account_reference: "fixture-a-account".into(),

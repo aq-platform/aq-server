@@ -32,7 +32,9 @@ use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
 use uuid::Uuid;
 
 pub use surface::Invocation;
-pub use typed::{Comment, Conversation, Knowledge, Message, Operation, Question, Task, Wait};
+pub use typed::{
+    Comment, Conversation, Knowledge, Message, Operation, Question, Settings, Task, Wait,
+};
 
 pub type Result<T> = std::result::Result<T, Value>;
 pub fn error(code: &str, message: &str) -> Value {
@@ -116,6 +118,9 @@ pub const REFUSED: &[&str] = &[
     "channel_refused",
     "not_available",
     "unauthorized",
+    "setting_forbidden",
+    "secret_setting",
+    "read_only_setting",
 ];
 /// The process exit status for an error value. Documented in the README and
 /// `--help`:
@@ -139,6 +144,8 @@ pub fn exit_code(error: &Value) -> u8 {
     }
     match code {
         "invalid_arguments" => 2,
+        "stale_revision" | "operation_conflict" => 11,
+        "invalid_setting" => 12,
         "operation_unconfirmed" => {
             let op = &error["operation"];
             let disposition = op["data"]["disposition"]
@@ -198,6 +205,7 @@ async fn dispatch(ctx: &Ctx, command: &cli::Command) -> Result<Value> {
         C::Message(c) => typed::message(ctx, c).await,
         C::Conversation(c) => typed::conversation(ctx, c).await,
         C::Operation(c) => typed::operation(ctx, c).await,
+        C::Settings(c) => typed::settings(ctx, c).await,
         #[cfg(feature = "project_environments")]
         C::Environment(c) => environment::environment(ctx, c).await,
         C::External(tokens) => surface::external(ctx, tokens).await,
@@ -322,7 +330,9 @@ fn connect(cli: &cli::Cli, channel: Option<OsString>) -> Result<Ctx> {
 /// The CLI tokens of a command that is not typed in this binary.
 fn external_tokens(command: &cli::Command) -> Option<Vec<String>> {
     use cli::Command as C;
-    use typed::{Comment, Conversation, Knowledge, Message, Operation, Question, Task, Wait};
+    use typed::{
+        Comment, Conversation, Knowledge, Message, Operation, Question, Settings, Task, Wait,
+    };
     let (group, rest) = match command {
         C::External(tokens) => return Some(tokens.clone()),
         C::Task(Task::Other(rest)) => ("task", rest),
@@ -333,6 +343,7 @@ fn external_tokens(command: &cli::Command) -> Option<Vec<String>> {
         C::Message(Message::Other(rest)) => ("message", rest),
         C::Conversation(Conversation::Other(rest)) => ("conversation", rest),
         C::Operation(Operation::Other(rest)) => ("operation", rest),
+        C::Settings(Settings::Other(rest)) => ("settings", rest),
         C::Result(cli::ResultCommand::Command(rest)) => ("result", rest),
         #[cfg(feature = "project_environments")]
         C::Environment(environment::Environment::Other(rest)) => ("environment", rest),
@@ -362,6 +373,7 @@ pub fn with_registry_help(mut command: clap::Command) -> clap::Command {
         "message",
         "conversation",
         "operation",
+        "settings",
         "result",
     ] {
         let Some(text) = registry_group_help(group, program) else {

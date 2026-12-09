@@ -53,25 +53,36 @@ pub(super) async fn retain_for(
     request: Retain<'_>,
     stage: Option<Uuid>,
 ) -> Result<RetainedArtifact, AppError> {
-    validate_request(&request)?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
-    let exists = storage::lock_retention(&mut tx, request.artifact_id)
+    let descriptor = retain_in(state, &mut tx, request, stage).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(descriptor)
+}
+
+/// Take the artifact quota lock before any project locks in the caller's transaction.
+pub(super) async fn retain_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    request: Retain<'_>,
+    stage: Option<Uuid>,
+) -> Result<RetainedArtifact, AppError> {
+    validate_request(&request)?;
+    let exists = storage::lock_retention(tx, request.artifact_id)
         .await
         .map_err(db)?;
     if let Some(staged) = exists {
-        let old = load_locked(&mut tx, request.artifact_id).await?;
+        let old = load_locked(tx, request.artifact_id).await?;
         if !request.matches(&old) || (staged && stage.is_none()) {
             return Err(refused());
         }
         old.descriptor
             .verify(&old.bytes, now(state)?)
             .map_err(|_| refused())?;
-        pin(state, &mut tx, stage, request.artifact_id).await?;
-        tx.commit().await.map_err(db)?;
+        pin(state, tx, stage, request.artifact_id).await?;
         return Ok(old.descriptor);
     }
     let time = now(state)?;
-    if request.definition_conflict(&mut tx).await.map_err(db)? {
+    if request.definition_conflict(tx).await.map_err(db)? {
         return Err(AppError::DefinitionIdentityConflict);
     }
     if request.kind == ArtifactKind::Source {
@@ -81,15 +92,14 @@ pub(super) async fn retain_for(
         .map_err(|_| AppError::Internal)?
         .ok_or_else(refused)?;
     record
-        .insert_body(&mut tx, &request, stage.is_some())
+        .insert_body(tx, &request, stage.is_some())
         .await
         .map_err(|_| refused())?;
     let descriptor = record
-        .insert_receipt(&mut tx, request.artifact_id)
+        .insert_receipt(tx, request.artifact_id)
         .await
         .map_err(db)?;
-    pin(state, &mut tx, stage, request.artifact_id).await?;
-    tx.commit().await.map_err(|_| refused())?;
+    pin(state, tx, stage, request.artifact_id).await?;
     Ok(descriptor)
 }
 async fn pin(

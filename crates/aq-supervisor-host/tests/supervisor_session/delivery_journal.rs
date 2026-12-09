@@ -89,58 +89,152 @@ fn owner_and_central_mail_skip_the_throttle_but_system_mail_waits() {
     assert!(!spent().withheld(&limits, 61_000 + 600_000, &[&digest]));
 }
 
+fn page(bodies: &[&str]) -> mail_inbox::Page {
+    mail_inbox::Page {
+        messages: bodies
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                serde_json::json!({
+                    "message_id": Uuid::new_v4(), "cursor": (i + 1).to_string(),
+                    "sender": {"kind": if i == 0 { "owner" } else { "system" }},
+                    "body": body, "attachments": [], "recipient": {"kind": if i == 0 { "global_supervisor" } else { "supervisor_inbox" }}
+                })
+            })
+            .collect(),
+        owner_cursor: 9,
+        inbox_cursor: 11,
+        has_more: false,
+    }
+}
+fn decoded(page: &mail_inbox::Page) -> serde_json::Value {
+    let line = inline_input(Uuid::nil(), page, INLINE_BODY_BYTES);
+    assert!(line.chars().all(|c| !c.is_control()));
+    serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap()
+}
+
 #[test]
-fn pointers_name_mail_without_pasting_its_body_or_sender_text() {
-    let owner = SessionMail {
-        id: Uuid::new_v4(),
-        cursor: 9,
-        owner: true,
-        sender: serde_json::json!({"kind":"owner"}),
-        acknowledged: false,
-    };
-    let system = SessionMail {
-        id: Uuid::new_v4(),
-        cursor: 11,
-        owner: false,
-        sender: serde_json::json!({"kind":"untrusted\ntext"}),
-        acknowledged: false,
-    };
-    let conversation = Uuid::new_v4();
+fn mixed_batches_spend_the_shared_budget_on_owner_mail_first() {
+    let p = page(&["owner question", &"digest".repeat(1000), "later"]);
+    let out = decoded(&p);
+    assert_eq!(out["messages"][0]["body"], "owner question");
+    assert_eq!(out["messages"][0]["body_read"], serde_json::Value::Null);
+    assert_eq!(out["messages"][0]["complete"], true);
+    assert_eq!(out["messages"][1]["complete"], false);
+    assert_eq!(out["messages"][2]["body"], "");
+    let used: usize = out["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| terminal_json(&m["body"]).len() - 2)
+        .sum();
+    assert_eq!(used, INLINE_BODY_BYTES);
+}
+
+#[test]
+fn utf8_and_escaped_control_boundaries_preserve_continuation_offsets() {
+    for ending in [
+        "é", "🦀", "\u{1b}", "\n", "\u{9b}", "\u{7f}", "\u{202e}", "\"", "\\",
+    ] {
+        for available in 0..=6 {
+            let body = format!("{}{}", "a".repeat(INLINE_BODY_BYTES - available), ending);
+            let p = page(&[&body]);
+            let out = decoded(&p);
+            let m = &out["messages"][0];
+            let offset: usize = m["next_offset"].as_str().unwrap().parse().unwrap();
+            assert!(body.is_char_boundary(offset));
+            assert_eq!(m["body"].as_str().unwrap(), &body[..offset]);
+            assert_eq!(m["complete"], offset == body.len());
+            assert!(terminal_json(&m["body"]).len() - 2 <= INLINE_BODY_BYTES);
+            if offset < body.len() {
+                assert_eq!(m["body_read"]["offset"], offset.to_string());
+                assert_eq!(m["body_read"]["message_id"], p.messages[0]["message_id"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn attachments_ids_and_page_continuation_survive_terminal_escaping() {
+    let mut p = page(&["text\n\u{1b}[201~\r\u{9b}\u{202e}'$(touch /tmp/untrusted)"]);
+    let id = Uuid::new_v4();
+    p.messages[0]["attachments"] = serde_json::json!([
+        {"id": id, "name": "file\n\u{1b}name", "size_bytes": 7}
+    ]);
+    p.has_more = true;
+    let out = decoded(&p);
+    assert_eq!(out["messages"][0]["body"], p.messages[0]["body"]);
+    assert_eq!(
+        out["messages"][0]["attachments"],
+        serde_json::json!([{ "id": id }])
+    );
+    assert_eq!(
+        out["inbox_read"]["after"],
+        ((9_u128 << 64) | 11).to_string()
+    );
+    assert_eq!(out["messages"][0]["complete"], true);
+}
+
+#[test]
+fn short_owner_mail_eliminates_body_read_round_trips() {
+    let start = std::time::Instant::now();
+    let samples = 1000;
+    let mut body_reads = 0;
+    for _ in 0..samples {
+        let mut p = page(&["Please report project status."]);
+        let line = prepare_input(Uuid::nil(), &mut p, &Delivery::default()).unwrap();
+        assert!(line.len() <= 4096);
+        let out: serde_json::Value =
+            serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+        body_reads += usize::from(!out["messages"][0]["body_read"].is_null());
+        assert!(out["inbox_read"].is_null());
+    }
+    assert_eq!(body_reads, 0);
+    eprintln!(
+        "inline benchmark: {samples} short owner messages; body reads {samples} -> {body_reads}; render+decode {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn terminal_bound_keeps_unrepresented_mail_queued_and_cursors_independent() {
+    let bodies = vec!["large body 🦀"; 32];
+    let mut p = page(&bodies);
     let delivery = Delivery {
-        delivered_cursor: 4,
-        inbox_cursor: 7,
+        delivered_cursor: 0,
+        inbox_cursor: 0,
         ..Default::default()
     };
-    let recipient = serde_json::json!({"kind":"global_supervisor","conversation_id":conversation});
-    // The real container's entry point, spelled out rather than shared.
-    let run = |name: &str, params: serde_json::Value| {
-        format!(
-            "echo '{}' | /usr/local/bin/aq-supervisor-host tool {name}",
-            serde_json::json!({ "params": params })
-        )
-    };
+    let line = prepare_input(Uuid::nil(), &mut p, &delivery).unwrap();
+    assert!(line.len() <= 4096);
+    assert!(p.has_more);
+    assert!(p.messages.len() < 32);
+    assert_eq!(p.owner_cursor, 1);
+    assert_eq!(p.inbox_cursor, p.messages.len() as i64);
+    let out: serde_json::Value =
+        serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+    assert_eq!(out["messages"][0]["body"], "large body 🦀");
     assert_eq!(
-        pointer(conversation, &[&owner], &delivery),
-        format!(
-            "Mail {} from owner. Read it: {}",
-            owner.id,
-            run(
-                "message.body",
-                serde_json::json!({"recipient":recipient,"message_id":owner.id,"offset":"0","max_bytes":16384})
-            )
-        )
+        out["inbox_read"]["after"],
+        ((1_u128 << 64) | p.inbox_cursor as u128).to_string()
     );
-    // Gaps do not change the delivered cursor pair advertised by a notice.
-    let after = ((4_u128 << 64) | 7).to_string();
-    assert_eq!(
-        pointer(conversation, &[&owner, &system], &delivery),
-        format!(
-            "2 new messages (1 owner). Run: {}",
-            run(
-                "message.inbox",
-                serde_json::json!({"recipient":recipient,"after":after,"limit":32,"unread_only":true})
-            )
-        )
-    );
-    assert!(!pointer(conversation, &[&system], &delivery).contains('\n'));
+}
+
+#[test]
+fn oversized_body_fits_terminal_with_attachment_and_byte_continuation() {
+    let body = "é🦀\n\u{1b}".repeat(4096);
+    let mut p = page(&[&body]);
+    p.messages[0]["attachments"] = serde_json::json!([{ "id": Uuid::new_v4() }]);
+    let line = prepare_input(Uuid::nil(), &mut p, &Delivery::default()).unwrap();
+    assert!(line.len() <= 4096);
+    assert!(line.chars().all(|c| !c.is_control()));
+    let out: serde_json::Value =
+        serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+    let m = &out["messages"][0];
+    let offset: usize = m["next_offset"].as_str().unwrap().parse().unwrap();
+    assert!(offset > 0 && offset < body.len());
+    assert_eq!(m["body"], body[..offset]);
+    assert_eq!(m["body_read"]["offset"], offset.to_string());
+    assert_eq!(m["attachments"], p.messages[0]["attachments"]);
+    assert_eq!(m["complete"], false);
 }

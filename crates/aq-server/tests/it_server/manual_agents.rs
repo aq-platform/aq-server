@@ -1436,6 +1436,7 @@ fn configure_subscription_login(f: &mut common::profiled::Fixture, path: &std::p
     };
     let choice = &f.selection.choice;
     let credential = aq_selection::AuthorizedCredential {
+        kind: Default::default(),
         profile: choice.credential_profile.clone(),
         provider: "anthropic".into(),
         account_reference: choice.account_reference.clone(),

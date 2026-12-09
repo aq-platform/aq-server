@@ -126,6 +126,8 @@ pub struct Accepting<'a> {
     /// `pull_request.await_checks`: Settings
     /// `delivery-limits.longest_check_wait_ms`.
     pub longest_check_wait_ms: Option<u64>,
+    /// Settings `delivery-limits.pr_head_owner_id`.
+    pub pr_head_owner_id: Option<u64>,
     /// `pull_request.await_checks` and `pull_request.merge`: Settings
     /// `delivery-limits.check_log_bytes`.
     pub check_log_bytes: Option<u64>,
@@ -136,6 +138,9 @@ pub struct Accepting<'a> {
     pub target: Option<DeliveryTarget>,
     /// The latest attempt/result for merge evidence.
     pub result_ids: Option<(Uuid, Uuid)>,
+    /// `branch.publish`: the task's recorded pull request, when an earlier
+    /// result finished it ([`super::retirement`]).
+    pub retired: Option<super::RetiredPullRequest>,
 }
 
 /// The request the host freezes when it accepts a command from the playbook's
@@ -177,6 +182,18 @@ pub async fn frozen_request(
             }
             request["pull_request"] = json!(known.as_ref().map(number));
             request["result_head"] = json!(accepting.head);
+            // An earlier result's finished pull request cannot carry this one.
+            // Lease on the forge branch as it is now, and let `pull_request.open`
+            // open a new pull request (task 5e6ef613).
+            if let Some(retired) = accepting
+                .retired
+                .as_ref()
+                .filter(|r| known.as_ref().map(number) == Some(r.number))
+            {
+                request["expected_old"] = json!(retired.lease);
+                request["pull_request"] = Value::Null;
+                request["retired_pull_request"] = json!(retired.number);
+            }
         }
         "pull_request.open" => {
             let (title, body) = accepting
@@ -185,6 +202,18 @@ pub async fn frozen_request(
             request["title"] = json!(title);
             request["body"] = json!(body);
             request["pull_request"] = json!(known.as_ref().map(number));
+            if let Some(task) = task {
+                let retired = super::retired::retired_numbers(pool, task).await?;
+                if known
+                    .as_ref()
+                    .is_some_and(|k| k.1 != "open" && retired.contains(&number(k)))
+                {
+                    request["pull_request"] = Value::Null;
+                }
+                if !retired.is_empty() {
+                    request["retired_pull_requests"] = json!(retired);
+                }
+            }
         }
         "pull_request.merge" => {
             if let Err(reason) =
@@ -192,12 +221,12 @@ pub async fn frozen_request(
             {
                 return Ok(Err(reason));
             }
-            request["pull_request_head"] = json!(accepted_head(pool, task, accepting.head).await?);
+            request["pull_request_head"] = json!(accepting.checked_head(pool, &request).await?);
         }
         "pull_request.close" => {
             request["pull_request"] = json!(known.as_ref().map(number));
             request["result_head"] = json!(accepting.head);
-            request["pull_request_head"] = json!(accepted_head(pool, task, accepting.head).await?);
+            request["pull_request_head"] = json!(accepting.checked_head(pool, &request).await?);
         }
         "pull_request.await_checks" => {
             request["pull_request"] = json!(known.as_ref().map(number));
@@ -211,9 +240,8 @@ pub async fn frozen_request(
             // lease and a refresh recorded for this result head.
             request["result_head"] = json!(accepting.head);
             request["expected_old"] = json!(published_head(pool, task).await?);
-            request["pull_request_head"] =
-                json!(accepted_head(pool, Some(task), accepting.head).await?);
             request["pull_request"] = json!(known.as_ref().map(number));
+            request["pull_request_head"] = json!(accepting.checked_head(pool, &request).await?);
             request["renumber_target"] = serde_json::to_value(&accepting.target)?;
             request["check_log_bytes"] = json!(accepting.check_log_bytes.unwrap_or(0));
         }
@@ -223,6 +251,35 @@ pub async fn frozen_request(
 }
 
 impl Accepting<'_> {
+    async fn checked_head(
+        &self,
+        pool: &PgPool,
+        request: &Value,
+    ) -> Result<Option<String>, DeliveryError> {
+        if let (Some((attempt, result)), Some(target)) = (self.result_ids, &self.target) {
+            let head: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations
+                 WHERE subject_id=$1 AND command_name='pull_request.await_checks' AND status='passed'
+                 AND request->>'result_head'=$2 AND request->'check_target'=$3
+                 AND request->>'pull_request'=$4 AND request#>>'{result_ready,attempt_id}'=$5
+                 AND request#>>'{result_ready,result_id}'=$6
+                 ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1",
+            )
+            .bind(self.task.map(|task| task.to_string()))
+            .bind(self.head)
+            .bind(serde_json::to_value(target)?)
+            .bind(request["pull_request"].as_u64().map(|pr| pr.to_string()))
+            .bind(attempt.to_string())
+            .bind(result.to_string())
+            .fetch_optional(pool)
+            .await?;
+            if let Some(Some(head)) = head {
+                return Ok(Some(head));
+            }
+        }
+        Ok(accepted_head(pool, self.task, self.head).await?)
+    }
+
     fn freeze_wait(
         &self,
         request: &mut Value,
@@ -244,6 +301,7 @@ impl Accepting<'_> {
         request["deadline_at_ms"] = json!(now_ms.saturating_add(wait));
         request["longest_check_wait_ms"] = json!(longest);
         request["required"] = input["required"].clone();
+        request["pr_head_owner_id"] = json!(self.pr_head_owner_id);
         Ok(())
     }
     fn freeze_merge(
@@ -478,17 +536,18 @@ pub async fn run_step(
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {
-            if command == "branch.publish" {
+            let admitted = if command == "branch.publish" {
                 if request
                     .get("publication_target")
                     .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
                 {
                     return Ok(Some(Completion::refused("no_branch")));
                 }
-                let report = crate::retained_publication::validate_target(pool, frozen, target)
+                let identity =
+                    crate::retained_publication::validate_target(pool, frozen, target).await?;
+                if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
-                    .report_id;
-                if crate::retained_publication::dispatched(pool, operation, report).await? {
+                {
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,
@@ -496,7 +555,10 @@ pub async fn run_step(
                         .await?,
                     ));
                 }
-            }
+                Some(identity)
+            } else {
+                None
+            };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
             let with = match task.filter(|_| refreshing) {
                 Some(task) => {
@@ -510,8 +572,7 @@ pub async fn run_step(
                 None => None,
             };
             let prepared = FrozenCommand::new(operation, command, with.as_ref().unwrap_or(request));
-            let run = if command == "branch.publish" {
-                let task = task.ok_or(DeliveryError::InvalidInput("task"))?;
+            let run = if let Some(identity) = admitted {
                 let step = if let Some(mut step) = prepared.branch_preflight(delivery, target).await
                 {
                     // Only a terminal read-only refusal proves this request
@@ -520,8 +581,20 @@ pub async fn run_step(
                         && completion.outcome == "refused"
                     {
                         completion.diagnostic = Some("publication_not_dispatched");
+                        if let Some(reason) = completion.output["reason"].as_str() {
+                            super::retired::hold_repeated_refusal(
+                                pool,
+                                db,
+                                (operation, request),
+                                reason,
+                                now_ms,
+                            )
+                            .await?;
+                        }
                     }
                     step
+                } else if identity.prepare_source(delivery, target).await.is_err() {
+                    Step::Retry("prepare the retained checkpoint".into())
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
@@ -531,10 +604,11 @@ pub async fn run_step(
                     )
                 } else {
                     delivery
-                        .branch_publish(
-                            TaskOperation::new(operation, target, task),
+                        .branch_publish_from(
+                            TaskOperation::new(operation, target, identity.task_id),
                             request["expected_old"].as_str(),
                             request["result_head"].as_str(),
+                            identity.candidate(),
                         )
                         .await
                 };
@@ -564,6 +638,17 @@ pub async fn run_step(
     let Step::Done(mut completion) = step else {
         return Ok(None);
     };
+    if command == "pull_request.await_checks" {
+        let evidence = match &completion.head_evidence {
+            Some(evidence) => json!({"head_evidence":evidence}),
+            None => json!({}),
+        };
+        sqlx::query("UPDATE playbook_host_operations SET request=(request-'head_evidence')||$2 WHERE operation_id=$1 AND status='running'")
+            .bind(operation)
+            .bind(evidence)
+            .execute(&mut *db)
+            .await?;
+    }
     if command == "pull_request.open"
         && completion.output["reason"] == "not_published"
         && let (Some(target), Some(report)) =
@@ -774,6 +859,16 @@ impl MergeStep<'_> {
             .await
         {
             super::MergeAttempt::Confirmed(sha) => sha,
+            super::MergeAttempt::Unconfirmed(Step::Done(completion))
+                if completion.output["reason"] == "head_changed" =>
+            {
+                return Ok(std::ops::ControlFlow::Break(Some(Step::Done(
+                    super::checks::moved_head(
+                        "not_mergeable",
+                        "The PR head changed after the merge was pinned.",
+                    ),
+                ))));
+            }
             super::MergeAttempt::Unconfirmed(step) => {
                 return Ok(std::ops::ControlFlow::Break(Some(step)));
             }

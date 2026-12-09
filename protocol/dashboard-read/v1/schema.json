@@ -28,6 +28,64 @@
       ],
       "type": "object"
     },
+    "ActionOutcome": {
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "Authorized, and no failure was reported.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "Refused by authorization.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Authorized, then reported failed (a non-zero exit).",
+          "type": "string"
+        }
+      ]
+    },
+    "ActivityFreshness": {
+      "oneOf": [
+        {
+          "const": "fresh",
+          "description": "The heartbeat is within `heartbeat_stale_ms`.",
+          "type": "string"
+        },
+        {
+          "const": "stale",
+          "description": "The heartbeat lapsed; `activity` is `unknown`.",
+          "type": "string"
+        },
+        {
+          "const": "disconnected",
+          "description": "No session, a stopped or disabled supervisor, or a heartbeat older\nthan twice `heartbeat_stale_ms`; `activity` is `disconnected`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ActivitySource": {
+      "description": "What backs `activity`.",
+      "oneOf": [
+        {
+          "const": "native_event",
+          "description": "A native session event from the supervisor's harness.",
+          "type": "string"
+        },
+        {
+          "const": "heartbeat",
+          "description": "The controller's heartbeat: phase and idle observation.",
+          "type": "string"
+        },
+        {
+          "const": "inferred",
+          "description": "A command the server recorded for this supervisor.",
+          "type": "string"
+        }
+      ]
+    },
     "AdmissionBudget": {
       "additionalProperties": false,
       "properties": {
@@ -4358,6 +4416,184 @@
       ],
       "type": "object"
     },
+    "SupervisorActionSummary": {
+      "additionalProperties": false,
+      "description": "One command the supervisor issued: its name only.",
+      "properties": {
+        "at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "command_name": {
+          "description": "The command name; null when it is not on the server allowlist.",
+          "pattern": "^[a-z][a-z0-9_.]{0,127}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/ActionOutcome"
+        }
+      },
+      "required": [
+        "at_ms",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "SupervisorActivity": {
+      "additionalProperties": false,
+      "properties": {
+        "activity": {
+          "$ref": "#/$defs/SupervisorActivityState"
+        },
+        "api_version": {
+          "$ref": "#/$defs/SupervisorActivityVersion"
+        },
+        "fresh_until_ms": {
+          "description": "The heartbeat plus `heartbeat_stale_ms`: after it the read is stale.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "freshness": {
+          "$ref": "#/$defs/ActivityFreshness"
+        },
+        "observed_at_ms": {
+          "description": "The time of the observation backing `activity`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SupervisorPhase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recent_actions": {
+          "description": "The newest commands the supervisor issued, newest first.",
+          "items": {
+            "$ref": "#/$defs/SupervisorActionSummary"
+          },
+          "maxItems": 10,
+          "type": "array"
+        },
+        "scope": {
+          "$ref": "#/$defs/SupervisorScope"
+        },
+        "server_time_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_instance_id": {
+          "description": "The current session instance; null when no session was recorded.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/ActivitySource"
+        },
+        "tool_name": {
+          "description": "Only with `running_tool`, and only an allowlisted name.",
+          "pattern": "^[a-z][a-z0-9_.]{0,127}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "api_version",
+        "server_time_ms",
+        "scope",
+        "activity",
+        "freshness",
+        "source",
+        "recent_actions"
+      ],
+      "type": "object"
+    },
+    "SupervisorActivityState": {
+      "description": "What the supervisor is doing. `reading` only after observed input\nconsumption, `thinking` only from a native event, `running_tool` only with\nan allowlisted `tool_name`; anything else busy is `working`.",
+      "enum": [
+        "reading",
+        "thinking",
+        "running_tool",
+        "working",
+        "idle",
+        "disconnected",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "SupervisorActivityVersion": {
+      "enum": [
+        "supervisor-activity-1"
+      ],
+      "type": "string"
+    },
+    "SupervisorPhase": {
+      "description": "The supervisor session phase the controller last recorded.",
+      "enum": [
+        "starting",
+        "running",
+        "restarting",
+        "stopping",
+        "stopped",
+        "crashlooping"
+      ],
+      "type": "string"
+    },
+    "SupervisorScope": {
+      "additionalProperties": false,
+      "description": "The conversation read: the global supervisor's (no project) or one\nproject supervisor's.",
+      "properties": {
+        "conversation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/SupervisorScopeKind"
+        },
+        "project_id": {
+          "description": "Null for the global supervisor.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "conversation_id"
+      ],
+      "type": "object"
+    },
+    "SupervisorScopeKind": {
+      "enum": [
+        "global_supervisor",
+        "project_supervisor"
+      ],
+      "type": "string"
+    },
     "Swarm": {
       "additionalProperties": false,
       "description": "The whole swarm: the server, its machines and swarm-wide waiting reasons.",
@@ -5152,6 +5388,9 @@
     },
     {
       "$ref": "#/$defs/QuestionInboxDetail"
+    },
+    {
+      "$ref": "#/$defs/SupervisorActivity"
     }
   ],
   "title": "Response"

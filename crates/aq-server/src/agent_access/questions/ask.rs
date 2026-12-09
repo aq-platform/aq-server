@@ -52,7 +52,7 @@ pub(super) async fn ask_full(
     checkpoint: Option<&Checkpoint>,
 ) -> Result<Value> {
     if !submission.valid(MAX_QUESTION_BYTES)
-        || !shape.valid()
+        || !shape.valid_for(checkpoint)
         || checkpoint.is_some_and(|c| !c.valid())
     {
         return Err(QuestionError("invalid_request"));

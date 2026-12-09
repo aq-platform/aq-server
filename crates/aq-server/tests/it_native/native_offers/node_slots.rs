@@ -436,17 +436,21 @@ async fn poll_status(c: &Case, slot: u32) -> (u16, Vec<NativeOffer>) {
 /// task is offered to exactly one slot, and each slot is redelivered its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn eight_slots_of_one_node_poll_at_once_without_a_refused_or_contended_poll() {
-    let c = std::sync::Arc::new(setup().await);
+    let mut fixture = setup().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut fixture.env.env.state);
+    let c = std::sync::Arc::new(fixture);
     set_max_agents(&c, 8).await;
     register(&c, 8, None).await;
     c.mode.store(7, Ordering::SeqCst);
     let mut held = std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     // An assembly outlives the poll that started it; the next polls deliver it.
+    let mut observed = std::collections::BTreeSet::new();
     while held.len() < 2 || started.elapsed() < std::time::Duration::from_secs(3) {
+        observed.extend(decisions());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(40),
-            "{held:?}"
+            "offers {held:?}, scheduling decisions {observed:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let polls = (1..=8u32).map(|slot| {

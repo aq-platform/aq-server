@@ -270,6 +270,7 @@ async fn activate(
 }
 
 mod mutation;
+pub mod settings_backend;
 pub use mutation::{apply, apply_referenced};
 
 /// Create or replace one document. `expected_revision` is the document's

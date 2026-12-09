@@ -217,3 +217,23 @@ for field, value in (("compute_claims", -1), ("manual_sessions", -1), ("extra", 
     invalid["data"]["machines"][0]["nodes"][0]["allocation"][field] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
 print("swarm fixture, allocation counts and invalid cases checked")
+
+# Supervisor activity: closed activity/freshness/source enums, bounded names-only actions.
+activity = json.loads((root / "fixtures" / "supervisor-activity.json").read_text())
+jsonschema.validate(activity, schema)
+assert activity["api_version"] == "supervisor-activity-1"
+for path, value in ((("activity",), "typing"),
+                    (("freshness",), "warm"),
+                    (("source",), "terminal"),
+                    (("tool_name",), "gh pr comment --body x"),
+                    (("recent_actions", 0, "outcome"), "pending"),
+                    (("recent_actions", 0, "params"), {}),
+                    (("recent_actions",), [activity["recent_actions"][0]] * 11),
+                    (("terminal_tail",), "")):
+    invalid = deepcopy(activity)
+    target = invalid
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
+print("supervisor activity fixture and 8 invalid cases checked")

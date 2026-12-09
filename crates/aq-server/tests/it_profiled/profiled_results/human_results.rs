@@ -369,3 +369,126 @@ async fn a_supervisor_reads_only_the_results_its_scope_covers() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
 }
+
+/// Holds `sql`'s row locks in its own transaction until `release` after `at`.
+async fn hold(
+    pool: &sqlx::PgPool,
+    sql: String,
+    at: tokio::time::Instant,
+    release: u64,
+) -> tokio::task::JoinHandle<()> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(&sql).execute(&mut *tx).await.unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep_until(at + std::time::Duration::from_millis(release)).await;
+        tx.rollback().await.unwrap();
+    })
+}
+
+/// Task 6a2d9e41: a project supervisor's `result.list` on its own project was
+/// refused `identity_unavailable` ("result read unavailable"). That is the
+/// route's 4 s bound: one listed report's load waited on rows other
+/// transactions held, each wait under the 1 s lock timeout, together past 4 s,
+/// and the whole page was dropped. The listing now ends at its own deadline
+/// and names that report unavailable; another project stays refused.
+#[tokio::test]
+async fn a_project_supervisor_lists_its_results_while_a_report_load_is_slow() {
+    let (f, _, report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    results::record(&f.state, &auth, &report).await.unwrap();
+    let (own, other) = (f.selection.lineage.project_id, Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')",
+    )
+    .bind(other)
+    .bind(json!({"name":"Other","enabled":true}))
+    .execute(&f.db.pool().await)
+    .await
+    .unwrap();
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = aq_server::build_worker_router(f.state.clone());
+    #[cfg(feature = "supervisor_full_access")]
+    let machine = aq_server::build_worker_router_with_owner_app(
+        f.state.clone(),
+        aq_server::build_admin_router(f.state.clone()),
+    );
+    let pool = f.db.pool().await;
+    let supervisor = supervisor_token(&f.state, &pool, Some(own)).await;
+    let foreign = supervisor_token(&f.state, &pool, Some(other)).await;
+    let own_page = json!({"project_id": own});
+    // Unhindered, the project supervisor reads its own project's result.
+    let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["report_id"],
+        json!(report.report_id),
+        "{page}"
+    );
+    // The rows one report's load locks, in the order it locks them, each
+    // released 900 ms after the previous one: every wait stays under the
+    // 1 s lock timeout, and the load as a whole outlasts the 4 s read bound.
+    let attempt = report.binding.attempt_id;
+    let (node, artifact): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT node_id,outcome_artifact_id FROM profiled_result_reports WHERE report_id=$1",
+    )
+    .bind(report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let rows = [
+        format!("SELECT 1 FROM nodes WHERE id='{node}' FOR UPDATE"),
+        format!("SELECT 1 FROM execution_attempts WHERE attempt_id='{attempt}' FOR UPDATE"),
+        format!("SELECT 1 FROM profiled_authority_hot WHERE attempt_id='{attempt}' FOR UPDATE"),
+        format!("SELECT 1 FROM profiled_launches WHERE attempt_id='{attempt}' FOR UPDATE"),
+        format!("SELECT 1 FROM admission_artifacts WHERE artifact_id='{artifact}' FOR UPDATE"),
+    ];
+    let holding = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(f.db.options())
+        .await
+        .unwrap();
+    let at = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+    let mut holders = Vec::new();
+    for (n, sql) in (1..).zip(rows) {
+        holders.push(hold(&holding, sql, at, 900 * n).await);
+    }
+    tokio::time::sleep_until(at).await;
+    let started = std::time::Instant::now();
+    let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
+    let took = started.elapsed();
+    for holder in holders {
+        holder.await.unwrap();
+    }
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    assert_eq!(
+        page["coverage"],
+        human_results::NATIVE_V2_COVERAGE,
+        "{page}"
+    );
+    assert_eq!(page["incomplete"], true, "{page}");
+    assert_eq!(
+        page["unavailable"][0]["report_id"],
+        json!(report.report_id),
+        "{page}"
+    );
+    assert_eq!(
+        page["unavailable"][0]["reason"], "temporarily_unavailable",
+        "{page}"
+    );
+    // Once the rows are free the same read lists the report again.
+    let (status, page) = supervised(&machine, &supervisor, "result.list", own_page.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page["items"][0]["report_id"],
+        json!(report.report_id),
+        "{page}"
+    );
+    // Another project's supervisor still cannot read this project's results.
+    let (status, body) = supervised(&machine, &foreign, "result.list", own_page).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "supervisor_refused", "{body}");
+    let (status, page) = supervised(&machine, &foreign, "result.list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page["items"].as_array().unwrap().is_empty(), "{page}");
+}

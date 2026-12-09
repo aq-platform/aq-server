@@ -13,6 +13,7 @@ pub(super) struct TextEdits<'a> {
     before: Vec<Range<u64>>,
     after: Vec<Range<u64>>,
     intermediate: Vec<(u64, &'a [u8])>,
+    changed_on_other_side: Vec<(u64, &'a [u8])>,
     unterminated: bool,
 }
 
@@ -70,6 +71,8 @@ impl<'a> TextEdits<'a> {
                 match (side, kind) {
                     (Intermediate::Before, b' ' | b'-') => edits.intermediate.push((a, content)),
                     (Intermediate::After, b' ' | b'+') => edits.intermediate.push((b, content)),
+                    (Intermediate::Before, b'+') => edits.changed_on_other_side.push((b, content)),
+                    (Intermediate::After, b'-') => edits.changed_on_other_side.push((a, content)),
                     _ => {}
                 }
                 match kind {
@@ -155,5 +158,32 @@ impl<'a> TextEdits<'a> {
             }
         }
         true
+    }
+
+    /// Later edits exactly invert every original text edit, possibly alongside
+    /// other changes in the same file.
+    pub(super) fn undone_by(&self, later: &Self) -> bool {
+        if self.unterminated || later.unterminated {
+            return false;
+        }
+        self.before.iter().zip(&self.after).all(|(before, shared)| {
+            let i = later
+                .before
+                .partition_point(|other| other.start < shared.start);
+            later.before.get(i) == Some(shared)
+                && self
+                    .changed_lines(before)
+                    .eq(later.changed_lines(&later.after[i]))
+        })
+    }
+
+    fn changed_lines(&self, block: &Range<u64>) -> impl Iterator<Item = &'a [u8]> {
+        let start = self
+            .changed_on_other_side
+            .partition_point(|(line, _)| *line < block.start);
+        self.changed_on_other_side[start..]
+            .iter()
+            .take_while(|(line, _)| *line < block.end)
+            .map(|(_, text)| *text)
     }
 }

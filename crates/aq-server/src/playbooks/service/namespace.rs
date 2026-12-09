@@ -1,5 +1,5 @@
 use super::*;
-use aq_playbook_domain::namespace_store::NamespaceRecord;
+use aq_playbook_domain::{PruneFailure, namespace_store::NamespaceRecord};
 
 impl Service {
     pub(in crate::playbooks) fn now(&self) -> Result<i64> {
@@ -44,29 +44,36 @@ impl Service {
             .await
     }
     /// Rolling deletion (architecture 0006): one bridge table's finished rows
-    /// beyond the newest `keep_finished`, at most `delete_batch` of them.
+    /// beyond the newest `keep_finished`, at most `delete_batch` of them. A
+    /// failure names the table and the storage's identity of it (task
+    /// 5d1e2f30), so a statement that keeps failing can be found.
     pub async fn prune(
         &self,
         owner: &RuntimeOwner,
         retention: &aq_playbook_host::retention::Retention,
         table: usize,
-    ) -> Result<u64> {
-        let (keep, batch) = retention.bounds().ok_or(Error::Invalid)?;
+    ) -> std::result::Result<u64, PruneFailure> {
         let tables = aq_playbook_host::retention::TABLES;
-        let mut tx = self.tx().await?;
-        let ns = self.namespace_locked(&mut tx).await?;
-        self.runtime(&ns, owner)?;
+        let (name, statement) = tables[table % tables.len()];
+        let failed = |error| PruneFailure::new(name, error);
+        let (keep, batch) = retention.bounds().ok_or(failed(Error::Invalid))?;
+        let mut tx = self.tx().await.map_err(failed)?;
+        let ns = self.namespace_locked(&mut tx).await.map_err(failed)?;
+        self.runtime(&ns, owner).map_err(failed)?;
         let (namespace, generation) = (self.namespace.namespace_id, self.namespace.generation);
-        let deleted = sqlx::query(tables[table % tables.len()].1)
+        let deleted = sqlx::query(statement)
             .bind(namespace)
             .bind(generation)
             .bind(keep)
             .bind(batch)
-            .bind(self.now()?)
+            .bind(self.now().map_err(failed)?)
             .execute(&mut *tx)
-            .await?
+            .await
+            .map_err(|error| PruneFailure::storage(name, error))?
             .rows_affected();
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .map_err(|error| PruneFailure::storage(name, error))?;
         Ok(deleted)
     }
     pub async fn initialize(&self, actor: Uuid) -> Result<()> {
@@ -87,6 +94,25 @@ impl Service {
         self.namespace_locked(&mut tx).await?;
         tx.commit().await?;
         Ok(())
+    }
+    /// Why [`Self::initialize`] refuses this namespace for its owner or its
+    /// project's execution binding, said for the operator; `None` when
+    /// neither refuses it.
+    pub async fn initialize_refusal(&self) -> Result<Option<String>> {
+        let owner = self.namespace.owner_user_id;
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id=$1")
+            .bind(owner)
+            .fetch_optional(&self.pool)
+            .await?;
+        if role.as_deref() != Some("owner") {
+            return Ok(Some(format!(
+                "playbook namespace \"{}\" ({}) is refused: its owner_user_id {owner} is not an owner; name an owner in [playbooks.namespace]",
+                self.namespace.name, self.namespace.namespace_id
+            )));
+        }
+        aq_playbook_domain::host_operations::Operations(&self.namespace)
+            .binding_refusal(&self.pool, self.installation_routing)
+            .await
     }
     pub async fn runtime_revision(&self) -> Result<i64> {
         let mut tx = self.tx().await?;

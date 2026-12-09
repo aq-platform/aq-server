@@ -7,6 +7,7 @@
 //! (`delivery-limits`).
 use crate::{DeliveryError, OperationContext, Result, protocol::WireResult, source_checks::hex40};
 use aq_role_settings::delivery::DeliveryLimits;
+use aq_role_settings::refusals::SourceFailure;
 use aq_worker_protocol::ObjectId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 mod ancestry;
 mod follower;
 pub use ancestry::{OfferAncestry, commit_contains};
-pub use follower::{MainFollower, sync_bound};
+pub use follower::{MainFollower, RetainProgress, sync_bound};
 
 /// The named ref of one repository binding that a project follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +145,23 @@ pub async fn limits(pool: &PgPool) -> Result<DeliveryLimits> {
     aq_role_settings::delivery_limits(pool)
         .await
         .map(|(limits, _)| limits)
-        .map_err(|_| DeliveryError::InvalidInput("delivery limits unavailable"))
+        .map_err(|error| match error {
+            aq_role_settings::Error::Database(error) => DeliveryError::Database(error),
+            _ => DeliveryError::InvalidInput("delivery limits unavailable"),
+        })
+}
+
+/// Safe categories for scheduling. Receipt and database payloads stay private.
+pub fn source_failure(error: &DeliveryError) -> SourceFailure {
+    match error {
+        DeliveryError::Transport => SourceFailure::GitTransport,
+        DeliveryError::Protocol => SourceFailure::GitProtocol,
+        DeliveryError::Database(_) => SourceFailure::SourceDatabase,
+        DeliveryError::GitReadBusy => SourceFailure::GitReadBusy,
+        DeliveryError::GitReadRefused => SourceFailure::GitOperationFailed,
+        DeliveryError::ObservationExpired => SourceFailure::ObservationExpired,
+        _ => SourceFailure::InvalidObservation,
+    }
 }
 
 /// Serialize a main sync with a decision based on the scope's latest head.

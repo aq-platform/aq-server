@@ -1,0 +1,177 @@
+use super::*;
+use aq_selection::harness_catalog::*;
+
+fn qualified() -> InstalledHarness {
+    let mut h = installed("antigravity");
+    h.cli_version = ANTIGRAVITY_VERSION.into();
+    h.adapter.id = Text::new(ANTIGRAVITY_ADAPTER).unwrap();
+    h.capabilities.push(aq_session_protocol::Capability {
+        id: Text::new("aq.harness.container-confinement").unwrap(),
+        version: 1,
+    });
+    h
+}
+
+#[test]
+fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
+    let mut h = qualified();
+    assert_eq!(validate_antigravity(&h), Ok(()));
+    for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
+        h.cli_version = version.into();
+        assert_eq!(validate_antigravity(&h), Err(AntigravityError::Version));
+    }
+    h = qualified();
+    h.adapter = artifact("unknown-adapter");
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
+    h = qualified();
+    h.capabilities.push(aq_session_protocol::Capability {
+        id: Text::new("aq.harness.confined-worktree").unwrap(),
+        version: 1,
+    });
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Confinement));
+    h.capabilities.clear();
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Confinement));
+}
+
+#[test]
+fn owner_route_selects_only_the_qualified_advertised_container() {
+    let (mut fx, mut input) = fixture();
+    fx.intelligence.candidates[0].harnesses = vec!["antigravity".into()];
+    fx.intelligence.candidates[0].provider = "google".into();
+    fx.intelligence.candidates[0].model = ANTIGRAVITY_MODELS[0].into();
+    fx.intelligence.candidates[0].reasoning = "default".into();
+    fx.execution.harnesses = vec!["antigravity".into()];
+    fx.execution
+        .credentials
+        .insert("antigravity".into(), "account-a".into());
+    let fx = change_confinement(&fx, Confinement::ContainerPermitted, &mut input);
+    input.credentials[0].provider = "google".into();
+    input.observations[0].scope.provider = "google".into();
+    input.observations[0].scope.model = Some(ANTIGRAVITY_MODELS[0].into());
+    super::credentials::prepared_credentials(&mut input);
+    input.node.harnesses = vec![qualified()];
+    input.launches = vec![prepared("antigravity")];
+    let mut placement = super::placement::sandbox_placement(&input, ANTIGRAVITY_VERSION);
+    placement.templates[0].harnesses = vec![AdvertisedHarness {
+        harness: "antigravity".into(),
+        version: ANTIGRAVITY_VERSION.into(),
+    }];
+    placement.backend = Some(BackendKind::DockerLocal);
+    input.placement = Some(placement);
+    let route = aq_routing::Route {
+        harnesses: vec!["antigravity".into()],
+        providers: vec!["google".into()],
+        ..serde_json::from_value(serde_json::json!({
+            "class":"standard-high", "harnesses":[], "providers":[], "prefer":[],
+            "lane":null, "provider_intent":"any", "reasons":[], "classification":null,
+            "policy_digest":null, "structure_revision":null, "source":"owner", "ended_attempts":0,
+            "judgment":null, "environment":null
+        }))
+        .unwrap()
+    };
+    input.route = Some(route.compact(1).unwrap().limits());
+    let outcome = select(&fx, &input).unwrap();
+    assert!(outcome.resolved.is_some(), "{outcome:?}");
+    let choice = outcome.resolved.unwrap().choice;
+    assert_eq!(
+        (&*choice.harness, &*choice.provider, &*choice.cli_version),
+        ("antigravity", "google", ANTIGRAVITY_VERSION)
+    );
+    assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
+    let mut denied = input.clone();
+    denied.credentials[0].kind = CredentialKind::SubscriptionLogin;
+    assert!(select(&fx, &denied).unwrap().resolved.is_none());
+    let mut no_lease = input.clone();
+    no_lease.node.material_delivery = None;
+    assert!(select(&fx, &no_lease).unwrap().resolved.is_none());
+    let mut native_backend = input.clone();
+    native_backend.placement.as_mut().unwrap().backend = None;
+    assert!(select(&fx, &native_backend).unwrap().resolved.is_none());
+    assert_eq!(
+        recheck(native_backend.placement.as_ref().unwrap(), &choice),
+        Err("antigravity_confinement_unqualified")
+    );
+    let mut unknown = fx.clone();
+    unknown.intelligence.candidates[0].model = "gemini-4-neon".into();
+    assert!(select(&unknown, &input).unwrap().resolved.is_none());
+    for version in ["1.5.24", "unknown"] {
+        let mut changed = input.clone();
+        changed.node.harnesses[0].cli_version = version.into();
+        assert!(select(&fx, &changed).unwrap().resolved.is_none());
+    }
+    let mut absent = input.clone();
+    absent.placement = None;
+    assert!(select(&fx, &absent).unwrap().resolved.is_none());
+    let mut wrong = input.clone();
+    wrong.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();
+    assert!(select(&fx, &wrong).unwrap().resolved.is_none());
+    assert_eq!(
+        recheck(wrong.placement.as_ref().unwrap(), &choice),
+        Err("template_missing_selected_harness_version")
+    );
+    for confinement in [Confinement::Native, Confinement::NativeRequired] {
+        let denied = change_confinement(&fx, confinement, &mut input);
+        assert!(select(&denied, &input).unwrap().resolved.is_none());
+    }
+    input.node.harnesses[0].capabilities.clear();
+    assert!(select(&fx, &input).unwrap().resolved.is_none());
+}
+
+#[test]
+fn models_and_api_key_proxy_mapping_are_exact() {
+    assert!(serde_json::from_value::<CredentialKind>(serde_json::json!("adc")).is_err());
+    for model in ANTIGRAVITY_MODELS {
+        assert_eq!(validate_antigravity_model(model), Ok(()));
+    }
+    for model in [
+        "gemini-4-neon",
+        "gemini-4-neon-max",
+        "unknown",
+        "google/gemini-4-neon-high",
+    ] {
+        assert_eq!(
+            validate_antigravity_model(model),
+            Err(AntigravityError::Model)
+        );
+    }
+    assert_eq!(
+        AntigravityRoute::resolve("google", CredentialKind::ApiKey),
+        Ok(AntigravityRoute::GeminiApiProxy)
+    );
+    assert_eq!(
+        serde_json::to_value(AntigravityRoute::GeminiApiProxy).unwrap(),
+        "gemini-api-proxy"
+    );
+    for (provider, kind) in [
+        ("google", CredentialKind::SubscriptionLogin),
+        ("adc", CredentialKind::ApiKey),
+        ("openai", CredentialKind::ApiKey),
+    ] {
+        assert_eq!(
+            AntigravityRoute::resolve(provider, kind),
+            Err(AntigravityError::Route)
+        );
+    }
+}
+
+#[test]
+fn qualification_archive_and_binary_pin_are_exact() {
+    assert_eq!(ANTIGRAVITY_VERSION, "1.5.25");
+    assert_eq!(
+        ANTIGRAVITY_ARCHIVE_URL,
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz"
+    );
+    assert_eq!(
+        ANTIGRAVITY_ARCHIVE_SHA256,
+        "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210"
+    );
+    assert_eq!(ANTIGRAVITY_ARCHIVE_MEMBER, "antigravity");
+    assert_eq!(
+        ANTIGRAVITY_BINARY_SHA256,
+        "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+    );
+    assert_eq!(
+        ANTIGRAVITY_INSTALL_PATH,
+        "/opt/aq/harnesses/antigravity/agy"
+    );
+}

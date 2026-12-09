@@ -7,6 +7,7 @@ pub mod overview;
 pub mod result_metadata;
 pub mod review_view;
 pub mod slot_availability;
+pub mod supervisor_activity;
 pub mod swarm_contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1033,6 +1034,7 @@ pub enum Response {
     AttentionDismissal(attention::AttentionDismissal),
     QuestionInbox(QuestionInboxPage),
     QuestionDetail(Box<QuestionInboxDetail>),
+    SupervisorActivity(Box<supervisor_activity::SupervisorActivity>),
 }
 pub fn schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(Response)).expect("static schema")

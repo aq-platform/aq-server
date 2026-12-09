@@ -14,6 +14,7 @@ mod fixture;
 use fixture::*;
 mod branches;
 mod checks;
+mod descendant_heads;
 mod frozen;
 mod logs;
 mod merges;
@@ -22,6 +23,7 @@ mod queue;
 mod recovery;
 mod refresh;
 mod repair;
+mod retired;
 
 async fn open(delivery: &Delivery) -> Completion {
     done(
@@ -33,6 +35,7 @@ async fn open(delivery: &Delivery) -> Completion {
                     title: "Task",
                     body: "Report",
                     known_pr: None,
+                    retired: &[],
                 },
             )
             .await,

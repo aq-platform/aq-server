@@ -44,7 +44,10 @@ are limits, not preferences. Selection treats them as `required_harnesses` and
 `required_providers` of the route's policy (where the route's own `balancing`
 states none, with the default weights otherwise). The route is read from task
 metadata at every placement, so a retry is limited the same way. A node without
-a listed harness and provider serves no candidate for the task.
+a listed harness and provider serves no candidate for the task. A historical
+compact route stored with `i: pinned` (the current writer always stores `any`)
+keeps its lists as preferences, owner or router, so spare capacity on another
+provider can still serve it.
 
 Every candidate trace records provider/cell headroom, raw account and preferred
 window usage, freshness, remaining budget per hour, ceiling status, weights and
@@ -52,9 +55,6 @@ score. These traces are retained in the resolved selection and its decision.
 Usage freshness/reset deadlines also bound the offer's lifetime. The swarm read
 adds `provider_split`, a map counting current slot holders by provider, including
 starting reservations; unknown providers have their own entry.
-
-Previously stored routes with legacy `pinned` intent keep their preference
-behavior, including fallback when their preferred provider has no capacity.
 
 ## Prepaid credit preference
 

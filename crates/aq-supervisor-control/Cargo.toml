@@ -7,7 +7,7 @@ publish.workspace = true
 default = ["supervisor_full_access"]
 # Supervisors get full access (owner scope and registry), including read-only
 # code access through aq-git (`/v1/supervisor/git`); off by default.
-supervisor_full_access = ["dep:tower", "dep:aq-delivery"]
+supervisor_full_access = ["dep:tower", "dep:aq-delivery", "aq-command-registry/supervisor_full_access"]
 
 [dependencies]
 axum.workspace = true
@@ -21,6 +21,9 @@ tower = { workspace = true, optional = true }
 uuid.workspace = true
 aq-role-settings = { path = "../aq-role-settings" }
 aq-manual-sessions = { path = "../aq-manual-sessions" }
+# supervisor.activity: the response contract and the command-name allowlist.
+aq-dashboard-contract = { path = "../aq-dashboard-contract" }
+aq-command-registry = { path = "../aq-command-registry", default-features = false }
 aq-delivery = { path = "../aq-delivery", optional = true }
 async-trait.workspace = true
 sha2.workspace = true

@@ -7,6 +7,7 @@ name: server-image
 # Tagged, signed releases for the updater stay in release.yml.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -15,6 +16,9 @@ on:
       - scripts/test-ms1-deploy.py
       - scripts/ms1-release-images.py
       - scripts/test-ms1-release-images.py
+      - scripts/ms1-release.py
+      - scripts/test-ms1-release.py
+      - Dockerfile.supervisor-fleet
       - Dockerfile
       - Dockerfile.supervisor-host
       - .github/workflows/server-image.yml
@@ -43,8 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require branch protection on production pushes
-        if: github.repository == 'aq-platform/aq-server' && github.event_name == 'push' && !github.ref_protected
+      - name: Require branch protection on production builds
+        if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !github.ref_protected
         run: |
           echo '::error::The production image workflow requires protected main'
           exit 1
@@ -53,13 +57,14 @@ jobs:
           persist-credentials: false
       - name: Test release image verification and the deploy script
         run: |
+          python3 scripts/test-ms1-release.py
           python3 scripts/test-ms1-release-images.py
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
           PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/test-ms1-deploy.py
 
   image:
     name: build server image
-    if: github.repository == 'aq-platform/aq-server' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected
     needs: deploy-script
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -124,7 +129,7 @@ jobs:
 
   supervisor:
     name: build supervisor base image
-    if: github.repository == 'aq-platform/aq-server' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.repository == 'aq-platform/aq-server' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && github.ref_protected
     needs: deploy-script
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -165,6 +170,7 @@ jobs:
 
   publish:
     name: build and publish
+    # Release verification requires push provenance; manual runs only check builds.
     if: github.repository == 'aq-platform/aq-server' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     needs: [image, supervisor]
     runs-on: ubuntu-latest
@@ -191,6 +197,14 @@ jobs:
         with:
           cosign-release: v3.1.3
 
+      - name: Exercise the exact release images
+        env:
+          SERVER_DIGEST: ${{ needs.image.outputs.digest }}
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+        run: |
+          python3 -I scripts/ms1-release.py check-image server "$SERVER_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
+          python3 -I scripts/ms1-release.py check-image supervisor "$SUPERVISOR_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
+
       - name: Verify both digests and publish the SHA-specific receipt
         shell: bash
         env:
@@ -201,6 +215,23 @@ jobs:
           python3 scripts/ms1-release-images.py publish --commit "$GITHUB_SHA" --features "$CARGO_FEATURES" \
             --server-digest "$SERVER_DIGEST" --supervisor-digest "$SUPERVISOR_DIGEST" \
             --state-format "$STATE_FORMAT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the verified digests for host deployment
+        env:
+          SERVER_DIGEST: ${{ needs.image.outputs.digest }}
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+        run: python3 -I scripts/ms1-release.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/ms1-release.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ms1-release.json
+          if-no-files-found: error
+
+      - name: Expose the uploaded image digests as text
+        run: |
+          receipt=$(cat "$RUNNER_TEMP/ms1-release.json")
+          printf '::notice title=MS1 release image digests::%s\n' "$receipt"
 
       - name: Move :main if this is still main's head
         env:

@@ -77,7 +77,18 @@ fn valid_name(name: &str) -> bool {
 /// The structured refusal (§6.8), keeping only its published fields.
 pub fn refusal(body: &Value) -> Option<Value> {
     let code = body["code"].as_str()?;
-    let known = crate::REFUSED.contains(&code)
+    let settings = matches!(
+        code,
+        "unknown_setting"
+            | "setting_forbidden"
+            | "secret_setting"
+            | "stale_revision"
+            | "invalid_setting"
+            | "operation_conflict"
+            | "read_only_setting"
+    );
+    let known = settings
+        || crate::REFUSED.contains(&code)
         || matches!(
             code,
             "unknown_command"
@@ -101,6 +112,23 @@ pub fn refusal(body: &Value) -> Option<Value> {
         "message":message,"effect":"not_applied","request_id":body["request_id"]});
     if body["retryable"].is_boolean() {
         r["retryable"] = body["retryable"].clone();
+    }
+    if settings {
+        for field in [
+            "key",
+            "unit",
+            "class",
+            "needs",
+            "use",
+            "nearest",
+            "current_revision",
+            "problems",
+            "operation_id",
+        ] {
+            if let Some(value) = body.get(field) {
+                r[field] = value.clone();
+            }
+        }
     }
     Some(r)
 }
@@ -143,6 +171,14 @@ pub async fn invoke(ctx: &Ctx, inv: &Invocation) -> Result<Value> {
 impl Invocation {
     fn failure(&self, mode: crate::Mode, err: Value) -> Value {
         match self.operation_id {
+            Some(id) if self.name == "settings.set" => {
+                let mut err = err;
+                err["operation_id"] = json!(id);
+                err["recovery"] = json!(format!(
+                    "Repeat the original settings.set request with --operation-id {id}."
+                ));
+                err
+            }
             Some(id) => with_operation_in(mode, err, id),
             None => err,
         }
