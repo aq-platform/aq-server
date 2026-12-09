@@ -10,6 +10,7 @@ mod host;
 pub mod intelligence;
 pub mod logins;
 mod management;
+pub mod settings_backend;
 mod stream;
 pub mod terminal_stream;
 

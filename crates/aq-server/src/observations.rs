@@ -389,7 +389,7 @@ async fn batch_sources(
         let (source, _) = &sources[&source_key];
         let listed = (source.policy.parsers.iter()).any(|x| x.parser == p.parser);
         let bound = !unbound.contains(&event.body.binding.attempt_id);
-        refused.check(
+        let reason = refused.check(
             event,
             bound.then_some(aq_observation_admission::EnrolledSource {
                 binding: &source.binding,
@@ -397,6 +397,17 @@ async fn batch_sources(
                 parser_listed: listed,
             }),
         );
+        if reason == Some(RefusalReason::Parser) {
+            tracing::warn!(
+                attempt_id = %source.binding.attempt_id,
+                provider = source.policy.provider.as_str(),
+                catalog = source.policy.reference.id.as_str(),
+                parser = p.parser.id.as_str(),
+                parser_version = p.parser.version.as_str(),
+                parser_digest = p.parser.digest.as_str(),
+                "observations refused: parser reference missing from the observation catalog"
+            );
+        }
     }
     Ok((sources, refused))
 }

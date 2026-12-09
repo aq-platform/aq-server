@@ -6,7 +6,7 @@ use sqlx::{PgConnection, PgPool, Row};
 pub async fn lock(conn: &mut PgConnection) -> Result<Settings> {
     settings(conn, true).await
 }
-async fn settings(conn: &mut PgConnection, locked: bool) -> Result<Settings> {
+pub(crate) async fn settings(conn: &mut PgConnection, locked: bool) -> Result<Settings> {
     let sql = if locked {
         "SELECT revision,active_mode,normal,reduced,limits FROM swarm_settings WHERE singleton FOR UPDATE"
     } else {
@@ -62,7 +62,7 @@ pub async fn levels(conn: &mut PgConnection) -> Result<Vec<LevelCell>> {
     }
     Ok(cells.into_values().collect())
 }
-async fn snapshot(
+pub(crate) async fn snapshot(
     conn: &mut PgConnection,
     settings: Settings,
     levels: Vec<LevelCell>,
@@ -352,7 +352,7 @@ pub async fn set_mode(pool: &PgPool, actor: uuid::Uuid, request: ModeRequest) ->
     tx.commit().await?;
     Ok(snapshot)
 }
-async fn persist(conn: &mut PgConnection, settings: &mut Settings) -> Result<()> {
+pub(crate) async fn persist(conn: &mut PgConnection, settings: &mut Settings) -> Result<()> {
     let mode = match settings.active_mode {
         Mode::Normal => "normal",
         Mode::Reduced => "reduced",
@@ -375,7 +375,7 @@ async fn persist(conn: &mut PgConnection, settings: &mut Settings) -> Result<()>
     Ok(())
 }
 
-async fn replay(
+pub(crate) async fn replay(
     conn: &mut PgConnection,
     operation: OperationKey,
     request: &serde_json::Value,
@@ -402,11 +402,11 @@ async fn replay(
         .map_err(|_| Error::Internal)
 }
 #[derive(Clone, Copy)]
-struct OperationKey {
-    actor: uuid::Uuid,
-    id: uuid::Uuid,
+pub(crate) struct OperationKey {
+    pub(crate) actor: uuid::Uuid,
+    pub(crate) id: uuid::Uuid,
 }
-async fn record(
+pub(crate) async fn record(
     conn: &mut PgConnection,
     operation: OperationKey,
     request: serde_json::Value,

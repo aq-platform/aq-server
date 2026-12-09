@@ -562,6 +562,7 @@ dependencies = [
  "sqlx",
  "sqlx-postgres",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1266,12 +1267,15 @@ version = "0.1.0"
 dependencies = [
  "aq-profiles",
  "aq-selection",
+ "aq-settings",
+ "async-trait",
  "axum",
  "serde",
  "serde_json",
  "sqlx",
  "sqlx-postgres",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 

@@ -432,12 +432,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     modules.push(policy_ref);
     // The accounting catalog entry of the selection, when there is one: the
     // worker derives its observation source identity from it.
-    let accounting = (state.config.intelligence.as_ref()).map(|r| &r.config.accounting);
-    if let Some(entry) =
-        accounting.and_then(|a| a.source(&selected.choice.provider, &selected.choice.harness))
+    if let Some((module, bytes)) =
+        crate::observations::catalog::offer_module(state, &selected.choice)
+            .map_err(|_| refused("accounting observation source module"))?
     {
-        let (module, bytes) = aq_admission::observation_source::module(&entry.reference)
-            .map_err(|_| refused("accounting observation source module"))?;
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
         on_heap(|| {
             let artifact_body = ArtifactBody::new(kind, module.clone(), &bytes);
@@ -445,6 +443,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         })
         .await?;
         modules.push(module);
+    } else {
+        // Visible in platform.diagnostics: the session will report
+        // no_observation_source, and the worker only logs this at info.
+        tracing::warn!(
+            %attempt_id,
+            provider = %selected.choice.provider,
+            harness = %selected.choice.harness,
+            "launch carries no observation source: the accounting catalog has no [[intelligence.accounting.sources]] entry for this provider and harness, so the session's observations are refused and stall detection cannot see its progress"
+        );
     }
     let model = aq_profiles::ResolvedGraphModel {
         provider: selected.choice.provider.clone(),

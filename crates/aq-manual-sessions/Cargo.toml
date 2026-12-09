@@ -14,6 +14,9 @@ aq-machine-control = { path = "../aq-machine-control" }
 axum = { workspace = true, features = ["ws"] }
 futures-util = "0.3"
 aq-role-settings = { path = "../aq-role-settings" }
+aq-settings = { path = "../aq-settings" }
+async-trait.workspace = true
+tracing.workspace = true
 aq-profiles = { path = "../aq-profiles" }
 aq-project-policy = { path = "../aq-project-policy" }
 aq-human-http = { path = "../aq-human-http" }
