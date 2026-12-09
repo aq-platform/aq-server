@@ -233,6 +233,13 @@ fn decode_poll(body: &Value) -> Vec<aq_admission::startup::NativeOffer> {
 
 #[tokio::test]
 async fn phase_prepare_failure_keeps_a_sibling_task_eligible_for_execution() {
+    // Native control deliberately redacts internal errors on the wire. Retain
+    // the server's warning diagnostics when this regression fails in CI.
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .finish();
+    let _diagnostics = tracing::subscriber::set_default(subscriber);
     let f = Box::pin(terminal::prepared_terminal_over_http()).await;
     let state = &f.c.env.env.state;
     let pool = &f.c.env.env.pool;
@@ -282,8 +289,14 @@ async fn phase_prepare_failure_keeps_a_sibling_task_eligible_for_execution() {
             .body(Body::from(serde_json::to_vec(&poll).unwrap()))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         decode_poll(&serde_json::from_slice(&bytes).unwrap())
     };
     let sibling = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -313,6 +326,23 @@ async fn phase_prepare_failure_keeps_a_sibling_task_eligible_for_execution() {
     let first: (bool, String) = sqlx::query_as("SELECT a.holds_task,h.state->>'status' FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1")
         .bind(f.prepared.original.binding.attempt_id).fetch_one(pool).await.unwrap();
     assert_eq!(first, (true, "preparing".into()));
+
+    // Issuing the sibling's grant must leave the original preparation retryable.
+    // Its source inspection is available again, so the exact request can recover.
+    let (status, body) = call(&app, request(&f, Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let grants: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT attempt_id FROM profiled_phase_execution_grants ORDER BY attempt_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut expected = vec![
+        f.prepared.original.binding.attempt_id,
+        q.original.binding.attempt_id,
+    ];
+    expected.sort();
+    assert_eq!(grants, expected);
 }
 #[tokio::test]
 async fn actual_production_prepare_issues_once_and_replay_keeps_independent_execution_deadline() {

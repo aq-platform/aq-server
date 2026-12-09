@@ -139,6 +139,117 @@ fn names(listed: &Value) -> bool {
     listed.to_string().contains(&P.to_string())
 }
 
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn global_supervisor_discovers_deletes_and_replays_but_project_supervisor_is_refused() {
+    use crate::common::supervisor::{supervised, supervisor_token};
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let env = setup(false).await;
+    bind(&env).await;
+    let global = supervisor_token(&env.state, &env.pool, None).await;
+    let project = supervisor_token(&env.state, &env.pool, Some(P)).await;
+    let machine = aq_server::build_worker_router_with_owner_app(env.state.clone(), env.app.clone());
+    // aq-supervisor-host's aq_discover forwards to this endpoint with the
+    // supervisor credential, rather than using the owner's discovery list.
+    let response = machine
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/commands")
+                .header("authorization", format!("Bearer {global}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let discovery: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(discovery["principal"], "supervisor");
+    let command = discovery["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "project.delete")
+        .expect("global supervisor discovers project.delete");
+    assert_eq!(command["grant"], "project.admin");
+
+    let params = |revision| {
+        let mut body = delete_body(revision, "scratch project retired by global supervisor");
+        body["project_id"] = json!(P);
+        body
+    };
+    let enabled = supervised(&machine, &global, "project.delete", params(1)).await;
+    assert_eq!(blockers(&enabled), [("project_enabled".into(), vec![])]);
+    let disabled = supervised(
+        &machine,
+        &global,
+        "project.disable",
+        json!({"project_id":P,"operation_id":Uuid::new_v4(),"expected_revision":1}),
+    )
+    .await;
+    assert_eq!(disabled.0, StatusCode::OK, "{}", disabled.1);
+
+    let quiet = Quiet::seed(&env).await;
+    let busy = supervised(&machine, &global, "project.delete", params(2)).await;
+    assert_eq!(
+        blockers(&busy),
+        [
+            ("live_attempts".into(), vec![quiet.live.to_string()]),
+            ("held_attempts".into(), vec![quiet.held.to_string()]),
+            ("pending_deliveries".into(), vec![quiet.held.to_string()]),
+            ("open_operations".into(), vec![quiet.operation.to_string()]),
+        ]
+    );
+    quiet.decide(&env).await;
+    quiet.settle(&env).await;
+    // Even a quiet, disabled project cannot be deleted by a project supervisor.
+    for target in [P, Uuid::new_v4()] {
+        let mut request = params(2);
+        request["project_id"] = json!(target);
+        let refused = supervised(&machine, &project, "project.delete", request).await;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.1);
+        assert_eq!(refused.1["error"], "supervisor_refused");
+    }
+    let stale = supervised(&machine, &global, "project.delete", params(1)).await;
+    assert_eq!(stale.0, StatusCode::CONFLICT, "{}", stale.1);
+    assert_eq!(stale.1["message"], "project revision changed");
+
+    let request = params(2);
+    let deleted = supervised(&machine, &global, "project.delete", request.clone()).await;
+    assert_eq!(deleted.0, StatusCode::OK, "{}", deleted.1);
+    assert_eq!(deleted.1["disposition"], "deleted");
+    let actor: Uuid = sqlx::query_scalar("SELECT c.actor_id FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) WHERE i.project_id IS NULL")
+        .fetch_one(&env.pool).await.unwrap();
+    let audit = &deleted.1["deleted"];
+    assert_eq!(audit["by"], json!(owner_id(&env).await));
+    assert_eq!(audit["supervisor_actor_id"], json!(actor));
+    assert_eq!(audit["reason"], request["reason"]);
+    assert!(audit["at_ms"].is_i64());
+    let retained: Value =
+        sqlx::query_scalar("SELECT deleted FROM project_execution_bindings WHERE project_id=$1")
+            .bind(P)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(&retained, audit);
+    assert_eq!(
+        supervised(&machine, &global, "project.delete", request.clone()).await,
+        deleted,
+        "the global supervisor replays the exact deletion receipt"
+    );
+    let mut changed = request;
+    changed["reason"] = json!("changed reason");
+    let reused = supervised(&machine, &global, "project.delete", changed).await;
+    assert_eq!(reused.0, StatusCode::CONFLICT, "{}", reused.1);
+    assert_eq!(
+        reused.1["message"],
+        "operation ID reused with changed content"
+    );
+}
+
 #[tokio::test]
 async fn delete_names_its_blockers_until_the_project_is_disabled_and_quiet() {
     let env = setup(false).await;
