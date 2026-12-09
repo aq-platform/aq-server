@@ -1295,7 +1295,7 @@
                       "$ref": "#/components/schemas/HumanAdmissionWait"
                     },
                     {
-                      "$ref": "#/components/schemas/HumanNoCapableNode"
+                      "$ref": "#/components/schemas/HumanHarnessUnavailable"
                     },
                     {
                       "$ref": "#/components/schemas/HumanResultHoldReason"
@@ -2281,11 +2281,11 @@
         "required": ["code", "provider", "intelligence_class", "message"],
         "additionalProperties": false
       },
-      "HumanNoCapableNode": {
+      "HumanHarnessUnavailable": {
         "type": "object",
         "description": "No enrolled node with a current inventory advertises any of the harnesses required by the task's route.",
         "properties": {
-          "code": { "const": "no_capable_node" },
+          "code": { "const": "harness_unavailable" },
           "harnesses": {
             "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
             "items": { "type": "string", "minLength": 1, "maxLength": 128 }

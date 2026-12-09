@@ -456,12 +456,17 @@ impl<'a> PollDiagnostics<'a> {
         true
     }
 
-    // The durable handoff counter needs a fresh observation on each poll.
-    // Its diagnostic has already been emitted to the scheduling log.
-    fn counted_handoff(&self, task: Uuid) {
+    // Dispositions with their own retry policy must bypass the node's skip memo.
+    fn forget_skip_reason(&self, task: Uuid) {
         if let Ok(mut reasons) = self.reasons.lock() {
             reasons.remove(&task);
         }
+    }
+
+    fn harness_unavailable(&self, task: Uuid) {
+        self.record(Some(task), "route_all_excluded");
+        // Inventory owns the wake, so it must bypass the node's skip memo.
+        self.forget_skip_reason(task);
     }
 
     fn empty(&self) {
@@ -539,18 +544,24 @@ async fn refused_successor(
     }
     use aq_swarm_settings::admission;
     let codes = &decision.outcome.reason_codes;
-    let no_capable_node = codes.iter().any(|code| code == admission::NO_CAPABLE_NODE);
+    let harness_unavailable = codes
+        .iter()
+        .any(|code| code == admission::HARNESS_UNAVAILABLE);
     let waiting = admission::is_wait(codes);
-    if no_capable_node || waiting || unservable {
-        let reason = match route_refusal {
-            _ if no_capable_node => "route_all_excluded",
-            Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
-            Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
-            None if waiting => "admission_wait",
-            None => "route_unserved",
-        };
-        diagnostics.record(Some(decision.inputs.project.lineage.task_id), reason);
-        skipped.insert(decision.inputs.project.lineage.task_id);
+    if harness_unavailable || waiting || unservable {
+        let task = decision.inputs.project.lineage.task_id;
+        if harness_unavailable {
+            diagnostics.harness_unavailable(task);
+        } else {
+            let reason = match route_refusal {
+                Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
+                Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
+                None if waiting => "admission_wait",
+                None => "route_unserved",
+            };
+            diagnostics.record(Some(task), reason);
+        }
+        skipped.insert(task);
         return true;
     }
     let (None, Some(s)) = (&decision.outcome.resolved, successor) else {
@@ -559,7 +570,8 @@ async fn refused_successor(
     diagnostics.record(Some(s.task), "successor_selection_refused");
     let (pool, reasons) = (&state.store.pool, &decision.outcome.reason_codes);
     holds::selection_refused(pool, s, reasons, (state.clock)()).await;
-    diagnostics.counted_handoff(s.task);
+    // The durable handoff counter needs a fresh observation on each poll.
+    diagnostics.forget_skip_reason(s.task);
     skipped.insert(s.task)
 }
 /// The route reason selection refused a routed task for: no candidate can serve its route
@@ -979,6 +991,39 @@ async fn offers(
                 };
                 let next = ready.next_cursor.clone();
                 rotation::advance(policy.project_id, cursor.as_deref(), next.clone());
+                // Spec 0011 §4, before any context read: a task's route, or its wait for one.
+                let placements =
+                    on_heap(|| crate::routing::placements(state, &record, &ready.items));
+                let placements = placements.await?;
+                // A parked route stays out of admission until a matching
+                // inventory commits or the task's harness requirement changes.
+                let routed: Vec<_> = placements
+                    .iter()
+                    .filter_map(|(&task, placement)| {
+                        matches!(placement, Placement::Routed(_)).then_some(task)
+                    })
+                    .collect();
+                if !routed.is_empty() {
+                    use aq_swarm_settings::admission;
+                    let parked = admission::parked_harnesses(&state.store.pool, &routed)
+                        .await
+                        .map_err(db)?;
+                    ready.items.retain(|item| {
+                        let task = &item.revision.task_id;
+                        let (Some(parked), Some(Placement::Routed(route))) =
+                            (parked.get(task), placements.get(task))
+                        else {
+                            return true;
+                        };
+                        route.limits().balancing.is_none_or(|policy| {
+                            !policy.valid()
+                                || !admission::same_harness_requirement(
+                                    parked,
+                                    &policy.required_harnesses,
+                                )
+                        })
+                    });
+                }
                 for candidate in &mut ready.items {
                     if !aq_machine_control::launch::eligible(
                         &state.store.pool,
@@ -993,10 +1038,6 @@ async fn offers(
                         skipped.insert(candidate.revision.task_id);
                     }
                 }
-                // Spec 0011 §4, before any context read: a task's route, or its wait for one.
-                let placements =
-                    on_heap(|| crate::routing::placements(state, &record, &ready.items));
-                let placements = placements.await?;
                 // Spec 0014 §5.5, §5.2: a task whose effective role is disabled
                 // or missing, or whose level has no document, gets no offer.
                 let nodes = ready.items.iter().map(|c| {
@@ -1180,8 +1221,30 @@ async fn offers(
                 continue;
             }
         };
-        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
         let route = route.as_ref();
+        if let Some(route) = route
+            && let Some(policy) = route.limits().balancing
+            && policy.valid()
+            && !policy.required_harnesses.is_empty()
+            && !snapshot
+                .harnesses
+                .iter()
+                .any(|h| policy.required_harnesses.contains(&h.harness))
+            && aq_swarm_settings::admission::park_unadvertised_route(
+                &state.store.pool,
+                task.task_id,
+                &route.c.to_string(),
+                &policy.required_harnesses,
+                now(state)? as i64,
+            )
+            .await
+            .map_err(db)?
+        {
+            diagnostics.harness_unavailable(task.task_id);
+            skipped.insert(task.task_id);
+            continue;
+        }
+        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
         let replacement = assessment.replacement().cloned();
         // R6: a successor's hold is recorded against the attempt count read before its refusal.
         let successor = match &replacement {
@@ -1483,7 +1546,7 @@ async fn offers(
                         && let Some(s) = successor
                     {
                         holds::skipped(&state.store.pool, s, reason.code(), (state.clock)()).await;
-                        diagnostics.counted_handoff(s.task);
+                        diagnostics.forget_skip_reason(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;
@@ -1500,7 +1563,7 @@ async fn offers(
                     let why = format!("successor export refused: {error:?}");
                     if let Some(s) = successor {
                         holds::skipped(&state.store.pool, s, &why, (state.clock)()).await;
-                        diagnostics.counted_handoff(s.task);
+                        diagnostics.forget_skip_reason(s.task);
                     }
                     skipped.insert(task.task_id);
                     continue;

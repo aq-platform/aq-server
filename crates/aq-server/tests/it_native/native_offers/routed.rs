@@ -695,7 +695,7 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
 /// reports that no node advertises the harnesses the route requires.
 #[tokio::test]
 async fn provider_capacity_honors_a_current_owner_harness_route() {
-    use aq_swarm_settings::admission::{CEILING, NO_CAPABLE_NODE};
+    use aq_swarm_settings::admission::{CEILING, HARNESS_UNAVAILABLE};
 
     let owner = |harnesses: &[&str]| json!({"c":"standard-high","h":harnesses,"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
     let c = two_provider_capacity_case().await;
@@ -738,10 +738,33 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
         "{missing}"
     );
     let reason = &missing["data"]["readiness"]["reasons"][0];
-    assert_eq!(reason["code"], NO_CAPABLE_NODE);
+    assert_eq!(reason["code"], HARNESS_UNAVAILABLE);
     assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
     assert_eq!(read(&capacity).await["candidate_count"], 0);
     assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
+
+    let wait = async || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT observed_at_ms,expires_at_ms FROM swarm_waiting WHERE task_id=$1",
+        )
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let parked = wait().await;
+    assert_eq!(parked.1, i64::MAX);
+    for _ in 0..3 {
+        c.request.operation_id = Uuid::new_v4();
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(offered(&body).is_empty(), "{body}");
+        assembled(&c).await;
+        assert_eq!(wait().await, parked);
+        let polled = decisions();
+        assert!(!polled.is_empty(), "the scheduler ran");
+        assert!(polled.iter().all(|(id, _)| *id != Some(task)), "{polled:?}");
+    }
 
     *c.metadata.lock().unwrap() = json!({"aq:route": owner(&[roles::HARNESS])});
     c.request.operation_id = Uuid::new_v4();
@@ -764,6 +787,97 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
             .await
             .unwrap();
     assert!(!wait, "placement clears the previous capacity wait");
+}
+
+#[tokio::test]
+async fn routed_harness_wait_wakes_when_enrolled_node_advertises_harness() {
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (pool, node, task) = (&c.env.env.pool, c.env.env.node, c.env.lineage.task_id);
+    let expected = vec![roles::HARNESS.to_owned()];
+    let route = json!({"c":"standard-high","h":expected,"p":[],"pf":[],"l":null,"i":"any","d":null,"s":"owner","n":1});
+    *c.metadata.lock().unwrap() = json!({"aq:route": route});
+
+    let read_inventory = "SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1";
+    let inventory: Value = sqlx::query_scalar(read_inventory)
+        .bind(node)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut unrelated = inventory.clone();
+    unrelated["harnesses"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|h| h["harness"] != roles::HARNESS);
+    let advertise = async |snapshot: &Value| {
+        sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+            .bind(node)
+            .bind(snapshot)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let mut empty = inventory.clone();
+    empty["harnesses"] = json!([]);
+    advertise(&empty).await;
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    let parked = async || {
+        aq_swarm_settings::admission::parked_harnesses(pool, &[task])
+            .await
+            .unwrap()
+    };
+    assert_eq!(parked().await.get(&task), Some(&expected));
+
+    advertise(&unrelated).await;
+    assert_eq!(
+        parked().await.get(&task),
+        Some(&expected),
+        "unrelated inventory leaves the task parked"
+    );
+
+    // Enrollment: a new node's first inventory advertises the harness.
+    let enrolled = crate::common::sealed::node(pool).await;
+    sqlx::query("INSERT INTO intelligence_node_snapshots(node_id,boot_id,sequence,revision,snapshot) VALUES($1,$2,1,1,$3)")
+        .bind(enrolled).bind(Uuid::new_v4()).bind(&inventory)
+        .execute(pool).await.unwrap();
+    assert!(
+        parked().await.is_empty(),
+        "a newly enrolled node's matching inventory wakes the task at commit"
+    );
+    // Woken, the task is evaluated again. This node cannot serve it, but the
+    // enrolled node can, so it is not parked again.
+    decisions();
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&c).await;
+    let polled = decisions();
+    assert!(polled.iter().any(|(id, _)| *id == Some(task)), "{polled:?}");
+    assert!(parked().await.is_empty(), "{polled:?}");
+    // Once the enrolled node is revoked no node advertises the harness again.
+    sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
+        .bind(enrolled)
+        .execute(pool)
+        .await
+        .unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert_eq!(parked().await.get(&task), Some(&expected));
+
+    // A capability update of an enrolled node wakes the task and admits it.
+    advertise(&inventory).await;
+    assert!(
+        parked().await.is_empty(),
+        "matching inventory wakes the task at commit"
+    );
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "fixture-a", "model-a").await;
 }
 
 #[tokio::test]
