@@ -6,7 +6,8 @@ use crate::{
 use aq_agent_grants::{
     AuditCaller, AuditDecision, AuditEntry, Decision, Grant, Refusal, RefusalCode, Scope,
 };
-use aq_settings::{Actor, Caller, Error, Service, transport};
+use aq_settings::{Actor, Backends, Caller, Error, Pattern, Service, transport};
+use aq_swarm_settings::providers::Provider;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -16,6 +17,7 @@ use axum::{
     routing::get,
 };
 use serde_json::json;
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 pub(crate) fn admin_routes() -> Router<AppState> {
@@ -142,6 +144,39 @@ async fn supervisor_actor(
     })
 }
 
+/// Every store backend, in one catalog (design §8.1).
+static CATALOG: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
+    aq_settings::join(&[
+        aq_role_settings::settings_backend::catalog(),
+        aq_swarm_settings::settings_backend::SWARM_PATTERNS,
+        aq_swarm_settings::settings_backend::PROVIDER_PATTERNS,
+        aq_manual_sessions::settings_backend::PATTERNS,
+        crate::notifications::settings_backend::PATTERNS,
+    ])
+});
+
+fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
+    let pool = &state.store.pool;
+    Backends::new(
+        &CATALOG,
+        vec![
+            Box::new(aq_role_settings::settings_backend::RoleStore::new(
+                pool,
+                crate::project_bindings::role_references,
+            )),
+            Box::new(aq_swarm_settings::settings_backend::Swarm::new(pool)),
+            Box::new(aq_swarm_settings::settings_backend::Providers::new(
+                pool,
+                available.to_vec(),
+            )),
+            Box::new(aq_manual_sessions::settings_backend::Workers::new(pool)),
+            Box::new(crate::notifications::settings_backend::Routes::new(
+                state.store.notification_pool.clone(),
+            )),
+        ],
+    )
+}
+
 async fn run(
     state: &AppState,
     actor: Actor,
@@ -154,20 +189,16 @@ async fn run(
         .ok()
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
-    let service = Service::new(
-        pool,
-        aq_role_settings::settings_backend::RoleStore::new(
-            pool,
-            crate::project_bindings::role_references,
-        ),
-    );
-    let response = match request {
-        Ok(request) => {
+    let available = crate::swarm_settings::available(state).await;
+    let service = Service::new(pool, backends(state, available.as_deref().unwrap_or(&[])));
+    let response = match (request, available) {
+        (Ok(request), Ok(_)) => {
             request
                 .run(&service, actor, (state.clock)().timestamp_millis())
                 .await
         }
-        Err(error) => Err(error),
+        (Err(error), _) => Err(error),
+        (_, Err(_)) => Err(Error::Internal),
     };
     let grant = if command == transport::SET {
         "settings.admin"
