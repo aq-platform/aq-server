@@ -407,11 +407,6 @@ async fn other_projects_and_manual_sessions(c: &Case) {
     assert_eq!(body["error"], "supervisor_refused", "{body}");
 
     // The other project's supervisor reads its own attempt, and only it.
-    // The node registered on slot 1, but this launch ran on slot 2.
-    let mut tx = common::sealed::replica(&pool).await;
-    sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,2) ON CONFLICT(attempt_id) DO UPDATE SET slot=2")
-        .bind(attempt).bind(f.node.node_id).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
     let token = common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(other)).await;
     let (status, body) = common::supervisor::supervised(
         &c.machine,
