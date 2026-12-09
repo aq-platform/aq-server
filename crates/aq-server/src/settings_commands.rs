@@ -156,7 +156,7 @@ async fn run(
     let pool = &state.store.pool;
     let service = Service::new(
         pool,
-        aq_role_settings::settings_backend::Documents::new(
+        aq_role_settings::settings_backend::RoleStore::new(
             pool,
             crate::project_bindings::role_references,
         ),
@@ -199,6 +199,13 @@ async fn run(
         Ok(value) => {
             if command == transport::SET && value["replayed"] == false {
                 crate::routing::author(state).await;
+                // The same playbook authoring an owner route save starts.
+                if let Some(path) = value["unit"]
+                    .as_str()
+                    .and_then(aq_role_settings::settings_backend::owner_path)
+                {
+                    aq_playbook_authoring::author_saved(state, path).await;
+                }
             }
             ([("Cache-Control", "no-store")], Json(value)).into_response()
         }

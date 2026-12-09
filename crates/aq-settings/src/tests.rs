@@ -116,3 +116,66 @@ fn a_field_merge_preserves_other_values_and_checks_every_changed_field() {
         Class::OwnerWrite
     );
 }
+
+#[test]
+fn keys_resolve_to_their_unit_and_field() {
+    const PATTERNS: &[Pattern] = &[
+        Pattern {
+            key: "global.roles",
+            shape: Shape::Collection,
+            fields: false,
+            class: Class::Global,
+            value_type: "markdown_document",
+            summary: "",
+            grammar: "",
+            replaces: None,
+        },
+        Pattern {
+            key: "global.supervisor_limits",
+            shape: Shape::Unit,
+            fields: true,
+            class: Class::Global,
+            value_type: "object",
+            summary: "",
+            grammar: "",
+            replaces: None,
+        },
+    ];
+    let role = resolve(PATTERNS, "global.roles.developer").unwrap();
+    assert_eq!(
+        (role.key, role.id, role.field),
+        ("global.roles.developer", "developer", None)
+    );
+    for key in [
+        "global.roles",
+        "global.roles.developer.field",
+        "global.supervisor_limits_other",
+        "global.supervisor",
+    ] {
+        assert!(resolve(PATTERNS, key).is_none(), "{key}");
+    }
+    let unit = resolve(PATTERNS, "global.supervisor_limits").unwrap();
+    assert_eq!((unit.key, unit.field), ("global.supervisor_limits", None));
+    let field = resolve(PATTERNS, "global.supervisor_limits.nested.first").unwrap();
+    assert_eq!(
+        (field.key, field.field),
+        ("global.supervisor_limits", Some("nested.first"))
+    );
+    let value = json!({"nested": {"first": 1}, "flag": null});
+    assert_eq!(field_value(&value, "nested.first"), Some(&json!(1)));
+    assert_eq!(field_value(&value, "flag"), Some(&Value::Null));
+    assert_eq!(field_value(&value, "nested.missing"), None);
+    let mut fields = Vec::new();
+    collect_fields("global.supervisor_limits", &value, &mut fields);
+    assert_eq!(
+        fields,
+        [
+            ("global.supervisor_limits.flag".to_owned(), "nullable"),
+            ("global.supervisor_limits.nested".to_owned(), "object"),
+            (
+                "global.supervisor_limits.nested.first".to_owned(),
+                "integer"
+            ),
+        ]
+    );
+}

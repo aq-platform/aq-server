@@ -1,16 +1,17 @@
 //! Settings values use the same revision fence, idempotency and validation as HTTP.
 use super::*;
 
+/// A legacy `settings.<group>.show/set` pair. Each names its replacement key.
 macro_rules! group {
-    ($name:literal, $path:literal, $field:literal, $type:literal) => {
+    ($name:literal, $path:literal, $field:literal, $type:literal, $key:literal) => {
         [
-            owner(
+            replaced(owner(
                 concat!("settings.", $name, ".show"),
                 "dashboard.read",
                 concat!("Read Settings ", $path, " and its revision (owner or global supervisor)"),
                 concat!("/api/settings/", $path),
-            ),
-            with_method(
+            ), "settings.get", $key),
+            replaced(with_method(
                 owner_write(
                     concat!("settings.", $name, ".set"),
                     "intelligence.admin",
@@ -30,9 +31,14 @@ macro_rules! group {
                     ),
                 ),
                 "PUT",
-            ),
+            ), "settings.set", $key),
         ]
     };
+}
+
+const fn replaced(mut command: CommandSpec, by: &'static str, key: &'static str) -> CommandSpec {
+    command.replaced_by = Some(ReplacedBy { command: by, key });
+    command
 }
 
 const SET: &str = r#"{"type":"object","additionalProperties":false,"required":["key","value","expected_revision","operation_id"],"properties":{"key":{"type":"string","minLength":1},"value":{},"expected_revision":{"type":"string","pattern":"^(0|[1-9][0-9]{0,18})$","description":"Revision returned by settings.get, or 0 to create a collection member"},"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":1024}}}"#;
@@ -50,43 +56,85 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             "selection_defaults",
             "selection-defaults",
             "selection_defaults",
-            "object"
+            "object",
+            "global.selection_defaults"
         ),
-        group!("profiles.limits", "profiles/limits", "limits", "object"),
-        group!("routing_document", "routing-document", "markdown", "string"),
+        group!(
+            "profiles.limits",
+            "profiles/limits",
+            "limits",
+            "object",
+            "global.store_limits"
+        ),
+        group!(
+            "routing_document",
+            "routing-document",
+            "markdown",
+            "string",
+            "global.documents.routing"
+        ),
         group!(
             "observation_limits",
             "observation-limits",
             "limits",
-            "object"
+            "object",
+            "global.observation_limits"
         ),
-        group!("node_limits", "node-limits", "limits", "object"),
-        group!("authoring_limits", "authoring-limits", "limits", "object"),
+        group!(
+            "node_limits",
+            "node-limits",
+            "limits",
+            "object",
+            "global.node_limits"
+        ),
+        group!(
+            "authoring_limits",
+            "authoring-limits",
+            "limits",
+            "object",
+            "global.authoring_limits"
+        ),
         group!(
             "source_retention_limits",
             "source-retention-limits",
             "limits",
-            "object"
+            "object",
+            "global.source_retention_limits"
         ),
         group!(
             "supervisor_document",
             "supervisor-document",
             "markdown",
-            "string"
+            "string",
+            "global.documents.project_supervisor"
         ),
         group!(
             "delivery_document",
             "delivery-document",
             "markdown",
-            "string"
+            "string",
+            "global.documents.delivery"
         ),
-        group!("delivery_limits", "delivery-limits", "limits", "object"),
-        group!("supervisor_limits", "supervisor-limits", "limits", "object"),
+        group!(
+            "delivery_limits",
+            "delivery-limits",
+            "limits",
+            "object",
+            "global.delivery_limits"
+        ),
+        group!(
+            "supervisor_limits",
+            "supervisor-limits",
+            "limits",
+            "object",
+            "global.supervisor_limits"
+        ),
         group!(
             "global_supervisor_document",
             "global-supervisor-document",
             "markdown",
-            "string"
+            "string",
+            "global.documents.global_supervisor"
         ),
     ]
     .concat();
