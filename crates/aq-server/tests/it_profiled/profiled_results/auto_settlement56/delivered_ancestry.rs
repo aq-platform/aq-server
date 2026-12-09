@@ -1345,10 +1345,6 @@ async fn certified_ancestry_settles_an_unissued_first_retry_after_external_merge
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }
 
-<<<<<<< HEAD
-#[path = "delivered_ancestry/external_settlement.rs"]
-mod external_settlement;
-=======
 #[tokio::test]
 async fn external_merge_keeps_the_admitted_first_push_fence_after_an_uncertain_answer() {
     let held = Box::pin(granted()).await;
@@ -1372,7 +1368,8 @@ async fn external_merge_keeps_the_admitted_first_push_fence_after_an_uncertain_a
     assert!(held.git.operations().is_empty());
 }
 
->>>>>>> refs/remotes/central/main
+#[path = "delivered_ancestry/external_settlement.rs"]
+mod external_settlement;
 #[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
 #[path = "delivered_ancestry/squash.rs"]

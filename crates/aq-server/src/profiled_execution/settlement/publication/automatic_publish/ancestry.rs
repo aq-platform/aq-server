@@ -16,11 +16,8 @@ use serde::{Deserialize, Serialize};
 
 mod external;
 mod granted;
-<<<<<<< HEAD
-pub(crate) use external::settle_external;
-=======
 mod retained;
->>>>>>> refs/remotes/central/main
+pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
 pub(crate) use granted::fence_recovery_settlement;
 #[cfg(feature = "supervisor_full_access")]
@@ -113,7 +110,6 @@ fn bound(r: &results::RecordedResult, s: &Subject<'_>, o: &Observation) -> Resul
     }
 }
 
-<<<<<<< HEAD
 async fn requires_human_review(
     tx: &mut sqlx::PgConnection,
     r: &results::RecordedResult,
@@ -129,7 +125,8 @@ async fn requires_human_review(
     .fetch_one(tx)
     .await
     .map_err(db)
-=======
+}
+
 /// Why a delivery receipt does not name the exact current result: the first
 /// precondition that differs, with the expected and the supplied value. An
 /// attempt's assignment generation is readable with `attempt.show` and in
@@ -179,7 +176,6 @@ async fn lock_operation(
         .await
         .map_err(db)?;
     Ok(())
->>>>>>> refs/remotes/central/main
 }
 
 async fn latest(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, scope: &Scope) -> Result<MainSync> {
@@ -200,11 +196,16 @@ async fn verify(
     if !ci::passed(&o.commands) {
         return Ok(Verdict::Held(CI_FAILED, Value::Null));
     }
-<<<<<<< HEAD
-    verify_history(state, base, git, &o.original_head, &o.published_head).await
-=======
     verify_change(state, patch_base, git, o).await
->>>>>>> refs/remotes/central/main
+}
+
+async fn verify_change(
+    state: &AppState,
+    patch_base: Option<&str>,
+    git: &GitTarget,
+    o: &Observation,
+) -> Result<Verdict> {
+    verify_history(state, patch_base, git, &o.original_head, &o.published_head).await
 }
 
 async fn verify_history(
@@ -230,24 +231,22 @@ async fn verify_history(
             ));
         }
     }
-<<<<<<< HEAD
-    verify_survival(
-        socket,
-        git,
-        base,
-        original_head,
-        original_head,
-        published_head,
-    )
-    .await
-=======
     match patch_base {
-        Some(base) => verify_survival(socket, git, base, o, &o.original_head).await,
+        Some(base) => {
+            verify_survival(
+                socket,
+                git,
+                base,
+                original_head,
+                original_head,
+                published_head,
+            )
+            .await
+        }
         None => Ok(Verdict::Delivered {
             patches: Value::Null,
         }),
     }
->>>>>>> refs/remotes/central/main
 }
 
 /// Judge the original patch against the edits since its integration commit.
@@ -354,19 +353,11 @@ pub(crate) async fn verify_delivered_change(
             ));
         }
     }
-    let o = Observation {
-        operation_id: Uuid::nil(),
-        attempt_id: Uuid::nil(),
-        assignment_generation: 0,
-        original_head: head.into(),
-        published_head: published.into(),
-        commands: Vec::new(),
-    };
     // Main fast-forwarded to the delivered head itself: nothing came later.
     let verdict = if head == published {
-        verify_survival(socket, git, base, &o, head).await?
+        verify_survival(socket, git, base, head, head, published).await?
     } else {
-        verify_change(state, Some(base), git, &o).await?
+        verify_history(state, Some(base), git, head, published).await?
     };
     Ok(match verdict {
         Verdict::Delivered { patches } => Ok(patches),

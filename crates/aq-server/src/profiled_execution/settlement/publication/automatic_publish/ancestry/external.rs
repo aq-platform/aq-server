@@ -83,7 +83,7 @@ pub(crate) async fn settle_external(
     };
     let patches = match verify_history(
         &state,
-        &frozen.base,
+        Some(&frozen.base),
         &frozen.git,
         &frozen.original_head,
         &q.published_head,
@@ -280,7 +280,7 @@ async fn admit(
             let (operation, source) = crate::source_retention::first_confirmed_locked(tx, &r)
                 .await?
                 .ok_or_else(|| refused("retained_source_missing"))?;
-            let (state, evidence) = delivery_row(tx, attempt, operation)
+            let (state, evidence) = retained::publication_row(tx, attempt, operation)
                 .await?
                 .filter(|(state, _)| matches!(state.as_str(), "indeterminate" | "unpublished"))
                 .ok_or_else(|| refused("publication_state_ineligible"))?;
@@ -312,6 +312,9 @@ async fn admit(
     }
     .ok_or_else(|| refused("publication_target_missing"))?;
     let scope = Scope::new(project, git.repository_id, git.binding_generation, &target);
+    main_sync::lock_scope(tx, &scope)
+        .await
+        .map_err(|_| unavailable())?;
     let sync = main_sync::latest(&mut **tx, &scope)
         .await
         .map_err(|_| unavailable())?

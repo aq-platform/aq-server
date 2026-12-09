@@ -197,6 +197,96 @@
     {
       "cli": [
         "attempt",
+        "settle-external"
+      ],
+      "grant": "attempt.settle_external",
+      "kind": "mutation",
+      "name": "attempt.settle_external",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:113f779dbfd25a933b8e1a791abc97b333992c836a57c5601821baa636d84afb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "published_head",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/execution/attempts/{id}/external-settlement"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:113f779dbfd25a933b8e1a791abc97b333992c836a57c5601821baa636d84afb",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "operation_id",
+              "published_head",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/execution/attempts/{id}/external-settlement"
+          }
+        }
+      },
+      "summary": "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "attempt",
         "show"
       ],
       "grant": "dashboard.read",
