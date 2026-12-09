@@ -47,12 +47,12 @@ impl Delivery {
 /// default branch onboarding recorded for the binding's repository. `None`
 /// when onboarding recorded neither.
 pub async fn onboarded_target(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     git: GitTarget,
 ) -> Result<Option<DeliveryTarget>, sqlx::Error> {
     let Some(state) = crate::repository_onboarding::delivery_state(
-        pool,
+        db,
         project,
         git.repository_id,
         git.binding_generation,

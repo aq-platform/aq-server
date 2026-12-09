@@ -68,6 +68,31 @@ class Selection(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual(classify(paths), expected)
 
+    def test_main_runs_only_what_the_queue_run_on_the_same_commit_left(self):
+        module = runpy.run_path(SCRIPT)
+        left, full_only = module["queue_left"], module["FULL_ONLY"]
+        sha = "a" * 40
+        run = {"head_sha": sha, "event": "merge_group", "conclusion": "success",
+               "path": ".github/workflows/ci.yml"}
+        def jobs(images, rust="success"):
+            return [*({"name": name, "conclusion": images} for name in sorted(full_only)),
+                    {"name": "tests (shard 3/6)", "conclusion": rust}]
+        self.assertEqual(left(sha, run, jobs("success")), set())
+        # The queue skipped only the image and lifecycle exercises: main runs those.
+        self.assertEqual(left(sha, run, jobs("skipped")), full_only)
+        for change in [{"head_sha": "b" * 40}, {"event": "pull_request"}, {"conclusion": "failure"},
+                       {"path": ".github/workflows/other.yml"}]:
+            self.assertIsNone(left(sha, {**run, **change}, jobs("success")))
+        # Anything else skipped, failed or absent proves nothing: main runs everything.
+        self.assertIsNone(left(sha, run, jobs("skipped", rust="skipped")))
+        self.assertIsNone(left(sha, run, jobs("success", rust="skipped")))
+        self.assertIsNone(left(sha, run, jobs("failure")))
+        self.assertIsNone(left(sha, run, jobs("success")[1:]))
+        self.assertIsNone(left(sha, run, [{**jobs("skipped")[0], "conclusion": "success"}, *jobs("skipped")[1:]]))
+        # Without a token nothing is asked and nothing is skipped.
+        os.environ.pop("GH_TOKEN", None)
+        self.assertIsNone(module["queue_run_left"](sha))
+
     def test_queue_predecessor_and_deleted_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -77,7 +102,7 @@ class Selection(unittest.TestCase):
                 output = root / ".git/ci-output"
                 output.write_text("")
                 env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output),
-                           BASE_SHA=base, BASE_BRANCH="main")
+                           BASE_SHA=base, BASE_BRANCH="main", GH_TOKEN="")
                 subprocess.run([sys.executable, SCRIPT], cwd=root, env=env, check=True, stdout=subprocess.PIPE)
                 return output.read_text().splitlines()[0]
             git("init", "-q")
