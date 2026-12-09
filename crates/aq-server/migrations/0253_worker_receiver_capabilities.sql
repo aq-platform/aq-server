@@ -28,4 +28,4 @@ UPDATE worker_diagnostic_jobs SET status='completed', receiver_id=NULL,
 ALTER TABLE held_slot_diagnostics ADD COLUMN receiver_id text;
 UPDATE held_slot_diagnostics SET receiver_id='legacy' WHERE dispatched_at_ms IS NOT NULL;
 
-UPDATE meta SET value='251' WHERE key='state_format_version';
+UPDATE meta SET value='253' WHERE key='state_format_version';
