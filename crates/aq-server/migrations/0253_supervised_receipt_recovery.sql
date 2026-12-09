@@ -23,4 +23,4 @@ CREATE TABLE worker_receipt_recoveries (
 );
 CREATE UNIQUE INDEX worker_receipt_recoveries_active ON worker_receipt_recoveries(node_id)
     WHERE unavailable_reason IS NULL AND result IS NULL;
-UPDATE meta SET value='251' WHERE key='state_format_version';
+UPDATE meta SET value='253' WHERE key='state_format_version';
