@@ -85,7 +85,7 @@ pub async fn observe_overlap(
     })
 }
 
-async fn protected_checks(
+pub async fn protected_checks(
     forge: &GitHubApp,
     target: &DeliveryTarget,
     main: &str,

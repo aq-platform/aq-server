@@ -286,3 +286,63 @@ async fn verify_survival(
         patches: json!({"original_sha256":original.sha256,"later_sha256":later.map(|p| p.sha256).unwrap_or_default()}),
     })
 }
+
+/// Task 98fd1031: whether the independently delivered change `base..head`
+/// reached `published` main and survived the edits after it, with the same
+/// central Git reads and survival judgement as an ancestry receipt. The base
+/// must be a strict ancestor of the head, so the change is a real range of
+/// the bound repository's history. `Err((reason, detail))`: it did not, or it
+/// cannot be verified; nothing is recorded.
+pub(crate) async fn verify_delivered_change(
+    state: &AppState,
+    git: &GitTarget,
+    (base, head, published): (&str, &str, &str),
+) -> Result<std::result::Result<Value, (&'static str, Value)>> {
+    let socket = &state
+        .source_retention
+        .as_ref()
+        .ok_or_else(|| AppError::UpdatesUnavailable("central Git is not configured".into()))?
+        .config
+        .git_socket;
+    match main_sync::commit_contains(socket, git, base, head).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Err((
+                UNVERIFIABLE,
+                json!("the delivered base is not an ancestor of the delivered head"),
+            )));
+        }
+        Err(_) => {
+            return Err(AppError::UpdatesUnavailable(
+                "central Git could not verify the delivered change's ancestry".into(),
+            ));
+        }
+    }
+    let o = Observation {
+        operation_id: Uuid::nil(),
+        attempt_id: Uuid::nil(),
+        assignment_generation: 0,
+        original_head: head.into(),
+        published_head: published.into(),
+        commands: Vec::new(),
+    };
+    // Main fast-forwarded to the delivered head itself: nothing came later.
+    let verdict = if head == published {
+        verify_survival(socket, git, base, &o, head).await?
+    } else {
+        verify_change(state, Some(base), git, &o).await?
+    };
+    Ok(match verdict {
+        Verdict::Delivered { patches } => Ok(patches),
+        Verdict::Held(reason, detail) => Err((reason, detail)),
+    })
+}
+
+/// The protected main scope of `r`'s project binding, read under its lock.
+pub(crate) async fn delivery_scope_locked(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    r: &results::RecordedResult,
+) -> Result<Scope> {
+    granted::locked_scope(state, tx, r, r.spec.lifecycle.project_id).await
+}

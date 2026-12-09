@@ -372,6 +372,10 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap" => {
             const { &[req("repository_id", UUID)] }
         }
+        // profiled_execution/human_results/independent.rs::inspect (no query)
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent" => {
+            NONE
+        }
         // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
             const {
