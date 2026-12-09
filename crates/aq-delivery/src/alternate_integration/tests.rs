@@ -25,6 +25,7 @@ const EDITED: &str = "one\nTwo, again\nthree\nfour\nfive\nsix\nseven\neight\nnin
 /// The forge: commit association, protection and check reads only.
 struct Forge {
     listed: Vec<CommitPullRequest>,
+    prior_task_head: Option<String>,
     protected: bool,
     pull_ci: ChecksState,
     main_ci: ChecksState,
@@ -36,6 +37,7 @@ impl Forge {
     fn new(listed: Vec<CommitPullRequest>, main: &str) -> Self {
         Self {
             listed,
+            prior_task_head: None,
             protected: true,
             pull_ci: ChecksState::Passed,
             main_ci: ChecksState::Passed,
@@ -120,11 +122,14 @@ impl GitHubAdapter for Forge {
     async fn merged_task_pull_request(
         &self,
         _: &GitHubRepository,
-        _: &str,
+        branch: &str,
         _: &str,
     ) -> GitHubResult<Option<TaskPullRequest>> {
-        // The task branch itself was never merged.
-        Ok(None)
+        Ok(self.prior_task_head.as_ref().map(|head| TaskPullRequest {
+            pull_request: pull(442, branch, head, head).pull_request,
+            head_branch: branch.into(),
+            merge_sha: Some(head.clone()),
+        }))
     }
     async fn commit_pull_requests(
         &self,
@@ -242,6 +247,48 @@ fn pr438() -> Pr438 {
         verify,
         merge,
     }
+}
+
+#[tokio::test]
+async fn an_earlier_merged_task_pr_does_not_hide_the_retained_integration() {
+    let c = pr438();
+    let id = identity(ORIGINAL, &c.retained);
+    let mut forge = Forge::new(
+        vec![pull(557, "recover/later", &c.verify, &c.merge)],
+        &c.merge,
+    );
+    forge.prior_task_head = Some(c.initial.clone());
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let candidate =
+        reviewed_revision::observe(&delivery, &target(), &id, &c.initial, &c.merge, &c.repo)
+            .await
+            .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 557);
+    assert_eq!(candidate.evidence["retained_head"], c.retained);
+}
+
+#[tokio::test]
+async fn a_task_pr_from_before_the_attempt_base_cannot_hide_a_recovery_pr() {
+    let repo = Repo::new();
+    repo.write("file.rs", FILE).commit();
+    let earlier = repo
+        .on("original-task")
+        .write("earlier.rs", "earlier\n")
+        .commit();
+    let base = repo.switch("main").write("base.rs", "base\n").commit();
+    let retained = repo.on("recover").write("file.rs", CHANGED).commit();
+    repo.switch("main");
+    repo.merge("original-task");
+    let main = repo.merge("recover");
+    let mut forge = Forge::new(vec![pull(564, "recover", &retained, &main)], &main);
+    forge.prior_task_head = Some(earlier);
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let id = identity(ORIGINAL, &retained);
+    let candidate = reviewed_revision::observe(&delivery, &target(), &id, &base, &main, &repo)
+        .await
+        .unwrap();
+    assert_eq!(candidate.evidence["pull_request"], 564);
+    assert_eq!(candidate.evidence["retained_head"], retained);
 }
 
 #[tokio::test]
