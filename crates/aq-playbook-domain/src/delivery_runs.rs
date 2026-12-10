@@ -86,6 +86,7 @@ pub enum MergeReadiness {
     Proceed,
     PendingEvidence,
     AlreadyDelivered,
+    Held(&'static str),
 }
 
 /// What the delivery commands need of the server besides the recorded results.
@@ -413,7 +414,19 @@ impl DeliveryRuns<'_> {
                 None
             };
             let merge = if command == "pull_request.merge" {
-                self.operations.merge_readiness(db, &origin).await?
+                if let Some(number) = request["pull_request"].as_u64()
+                    && aq_delivery::pull_request_interventions::enqueue_blocked(
+                        db,
+                        project,
+                        number,
+                        origin.task_id,
+                    )
+                    .await?
+                {
+                    MergeReadiness::Held("supervisor_dequeued")
+                } else {
+                    self.operations.merge_readiness(db, &origin).await?
+                }
             } else {
                 MergeReadiness::Proceed
             };
@@ -426,6 +439,25 @@ impl DeliveryRuns<'_> {
             match merge {
                 MergeReadiness::Proceed => {}
                 MergeReadiness::PendingEvidence => return Ok(None),
+                MergeReadiness::Held(reason) => {
+                    delivery_decisions::record(
+                        db,
+                        &delivery_decisions::Decision {
+                            task: origin.task_id,
+                            result: origin.result_id,
+                            decision: "held",
+                            reason: Some(reason),
+                            detail: None,
+                            update_from_main: None,
+                        },
+                        now,
+                    )
+                    .await?;
+                    return Ok(Some(Completion {
+                        diagnostic: Some(reason),
+                        ..Completion::new("not_mergeable", json!({}))
+                    }));
+                }
                 MergeReadiness::AlreadyDelivered => {
                     return Ok(Some(Completion::new("merged", json!({}))));
                 }

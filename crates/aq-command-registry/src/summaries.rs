@@ -81,7 +81,7 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
         "task.retry" => {
-            "Release a settled attempt for replacement; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
+            "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }
         "task.needs.set" => {
             "Set or clear a task’s environment capabilities before admission or after stopped work is reconciled"
