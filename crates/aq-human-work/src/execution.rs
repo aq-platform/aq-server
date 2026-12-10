@@ -14,7 +14,8 @@ pub struct Execution {
 /// `task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`
 /// the task instead starts from the project's current pinned source under the current binding,
 /// a first attempt rather than a replacement; only for a task held by
-/// `replacement_project_revision_changed`.
+/// `replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery
+/// after a supervisor dequeue, once this retry is confirmed.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRetry {
@@ -24,6 +25,9 @@ pub struct TaskRetry {
     pub expected_version: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
+    /// Explicitly allow delivery to enqueue after a recorded supervisor dequeue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enqueue: bool,
 }
 
 /// `task.activate`: a draft task becomes schedulable.
