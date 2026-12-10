@@ -47,6 +47,7 @@ impl Error {
     pub fn read_only(key: &str, use_command: Option<&'static str>) -> Self {
         Self::ReadOnly {
             key: key.into(),
+<<<<<<< HEAD
             use_command: use_command.or_else(|| {
                 match key
                     .strip_prefix("project.")
@@ -61,6 +62,9 @@ impl Error {
                     _ => None,
                 }
             }),
+=======
+            use_command,
+>>>>>>> refs/remotes/central/main
         }
     }
 

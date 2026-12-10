@@ -123,18 +123,32 @@ impl Backend for Supervisors<'_> {
         PATTERNS
     }
 
+<<<<<<< HEAD
     async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
+=======
+    async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
+>>>>>>> refs/remotes/central/main
         let rows: Vec<(Uuid, i64)> = sqlx::query_as(
             "SELECT conversation_id,revision FROM supervisor_controls ORDER BY conversation_id",
         )
         .fetch_all(self.pool)
         .await?;
+<<<<<<< HEAD
         let mut units = vec![Unit::collection(pattern.key.into())];
         units.extend(
             rows.into_iter()
                 .map(|(id, revision)| Unit::new(format!("{}.{id}", pattern.key), revision)),
         );
         Ok(units)
+=======
+        Ok(rows
+            .into_iter()
+            .map(|(id, revision)| Unit {
+                id: id.to_string(),
+                revision: revision.to_string(),
+            })
+            .collect())
+>>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {
@@ -171,7 +185,10 @@ impl Backend for Supervisors<'_> {
                 "profile": profile,
             })),
             problem,
+<<<<<<< HEAD
             ..Read::default()
+=======
+>>>>>>> refs/remotes/central/main
         }))
     }
 

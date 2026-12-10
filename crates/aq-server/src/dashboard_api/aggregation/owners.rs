@@ -59,6 +59,7 @@ impl OverviewRead<'_> {
                 &human_results::Page {
                     profile: Some(human_results::ReadProfile::RecordedNativeV2),
                     project_id: Some(p.label.id),
+                    task_id: None,
                     after: None,
                     limit: Some(25),
                 },
