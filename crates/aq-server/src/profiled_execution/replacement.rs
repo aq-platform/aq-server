@@ -6,7 +6,7 @@ use crate::{AppState, error::AppError};
 use aq_admission::ArtifactRef;
 pub use aq_profiled_state::replacement::*;
 use aq_profiled_state::replacement_sql as sql;
-pub use sql::{load_complete as load, predecessor_project_revision};
+pub use sql::{OWNER_QUESTION_PENDING, load_complete as load, predecessor_project_revision};
 use uuid::Uuid;
 
 fn internal<E>(_: E) -> AppError {
@@ -102,6 +102,13 @@ async fn assess_on(
     decide: fn(&[Prior], &Limits, u64) -> Assessment,
     fresh: bool,
 ) -> Result<Assessment, AppError> {
+    if sql::pending_owner_question(conn, task, None)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Ok(Assessment::Blocked(OWNER_QUESTION_PENDING));
+    }
     // Task 98fd1031: an independent delivery decision is completing the task
     // through its holder's claim; no replacement may start meanwhile.
     if independent_delivery_pending(conn, task).await? {
@@ -311,6 +318,13 @@ pub(crate) async fn release_with_policy_input(
     sql::lock_release(&mut tx, task, replacement.predecessor)
         .await
         .map_err(db)?;
+    if sql::pending_owner_question(&mut tx, task, None)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(AppError::Conflict(OWNER_QUESTION_PENDING.into()));
+    }
     // A poll can have selected this replacement before the decision was recorded.
     if independent_delivery_pending(&mut tx, task).await? {
         return Err(AppError::Conflict(INDEPENDENT_DELIVERY_PENDING.into()));
