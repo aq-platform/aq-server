@@ -8,15 +8,10 @@ use super::{
 };
 use super::{log_excerpt, log_tail};
 use crate::policy::{
-<<<<<<< HEAD
-    BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, GitHubAdapter,
-    GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
-    PullRequestState, QueueAction, QueueRemoval, QueueWait, TaskPullRequest,
-=======
     BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, CommitPullRequest,
-    GitHubAdapter, GitHubRepository, MergeMethod, MergeObservation, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequest, PullRequestState, QueueEntry, QueueWait, TaskPullRequest,
->>>>>>> refs/remotes/central/main
+    GitHubAdapter, GitHubRepository, InvalidQueueRemoval, MergeMethod, MergeObservation,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueAction,
+    QueueEntry, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -639,7 +634,7 @@ impl GitHubAdapter for GitHubApp {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         let expected = commit_sha(expected_head_sha)?;
@@ -744,7 +739,7 @@ impl GitHubAdapter for GitHubApp {
         repo: &GitHubRepository,
         pr: &PullRequest,
         branch: &str,
-        removal: &QueueRemoval,
+        removal: &InvalidQueueRemoval,
     ) -> GitHubResult<()> {
         let s = Session::new(self, repo).await?;
         let pull = s.pull(pr.number).await?;

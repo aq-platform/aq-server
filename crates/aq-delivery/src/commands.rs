@@ -39,13 +39,8 @@ pub use host::{
 
 use crate::github::GitHubApiError;
 use crate::policy::{
-<<<<<<< HEAD
-    ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequestState, QueueRemoval, QueueWait,
-=======
-    CheckProgress, ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeObservation,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequestState, QueueWait,
->>>>>>> refs/remotes/central/main
+    CheckProgress, ChecksState, GitHubAdapter, GitHubRepository, InvalidQueueRemoval, MergeMethod,
+    MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequestState, QueueWait,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -200,13 +195,11 @@ pub enum Step {
 enum MergeAttempt {
     Confirmed(String),
     Unconfirmed(Step),
-<<<<<<< HEAD
     /// The merge queue took the pull request out with `invalid_merge_commit`
     /// ([`requeue`]): the caller decides between a retry and a refresh.
-    InvalidMergeCommit(QueueRemoval),
+    InvalidMergeCommit(InvalidQueueRemoval),
     QueueReady,
     EnqueueDeferred,
-=======
     /// Enqueued in the merge queue at the expected head, at GitHub's
     /// `enqueuedAt` (ms): the operation keeps it, then looks again.
     Enqueued(i64),
@@ -252,7 +245,6 @@ fn queue_removal(
         detail: Some(detail),
         ..Completion::new("not_mergeable", json!({}))
     }
->>>>>>> refs/remotes/central/main
 }
 
 /// The task branch and the idempotency key for one operation on it.
@@ -668,20 +660,6 @@ impl Delivery {
         pr: u64,
         guard: MergeGuard<'_>,
     ) -> Step {
-<<<<<<< HEAD
-        match self.merge_on_github(scope.target, pr, guard).await {
-            MergeAttempt::Confirmed(_) => {}
-            MergeAttempt::Unconfirmed(step) => return step,
-            // Without the host's records there is no earlier retry to know of.
-            MergeAttempt::InvalidMergeCommit(_) => {
-                return Step::Done(Completion::invalid_merge_commit_unrecovered(
-                    "no durable queue recovery is available for this merge".into(),
-                ));
-            }
-            MergeAttempt::QueueReady => return Step::Retry("the merge queue is ready".into()),
-            MergeAttempt::EnqueueDeferred => {
-                return Step::Retry("the queue state is not confirmed".into());
-=======
         match self
             .merge_on_github(
                 scope.target,
@@ -695,7 +673,16 @@ impl Delivery {
             MergeAttempt::Unconfirmed(step) => return step,
             MergeAttempt::Enqueued(_) => {
                 return Step::Retry("enqueued in the merge queue".into());
->>>>>>> refs/remotes/central/main
+            }
+            // Without the host's records there is no earlier retry to know of.
+            MergeAttempt::InvalidMergeCommit(_) => {
+                return Step::Done(Completion::invalid_merge_commit_unrecovered(
+                    "no durable queue recovery is available for this merge".into(),
+                ));
+            }
+            MergeAttempt::QueueReady => return Step::Retry("the merge queue is ready".into()),
+            MergeAttempt::EnqueueDeferred => {
+                return Step::Retry("the queue state is not confirmed".into());
             }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
@@ -741,22 +728,14 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
-<<<<<<< HEAD
             Ok(MergeOutcome::NotMergeable { message })
                 if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
             {
                 done(Completion::invalid_merge_commit_unrecovered(message))
             }
-            Ok(MergeOutcome::QueueRemovedManually { actor }) => done(Completion {
-                diagnostic: Some("merge_queue_manual_removal"),
-                detail: actor,
-                ..Completion::new("not_mergeable", json!({}))
-            }),
-=======
             Ok(MergeOutcome::QueueRemovedManually { removal }) => {
                 done(queue_removal(operation, pr, expected_head, removal))
             }
->>>>>>> refs/remotes/central/main
             Ok(MergeOutcome::NotMergeable { .. }) => {
                 done(Completion::new("not_mergeable", json!({})))
             }

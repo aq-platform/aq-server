@@ -3371,12 +3371,8 @@ mod delivery {
                     failed,
                     required: vec![],
                     pull_request: self.pull_request(repo, pr).await?,
-<<<<<<< HEAD
                     merge_queue: self.queue.lock().unwrap().is_some(),
-=======
-                    merge_queue: false,
                     required_progress: None,
->>>>>>> refs/remotes/central/main
                 })
             }
             async fn merge(
@@ -3502,7 +3498,7 @@ mod delivery {
                 _: &GitHubRepository,
                 pr: &PullRequest,
                 branch: &str,
-                removal: &aq_delivery::QueueRemoval,
+                removal: &aq_delivery::InvalidQueueRemoval,
             ) -> GitHubResult<()> {
                 let mut queue = self.queue.lock().unwrap();
                 queue.as_mut().unwrap().refresh(pr, branch, removal)

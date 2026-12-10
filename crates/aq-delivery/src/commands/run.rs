@@ -41,34 +41,22 @@ impl<'a> FrozenCommand<'a> {
             .map(|numbers| numbers.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default()
     }
-<<<<<<< HEAD
-    /// A merge's place in a merge queue as its request froze it. A request
-    /// frozen without a queue deadline has none to wait.
-    pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait<'static> {
-        QueueWait {
-            since_ms: self.request["queued_since_ms"].as_i64().unwrap_or(0),
-            give_up: now_ms >= self.request["queue_deadline_at_ms"].as_i64().unwrap_or(0),
-            ..QueueWait::default()
-=======
     /// A merge's place in a merge queue as its request froze it, with the
     /// enqueue this operation recorded (`queue_enqueue`). A request frozen
     /// without a queue deadline has none to wait.
-    pub(super) fn queue_wait(&self, now_ms: i64) -> QueueWait {
+    pub(super) fn queue_wait(&self, now_ms: i64, head: &str) -> QueueWait<'static> {
         QueueWait {
             since_ms: self.request["queued_since_ms"].as_i64().unwrap_or(0),
             give_up: now_ms >= self.request["queue_deadline_at_ms"].as_i64().unwrap_or(0),
-            enqueued_at_ms: self.recorded_enqueue(),
+            enqueued_at_ms: self.recorded_enqueue(head),
             aq_actor_id: self.request["pr_head_owner_id"].as_u64(),
->>>>>>> refs/remotes/central/main
+            ..QueueWait::default()
         }
     }
     /// GitHub's enqueue time this very operation recorded for its pull
     /// request at its pinned head; any other record counts for nothing.
-    fn recorded_enqueue(&self) -> Option<i64> {
+    fn recorded_enqueue(&self, head: &str) -> Option<i64> {
         let record = &self.request["queue_enqueue"];
-        let head = self
-            .text("pull_request_head")
-            .or(self.text("expected_head_sha"))?;
         (record["operation"].as_str() == Some(self.operation.to_string().as_str())
             && record["pull_request"].as_u64() == Some(self.number()?)
             && record["head"].as_str() == Some(head))
@@ -150,11 +138,12 @@ impl<'a> FrozenCommand<'a> {
             return Some(Step::Done(Completion::refused("no_pull_request")));
         };
         let result = self.text("expected_head_sha")?;
+        let pin = self.text("pull_request_head").unwrap_or(result);
         let guard = MergeGuard {
             method,
-            expected_head: self.text("pull_request_head").unwrap_or(result),
+            expected_head: pin,
             result_head: Some(result),
-            queue: self.queue_wait(now_ms),
+            queue: self.queue_wait(now_ms, pin),
             check_log_bytes: self.request["check_log_bytes"].as_u64().unwrap_or(0),
         };
         Some(
@@ -315,15 +304,17 @@ mod queue_wait_tests {
         };
         let record =
             json!({"operation": op, "pull_request": 7, "head": head, "enqueued_at_ms": 90});
-        let wait =
-            |request: &Value| FrozenCommand::new(op, "pull_request.merge", request).queue_wait(150);
+        let wait = |request: &Value| {
+            FrozenCommand::new(op, "pull_request.merge", request).queue_wait(150, &head)
+        };
         assert_eq!(
             wait(&request(record.clone())),
             QueueWait {
                 since_ms: 100,
                 give_up: false,
                 enqueued_at_ms: Some(90),
-                aq_actor_id: Some(42)
+                aq_actor_id: Some(42),
+                ..QueueWait::default()
             }
         );
         for (key, other) in [
@@ -337,12 +328,13 @@ mod queue_wait_tests {
         }
         let historical = json!({"pull_request": 7, "expected_head_sha": head, "queued_since_ms": 100, "queue_deadline_at_ms": 200});
         assert_eq!(
-            FrozenCommand::new(op, "pull_request.merge", &historical).queue_wait(250),
+            FrozenCommand::new(op, "pull_request.merge", &historical).queue_wait(250, &head),
             QueueWait {
                 since_ms: 100,
                 give_up: true,
                 enqueued_at_ms: None,
-                aq_actor_id: None
+                aq_actor_id: None,
+                ..QueueWait::default()
             }
         );
     }

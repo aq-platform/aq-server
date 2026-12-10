@@ -1,13 +1,13 @@
 use super::*;
 use aq_delivery::{
-    MergeRefusal, QueueAction, QueueRemoval,
+    InvalidQueueRemoval, MergeRefusal, QueueAction,
     commands::{default_branch_checks::HeadChecks, task_branch},
     github::GitHubApiError,
 };
 
 #[derive(Default)]
 pub(super) struct Queue {
-    removal: Option<QueueRemoval>,
+    removal: Option<InvalidQueueRemoval>,
     admissions: Vec<String>,
     refreshes: Vec<(String, String, String)>,
     pub(super) default_checks: Option<HeadChecks>,
@@ -43,7 +43,9 @@ impl Queue {
             }
             (QueueAction::Enqueue(anchor), Some(last)) if last == anchor => {
                 self.admissions.push(head.to_owned());
-                MergeOutcome::Queued
+                MergeOutcome::Enqueued {
+                    enqueued_at_ms: anchor.created_at_ms + 1_000,
+                }
             }
             (_, Some(last)) => MergeOutcome::InvalidMergeCommit(last.clone()),
             (QueueAction::Normal, None) => {
@@ -58,7 +60,7 @@ impl Queue {
         &mut self,
         pr: &PullRequest,
         branch: &str,
-        removal: &QueueRemoval,
+        removal: &InvalidQueueRemoval,
     ) -> GitHubResult<()> {
         assert_eq!(self.removal.as_ref(), Some(removal));
         self.refreshes
@@ -84,7 +86,7 @@ async fn invalid_queue_commit_recovers_the_approved_result_once() {
     let poll = DeliveryLimits::default().github_poll_interval_ms as i64;
     assert_eq!(h.pass().await, 0, "initial admission");
     let remove = |id: &str| {
-        fake.queue.lock().unwrap().as_mut().unwrap().removal = Some(QueueRemoval {
+        fake.queue.lock().unwrap().as_mut().unwrap().removal = Some(InvalidQueueRemoval {
             id: id.to_owned(),
             created_at_ms: h.clock(),
         });
@@ -193,6 +195,15 @@ async fn invalid_queue_commit_recovers_the_approved_result_once() {
         "a delayed old removal does not enqueue again"
     );
     assert_eq!(admissions(), [oid('a'), oid('a'), oid('e')]);
+    let enqueue_record: Value = sqlx::query_scalar(
+        "SELECT request->'queue_enqueue' FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enqueue_record["head"], oid('e'));
+    assert_eq!(enqueue_record["pull_request"], 7);
 
     *fake.pr_state.lock().unwrap() = PullRequestState::Merged;
     fake.queue.lock().unwrap().as_mut().unwrap().default_checks = Some(HeadChecks {

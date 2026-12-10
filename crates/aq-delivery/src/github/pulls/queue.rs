@@ -1,24 +1,14 @@
 //! A merge into a base branch that requires GitHub's merge queue: enqueue the
 //! pull request at the expected head (GraphQL `enqueuePullRequest`), then
-<<<<<<< HEAD
-//! report its place until GitHub merges it or takes it out. Recovery supplies
-//! the removal it last handled so a delayed snapshot cannot admit it again.
-=======
-//! report its place until GitHub merges it or takes it out. The one thing
-//! kept between looks is GitHub's enqueue time for this operation's own
-//! enqueue (`QueueWait::enqueued_at_ms`, recorded by the caller); otherwise
-//! the pull request's queue entry and its last queue event say where it is.
->>>>>>> refs/remotes/central/main
+//! report its place until GitHub merges it or takes it out. The caller keeps
+//! GitHub's time for its own enqueue and the invalid removal anchoring any
+//! recovery. The live entry and timeline show how that admission progressed.
 use super::merge::MergeTarget;
 use super::*;
 use crate::policy::{QueueRemoval, RemovalProvenance};
 use chrono::{DateTime, Utc};
 
-<<<<<<< HEAD
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login} beforeCommit{oid}}}}}}}";
-const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state}}}";
-=======
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id headRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state position enqueuedAt headCommit{oid}}}}";
 const ENTRY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id merged mergeQueueEntry{state}}}}";
 const DEQUEUE: &str =
@@ -66,7 +56,6 @@ pub(super) async fn dequeue(
     Ok(true)
 }
 
->>>>>>> refs/remotes/central/main
 #[derive(Deserialize)]
 struct Look {
     repository: Option<Repository>,
@@ -85,7 +74,6 @@ pub(super) struct QueuedPull {
     merge_queue_entry: Option<QueueEntrySnapshot>,
     timeline_items: Timeline,
     state: Option<String>,
-    head_ref_oid: Option<String>,
     base_ref_name: Option<String>,
     base_ref_oid: Option<String>,
 }
@@ -153,18 +141,7 @@ struct Commit {
 enum Since<'a> {
     Nothing,
     Added,
-<<<<<<< HEAD
     Removed(&'a QueueEvent),
-=======
-    /// The removal's reason, the merge group commit it names, its actor and
-    /// when GitHub recorded it.
-    Removed {
-        reason: &'a str,
-        group: Option<&'a str>,
-        actor: Option<&'a Actor>,
-        at_ms: i64,
-    },
->>>>>>> refs/remotes/central/main
 }
 impl QueuedPull {
     /// The last queue event that belongs to this operation. Once the
@@ -175,25 +152,14 @@ impl QueuedPull {
     /// acceptance then reads as older and is enqueued again. GitHub reports
     /// whole seconds, and the enqueue's own event may carry the second
     /// before the entry's time, so the recorded bound allows one second.
-    fn since(&self, queue: &QueueWait) -> Since<'_> {
+    fn since(&self, queue: &QueueWait<'_>) -> Since<'_> {
         let bound = queue
             .enqueued_at_ms
             .map_or(queue.since_ms, |at| at.saturating_sub(1000));
         match self.timeline_items.nodes.last() {
-<<<<<<< HEAD
-            Some(event) if event.created_at.timestamp_millis() >= since_ms => {
+            Some(event) if event.created_at.timestamp_millis() >= bound => {
                 match event.kind.as_str() {
                     "RemovedFromMergeQueueEvent" => Since::Removed(event),
-=======
-            Some(event) if event.created_at.timestamp_millis() >= bound => {
-                match (event.kind.as_str(), event.reason.as_deref()) {
-                    ("RemovedFromMergeQueueEvent", reason) => Since::Removed {
-                        reason: reason.unwrap_or(""),
-                        group: event.before_commit.as_ref().map(|c| c.oid.as_str()),
-                        actor: event.actor.as_ref(),
-                        at_ms: event.created_at.timestamp_millis(),
-                    },
->>>>>>> refs/remotes/central/main
                     _ => Since::Added,
                 }
             }
@@ -207,7 +173,7 @@ impl QueuedPull {
             && self.base_ref_name.as_deref() == Some(base)
     }
 
-    pub(super) fn can_refresh(&self, pr: &PullRequest, removal: &QueueRemoval) -> bool {
+    pub(super) fn can_refresh(&self, pr: &PullRequest, removal: &InvalidQueueRemoval) -> bool {
         self.is_merge_queue_enabled
             && self.at(&pr.head_sha, &pr.base_branch)
             && self.base_ref_oid.as_deref() == Some(&pr.base_sha)
@@ -222,17 +188,18 @@ impl QueuedPull {
     // An invalid removal counts as a repeated failure only after a distinct
     // admission. The removal ID and GitHub's timeline order also cover
     // events that share a timestamp and older snapshots that arrive late.
-    fn after(&self, anchor: &QueueRemoval, last: &QueueEvent) -> bool {
+    fn after(&self, anchor: &InvalidQueueRemoval, last: &QueueEvent) -> bool {
         let nodes = &self.timeline_items.nodes;
         let earlier = &nodes[..nodes.len() - 1];
         if last.created_at.timestamp_millis() < anchor.created_at_ms {
             return false;
         }
-        let anchor_index = earlier.iter().position(|event| event.is(anchor));
         if last.reason.as_deref() != Some("invalid_merge_commit") {
-            return anchor_index.is_some()
-                || last.created_at.timestamp_millis() > anchor.created_at_ms;
+            // Preserve a reported failure or manual removal even if GitHub
+            // leaves the same-second anchor out of this timeline page.
+            return true;
         }
+        let anchor_index = earlier.iter().position(|event| event.is(anchor));
         earlier.iter().enumerate().rev().any(|(index, event)| {
             event.kind == "AddedToMergeQueueEvent"
                 && event.created_at <= last.created_at
@@ -245,7 +212,7 @@ impl QueuedPull {
 }
 
 impl QueueEvent {
-    fn is(&self, removal: &QueueRemoval) -> bool {
+    fn is(&self, removal: &InvalidQueueRemoval) -> bool {
         self.reason.as_deref() == Some("invalid_merge_commit")
             && self.id.as_deref() == Some(&removal.id)
     }
@@ -321,52 +288,22 @@ impl MergeTarget<'_> {
         if !queued.is_merge_queue_enabled {
             return Ok(None);
         }
-        if let QueueAction::Observe(anchor) | QueueAction::Enqueue(anchor) = self.queue.action {
-            return self.recovery_queue(s, queued, anchor).await.map(Some);
-        }
-        let outcome = match (
-            queued.merge_queue_entry.is_some(),
-            queued.since(&self.queue),
-        ) {
-            // A live entry may belong to a newer enqueue than this operation.
-            // It stays in the queue past the deadline: a runner backlog
-            // holding the merge group is no reason to take it out.
-            (true, _) | (false, Since::Added) => MergeOutcome::Queued,
-<<<<<<< HEAD
-            (false, Since::Removed(event)) => self.removed(s, event).await?,
-            (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
-                message: "the merge queue wait ended before it was enqueued".into(),
-            },
-            (false, Since::Nothing) => self.enqueue(s, &queued.id).await?,
-=======
-            (
-                false,
-                Since::Removed {
-                    reason: "manual",
-                    actor,
-                    at_ms,
-                    ..
-                },
-            ) => MergeOutcome::QueueRemovedManually {
-                removal: manual_removal(&self.queue, actor, at_ms),
-            },
-            (false, Since::Removed { reason, group, .. }) => self.removed(s, reason, group).await?,
-            (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
-                message: "the merge queue wait ended before it was enqueued".into(),
-            },
-            (false, Since::Nothing) => {
-                let enqueue = json!({"id": queued.id, "head": self.head});
-                match s.graphql::<Enqueued>(ENQUEUE, enqueue).await {
-                    Ok(answer) => self.enqueued(answer, observation),
-                    // For example a required check has not concluded on the
-                    // head yet: that waits, any other refusal does not.
-                    Err(GitHubApiError::Invalid { message }) => {
-                        self.refused(s, message, observation).await
-                    }
-                    Err(e) => return Err(e),
-                }
+        let outcome = match self.queue.action {
+            QueueAction::Observe(anchor) | QueueAction::Enqueue(anchor) => {
+                self.recovery_queue(s, &queued, anchor, observation).await?
             }
->>>>>>> refs/remotes/central/main
+            QueueAction::Normal => match (
+                queued.merge_queue_entry.is_some(),
+                queued.since(&self.queue),
+            ) {
+                // A live entry stays in the queue past the deadline.
+                (true, _) | (false, Since::Added) => MergeOutcome::Queued,
+                (false, Since::Removed(event)) => self.removed(s, event).await?,
+                (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
+                    message: "the merge queue wait ended before it was enqueued".into(),
+                },
+                (false, Since::Nothing) => self.enqueue(s, &queued.id, observation).await?,
+            },
         };
         if outcome == MergeOutcome::Queued
             && queued.head_ref_oid.as_deref() == Some(self.head)
@@ -376,10 +313,6 @@ impl MergeTarget<'_> {
         }
         Ok(Some(outcome))
     }
-<<<<<<< HEAD
-
-    async fn recovery_queue(
-=======
     /// GitHub's enqueue time for the entry it made at exactly the expected
     /// head; without one the entry is waited on but nothing is recorded.
     fn enqueued(&self, answer: Enqueued, observation: &mut MergeObservation) -> MergeOutcome {
@@ -397,12 +330,12 @@ impl MergeTarget<'_> {
             _ => MergeOutcome::Queued,
         }
     }
-    async fn removed(
->>>>>>> refs/remotes/central/main
+    async fn recovery_queue(
         &self,
         s: &Session<'_>,
-        queued: QueuedPull,
-        anchor: &QueueRemoval,
+        queued: &QueuedPull,
+        anchor: &InvalidQueueRemoval,
+        observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         if queued.merge_queue_entry.is_some() {
             return Ok(MergeOutcome::Queued);
@@ -419,7 +352,9 @@ impl MergeTarget<'_> {
         };
         if event.is(anchor) {
             return match self.queue.action {
-                QueueAction::Enqueue(_) if !self.queue.give_up => self.enqueue(s, &queued.id).await,
+                QueueAction::Enqueue(_) if !self.queue.give_up => {
+                    self.enqueue(s, &queued.id, observation).await
+                }
                 _ => Ok(MergeOutcome::QueueReady),
             };
         }
@@ -429,11 +364,18 @@ impl MergeTarget<'_> {
         Ok(waiting)
     }
 
-    async fn enqueue(&self, s: &Session<'_>, id: &str) -> GitHubResult<MergeOutcome> {
+    async fn enqueue(
+        &self,
+        s: &Session<'_>,
+        id: &str,
+        observation: &mut MergeObservation,
+    ) -> GitHubResult<MergeOutcome> {
         let enqueue = json!({"id": id, "head": self.head});
-        match s.graphql::<Value>(ENQUEUE, enqueue).await {
-            Ok(_) => Ok(MergeOutcome::Queued),
-            Err(GitHubApiError::Invalid { message }) => Ok(self.refused(s, message).await),
+        match s.graphql::<Enqueued>(ENQUEUE, enqueue).await {
+            Ok(answer) => Ok(self.enqueued(answer, observation)),
+            Err(GitHubApiError::Invalid { message }) => {
+                Ok(self.refused(s, message, observation).await)
+            }
             Err(e) => Err(e),
         }
     }
@@ -443,10 +385,14 @@ impl MergeTarget<'_> {
             "merged" => MergeOutcome::Queued,
             "merge_conflict" => MergeOutcome::Conflict,
             "manual" => MergeOutcome::QueueRemovedManually {
-                actor: event.actor.as_ref().map(|actor| actor.login.clone()),
+                removal: manual_removal(
+                    &self.queue,
+                    event.actor.as_ref(),
+                    event.created_at.timestamp_millis(),
+                ),
             },
             // GitHub could not build the merge group commit; the head itself is fine.
-            "invalid_merge_commit" => MergeOutcome::InvalidMergeCommit(QueueRemoval {
+            "invalid_merge_commit" => MergeOutcome::InvalidMergeCommit(InvalidQueueRemoval {
                 id: event
                     .id
                     .clone()

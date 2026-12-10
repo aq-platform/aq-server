@@ -15,7 +15,7 @@ async fn merge(delivery: &Delivery, give_up: bool, check_log_bytes: u64) -> Step
     };
     merge_with(delivery, queue, check_log_bytes).await
 }
-async fn merge_with(delivery: &Delivery, queue: QueueWait, check_log_bytes: u64) -> Step {
+async fn merge_with(delivery: &Delivery, queue: QueueWait<'_>, check_log_bytes: u64) -> Step {
     delivery
         .pull_request_merge(
             TaskOperation::new(Uuid::from_u128(6), &target(), TASK),
@@ -24,15 +24,7 @@ async fn merge_with(delivery: &Delivery, queue: QueueWait, check_log_bytes: u64)
                 method: MergeMethod::Merge,
                 expected_head: &sha('a'),
                 result_head: None,
-<<<<<<< HEAD
-                queue: QueueWait {
-                    since_ms: SINCE_MS,
-                    give_up,
-                    ..QueueWait::default()
-                },
-=======
                 queue,
->>>>>>> refs/remotes/central/main
                 check_log_bytes,
             },
         )
@@ -170,13 +162,15 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
 async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
-    let mut look = queue_look(
-        true,
-        None,
-        Some(("RemovedFromMergeQueueEvent", "failed_checks", AFTER)),
-    );
-    look["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0]["beforeCommit"] =
-        json!({"oid": sha('9')});
+    let anchor = crate::InvalidQueueRemoval {
+        id: "invalid".into(),
+        created_at_ms: chrono::DateTime::parse_from_rfc3339(AFTER)
+            .unwrap()
+            .timestamp_millis(),
+    };
+    let mut failed = event("failed", AFTER, Some("failed_checks"));
+    failed["beforeCommit"] = json!({"oid": sha('9')});
+    let look = recovery_look(&sha('a'), &[failed]);
     mock.reply(200, vec![], pull(7, json!({})));
     mock.reply(200, vec![], look);
     let group = json!({"total_count": 2, "check_runs": [
@@ -198,7 +192,18 @@ async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() 
         vec![],
         json!("compiling\n        FAIL [   0.10s] it_server commands::every_route\nthread 'commands::every_route' panicked at tests/commands.rs:377:5:\nnew routes are not listed\n\nwarning: done\n"),
     );
-    let c = done(merge(&delivery, false, 4096).await);
+    let c = done(
+        merge_with(
+            &delivery,
+            QueueWait {
+                since_ms: SINCE_MS,
+                action: crate::QueueAction::Observe(&anchor),
+                ..QueueWait::default()
+            },
+            4096,
+        )
+        .await,
+    );
     assert_eq!(
         (c.outcome, c.output, c.diagnostic),
         ("conflict", json!({}), Some("merge_group_failed"))
@@ -257,7 +262,6 @@ async fn a_merge_past_its_deadline_observes_existing_entries_without_mutating_th
     assert!(git.operations().is_empty());
 }
 
-<<<<<<< HEAD
 fn event(id: &str, at: &str, reason: Option<&str>) -> Value {
     match reason {
         Some(reason) => json!({
@@ -277,7 +281,7 @@ fn recovery_look(head: &str, events: &[Value]) -> Value {
 
 #[tokio::test]
 async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact_head() {
-    use crate::policy::{MergeOutcome, QueueAction, QueueRemoval};
+    use crate::policy::{InvalidQueueRemoval, MergeOutcome, QueueAction};
 
     let (app, mock) = app().await;
     mock.token("fixture", Utc::now() + Span::hours(1));
@@ -288,7 +292,7 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
     let repeated = event("repeated", AFTER, Some("invalid_merge_commit"));
     let mut removed = event("manual", AFTER, Some("manual"));
     removed["actor"] = json!({"login": "maintainer"});
-    let anchor = |id: &str| QueueRemoval {
+    let anchor = |id: &str| InvalidQueueRemoval {
         id: id.into(),
         created_at_ms: chrono::DateTime::parse_from_rfc3339(AFTER)
             .unwrap()
@@ -350,18 +354,32 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
         MergeOutcome::EnqueueDeferred
     );
     look(&refreshed, std::slice::from_ref(&repeated));
-    enqueue(&mock);
+    enqueued_at(&mock, AFTER, &refreshed);
     assert_eq!(
         merge(&refreshed, enqueue_action).await.unwrap(),
-        MergeOutcome::Queued
+        MergeOutcome::Enqueued {
+            enqueued_at_ms: second_removal.created_at_ms,
+        }
     );
     look(&refreshed, &[repeated.clone(), removed]);
     assert_eq!(
         merge(&refreshed, enqueue_action).await.unwrap(),
         MergeOutcome::QueueRemovedManually {
-            actor: Some("maintainer".into()),
+            removal: crate::QueueRemoval {
+                actor: Some("maintainer".into()),
+                actor_id: None,
+                removed_at_ms: second_removal.created_at_ms,
+                provenance: crate::RemovalProvenance::Unknown,
+            },
         }
     );
+    look(&refreshed, &[event("anonymous", AFTER, Some("manual"))]);
+    assert!(matches!(
+        merge(&refreshed, enqueue_action).await.unwrap(),
+        MergeOutcome::QueueRemovedManually {
+            removal: crate::QueueRemoval { actor: None, .. }
+        }
+    ));
     let enqueues: Vec<_> = graphql_bodies(&mock)
         .into_iter()
         .filter(|body| {
@@ -402,7 +420,7 @@ async fn invalid_queue_events_require_a_distinct_admission_and_enqueue_the_exact
 
 #[tokio::test]
 async fn invalid_queue_refresh_is_fenced_to_the_same_repository_branch_and_removal() {
-    use crate::policy::QueueRemoval;
+    use crate::policy::InvalidQueueRemoval;
     let (app, mock) = app().await;
     mock.token("fixture", Utc::now() + Span::hours(1));
     let repo = target().github;
@@ -417,7 +435,7 @@ async fn invalid_queue_refresh_is_fenced_to_the_same_repository_branch_and_remov
     };
     mock.reply(200, vec![], pull_at("Acme/widgets"));
     let pr = app.pull_request(&repo, 7).await.unwrap();
-    let removal = QueueRemoval {
+    let removal = InvalidQueueRemoval {
         id: "repeated".into(),
         created_at_ms: SINCE_MS,
     };
@@ -462,7 +480,8 @@ async fn invalid_queue_refresh_is_fenced_to_the_same_repository_branch_and_remov
         "/api/v3/repos/Acme/widgets/pulls/7/update-branch"
     );
     assert_eq!(writes[0].body, json!({"expected_head_sha": head}));
-=======
+}
+
 /// GitHub's clock 10 minutes behind the host's: AQ's enqueue at 23:50 GitHub
 /// time, after the host accepted the merge at 00:00 host time.
 const ENQUEUED_AT: &str = "2026-11-25T23:50:00Z";
@@ -490,12 +509,13 @@ fn removed_by(mock: &Mock, at: &str, login: &str, id: Option<u64>) {
     mock.reply(200, vec![], pull(7, json!({})));
     mock.reply(200, vec![], look);
 }
-fn recorded(give_up: bool, enqueued_at_ms: Option<i64>) -> QueueWait {
+fn recorded(give_up: bool, enqueued_at_ms: Option<i64>) -> QueueWait<'static> {
     QueueWait {
         since_ms: SINCE_MS,
         give_up,
         enqueued_at_ms,
         aq_actor_id: Some(AQ_APP),
+        ..QueueWait::default()
     }
 }
 
@@ -734,5 +754,4 @@ async fn an_enqueue_reports_position_and_time_from_the_same_entry() {
             (entry_head == sha('a')).then_some(Some(4))
         );
     }
->>>>>>> refs/remotes/central/main
 }

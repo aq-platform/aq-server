@@ -240,7 +240,7 @@ pub enum MergeOutcome {
     /// expected head, which does not conflict (incident 2026-12-07, #463).
     /// Not a judgement of the pull request: the delivery commands refresh it
     /// onto its current base once an unchanged retry also failed.
-    InvalidMergeCommit(QueueRemoval),
+    InvalidMergeCommit(InvalidQueueRemoval),
     /// The queue is empty and the last event is the invalid commit removal
     /// that this recovery is acting on.
     QueueReady,
@@ -252,10 +252,9 @@ pub enum MergeOutcome {
     },
 }
 
-<<<<<<< HEAD
 /// The GitHub timeline event that anchors an invalid merge-commit recovery.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct QueueRemoval {
+pub struct InvalidQueueRemoval {
     pub id: String,
     pub created_at_ms: i64,
 }
@@ -264,24 +263,16 @@ pub struct QueueRemoval {
 pub enum QueueAction<'a> {
     #[default]
     Normal,
-    Observe(&'a QueueRemoval),
-    Enqueue(&'a QueueRemoval),
+    Observe(&'a InvalidQueueRemoval),
+    Enqueue(&'a InvalidQueueRemoval),
 }
 
-/// The start and deadline of a merge wait, plus any recovery action anchored
-/// to a known removal. Recovery observes ambiguous writes without resending.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QueueWait<'a> {
-    pub since_ms: i64,
-    pub give_up: bool,
-    pub action: QueueAction<'a>,
-=======
 /// What a merge into a branch that requires a merge queue needs besides the
 /// head: when the operation began, so that only a removal from the queue
 /// after it counts, and whether the deadline for a new enqueue has passed.
 /// The deadline never takes a live entry out of the queue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QueueWait {
+pub struct QueueWait<'a> {
     /// The host's clock when the operation was accepted: the fallback bound
     /// for which queue events count, until the operation has enqueued.
     pub since_ms: i64,
@@ -294,6 +285,8 @@ pub struct QueueWait {
     /// AQ's own GitHub App bot user ID (Settings
     /// `delivery-limits.pr_head_owner_id`, frozen with the operation).
     pub aq_actor_id: Option<u64>,
+    /// Recovery acts on one invalid removal and observes ambiguous writes without resending.
+    pub action: QueueAction<'a>,
 }
 
 /// A removal from the merge queue that GitHub recorded as `manual`.
@@ -319,7 +312,6 @@ pub enum RemovalProvenance {
     /// No such proof: an owner's removal, or AQ's without a durable record.
     /// An actor login or an elapsed deadline alone never proves AQ made it.
     Unknown,
->>>>>>> refs/remotes/central/main
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -467,7 +459,7 @@ pub trait GitHubAdapter: Send + Sync {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
         _observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         self.merge(repo, pr, method, expected_head_sha, expected_base, queue)
@@ -509,7 +501,7 @@ pub trait GitHubAdapter: Send + Sync {
         _repo: &GitHubRepository,
         _pr: &PullRequest,
         _branch: &str,
-        _removal: &QueueRemoval,
+        _removal: &InvalidQueueRemoval,
     ) -> GitHubResult<()> {
         Err(GitHubApiError::Unconfigured)
     }

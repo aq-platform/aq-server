@@ -9,4 +9,4 @@ CREATE TABLE delivery_merge_queue_recoveries (
     deadline_ms BIGINT NOT NULL,
     PRIMARY KEY(task_id, result_head, target, pull_request)
 );
-UPDATE meta SET value='239' WHERE key='state_format_version';
+UPDATE meta SET value='261' WHERE key='state_format_version';

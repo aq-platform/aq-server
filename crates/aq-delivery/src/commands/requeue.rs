@@ -12,24 +12,24 @@ use sqlx::{PgConnection, PgPool, types::Json};
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub(super) enum Recovery {
     RetryReady {
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
         from: String,
     },
     Retrying {
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
         from: String,
     },
     Refreshing {
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
         from: String,
         base: String,
     },
     Refreshed {
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
         head: String,
     },
     Requeued {
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
         head: String,
     },
 }
@@ -61,6 +61,7 @@ pub(super) struct QueueRecovery<'a> {
     pub(super) number: u64,
     pub(super) identity: &'a Value,
     pub(super) result: &'a str,
+    pub(super) observation: MergeObservation,
 }
 
 impl QueueRecovery<'_> {
@@ -80,25 +81,31 @@ impl QueueRecovery<'_> {
         .await?)
     }
 
-    async fn queue<'a>(&self, mut guard: MergeGuard<'a>, action: QueueAction<'a>) -> MergeAttempt {
+    async fn queue<'a>(
+        &mut self,
+        mut guard: MergeGuard<'a>,
+        action: QueueAction<'a>,
+    ) -> MergeAttempt {
         guard.queue.action = action;
+        self.observation = MergeObservation::default();
         self.delivery
-            .merge_on_github(self.target, self.number, guard)
+            .merge_on_github(
+                self.target,
+                (self.merge.frozen.operation, self.number),
+                guard,
+                &mut self.observation,
+            )
             .await
     }
 
     pub(super) async fn advance(
-        &self,
+        &mut self,
         pool: &PgPool,
         mut guard: MergeGuard<'_>,
         recovery: Option<&(i64, Json<Recovery>)>,
     ) -> Result<MergeAttempt, DeliveryError> {
         let Some((deadline, Json(recovery))) = recovery else {
-            return match self
-                .delivery
-                .merge_on_github(self.target, self.number, guard)
-                .await
-            {
+            return match self.queue(guard, QueueAction::Normal).await {
                 MergeAttempt::InvalidMergeCommit(removal) if !guard.queue.give_up => {
                     if self.merge.frozen.request.get("merge_target") != Some(self.identity) {
                         return Ok(gate(
@@ -131,10 +138,7 @@ impl QueueRecovery<'_> {
             | Recovery::Requeued { removal, .. } => removal,
         };
         let attempt = self.queue(guard, QueueAction::Observe(removal)).await;
-        let retrying = matches!(
-            recovery,
-            Recovery::RetryReady { .. } | Recovery::Retrying { .. }
-        );
+        let retrying = matches!(recovery, Recovery::Retrying { .. });
         Ok(match attempt {
             MergeAttempt::InvalidMergeCommit(repeated) if retrying && !guard.queue.give_up => {
                 return self.start_refresh(pool, guard, repeated).await;
@@ -142,6 +146,11 @@ impl QueueRecovery<'_> {
             MergeAttempt::InvalidMergeCommit(_) if retrying => gate(
                 "the unchanged retry was removed with an invalid merge-group commit at the deadline",
             ),
+            MergeAttempt::InvalidMergeCommit(_)
+                if matches!(recovery, Recovery::RetryReady { .. }) =>
+            {
+                gate("the queue changed before the unchanged head could be retried")
+            }
             MergeAttempt::InvalidMergeCommit(_) => {
                 gate("the queue rejected the refreshed head with an invalid merge-group commit")
             }
@@ -155,7 +164,7 @@ impl QueueRecovery<'_> {
                 return self.try_enqueue(pool, guard, recovery, removal).await;
             }
             MergeAttempt::QueueReady | MergeAttempt::Unconfirmed(Step::Retry(_))
-                if guard.queue.give_up =>
+                if guard.queue.give_up && self.observation.queue_entry.is_none() =>
             {
                 let detail = match recovery {
                     Recovery::RetryReady { .. } => {
@@ -259,10 +268,10 @@ impl QueueRecovery<'_> {
     }
 
     async fn begin(
-        &self,
+        &mut self,
         pool: &PgPool,
         guard: MergeGuard<'_>,
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
     ) -> Result<MergeAttempt, DeliveryError> {
         let deadline = self.merge.frozen.request["queue_deadline_at_ms"]
             .as_i64()
@@ -291,11 +300,11 @@ impl QueueRecovery<'_> {
     }
 
     async fn try_enqueue(
-        &self,
+        &mut self,
         pool: &PgPool,
         guard: MergeGuard<'_>,
         ready: &Recovery,
-        removal: &QueueRemoval,
+        removal: &InvalidQueueRemoval,
     ) -> Result<MergeAttempt, DeliveryError> {
         if let std::ops::ControlFlow::Break(attempt) = self.eligible(guard).await {
             return Ok(attempt);
@@ -334,7 +343,7 @@ impl QueueRecovery<'_> {
         &self,
         pool: &PgPool,
         guard: MergeGuard<'_>,
-        removal: QueueRemoval,
+        removal: InvalidQueueRemoval,
     ) -> Result<MergeAttempt, DeliveryError> {
         let pr = match self.eligible(guard).await {
             std::ops::ControlFlow::Continue(pr) => pr,
@@ -396,10 +405,10 @@ impl QueueRecovery<'_> {
     }
 
     async fn observe_refresh(
-        &self,
+        &mut self,
         pool: &PgPool,
         guard: MergeGuard<'_>,
-        removal: &QueueRemoval,
+        removal: &InvalidQueueRemoval,
         (from, base): (&str, &str),
     ) -> Result<MergeAttempt, DeliveryError> {
         let pr = match self
@@ -428,14 +437,20 @@ impl QueueRecovery<'_> {
             ));
         }
         if pr.head_sha == from {
-            if pr.state == PullRequestState::Merged {
-                return Ok(self.queue(guard, QueueAction::Observe(removal)).await);
-            }
             if pr.mergeability == Mergeability::Conflict {
                 return Ok(MergeAttempt::Unconfirmed(Step::Done(Completion::new(
                     "conflict",
                     json!({}),
                 ))));
+            }
+            match self.queue(guard, QueueAction::Observe(removal)).await {
+                confirmed @ MergeAttempt::Confirmed(_) => return Ok(confirmed),
+                MergeAttempt::Unconfirmed(Step::Done(completion))
+                    if completion.output["reason"] != "head_changed" =>
+                {
+                    return Ok(MergeAttempt::Unconfirmed(Step::Done(completion)));
+                }
+                _ => {}
             }
             return Ok(if guard.queue.give_up {
                 gate(format!(
