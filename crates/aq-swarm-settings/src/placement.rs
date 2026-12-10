@@ -127,17 +127,22 @@ async fn select_with_capacity(
             outcome.reason_codes = vec![admission::HARNESS_UNAVAILABLE.into()];
             return Ok(outcome);
         }
-        let blocked = blocked_cells.into_iter().find(|(cell, reason)| {
-            // A full cell explains the wait only if the route has an otherwise eligible composition in it.
-            *reason != admission::CEILING
-                || outcome.traces.iter().any(|trace| {
-                    trace.provider == cell.provider
-                        && trace
-                            .reason_codes
-                            .first()
-                            .is_some_and(|code| code == *reason)
-                })
-        });
+        // A capacity wait names the first ranked composition admission actually
+        // refused. A full cell with no otherwise eligible launch explains no wait.
+        let blocked = outcome
+            .traces
+            .iter()
+            .find_map(|trace| {
+                let &reason = unavailable.get(&trace.provider)?;
+                (trace.reason_codes.first()?.as_str() == reason)
+                    .then(|| (cell_for(trace.provider.clone()), reason))
+            })
+            .or_else(|| {
+                // Provider membership may already have masked its credentials.
+                blocked_cells
+                    .into_iter()
+                    .find(|(_, reason)| *reason != admission::CEILING)
+            });
         blocked.map(|(cell, reason)| {
             outcome.reason_codes = vec![reason.into()];
             (cell, reason)

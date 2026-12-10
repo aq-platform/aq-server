@@ -1253,7 +1253,11 @@
           }
         }
       },
-      "summary": "The intelligence profiles (levels): each document with its candidates",
+      "replaced_by": {
+        "command": "settings.list",
+        "key": "global.intelligence.profiles"
+      },
+      "summary": "Deprecated: use settings.list global.intelligence.profiles",
       "target": {
         "rule": "own"
       }
@@ -1560,7 +1564,11 @@
           }
         }
       },
-      "summary": "The recorded result of one internal.settings.set",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.internal_work"
+      },
+      "summary": "Deprecated: use settings.get global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -1631,7 +1639,11 @@
           }
         }
       },
-      "summary": "Choose the Intelligence profile internal work runs on, by default and per purpose",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.internal_work"
+      },
+      "summary": "Deprecated: use settings.set global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -1663,7 +1675,11 @@
           }
         }
       },
-      "summary": "Which Intelligence profile internal work runs on, by default and per purpose",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.internal_work"
+      },
+      "summary": "Deprecated: use settings.get global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -2707,7 +2723,11 @@
           }
         }
       },
-      "summary": "Set a delivery reporting preference (single-PR milestone for target merges), or restore inheritance with a null definition",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "project.<id>.delivery_reporting"
+      },
+      "summary": "Deprecated: use settings.set project.<id>.delivery_reporting",
       "target": {
         "rule": "own"
       }
@@ -2752,7 +2772,11 @@
           }
         }
       },
-      "summary": "Read the project default or work-class delivery reporting preference",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "project.<id>.delivery_reporting"
+      },
+      "summary": "Deprecated: use settings.get project.<id>.delivery_reporting",
       "target": {
         "param": "project_id",
         "rule": "project"
@@ -3521,16 +3545,28 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a745bd9cddc618b94ce7db5135e15703ba43c0485b503dc52e9afbba14a445da",
+          "params_digest": "sha256:4b8caab89412c6c78d83efeed7791e22c89f9212ca559b2274e07a43b10689be",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
+              "callees": {
+                "description": "Bindings of other sources this playbook may call",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "expected_revision": {
                 "description": "The source's revision as last read",
                 "minimum": 0,
                 "type": "integer"
               },
               "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Optional: your ID for this edit; repeating it answers as the first did",
+                "format": "uuid",
                 "type": "string"
               },
               "source_id": {
@@ -3553,7 +3589,7 @@
           }
         }
       },
-      "summary": "Replace a registered source's document at an expected revision and start authoring it",
+      "summary": "Replace a registered source's document and optional callees at an expected revision and start authoring it",
       "target": {
         "rule": "own"
       }
@@ -3603,7 +3639,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:109f1a4e92768f2d246bee709eb3d8dc67fdf32a8137d32325afde5b71dbac5a",
+          "params_digest": "sha256:616cdd5a0d7255f0593376a619e3a5678d8c96bd3b932ae4f7ef991a938c5bca",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -3612,6 +3648,13 @@
                 "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
+              },
+              "callees": {
+                "description": "Bindings of other sources this playbook may call",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "commands": {
                 "description": "Host catalog commands the playbook may call; its abilities follow from these",
@@ -4573,7 +4616,11 @@
           }
         }
       },
-      "summary": "Create a project or replace its binding (repository, profiles, limits, publication)",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "project.<id>.binding"
+      },
+      "summary": "Deprecated: use settings.set project.<id>.binding for edits; project.set still creates at expected_revision 0",
       "target": {
         "rule": "own"
       }
@@ -5199,7 +5246,7 @@
       "principals": {
         "agent": {
           "body": "params_with_api_version",
-          "params_digest": "sha256:fcb25d3ab446e5c7193294091e74b689b7c5cfe325db3c3fd560268a81ae2e07",
+          "params_digest": "sha256:b4744e2a907490f63cf3406110bec141eada3850e94e46e58c085e0a688cc1f2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -5234,7 +5281,7 @@
                 "type": "string"
               },
               "options": {
-                "description": "Choices the owner picks from, in display order; omit for a free-text question. IDs are unique; labels are unique ignoring case and surrounding space",
+                "description": "Choices in display order. Omit for default checkpoint actions or an ordinary free-text question. Custom checkpoint choices must declare approve. IDs are unique, and labels are unique ignoring case and surrounding space.",
                 "items": {
                   "additionalProperties": false,
                   "properties": {
@@ -5301,9 +5348,153 @@
             "method": "POST",
             "path": "/v1/agent/questions"
           }
+        },
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "description": "2-10 choices in display order; the owner may also answer in free text",
+                "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "operation_id": {
+                "description": "Retry with the same ID to ask once",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project the decision is about (a project supervisor's own)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "question": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "rationale": {
+                "description": "Why you recommend it, briefly",
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "question",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/owner-questions"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "description": "2-10 choices in display order; the owner may also answer in free text",
+                "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "operation_id": {
+                "description": "Retry with the same ID to ask once",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project the decision is about (a project supervisor's own)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "question": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "rationale": {
+                "description": "Why you recommend it, briefly",
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "question",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/owner-questions"
+          }
         }
       },
-      "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
+      "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show. A supervisor asks for a project (its own, for a project supervisor) with 2-10 choices and the one it recommends; the answer, a choice or the owner's free text, reaches its inbox",
       "target": {
         "rule": "own"
       }
@@ -6174,7 +6365,7 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:682e4d4e3c1872379cb4756dfa5be5ee2226e5021f7d92837183302ce7aba96d",
+          "params_digest": "sha256:70c03b976b4849134bf3f7542e24b27a57fda9ff6c6df81b56010c67b9ab252c",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -6197,6 +6388,11 @@
                 ]
               },
               "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "description": "Only this task's results, held or unsettled ones included",
                 "format": "uuid",
                 "type": "string"
               }
@@ -6211,7 +6407,7 @@
         },
         "supervisor": {
           "body": "query",
-          "params_digest": "sha256:682e4d4e3c1872379cb4756dfa5be5ee2226e5021f7d92837183302ce7aba96d",
+          "params_digest": "sha256:70c03b976b4849134bf3f7542e24b27a57fda9ff6c6df81b56010c67b9ab252c",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -6234,6 +6430,11 @@
                 ]
               },
               "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "description": "Only this task's results, held or unsettled ones included",
                 "format": "uuid",
                 "type": "string"
               }
@@ -6903,7 +7104,11 @@
           }
         }
       },
-      "summary": "The routing document: the text the routing playbook is authored from",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.routing"
+      },
+      "summary": "Deprecated: use settings.get global.documents.routing",
       "target": {
         "rule": "own"
       }
@@ -6939,7 +7144,11 @@
           }
         }
       },
-      "summary": "Turn automatic routing on or off (on only while a routing playbook is active)",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.routing.enabled"
+      },
+      "summary": "Deprecated: use settings.set global.routing.enabled",
       "target": {
         "rule": "own"
       }
@@ -6970,7 +7179,11 @@
           }
         }
       },
-      "summary": "Whether automatic routing is on, and the routing playbook source",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.routing.enabled"
+      },
+      "summary": "Deprecated: use settings.get global.routing.enabled",
       "target": {
         "rule": "own"
       }
@@ -7236,7 +7449,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a06259599c9356e25377ce9959415c3cc0ce1d728ae36a8a5720952463ed3532",
+          "params_digest": "sha256:0ae1b053e0bfa04a5a2f01019858b9fb969e8c8ff6f3bb5d02887e3567f39ff2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -7258,7 +7471,7 @@
                 "type": "string"
               },
               "slots": {
-                "maximum": 8,
+                "maximum": 1024,
                 "minimum": 0,
                 "type": "integer"
               }
@@ -7278,7 +7491,11 @@
           }
         }
       },
-      "summary": "Set how many hand-started sessions a worker offers a project",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "project.<id>.manual_slots.<node_id>"
+      },
+      "summary": "Deprecated: use settings.set project.<id>.manual_slots.<node_id>",
       "target": {
         "rule": "own"
       }
@@ -7675,7 +7892,7 @@
         "command": "settings.set",
         "key": "global.authoring_limits"
       },
-      "summary": "Set Settings authoring-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.authoring_limits",
       "target": {
         "rule": "own"
       }
@@ -7726,7 +7943,7 @@
         "command": "settings.get",
         "key": "global.authoring_limits"
       },
-      "summary": "Read Settings authoring-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.authoring_limits",
       "target": {
         "rule": "own"
       }
@@ -7809,7 +8026,7 @@
         "command": "settings.set",
         "key": "global.documents.delivery"
       },
-      "summary": "Set Settings delivery-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.delivery",
       "target": {
         "rule": "own"
       }
@@ -7860,7 +8077,7 @@
         "command": "settings.get",
         "key": "global.documents.delivery"
       },
-      "summary": "Read Settings delivery-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.delivery",
       "target": {
         "rule": "own"
       }
@@ -7943,7 +8160,7 @@
         "command": "settings.set",
         "key": "global.delivery_limits"
       },
-      "summary": "Set Settings delivery-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.delivery_limits",
       "target": {
         "rule": "own"
       }
@@ -7994,7 +8211,7 @@
         "command": "settings.get",
         "key": "global.delivery_limits"
       },
-      "summary": "Read Settings delivery-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.delivery_limits",
       "target": {
         "rule": "own"
       }
@@ -8147,7 +8364,7 @@
         "command": "settings.set",
         "key": "global.documents.global_supervisor"
       },
-      "summary": "Set Settings global-supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.global_supervisor",
       "target": {
         "rule": "own"
       }
@@ -8198,7 +8415,7 @@
         "command": "settings.get",
         "key": "global.documents.global_supervisor"
       },
-      "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.global_supervisor",
       "target": {
         "rule": "own"
       }
@@ -8381,7 +8598,7 @@
         "command": "settings.set",
         "key": "global.node_limits"
       },
-      "summary": "Set Settings node-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.node_limits",
       "target": {
         "rule": "own"
       }
@@ -8432,7 +8649,7 @@
         "command": "settings.get",
         "key": "global.node_limits"
       },
-      "summary": "Read Settings node-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.node_limits",
       "target": {
         "rule": "own"
       }
@@ -8515,7 +8732,7 @@
         "command": "settings.set",
         "key": "global.observation_limits"
       },
-      "summary": "Set Settings observation-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.observation_limits",
       "target": {
         "rule": "own"
       }
@@ -8566,7 +8783,7 @@
         "command": "settings.get",
         "key": "global.observation_limits"
       },
-      "summary": "Read Settings observation-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.observation_limits",
       "target": {
         "rule": "own"
       }
@@ -8650,7 +8867,7 @@
         "command": "settings.set",
         "key": "global.store_limits"
       },
-      "summary": "Set Settings profiles/limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.store_limits",
       "target": {
         "rule": "own"
       }
@@ -8702,7 +8919,7 @@
         "command": "settings.get",
         "key": "global.store_limits"
       },
-      "summary": "Read Settings profiles/limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.store_limits",
       "target": {
         "rule": "own"
       }
@@ -8785,7 +9002,7 @@
         "command": "settings.set",
         "key": "global.documents.routing"
       },
-      "summary": "Set Settings routing-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.routing",
       "target": {
         "rule": "own"
       }
@@ -8836,7 +9053,7 @@
         "command": "settings.get",
         "key": "global.documents.routing"
       },
-      "summary": "Read Settings routing-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.routing",
       "target": {
         "rule": "own"
       }
@@ -8919,7 +9136,7 @@
         "command": "settings.set",
         "key": "global.selection_defaults"
       },
-      "summary": "Set Settings selection-defaults at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.selection_defaults",
       "target": {
         "rule": "own"
       }
@@ -8970,7 +9187,7 @@
         "command": "settings.get",
         "key": "global.selection_defaults"
       },
-      "summary": "Read Settings selection-defaults and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.selection_defaults",
       "target": {
         "rule": "own"
       }
@@ -9147,7 +9364,7 @@
         "command": "settings.set",
         "key": "global.source_retention_limits"
       },
-      "summary": "Set Settings source-retention-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.source_retention_limits",
       "target": {
         "rule": "own"
       }
@@ -9198,7 +9415,7 @@
         "command": "settings.get",
         "key": "global.source_retention_limits"
       },
-      "summary": "Read Settings source-retention-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.source_retention_limits",
       "target": {
         "rule": "own"
       }
@@ -9281,7 +9498,7 @@
         "command": "settings.set",
         "key": "global.documents.project_supervisor"
       },
-      "summary": "Set Settings supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.project_supervisor",
       "target": {
         "rule": "own"
       }
@@ -9332,7 +9549,7 @@
         "command": "settings.get",
         "key": "global.documents.project_supervisor"
       },
-      "summary": "Read Settings supervisor-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.project_supervisor",
       "target": {
         "rule": "own"
       }
@@ -9415,7 +9632,7 @@
         "command": "settings.set",
         "key": "global.supervisor_limits"
       },
-      "summary": "Set Settings supervisor-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.supervisor_limits",
       "target": {
         "rule": "own"
       }
@@ -9466,7 +9683,7 @@
         "command": "settings.get",
         "key": "global.supervisor_limits"
       },
-      "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.supervisor_limits",
       "target": {
         "rule": "own"
       }
@@ -9628,6 +9845,90 @@
     {
       "cli": [
         "supervisor",
+        "actions"
+      ],
+      "grant": "supervisor.control",
+      "kind": "read",
+      "name": "supervisor.actions",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:55b9183b13eaf17779895f9ce0048dbec3a770e463ab4d8404c65cc7d6a19a21",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "cursor": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 25,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/actions"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:55b9183b13eaf17779895f9ce0048dbec3a770e463ab4d8404c65cc7d6a19a21",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "cursor": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 25,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/actions"
+          }
+        }
+      },
+      "summary": "Page the commands a supervisor issued, newest first: command, target, time and outcome (ok, refused, failed or running) (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
         "escalate"
       ],
       "grant": "message.send",
@@ -9678,6 +9979,165 @@
     {
       "cli": [
         "supervisor",
+        "inbox"
+      ],
+      "grant": "supervisor.control",
+      "kind": "read",
+      "name": "supervisor.inbox",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:55b9183b13eaf17779895f9ce0048dbec3a770e463ab4d8404c65cc7d6a19a21",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "cursor": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 25,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/inbox"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:55b9183b13eaf17779895f9ce0048dbec3a770e463ab4d8404c65cc7d6a19a21",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "cursor": {
+                "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 25,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/inbox"
+          }
+        }
+      },
+      "summary": "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): sender, subject line, time and read state, without bodies; never marks mail read (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "inbox",
+        "body"
+      ],
+      "grant": "supervisor.control",
+      "kind": "read",
+      "name": "supervisor.inbox.body",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:2f6dfa1728aefee2268ac897970c97a0cc9ae2df23d00f735453fb11ade3a20f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "message_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id",
+              "message_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/inbox/{message_id}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:2f6dfa1728aefee2268ac897970c97a0cc9ae2df23d00f735453fb11ade3a20f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "message_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id",
+              "message_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/inbox/{message_id}"
+          }
+        }
+      },
+      "summary": "One message of a supervisor's mailbox with its body and attachments; never marks it read (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
         "list"
       ],
       "grant": "dashboard.read",
@@ -9702,6 +10162,68 @@
         }
       },
       "summary": "Supervisors, with the profiles a supervisor can run on",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "notes"
+      ],
+      "grant": "supervisor.control",
+      "kind": "read",
+      "name": "supervisor.notes",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/notes"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/notes"
+          }
+        }
+      },
+      "summary": "A supervisor's notes: the latest copy of its notes.md, as one item, or none before it wrote any (global supervisor and owner)",
       "target": {
         "rule": "own"
       }
@@ -9802,7 +10324,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
+          "params_digest": "sha256:e71c2de4bd868d946e5bcdc36b9d00aed13d146ec3201e3b83093cf707b6ac0b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9824,7 +10346,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision. For a new decision, your stable ID: AQ records it as a question with your choices. Either way the owner answers from Discord buttons, a reply or AQ",
                 "format": "uuid",
                 "type": "string"
               },
@@ -9882,7 +10404,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
+          "params_digest": "sha256:e71c2de4bd868d946e5bcdc36b9d00aed13d146ec3201e3b83093cf707b6ac0b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9904,7 +10426,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision. For a new decision, your stable ID: AQ records it as a question with your choices. Either way the owner answers from Discord buttons, a reply or AQ",
                 "format": "uuid",
                 "type": "string"
               },
@@ -9961,7 +10483,7 @@
           }
         }
       },
-      "summary": "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+      "summary": "Ask the owner for a decision that is theirs, naming the project, the task, the exact decision and revision, your choices and your recommendation. A decision_id that is no open AQ decision records a question (as question.ask) whose answer reaches your inbox; the owner gets one AQ notification and a Discord prompt with the choices as buttons. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
       "target": {
         "rule": "own"
       }
@@ -10108,7 +10630,11 @@
           }
         }
       },
-      "summary": "Turn a supervisor on or off and choose the profile it runs on",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.supervisors.<id>"
+      },
+      "summary": "Deprecated: use settings.set global.supervisors.<id>",
       "target": {
         "rule": "own"
       }
@@ -13252,6 +13778,130 @@
         }
       },
       "summary": "Worker nodes: version, last seen, status and storage",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "receipt-recovery",
+        "request"
+      ],
+      "grant": "enqueue",
+      "kind": "mutation",
+      "name": "worker.receipt_recovery.request",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:938abe9cd1e2ee3d4a2277bc5a321470c6b20d4cf97f5b98f1f34c6a526ab6ff",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "properties": {
+                  "boot_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_attempt_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_generation": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "machine_id": {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "slot": {
+                    "maximum": 1024,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "machine_id",
+                  "node_id",
+                  "boot_id",
+                  "slot",
+                  "expected_attempt_id",
+                  "expected_generation"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "operation_id",
+              "reason",
+              "target"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/receipt-recoveries"
+          }
+        }
+      },
+      "summary": "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "receipt-recovery",
+        "show"
+      ],
+      "grant": "graph.read",
+      "kind": "read",
+      "name": "worker.receipt_recovery.show",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/receipt-recoveries/{operation_id}"
+          }
+        }
+      },
+      "summary": "Read the verified outcome or blocker for a supervised receipt recovery",
       "target": {
         "rule": "own"
       }

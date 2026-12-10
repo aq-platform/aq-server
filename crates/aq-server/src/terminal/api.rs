@@ -16,15 +16,25 @@ use serde::de::DeserializeOwned;
 use std::{future::Future, time::Duration};
 use uuid::Uuid;
 struct SafeJson<T>(T);
-impl<T: DeserializeOwned> FromRequest<AppState> for SafeJson<T> {
+impl<T: DeserializeOwned + serde::Serialize> FromRequest<AppState> for SafeJson<T> {
     type Rejection = AppError;
     async fn from_request(req: Request, state: &AppState) -> Result<Self> {
-        Json::<T>::from_request(req, state)
+        let identity = req
+            .extensions()
+            .get::<crate::admission::telemetry::Identity>()
+            .cloned();
+        let Json(value) = Json::<T>::from_request(req, state)
             .await
-            .map(|Json(v)| Self(v))
-            .map_err(|_| AppError::BadRequest("invalid or oversized terminal JSON".into()))
+            .map_err(|_| AppError::BadRequest("invalid or oversized terminal JSON".into()))?;
+        if let Some(identity) = identity
+            && let Ok(metadata) = serde_json::to_value(&value)
+        {
+            identity.capture(&metadata);
+        }
+        Ok(Self(value))
     }
 }
+
 pub fn human_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/v1/terminals/{terminal}/access", post(access))
@@ -96,7 +106,7 @@ pub fn worker_routes(state: AppState) -> Router<AppState> {
                         super::peer::upload(&state, &node, &request).await
                     }),
                 )
-                .with_state(state.terminal_read_view()),
+                .with_state(state.terminal_upload_view()),
         )
         .layer(DefaultBodyLimit::max(1024 * 1024))
 }
@@ -153,7 +163,7 @@ impl Endpoint {
         + 'static,
     ) -> MethodRouter<AppState>
     where
-        Q: DeserializeOwned + Send + 'static,
+        Q: DeserializeOwned + serde::Serialize + Send + 'static,
         R: serde::Serialize + Send + 'static,
         F: Future<Output = Result<R>> + Send + 'static,
     {

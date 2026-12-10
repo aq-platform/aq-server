@@ -250,7 +250,7 @@ pub struct Profile {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessObservation {
-    /// One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `ended`
+    /// One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `degraded`, `ended`
     /// (`aq_stall_ladder::freshness::State`), decided from the attempt's
     /// observation ledger with the stall ladder's own windows.
     pub state: String,
@@ -258,8 +258,8 @@ pub struct ProcessObservation {
     pub observed_at: Timestamp,
     pub fresh_until: Timestamp,
     /// Why, for the states that need saying: `no_observation_source`
-    /// (unknown), `no_observation_within_grace` (stale) or
-    /// `no_progress_within_evidence_window` (quiet).
+    /// (unknown), `no_observation_within_grace` (stale),
+    /// `telemetry_ingress_refused` (degraded) or `no_progress_within_evidence_window` (quiet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the server last recorded an observation event of the attempt.
@@ -382,6 +382,12 @@ pub struct Overview {
     #[serde(default)]
     pub sources: Vec<SourceObservation>,
 }
+/// Kinds an attention entry can have. Since 2026-12-09 the list carries the
+/// decisions the owner answers (`decision`, `question`) and
+/// `sandbox_admission_deferred`, whose threshold is an owner Setting.
+/// `blocked`, `failed`, `uncertain_operation`, `worker_offline` and
+/// `internal_work` stay valid values for older clients and filters, but no
+/// entry has them: those records stay on their own reads.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionKind {
@@ -424,6 +430,41 @@ pub struct AttentionItem {
     /// controls.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissible: bool,
+    /// The open owner question behind a `question` entry. Absent for other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<AttentionQuestion>,
+}
+/// An open owner question as the attention list shows it. The entry's
+/// `project` is the question's project and `subject` its decision; answering
+/// it (`question.answer`) removes the entry.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionQuestion {
+    /// The task the question is about.
+    pub task_id: Uuid,
+    /// The question, as asked.
+    pub text: String,
+    /// The answer choices, in order: a choice question's options, else the
+    /// choices of a supervisor's escalation of this revision. Empty for a
+    /// free-text question nobody offered choices for.
+    pub choices: Vec<String>,
+    /// The choice the escalating supervisor recommends, when there is one.
+    pub recommended_choice: Option<String>,
+}
+impl AttentionKind {
+    /// Whether entries of this kind belong in the list. Failures, blocked work,
+    /// offline workers and uncertain operations are nothing the owner answers:
+    /// they stay on their own reads (internal work, Work, workers, operations).
+    pub fn listed(&self) -> bool {
+        !matches!(
+            self,
+            Self::Blocked
+                | Self::Failed
+                | Self::UncertainOperation
+                | Self::WorkerOffline
+                | Self::InternalWork
+        )
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -875,13 +916,17 @@ pub enum QuestionState {
     Pending,
     Answered,
 }
-/// How a recorded answer reached the agent: the waiting attempt's H4 wait, or
-/// task-addressed mail for an ended attempt, or a verified technical handoff.
+/// How a recorded answer reached the asker: the waiting attempt's H4 wait,
+/// task-addressed mail for an ended attempt, a verified technical handoff, or
+/// the asking supervisor's inbox for a supervisor question.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuestionDelivery {
     Wait,
     TaskMail {
+        message_id: Uuid,
+    },
+    SupervisorInbox {
         message_id: Uuid,
     },
     TechnicalHandoff {
@@ -905,7 +950,9 @@ pub struct QuestionItem {
     pub state: QuestionState,
     pub project_id: Uuid,
     pub workspace_id: Uuid,
-    pub task_id: Uuid,
+    /// The task the question is about; null for a supervisor question that
+    /// names no task.
+    pub task_id: Option<Uuid>,
     /// Graph task title; null when the graph is unavailable to this read.
     #[schemars(length(max = 4096))]
     pub task_title: Option<String>,
@@ -937,6 +984,25 @@ pub struct QuestionItem {
     /// Null for an ordinary question.
     #[serde(default)]
     pub checkpoint: Option<QuestionCheckpoint>,
+    /// The supervisor that asked; null for an agent's question. Its inbox
+    /// receives the answer.
+    #[serde(default)]
+    pub asked_by: Option<QuestionAsker>,
+    /// The `options[].option_id` the asking supervisor recommends.
+    #[serde(default)]
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"))]
+    pub recommended_option_id: Option<String>,
+    /// The supervisor's short reason for its recommendation.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 300))]
+    pub recommendation_reason: Option<String>,
+}
+/// The supervisor that asked a question.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionAsker {
+    GlobalSupervisor,
+    ProjectSupervisor,
 }
 /// Who may approve a checkpoint question: the supervisor from the owner's
 /// unambiguous Results comment, or only the owner's own answer.

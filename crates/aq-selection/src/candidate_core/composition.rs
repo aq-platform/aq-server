@@ -154,7 +154,12 @@ impl Composition<'_> {
             if delivery.is_none() {
                 return Err((
                     CandidateState::MissingCredentials,
-                    "antigravity_api_key_lease_required",
+                    match credential.kind {
+                        crate::CredentialKind::ApiKey => "antigravity_api_key_lease_required",
+                        crate::CredentialKind::SubscriptionLogin => {
+                            "antigravity_login_lease_required"
+                        }
+                    },
                 ));
             }
         }

@@ -8,6 +8,7 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
     notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let telemetry_grace_ms = crate::stall::policy::ExecutionPolicy::v1().grace_ms;
     loop {
         if *stop.borrow() {
             break;
@@ -21,6 +22,7 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                         projects: &state.config.projects,
                         offline_after_secs: state.config.workers.offline_after_secs,
                     },
+                    state.store.admission.telemetry_degraded(telemetry_grace_ms),
                     crate::agent_access::supervisor_conversation::digest_in,
                 ).await {
                     tracing::warn!(?error, "supervisor digest deferred");

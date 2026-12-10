@@ -2021,6 +2021,8 @@ mod delivery {
         pub calls: Mutex<Vec<(String, Uuid)>>,
         /// Whether the task's pull request was merged outside delivery.
         pub merged: Mutex<bool>,
+        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
+        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
@@ -2028,6 +2030,7 @@ mod delivery {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
                 merged: Mutex::default(),
+                released: Mutex::default(),
             }
         }
     }
@@ -2043,6 +2046,10 @@ mod delivery {
         }
         async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
             Ok(*self.merged.lock().unwrap())
+        }
+        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
+            self.released.lock().unwrap().push(cutoff_ms);
+            Ok(Vec::new())
         }
     }
 
@@ -3169,6 +3176,7 @@ mod delivery {
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
+            owner_draft: Mutex<bool>,
             previous_pr: Mutex<Option<PullRequest>>,
             comparisons: Mutex<usize>,
             mergeability: Mutex<Mergeability>,
@@ -3291,6 +3299,10 @@ mod delivery {
         }
         #[async_trait::async_trait]
         impl GitHubAdapter for Fake {
+            async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
+                Ok(*self.owner_draft.lock().unwrap())
+            }
+
             async fn open_or_find(
                 &self,
                 _: &GitHubRepository,
@@ -3534,6 +3546,7 @@ mod delivery {
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
+                owner_draft: Mutex::default(),
                 previous_pr: Mutex::default(),
                 comparisons: Mutex::default(),
                 mergeability: Mutex::new(Mergeability::Clean),

@@ -1,6 +1,11 @@
 //! Independent, bounded request budgets. Control requests also use a separate
 //! PostgreSQL pool, so held general/bulk work cannot consume their connections.
-use std::{sync::Arc, time::Duration};
+pub(crate) mod telemetry;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use aq_worker_protocol::{ErrorCode, ProtocolError};
 use axum::{
@@ -10,12 +15,23 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 use aq_machine_control::limits::LaunchLimits;
 pub const CONTROL_LIMIT: usize = LaunchLimits::DEFAULT.control_requests;
 pub const GENERAL_LIMIT: usize = LaunchLimits::DEFAULT.general_requests;
 pub const BULK_LIMIT: usize = LaunchLimits::DEFAULT.bulk_transfers;
+pub(crate) const TERMINAL_UPLOAD_LIMIT: u32 = 4;
+const TERMINAL_UPLOAD_QUEUE: usize = 8;
+const TERMINAL_UPLOAD_QUEUE_WAIT: Duration = Duration::from_millis(750);
+// Leave time to send the response before the pinned worker's four-second timeout.
+const TERMINAL_UPLOAD_DEADLINE: Duration = Duration::from_millis(3750);
+
+#[derive(Default)]
+struct TelemetryRefusals {
+    last: Option<Instant>,
+    terminal_uploads: BTreeMap<&'static str, u64>,
+}
 
 pub struct Admission {
     control: Semaphore,
@@ -30,6 +46,8 @@ pub struct Admission {
     observation_read: Semaphore,
     terminal_poll: Semaphore,
     terminal_output: Semaphore,
+    terminal_output_in_system: Semaphore,
+    telemetry_refusals: Mutex<TelemetryRefusals>,
     terminal_interactive: Semaphore,
     terminal_read: Semaphore,
     agent_command: Semaphore,
@@ -48,11 +66,51 @@ impl Admission {
             observation: Semaphore::new(limits.observation_requests),
             observation_read: Semaphore::new(limits.observation_read_requests),
             terminal_poll: Semaphore::new(32),
-            terminal_output: Semaphore::new(4),
+            terminal_output: Semaphore::new(TERMINAL_UPLOAD_LIMIT as usize),
+            terminal_output_in_system: Semaphore::new(
+                TERMINAL_UPLOAD_LIMIT as usize + TERMINAL_UPLOAD_QUEUE,
+            ),
+            telemetry_refusals: Mutex::new(TelemetryRefusals::default()),
             terminal_interactive: Semaphore::new(8),
             terminal_read: Semaphore::new(4),
             agent_command: Semaphore::new(32),
         }
+    }
+
+    fn refused(&self, class: Class, reason: &'static str) {
+        if matches!(class, Class::TerminalOutput | Class::Observation) {
+            let mut refusals = self.telemetry_refusals.lock().unwrap();
+            refusals.last = Some(Instant::now());
+            if class == Class::TerminalOutput {
+                let count = refusals.terminal_uploads.entry(reason).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    // Admission happens before authentication, so refusal cannot be attributed
+    // to a particular attempt. Use a short server-wide signal with ledger evidence.
+    pub(crate) fn telemetry_degraded(&self, grace_ms: u64) -> bool {
+        self.telemetry_refusals
+            .lock()
+            .unwrap()
+            .last
+            .is_some_and(|at| at.elapsed() <= Duration::from_millis(grace_ms))
+    }
+
+    pub fn terminal_upload_refusals(&self) -> BTreeMap<&'static str, u64> {
+        self.telemetry_refusals
+            .lock()
+            .unwrap()
+            .terminal_uploads
+            .clone()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hold_general_for_testing(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.general
+            .try_acquire_many(self.general.available_permits() as u32)
+            .unwrap()
     }
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -127,7 +185,9 @@ pub fn classify(path: &str) -> Class {
     }
     if matches!(
         path,
-        "/v1/worker/observations/batch" | "/v1/worker/observations/transport"
+        "/v1/worker/observations/batch"
+            | "/v1/worker/observations/transport"
+            | "/v1/worker/observations/vm-time"
     ) {
         return Class::Observation;
     }
@@ -190,6 +250,54 @@ pub fn classify(path: &str) -> Class {
         Class::General
     }
 }
+
+async fn terminal_upload(admission: &Admission, request: Request, next: Next) -> Response {
+    let class = Class::TerminalOutput;
+    let deadline = Instant::now() + TERMINAL_UPLOAD_DEADLINE;
+    let path = request.uri().path();
+    let Ok(_in_system) = admission.terminal_output_in_system.try_acquire() else {
+        admission.refused(class, "queue_full");
+        return busy(path, "terminal upload queue full");
+    };
+    // Semaphore::acquire queues in arrival order. Waiting bodies have not been
+    // read and neither queue wait nor handling can strand a permit on cancellation.
+    let Ok(Ok(_worker)) = tokio::time::timeout(
+        TERMINAL_UPLOAD_QUEUE_WAIT,
+        admission.terminal_output.acquire(),
+    )
+    .await
+    else {
+        admission.refused(class, "queue_timeout");
+        return busy(path, "terminal upload queue wait exceeded");
+    };
+    match tokio::time::timeout_at(deadline, next.run(request)).await {
+        Ok(mut response) => {
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                admission.refused(class, "unavailable");
+                terminal_backpressure(&mut response);
+            } else if response.status().is_server_error() {
+                admission.refused(class, "handler_error");
+            }
+            response
+        }
+        Err(_) => {
+            admission.refused(class, "deadline");
+            busy(
+                "/v1/terminal-relay/upload",
+                "terminal upload deadline exceeded",
+            )
+        }
+    }
+}
+
+fn terminal_backpressure(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
 fn profiled_class(path: &str) -> Option<Class> {
     if path == "/v1/worker/profiled/material-presence" {
         return Some(Class::MaterialPresence);
@@ -226,7 +334,10 @@ fn profiled_class(path: &str) -> Option<Class> {
     None
 }
 
-fn busy(path: &str, message: &str) -> Response {
+fn busy(path: &str, message: &'static str) -> Response {
+    if path == "/v1/worker/observations/batch" {
+        tracing::warn!(route = %path, status = 503, code = "overloaded", gate = "request_admission", worker = "unauthenticated", reason = message, "observation batch refused");
+    }
     tracing::warn!(%path, "request refused with 503: {message}");
     let mut response = if matches!(
         path,
@@ -279,6 +390,9 @@ fn busy(path: &str, message: &str) -> Response {
         )
             .into_response()
     };
+    response
+        .extensions_mut()
+        .insert(telemetry::AdmissionReason(message));
     if matches!(
         path,
         "/v1/worker/profiled/material-presence" | "/v1/worker/profiled/inventory-v2"
@@ -290,15 +404,20 @@ fn busy(path: &str, message: &str) -> Response {
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    if path == "/v1/terminal-relay/upload" {
+        terminal_backpressure(&mut response);
+    }
     response
 }
-pub async fn gate(
+async fn gate_inner(
     State(admission): State<Arc<Admission>>,
     request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    let (slots, timeout) = match classify(&path) {
+    let class = classify(&path);
+    let (slots, timeout) = match class {
+        Class::TerminalOutput => return terminal_upload(&admission, request, next).await,
         Class::Control => (&admission.control, Duration::from_secs(5)),
         Class::WorkerReport => (&admission.worker_report, Duration::from_secs(5)),
         Class::Renewal => (&admission.renewal, Duration::from_secs(8)),
@@ -310,25 +429,51 @@ pub async fn gate(
         Class::Observation => (&admission.observation, Duration::from_secs(8)),
         Class::ObservationRead => (&admission.observation_read, Duration::from_secs(8)),
         Class::TerminalPoll => (&admission.terminal_poll, Duration::from_secs(23)),
-        Class::TerminalOutput => (&admission.terminal_output, Duration::from_secs(5)),
         Class::TerminalInteractive => (&admission.terminal_interactive, Duration::from_secs(5)),
         Class::TerminalRead => (&admission.terminal_read, Duration::from_secs(5)),
         Class::AgentCommand => (&admission.agent_command, Duration::from_secs(20)),
         Class::GitTransfer => (&admission.bulk, Duration::MAX),
     };
     let Ok(_permit) = slots.try_acquire() else {
+        admission.refused(class, "capacity");
         return busy(
             &path,
             "request capacity exhausted; retry the same operation",
         );
     };
     match tokio::time::timeout(timeout, next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => busy(
-            &path,
-            "request deadline exceeded; reconcile or retry the same operation",
-        ),
+        Ok(response) => {
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                admission.refused(class, "unavailable");
+            }
+            response
+        }
+        Err(_) => {
+            admission.refused(class, "deadline");
+            busy(
+                &path,
+                "request deadline exceeded; reconcile or retry the same operation",
+            )
+        }
     }
+}
+
+pub async fn gate(
+    State(admission): State<Arc<Admission>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let telemetry = matches!(classify(&path), Class::Observation | Class::TerminalOutput);
+    let identity = telemetry::Identity::default();
+    if telemetry {
+        request.extensions_mut().insert(identity.clone());
+    }
+    let response = gate_inner(State(admission), request, next).await;
+    if telemetry && (response.status().is_client_error() || response.status().is_server_error()) {
+        identity.refused(&path, &response);
+    }
+    response
 }
 
 #[cfg(test)]

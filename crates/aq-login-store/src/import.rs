@@ -72,6 +72,11 @@ pub async fn import(
             "the file is not a Codex ChatGPT login (the auth.json that `codex login` writes); an API-key login is refused"
         );
     }
+    if configured.provider == crate::antigravity::PROVIDER && !crate::antigravity::valid(&bytes) {
+        bail!(
+            "the file is not an Antigravity consumer login with a refresh token and RFC 3339 expiry"
+        );
+    }
     let bytes = Arc::new(if setup_token {
         normalize_claude_token(bytes)?
     } else {

@@ -211,6 +211,9 @@ pub type Recorded<'a> = (
 pub struct Page {
     pub profile: Option<ReadProfile>,
     pub project_id: Option<Uuid>,
+    /// Only the reports of this task's attempts, held or unsettled ones included.
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
     pub after: Option<Uuid>,
     pub limit: Option<u32>,
 }

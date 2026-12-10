@@ -223,6 +223,79 @@ async fn refused_export_does_not_leave_an_unattached_source_observation() {
     assert_eq!(observations().await.unwrap(), before);
 }
 
+#[tokio::test]
+async fn source_failures_during_offer_assembly_release_staging_before_fallback() {
+    use aq_role_settings::refusals::{self, SourceFailure};
+    use std::sync::atomic::Ordering;
+
+    let c = setup().await;
+    let (state, pool) = (&c.env.env.state, &c.env.env.pool);
+    let path = format!("/api/projects/{}/source-exports", c.env.lineage.project_id);
+    let (_, before) = owner(&c, "GET", &path).await;
+    assert_eq!(before["staging"]["used_bytes"], 0, "{before}");
+
+    // First refuse the source recheck after verification, then refuse verification
+    // itself at the export's retention inspection (fixture mode 17).
+    for (index, (mode, reason)) in [
+        (
+            native_offer::GIT_BUSY_AFTER_EXPORT,
+            SourceFailure::GitReadBusy,
+        ),
+        (17, SourceFailure::ExportUnavailable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.mode.store(mode, Ordering::SeqCst);
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(offers(&body).is_empty(), "{body}");
+        native_offer::assembled(&c).await;
+        let refusal = refusals::shown(pool, c.env.lineage.task_id).await.unwrap();
+        assert_eq!(refusal["reason"], json!(reason), "{refusal}");
+
+        let (status, after) = owner(&c, "GET", &path).await;
+        assert_eq!(status, 200, "{after}");
+        assert_eq!(
+            after["staging"]["used_bytes"],
+            before["staging"]["used_bytes"]
+        );
+        assert_eq!(after["operations"], json!([]), "{after}");
+        let settled = after["settled_operations"].as_array().unwrap();
+        assert_eq!(settled.len(), index + 1, "{after}");
+        for export in settled {
+            assert_eq!(export["state"], "released");
+            assert_eq!(export["release_actor"], "offer_assembly");
+            assert_eq!(export["charged_bytes"], 0);
+            assert!(export["reserved_bytes"].as_i64().unwrap() > 0);
+        }
+    }
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    c.mode.store(0, Ordering::SeqCst);
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(offers(&body).len(), 1, "{body}");
+
+    c.env.env.time.fetch_add(3_600_000, Ordering::SeqCst);
+    let reaped =
+        aq_server::profiled_execution::source_exports::orphans::reconcile(state, false, "reaper")
+            .await
+            .unwrap();
+    assert_eq!(reaped["items"], json!([]), "{reaped}");
+    let linked: String = sqlx::query_scalar(
+        "SELECT e.state FROM profiled_source_exports e \
+         JOIN profiled_launch_source_exports USING(operation_id)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, "verified");
+}
+
 /// a206 was held at 22:09:23Z; 6bb00370 hit the same failure on creation at
 /// 22:21:51Z, 748 seconds later. Neither had a pending export to reconcile.
 #[tokio::test]

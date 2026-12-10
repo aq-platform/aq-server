@@ -140,12 +140,11 @@ parsers = [{ parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", 
 How the change works:
 
 - **Versioning.** `authorize` prints a `change_id`, which is a digest of the
-  before line, the after line and the qualification record. Keep the
+  before text, the after text and the qualification record. Keep the
   `change_id`, the worker revision and the record's SHA-256 with the host's
-  change log. The catalog is not part of the registry digest, so the change
-  needs a server restart, not a higher `revision`. After the restart the
-  server derives a different source digest. Each running attempt then enrolls
-  the next source generation, and its predecessor is revoked.
+  change log. The catalog is loaded at server startup. After restarting, use
+  fresh attempts so their immutable offers carry the source reference and the
+  worker and server start with the same source generation.
 - **Historical attribution.** The legacy entry stays, so events stamped
   `feadbbde…` still resolve to the same policy. Source generations are
   immutable: `observation_sources` and `observation_source_refusals` rows are
@@ -203,3 +202,79 @@ refused source as "observations unavailable" and does not stop the session.
 This finding uses the same no-progress threshold as the stall finding it
 replaces. Check the session's own result or terminal for whether it is still
 working.
+
+## 6. Claude and Codex attempts with no observation source
+
+The worker registers both harnesses through `claude_docker::observe`. Its
+`no observation store or catalog entry` log can mean either an unavailable
+store or an offer without the `aq.observation-source/v1/…` module. On node
+863c386e, task 6af476c6 verified that the store forwarded the Codex rollout.
+Check the selected offer and the server's effective catalog for each attempt.
+
+| Harness | Offer and enrollment lookup | Repository config evidence |
+| --- | --- | --- |
+| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
+| Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical MS1 credential-only example has no accounting source. |
+
+Offer assembly uses `observations::catalog::offer_module`. Enrollment uses
+`observations::catalog::owner_source`. Both select a catalog entry by the
+exact provider and harness. An absent or misnamed entry leaves the attempt
+with `observation_source=false` and `no_observation_source`. A source whose
+configured parsers omit the worker's full reference can enroll, then its
+observations are refused with `RefusalReason::Parser`. The server's attempt
+view will show that a source was enrolled.
+
+A correct catalog was not enough before task 0890c907. The server enrolls an
+attempt's source when the attempt reports Started, and again before it
+ingests a batch. Worker 0.5.1 launches through accepted preparation
+(`/v1/worker/profiled-v2/proposal`, `accept`, `prepare`) and reports
+`/v1/worker/profiled-v2/started`, as the `gate04-codex-*` evidence logs show.
+Only the legacy `/v1/worker/profiled/started` enrolled, so such an attempt had
+no source until a batch was admitted, and `attempt.activity` showed
+`observation_source=false` with no progress. The phase Started route now
+enrolls too. This is a different fault from the request-capacity 503s on
+`/v1/terminal-relay/upload` (task e020). Those use the `TerminalOutput`
+admission budget. Phase Started falls to the `General` request class plus
+the phase terminal work capacity, legacy Started uses `Control`, and
+observation batches use `Observation` (`crates/aq-server/src/admission.rs`).
+Terminal output never writes `observation_sources`.
+
+The server warns at startup about each qualified harness missing a source
+and at launch about each selected pair missing a source. Admission warns
+with the attempt ID, provider, catalog reference and rejected parser ID,
+version and digest on the first parser refusal for a source generation.
+`intelligence.registry.show` exposes the effective `observation_catalog`.
+The live vault and deployed capability artifact for the `a6855e88…` build
+are needed to confirm the two hosted attempts' effective config and digests.
+
+Deploy on the operator host:
+
+1. Read `observation_catalog` and run section 1 with the manifest of each
+   deployed worker revision. `check` reports `no_source` for a missing exact
+   pair and `parser_drift` for a missing parser reference. Get the full
+   digest from the deployed worker's
+   `crates/aq-observation-engine/artifacts/capabilities.json`. Use the
+   verified release archive for the worker that emitted it.
+2. Qualify each needed parser with section 2. For a missing source,
+   `authorize` prints the full `[[intelligence.accounting.sources]]` block
+   to append, including the correct provider, layout and parser reference.
+   For an existing source, apply the printed replacement `parsers` line.
+   For rollback, remove the new block or restore the prior line.
+3. Run `check` against the edited config for both harnesses. Restart the
+   server to load that config. Offers already issued keep their manifests.
+4. Start one fresh attempt per harness. Confirm `observation_source=true`
+   in `attempt.activity` and run section 4 for both `--harness codex` and
+   `--harness claude` using accepted events from the respective attempts.
+
+The server regressions in
+`crates/aq-server/tests/it_access/observations/accounting/transcript_catalog.rs`
+use the pinned worker's normalized output for synthetic CLI-shaped transcripts
+in `crates/aq-server/tests/fixtures/observations`. They exercise module
+selection, the authenticated batch route, source enrollment and the
+persisted observations for both harnesses. They also distinguish a missing
+source from a parser refusal.
+
+`crates/aq-server/tests/it_phase/phase_terminal_started/observation_source.rs`
+starts a Codex attempt through the phase Started route. It checks that the
+source is enrolled before any batch, and that a Codex usage record then gives
+the attempt progress.

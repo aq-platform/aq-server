@@ -94,7 +94,6 @@ impl authoring::Host for AppState {
 }
 
 impl authoring::Deployer for AppState {
-    #[cfg(feature = "playbook_calls")]
     async fn active_artifacts(
         &self,
         bindings: &[String],
