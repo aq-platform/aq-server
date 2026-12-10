@@ -443,6 +443,21 @@ mod tests {
         assert!(!names_only(P, &Method::GET, &show, None));
     }
 
+    /// `question.ask` for a supervisor names the project in its path, so a
+    /// project supervisor asks the owner about its own project only.
+    #[test]
+    fn project_supervisors_ask_the_owner_only_about_their_own_project() {
+        let path = |p| format!("/api/projects/{p}/owner-questions");
+        assert!(names_only(P, &Method::POST, &path(P), None));
+        assert!(!names_only(P, &Method::POST, &path(Q), None));
+        assert!(!names_only(
+            P,
+            &Method::POST,
+            "/api/projects/not-a-uuid/owner-questions",
+            None
+        ));
+    }
+
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then
     /// refuses an attempt launched in another project.
     #[test]

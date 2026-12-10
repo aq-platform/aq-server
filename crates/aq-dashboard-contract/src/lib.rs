@@ -916,13 +916,17 @@ pub enum QuestionState {
     Pending,
     Answered,
 }
-/// How a recorded answer reached the agent: the waiting attempt's H4 wait, or
-/// task-addressed mail for an ended attempt, or a verified technical handoff.
+/// How a recorded answer reached the asker: the waiting attempt's H4 wait,
+/// task-addressed mail for an ended attempt, a verified technical handoff, or
+/// the asking supervisor's inbox for a supervisor question.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuestionDelivery {
     Wait,
     TaskMail {
+        message_id: Uuid,
+    },
+    SupervisorInbox {
         message_id: Uuid,
     },
     TechnicalHandoff {
@@ -946,7 +950,9 @@ pub struct QuestionItem {
     pub state: QuestionState,
     pub project_id: Uuid,
     pub workspace_id: Uuid,
-    pub task_id: Uuid,
+    /// The task the question is about; null for a supervisor question that
+    /// names no task.
+    pub task_id: Option<Uuid>,
     /// Graph task title; null when the graph is unavailable to this read.
     #[schemars(length(max = 4096))]
     pub task_title: Option<String>,
@@ -978,6 +984,25 @@ pub struct QuestionItem {
     /// Null for an ordinary question.
     #[serde(default)]
     pub checkpoint: Option<QuestionCheckpoint>,
+    /// The supervisor that asked; null for an agent's question. Its inbox
+    /// receives the answer.
+    #[serde(default)]
+    pub asked_by: Option<QuestionAsker>,
+    /// The `options[].option_id` the asking supervisor recommends.
+    #[serde(default)]
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"))]
+    pub recommended_option_id: Option<String>,
+    /// The supervisor's short reason for its recommendation.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 300))]
+    pub recommendation_reason: Option<String>,
+}
+/// The supervisor that asked a question.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionAsker {
+    GlobalSupervisor,
+    ProjectSupervisor,
 }
 /// Who may approve a checkpoint question: the supervisor from the owner's
 /// unambiguous Results comment, or only the owner's own answer.
