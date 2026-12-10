@@ -123,7 +123,6 @@ impl Shared {
                 });
                 let _ = reply.send(result);
             }
-            #[cfg(feature = "playbook_calls")]
             Envelope::ActiveArtifacts { bindings, reply } => {
                 let result = engine.snapshot().map_err(engine_error).and_then(|state| {
                     let selected = bindings.into_iter().filter_map(|binding| {
