@@ -194,24 +194,43 @@ async fn run(
         .ok()
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
+    // Fails closed: without it, the global supervisor's own control is not owner-write.
+    let global = aq_supervisor_control::settings_backend::global_conversation(pool).await;
     let available = crate::swarm_settings::available(state).await;
-    let stores = backends(state, available.as_deref().unwrap_or(&[]));
-    let bindings = crate::project_bindings::settings::Bindings(state);
-    let delivery =
-        crate::dashboard_api::performance::outcomes::settings::command::DeliveryReporting(pool);
-    let slots = aq_manual_sessions::ManualSlots(pool);
-    let supervisors = aq_supervisor_control::ProjectSupervisor(pool);
-    let backends: [&dyn aq_settings::Backend; 5] =
-        [&stores, &bindings, &delivery, &slots, &supervisors];
-    let service = Service::new(pool, &backends);
-    let response = match (request, available) {
-        (Ok(request), Ok(_)) => {
+    let service = Service::new(pool)
+        .with(backends(state, available.as_deref().unwrap_or(&[])))
+        .with(crate::project_bindings::settings::Bindings(state))
+        .with(
+            crate::dashboard_api::performance::outcomes::settings::command::DeliveryReporting(pool),
+        )
+        .with(aq_manual_sessions::ManualSlots(pool))
+        .with(aq_supervisor_control::ProjectSupervisor(pool))
+        .with(aq_internal_work::settings_backend::InternalWork::new(pool))
+        .with(aq_playbook_authoring::settings_backend::Routing::new(pool))
+        .with(aq_playbook_authoring::settings_backend::Sources::new(state))
+        .with(aq_supervisor_control::settings_backend::Supervisors::new(
+            pool,
+        ))
+        .with(aq_machine_control::settings_backend::OwnerSwitch::new(pool))
+        .global_conversation(global.as_ref().ok().copied().flatten());
+    let response = match (request, global, available) {
+        (Ok(request), Ok(_), Ok(_)) => {
             request
                 .run(&service, actor, (state.clock)().timestamp_millis())
                 .await
         }
-        (Err(error), _) => Err(error),
-        (_, Err(_)) => Err(Error::Internal),
+        (Err(error), _, _) => Err(error),
+        (_, Err(error), _) => Err(error.into()),
+        (_, _, Err(_)) => Err(Error::Internal),
+    };
+    let nearest = match &response {
+        Err(Error::Unknown(key)) => Some(
+            service
+                .nearest(actor.caller, key)
+                .await
+                .unwrap_or_else(|_| json!({"prefix": "", "children": []})),
+        ),
+        _ => None,
     };
     let grant = if command == transport::SET {
         "settings.admin"
@@ -255,24 +274,15 @@ async fn run(
                 {
                     aq_playbook_authoring::author_saved(state, path).await;
                 }
+                if let Ok(receipt) = serde_json::from_value(value.clone()) {
+                    aq_playbook_authoring::settings_backend::after_set(state, &receipt).await;
+                }
             }
             ([("Cache-Control", "no-store")], Json(value)).into_response()
         }
-        Err(error) => {
-            let nearest = if let Error::Unknown(key) = &error {
-                Some(
-                    service
-                        .nearest(actor.caller, key)
-                        .await
-                        .unwrap_or_else(|_| json!({"prefix": "", "children": []})),
-                )
-            } else {
-                None
-            };
-            preserve_error_contract(transport::respond(
-                error.refusal(command, request_id),
-                error.details(nearest),
-            ))
-        }
+        Err(error) => preserve_error_contract(transport::respond(
+            error.refusal(command, request_id),
+            error.details(nearest),
+        )),
     }
 }

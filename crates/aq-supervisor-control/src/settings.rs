@@ -56,6 +56,6 @@ impl Backend for ProjectSupervisor<'_> {
     }
 
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error> {
-        Err(Error::ReadOnly(request.set.key.clone()))
+        Err(Error::read_only(&request.set.key, Some("supervisor.set")))
     }
 }

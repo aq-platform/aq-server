@@ -10,7 +10,6 @@ default = ["supervisor_full_access"]
 supervisor_full_access = ["dep:tower", "dep:aq-delivery", "aq-command-registry/supervisor_full_access"]
 
 [dependencies]
-aq-settings = { path = "../aq-settings" }
 axum.workspace = true
 chrono.workspace = true
 serde.workspace = true
@@ -21,6 +20,7 @@ tokio.workspace = true
 tower = { workspace = true, optional = true }
 uuid.workspace = true
 aq-role-settings = { path = "../aq-role-settings" }
+aq-settings = { path = "../aq-settings" }
 aq-manual-sessions = { path = "../aq-manual-sessions" }
 # supervisor.activity: the response contract and the command-name allowlist.
 aq-dashboard-contract = { path = "../aq-dashboard-contract" }

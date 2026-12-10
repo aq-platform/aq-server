@@ -217,6 +217,11 @@ pub trait Backend: Sync {
         Err(Error::Internal)
     }
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error>;
+    /// The class of a field key when it differs from its unit's and, for a
+    /// read-only field, the command that changes it.
+    fn field(&self, _member: &Member<'_>) -> Option<(Class, Option<&'static str>)> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -237,42 +242,66 @@ pub struct List {
     pub limit: Option<usize>,
 }
 
+/// The settings service over every registered backend. Each key resolves
+/// against the first backend whose catalog has it.
 pub struct Service<'a> {
-    backends: &'a [&'a dyn Backend],
+    backends: Vec<Box<dyn Backend + Send + 'a>>,
     pool: &'a PgPool,
+    global_conversation: Option<Uuid>,
 }
 
 impl<'a> Service<'a> {
-    pub fn new(pool: &'a PgPool, backends: &'a [&'a dyn Backend]) -> Self {
-        Self { pool, backends }
-    }
-
-    fn member<'k>(&self, key: &'k str) -> Option<(&dyn Backend, Member<'k>)> {
-        self.backends
-            .iter()
-            .find_map(|&backend| resolve(backend.patterns(), key).map(|member| (backend, member)))
-    }
-
-    fn class(&self, key: &str) -> Class {
-        if key == JOURNAL_KEY {
-            Class::ReadOnly
-        } else {
-            let class = self.member(key).map_or_else(
-                || {
-                    if key.starts_with("project.") {
-                        Class::Project
-                    } else {
-                        Class::Global
-                    }
-                },
-                |(_, member)| member.pattern.class,
-            );
-            field_class(key, class, None)
+    pub fn new(pool: &'a PgPool) -> Self {
+        Self {
+            backends: Vec::new(),
+            pool,
+            global_conversation: None,
         }
     }
 
+    pub fn with(mut self, backend: impl Backend + Send + 'a) -> Self {
+        self.backends.push(Box::new(backend));
+        self
+    }
+
+    /// The global supervisor's conversation: its own `global.supervisors`
+    /// entry is owner-write (design §6.3).
+    pub fn global_conversation(mut self, conversation: Option<Uuid>) -> Self {
+        self.global_conversation = conversation;
+        self
+    }
+
+    fn member<'k>(&self, key: &'k str) -> Option<(&(dyn Backend + Send + 'a), Member<'k>)> {
+        self.backends.iter().find_map(|backend| {
+            resolve(backend.patterns(), key).map(|member| (backend.as_ref(), member))
+        })
+    }
+
+    /// The class of any key: its unit's or the backend's for the field,
+    /// unless the key is owner-write; and for a read-only field, the command
+    /// that changes it.
+    fn classify(&self, key: &str, fallback: Class) -> (Class, Option<&'static str>) {
+        if key == JOURNAL_KEY {
+            return (Class::ReadOnly, None);
+        }
+        let (unit, use_command) = match self.member(key) {
+            Some((backend, member)) => backend
+                .field(&member)
+                .unwrap_or((member.pattern.class, None)),
+            None => (fallback, None),
+        };
+        (
+            field_class(key, unit, self.global_conversation),
+            use_command,
+        )
+    }
+
+    fn class(&self, key: &str) -> Class {
+        self.classify(key, fallback_class(key)).0
+    }
+
     fn entry(&self, caller: Caller, pattern: &Pattern, key: &str, kind: &str) -> Option<Value> {
-        let class = field_class(key, pattern.class, None);
+        let class = self.classify(key, pattern.class).0;
         let access = crate::scope::setting_access(class, &Key::parse(key)?, caller);
         if !access.read {
             return None;
@@ -312,7 +341,7 @@ impl<'a> Service<'a> {
                 "access": {"read": true, "write": false},
             }));
         }
-        for &backend in self.backends {
+        for backend in &self.backends {
             for pattern in backend.patterns() {
                 let project_pattern = pattern.project_scoped();
                 if (scoped.is_some() && !project_pattern)
@@ -329,8 +358,16 @@ impl<'a> Service<'a> {
                     continue;
                 }
                 for unit in backend.list(pattern, scoped).await? {
-                    self.list_unit(backend, caller, prefix, depth, pattern, unit, &mut entries)
-                        .await?;
+                    self.list_unit(
+                        backend.as_ref(),
+                        caller,
+                        prefix,
+                        depth,
+                        pattern,
+                        unit,
+                        &mut entries,
+                    )
+                    .await?;
                 }
             }
         }
@@ -442,7 +479,7 @@ impl<'a> Service<'a> {
     }
 
     fn authorized<'k>(&self, caller: Caller, text: &'k str, write: bool) -> Result<Key<'k>, Error> {
-        let class = self.class(text);
+        let (class, use_command) = self.classify(text, fallback_class(text));
         let parsed = Key::parse(text);
         if let Caller::ProjectSupervisor(project) = caller
             && parsed.as_ref().and_then(Key::project) != Some(project)
@@ -454,7 +491,7 @@ impl<'a> Service<'a> {
         if write {
             match class {
                 Class::Secret => return Err(Error::Secret(text.into())),
-                Class::ReadOnly => return Err(Error::ReadOnly(text.into())),
+                Class::ReadOnly => return Err(Error::read_only(text, use_command)),
                 _ => {}
             }
         }
@@ -626,4 +663,12 @@ pub fn collect_fields(key: &str, value: &Value, fields: &mut Vec<(String, &'stat
 
 fn entry_key(entry: &Value) -> &str {
     entry["key"].as_str().expect("catalog entry key")
+}
+
+fn fallback_class(key: &str) -> Class {
+    if key.starts_with("project.") {
+        Class::Project
+    } else {
+        Class::Global
+    }
 }

@@ -64,7 +64,7 @@ pub fn authorize_changes(
         let key = crate::Key::parse(field).ok_or_else(|| crate::Error::Unknown(field.clone()))?;
         let class = crate::field_class(field, unit_class, global_conversation);
         if class == crate::Class::ReadOnly {
-            return Err(crate::Error::ReadOnly(field.clone()));
+            return Err(crate::Error::read_only(field, None));
         }
         if !class.access(&key, caller).write {
             return Err(crate::Error::forbidden(field, class));

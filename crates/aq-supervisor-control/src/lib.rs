@@ -14,6 +14,7 @@ pub mod git;
 #[cfg(feature = "supervisor_full_access")]
 pub mod owner;
 pub mod read;
+pub mod settings_backend;
 pub mod wire;
 mod zip;
 pub use api::{Auth, Service, resolve_stored, supports_profile, supports_settings};

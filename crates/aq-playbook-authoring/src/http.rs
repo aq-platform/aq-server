@@ -164,6 +164,9 @@ async fn register<S: Server, O, E: From<Error>>(
 struct Markdown {
     markdown: String,
     expected_revision: u64,
+    /// Optional: a repeat of the same edit answers as the first did.
+    #[serde(default)]
+    operation_id: Option<Uuid>,
 }
 
 async fn markdown<S: Server, O, E: From<Error>>(
@@ -172,7 +175,15 @@ async fn markdown<S: Server, O, E: From<Error>>(
     Path(id): Path<String>,
     Json(body): Json<Markdown>,
 ) -> Result<Json<Value>, E> {
-    store::set_markdown(s.as_ref(), &id, &body.markdown, body.expected_revision).await?;
+    let operation = body.operation_id.filter(|id| !id.is_nil());
+    store::set_markdown(
+        s.as_ref(),
+        &id,
+        &body.markdown,
+        body.expected_revision,
+        operation,
+    )
+    .await?;
     complete::author(&s, &id).await?;
     Ok(Json(one(&s, &id).await?))
 }

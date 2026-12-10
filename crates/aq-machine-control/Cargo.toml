@@ -12,6 +12,8 @@ aq-agent-api = { path = "../aq-agent-api", version = "=0.1.0" }
 aq-row-retention = { path = "../aq-row-retention", version = "=0.1.0" }
 aq-task-comments = { path = "../aq-task-comments", version = "=0.1.0" }
 serde_json.workspace = true
+aq-settings = { path = "../aq-settings" }
+async-trait.workspace = true
 aq-intelligence-config = { path = "../aq-intelligence-config", version = "=0.1.0" }
 aq-selection = { path = "../aq-selection", version = "=0.1.5" }
 aq-protocol.workspace = true
