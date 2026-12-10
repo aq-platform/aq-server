@@ -297,23 +297,15 @@ impl<'a> Service<'a> {
     }
 
     fn class(&self, key: &str) -> Class {
-<<<<<<< HEAD
         self.classify(key, fallback_class(key)).0
-=======
-        self.classify(key, Class::Global).0
->>>>>>> refs/remotes/central/main
     }
 
     fn entry(&self, caller: Caller, pattern: &Pattern, key: &str, kind: &str) -> Option<Value> {
         let class = self.classify(key, pattern.class).0;
-<<<<<<< HEAD
         let access = crate::scope::setting_access(class, &Key::parse(key)?, caller);
         if !access.read {
             return None;
         }
-=======
-        let access = class.access(&Key::parse(key)?, caller);
->>>>>>> refs/remotes/central/main
         let mut entry = json!({
             "key": key, "kind": kind, "class": class, "access": access,
             "type": pattern.value_type, "summary": pattern.summary,
@@ -351,52 +343,9 @@ impl<'a> Service<'a> {
         }
         for backend in &self.backends {
             for pattern in backend.patterns() {
-<<<<<<< HEAD
                 let project_pattern = pattern.project_scoped();
                 if (scoped.is_some() && !project_pattern)
                     || (project_pattern && under(prefix, "global"))
-=======
-                self.pattern_entries(
-                    &mut entries,
-                    backend.as_ref(),
-                    caller,
-                    pattern,
-                    prefix,
-                    depth,
-                )
-                .await?;
-            }
-        }
-        entries.sort_unstable_by(|a, b| entry_key(a).cmp(entry_key(b)));
-        Ok(entries)
-    }
-
-    /// The collection, unit and (with `depth=fields`) field entries of one pattern.
-    async fn pattern_entries(
-        &self,
-        entries: &mut Vec<Value>,
-        backend: &(dyn Backend + Send + 'a),
-        caller: Caller,
-        pattern: &'static Pattern,
-        prefix: &str,
-        depth: Depth,
-    ) -> Result<(), Error> {
-        {
-            if !(under(pattern.key, prefix) || under(prefix, pattern.key)) {
-                return Ok(());
-            }
-            if pattern.shape == Shape::Collection && under(pattern.key, prefix) {
-                let mut collection = self
-                    .entry(caller, pattern, pattern.key, "collection")
-                    .ok_or(Error::Internal)?;
-                collection["access"]["write"] = json!(false);
-                entries.push(collection);
-            }
-            for unit in backend.list(pattern).await? {
-                let key = pattern.unit_key(&unit.id);
-                if under(&key, prefix)
-                    && let Some(mut entry) = self.entry(caller, pattern, &key, "unit")
->>>>>>> refs/remotes/central/main
                 {
                     continue;
                 }
@@ -415,35 +364,15 @@ impl<'a> Service<'a> {
                         prefix,
                         depth,
                         pattern,
-<<<<<<< HEAD
                         unit,
                         &mut entries,
                     )
                     .await?;
-=======
-                        id: &unit.id,
-                        key: &key,
-                        field: None,
-                    };
-                    let Some(read) = backend.read(member).await? else {
-                        continue;
-                    };
-                    let mut fields = Vec::new();
-                    collect_fields(&key, &read.value, &mut fields);
-                    for (field, value_type) in fields {
-                        if under(&field, prefix)
-                            && let Some(mut entry) = self.entry(caller, pattern, &field, "field")
-                        {
-                            entry["type"] = json!(value_type);
-                            entry["unit"] = json!(key);
-                            entries.push(entry);
-                        }
-                    }
->>>>>>> refs/remotes/central/main
                 }
             }
         }
-        Ok(())
+        entries.sort_unstable_by(|a, b| entry_key(a).cmp(entry_key(b)));
+        Ok(entries)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -550,16 +479,11 @@ impl<'a> Service<'a> {
     }
 
     fn authorized<'k>(&self, caller: Caller, text: &'k str, write: bool) -> Result<Key<'k>, Error> {
-<<<<<<< HEAD
         let (class, use_command) = self.classify(text, fallback_class(text));
         let parsed = Key::parse(text);
         if let Caller::ProjectSupervisor(project) = caller
             && parsed.as_ref().and_then(Key::project) != Some(project)
         {
-=======
-        let (class, use_command) = self.classify(text, Class::Global);
-        if matches!(caller, Caller::ProjectSupervisor(_)) {
->>>>>>> refs/remotes/central/main
             return Err(Error::forbidden(text, class));
         }
         let key = parsed.ok_or_else(|| Error::Unknown(text.into()))?;
