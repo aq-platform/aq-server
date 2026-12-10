@@ -125,6 +125,11 @@ async fn only_a_later_confirmed_retry_with_enqueue_intent_clears_dequeue() {
     retry(&h, task, true, "confirmed", at - 1).await;
     dequeue(&h, task, at).await;
     assert!(blocked(&h, task).await);
+    retry(&h, task, true, "confirmed", at).await;
+    assert!(blocked(&h, task).await, "approval must follow the dequeue");
+    let (other_task, _) = h.stopped(h.scope.project_id, "success");
+    retry(&h, other_task, true, "confirmed", at + 1).await;
+    assert!(blocked(&h, task).await, "approval is scoped to its task");
     retry(&h, task, false, "confirmed", at + 1).await;
     assert!(blocked(&h, task).await);
     retry(&h, task, true, "pending", at + 2).await;
@@ -157,4 +162,7 @@ async fn unmet_dependencies_hold_before_any_forge_merge_even_after_enqueue_appro
             .await
             .unwrap();
     assert_eq!(reason, "task_dependencies_unmet");
+    *fake.dependencies_unmet.lock().unwrap() = false;
+    merge(&h, task).await;
+    assert_eq!(merges(&fake), 1);
 }
