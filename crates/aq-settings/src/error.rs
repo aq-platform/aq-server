@@ -47,7 +47,20 @@ impl Error {
     pub fn read_only(key: &str, use_command: Option<&'static str>) -> Self {
         Self::ReadOnly {
             key: key.into(),
-            use_command,
+            use_command: use_command.or_else(|| {
+                match key
+                    .strip_prefix("project.")
+                    .and_then(|key| key.split_once('.'))
+                    .map(|(_, path)| path)
+                {
+                    Some("binding.enabled" | "state.enabled") => Some("project.disable"),
+                    Some(path) if crate::under(path, "state.paused") || path == "state" => {
+                        Some("project.pause")
+                    }
+                    Some("supervisor") => Some("supervisor.set"),
+                    _ => None,
+                }
+            }),
         }
     }
 

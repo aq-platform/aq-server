@@ -50,7 +50,7 @@ fn forwarded(path: &str) -> bool {
 }
 
 /// Any other path is 404 before authentication or the inner handler.
-/// A project supervisor is not narrowed: these documents and runs are global.
+/// Global settings and playbook-source writes require a global supervisor.
 pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     if !forwarded(request.uri().path()) {
         return Error(StatusCode::NOT_FOUND, "no such route").into_response();
@@ -74,6 +74,13 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    let path = request.uri().path();
+    if permit.project.is_some()
+        && (DOCUMENTS.iter().any(|document| under(path, document))
+            || (under(path, SOURCES) && !matches!(*request.method(), Method::GET | Method::HEAD)))
+    {
+        return Error(StatusCode::FORBIDDEN, "Global supervisor required").into_response();
+    }
     request.extensions_mut().insert(permit.owner);
     request.extensions_mut().insert(permit.supervisor);
     let response = next.run(request).await;

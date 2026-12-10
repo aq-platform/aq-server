@@ -137,6 +137,12 @@ impl AppState {
             ..self.clone()
         }
     }
+    pub(crate) fn terminal_upload_view(&self) -> Self {
+        Self {
+            store: self.store.terminal_upload_view(),
+            ..self.clone()
+        }
+    }
     pub(crate) fn terminal_view(&self) -> Self {
         Self {
             store: self.store.terminal_view(),

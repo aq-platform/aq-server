@@ -35,6 +35,76 @@ next delivery playbook with this rule:
 This installation Settings edit is outside this source assignment. Existing
 activated playbooks need reauthoring to consume the added fact.
 
+## Main integration and migration collision retry (2026-12-10)
+
+Continued the retained implementation without reimplementing it. This sandbox
+has no `.git` and the promised `/aq/main` copy is absent. GitHub's public compare
+API identified common ancestor `881f537d6a984c512377a0d2eff79f91edc6b14e` and 66
+files changed on supplied main `38038b79e713de721553b7dba46535d50358ca18`.
+Their blobs were downloaded under `/tmp`, checked against Git blob hashes, and
+integrated with three-way file merges; there were no conflicts. The four
+overlapping files retain the milestone dependency, module, Settings backend,
+and command additions alongside main's changes. This integrates source only;
+no Git rebase, commit, push or PR/queue mutation was performed.
+
+Used `scripts/renumber-migrations.py`'s `rewriter` and `apply_changes` helpers
+to rename the milestone migration to `0260_milestone_presentations.sql`.
+Its SQL differs only in the state-format stamp (259 to 260). Updated the
+`media36` include, function-body boundary and both SQL foreign-key boundaries
+to 260. Updated the existing `it_schema` regression to upgrade from main's
+259 to 260 and restart/refuse drift at 260. Git blob hashes confirm that all
+259 historical migrations match supplied main byte for byte.
+
+The initial Rust build exposed main's new `Backend::list` project-scope
+parameter and revised `Unit`/`Read` types, which the retained milestone backend
+lacked. Updated that global backend to accept and ignore `Option<Uuid>`, return
+`Unit::new` with the pattern key and revision, and fill optional read metadata
+with `Read::default()`, matching the other global Settings backends. No limits
+changed.
+
+Checks in this retry use `CARGO_TARGET_DIR=/tmp/aq-target`,
+`CARGO_HOME=/tmp/aq-cargo`, and `CARGO_INCREMENTAL=1`:
+
+- `python3 /tmp/aq-verify-source.py`: passed; source scope, main migration blob hashes,
+  unchanged milestone SQL apart from its format stamp, unchanged build budget.
+- `python3 scripts/migration_catalog.py`: passed, 260 contiguous migrations.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py`: 2 passed.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`: 7 passed.
+- `cargo fmt --all --check`: passed.
+- `python3 scripts/build-budget.py`: ceilings passed (74 integration binaries,
+  aq-server 139664 lib lines); origin/main comparison unavailable.
+- `python3 scripts/renumber-migrations.py --check`: exit 2, no Git history.
+- `node /tmp/aq-pg/check-media-upgrade.mjs`: passed using disposable
+  `@electric-sql/pglite`. Applied all 260 migrations; schema, accounting and
+  exact installed guard bodies validate at 259 and 260; restored human-only
+  uploader FK and former guard body are refused at 260. This supplements,
+  and does not replace, native PostgreSQL integration and Docker smoke checks.
+
+Rust checks on the final source:
+
+- `cargo test -p aq-server --lib --locked store::media36::tests::function_bodies_follow_frozen_migration_boundaries -- --exact`: passed, 1 test across every frozen migration boundary, including 260. The initial run failed compilation on the old Settings API; the rerun passed after the compatibility fix.
+- `cargo test -p aq-server --test it_profiled --locked profiled_results::results_feedback::milestones:: -- --skip milestone_stages_png_mp4_attaches_and_satisfies_evidence`: passed, 3 tests.
+- `cargo test -p aq-server --test it_server --locked commands:: -- --skip settings_commands::`: passed, 10 tests.
+- `cargo test -p aq-server --test it_schema --locked migration_catalog:: -- --skip node_slots_135_preserves_existing_counts_at_one_and_defaults_new_nodes_to_two --skip latest_observation_event_has_an_unfiltered_ordered_index`: passed, 5 tests.
+- `cargo test -p aq-server --test it_schema --locked schema36_media::milestone_upgrade_attests_attempt_uploaders_and_refuses_media_guard_drift -- --exact`: exit 101 at fixture setup (`DATABASE_URL` unset); compiled, native upgrade/restart remains unverified.
+- `cargo test -p aq-playbook-authoring --lib --locked builtin::`: passed, 7 tests.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed with `-D warnings`.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`: passed with `-D warnings`.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`: passed with `-D warnings`.
+
+Native database-backed PNG/MP4 staging, report attachment/evidence and HTTP
+attempt-authorization tests were not rerun. Database-dependent recovery feature
+integration suites, Docker smoke jobs and CodeScene were unavailable and not run.
+CI status and PR #656 requeue are unverified; the scoped sandbox provides no
+publication/queue operation. The external installation delivery-document rule
+described above still needs applying and activated playbooks need reauthoring.
+No commit, push, AQ result-client submission or external Settings edit was made.
+Build output, downloads, disposable checks and caches stayed under `/tmp`.
+
+The source diff was reviewed against the initial checkout and supplied main.
+Only main integration, migration renumbering, startup/upgrade boundaries, the
+milestone Settings compatibility fix and this evidence update changed.
+
 ## Startup attestation retry (2026-12-10)
 
 The retained migration was already numbered 0259 in this checkout. Its media

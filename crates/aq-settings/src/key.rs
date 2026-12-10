@@ -39,6 +39,10 @@ pub fn under(key: &str, prefix: &str) -> bool {
 }
 
 fn valid_segment(segment: &str) -> bool {
+    decode_segment(segment).is_some()
+}
+
+pub fn decode_segment(segment: &str) -> Option<String> {
     let mut decoded = Vec::new();
     let mut bytes = segment.bytes();
     while let Some(byte) = bytes.next() {
@@ -47,47 +51,34 @@ fn valid_segment(segment: &str) -> bool {
                 let digit = |b: u8| (b as char).to_digit(16).map(|v| v as u8);
                 match (bytes.next().and_then(digit), bytes.next().and_then(digit)) {
                     (Some(high), Some(low)) => decoded.push(high * 16 + low),
-                    _ => return false,
+                    _ => return None,
                 }
             }
             b'a'..=b'z' | b'0'..=b'9' => decoded.push(byte),
             b'-' | b'_' if !decoded.is_empty() => decoded.push(byte),
-            _ => return false,
+            _ => return None,
         }
         if decoded.len() > 128 {
-            return false;
+            return None;
         }
     }
-    std::str::from_utf8(&decoded).is_ok_and(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    let decoded = String::from_utf8(decoded).ok()?;
+    (!decoded.is_empty() && !decoded.chars().any(char::is_control)).then_some(decoded)
 }
 
-/// `text` as one key segment: bytes outside the segment alphabet, a leading
-/// `-` or `_` and the empty text are percent-encoded (design §5.1).
-pub fn encode_segment(text: &str) -> String {
-    let mut segment = String::with_capacity(text.len());
-    for (index, byte) in text.bytes().enumerate() {
-        match byte {
-            b'a'..=b'z' | b'0'..=b'9' => segment.push(byte as char),
-            b'-' | b'_' if index > 0 => segment.push(byte as char),
-            _ => segment.push_str(&format!("%{byte:02x}")),
-        }
-    }
-    segment
-}
-
-/// The text a key segment stands for; `None` when its encoding is invalid.
-pub fn decode_segment(segment: &str) -> Option<String> {
-    let mut decoded = Vec::with_capacity(segment.len());
-    let mut bytes = segment.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let digit = |b: u8| (b as char).to_digit(16).map(|v| v as u8);
-            let high = bytes.next().and_then(digit)?;
-            let low = bytes.next().and_then(digit)?;
-            decoded.push(high * 16 + low);
+/// Encode text as one setting key segment (design §5.1).
+pub fn encode_segment(segment: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::new();
+    for (index, byte) in segment.bytes().enumerate() {
+        if byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || (index != 0 && matches!(byte, b'-' | b'_'))
+        {
+            encoded.push(char::from(byte));
         } else {
-            decoded.push(byte);
+            write!(&mut encoded, "%{byte:02x}").expect("encode setting segment");
         }
     }
-    String::from_utf8(decoded).ok()
+    encoded
 }

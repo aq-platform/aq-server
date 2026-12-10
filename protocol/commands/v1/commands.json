@@ -7468,7 +7468,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a06259599c9356e25377ce9959415c3cc0ce1d728ae36a8a5720952463ed3532",
+          "params_digest": "sha256:0ae1b053e0bfa04a5a2f01019858b9fb969e8c8ff6f3bb5d02887e3567f39ff2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -7490,7 +7490,7 @@
                 "type": "string"
               },
               "slots": {
-                "maximum": 8,
+                "maximum": 1024,
                 "minimum": 0,
                 "type": "integer"
               }

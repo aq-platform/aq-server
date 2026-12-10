@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 pub const KEY: &str = "global.availability";
 
@@ -60,14 +61,11 @@ impl Backend for OwnerSwitch<'_> {
         PATTERNS
     }
 
-    async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
+    async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
         let current = owner_availability(&mut *self.pool.acquire().await?)
             .await
             .map_err(store_error)?;
-        Ok(vec![Unit {
-            id: String::new(),
-            revision: current.generation.to_string(),
-        }])
+        Ok(vec![Unit::new(pattern.key.into(), current.generation)])
     }
 
     async fn read(&self, _: Member<'_>) -> Result<Option<Read>, Error> {
@@ -83,6 +81,7 @@ impl Backend for OwnerSwitch<'_> {
                 "set_by_former_owner": current.set_by_former_owner,
             })),
             problem: None,
+            ..Read::default()
         }))
     }
 

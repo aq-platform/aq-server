@@ -6,6 +6,7 @@ use aq_settings::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use uuid::Uuid;
 pub static PATTERNS: &[Pattern] = &[Pattern {
     key: "global.results.presentation",
     shape: Shape::Unit,
@@ -22,15 +23,12 @@ impl Backend for Store {
     fn patterns(&self) -> &'static [Pattern] {
         PATTERNS
     }
-    async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
+    async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
         let revision: i64 =
             sqlx::query_scalar("SELECT revision FROM result_presentation_settings WHERE singleton")
                 .fetch_one(&self.0)
                 .await?;
-        Ok(vec![Unit {
-            id: String::new(),
-            revision: revision.to_string(),
-        }])
+        Ok(vec![Unit::new(pattern.key.into(), revision)])
     }
     async fn read(&self, _: Member<'_>) -> Result<Option<Read>, Error> {
         let (value, revision): (Value, i64) = sqlx::query_as(
@@ -42,8 +40,7 @@ impl Backend for Store {
             value,
             revision: revision.to_string(),
             default: Some(json!(Limits::default())),
-            parsed: None,
-            problem: None,
+            ..Read::default()
         }))
     }
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error> {
