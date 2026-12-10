@@ -25,4 +25,4 @@ CREATE TABLE playbook_source_operations (
     created_at_ms BIGINT NOT NULL
 );
 CREATE INDEX playbook_source_operations_created ON playbook_source_operations(created_at_ms);
-UPDATE meta SET value='251' WHERE key='state_format_version';
+UPDATE meta SET value='253' WHERE key='state_format_version';

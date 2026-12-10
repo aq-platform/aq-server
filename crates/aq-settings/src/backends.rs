@@ -1,6 +1,7 @@
 //! Several store backends behind one catalog, and the unit merge they share.
 use crate::{
-    Backend, Error, Member, Pattern, Read, Receipt, Unit, WriteRequest, field_value, merge_field,
+    Backend, Class, Error, Member, Pattern, Read, Receipt, Unit, WriteRequest, field_value,
+    merge_field,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -52,6 +53,10 @@ impl Backend for Backends<'_> {
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error> {
         self.part(request.member.pattern)?.write(request).await
     }
+
+    fn field(&self, member: &Member<'_>) -> Option<(Class, Option<&'static str>)> {
+        self.part(member.pattern).ok()?.field(member)
+    }
 }
 
 /// The unit value a set asks for: the stored unit with the one field replaced,
@@ -78,36 +83,4 @@ pub fn merged(request: &WriteRequest<'_>, before: &Value, create: bool) -> Resul
             "Supply an object with the unit's fields, or set one field by its key.",
         )),
     }
-}
-
-/// Decode a percent-encoded key segment to the ID a store uses.
-pub fn decode_segment(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = segment.get(index + 1..index + 3)?;
-            decoded.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
-/// Encode a store ID as a key segment: bytes outside `[a-z0-9_-]`, and a
-/// leading `_` or `-`, become `%XX`.
-pub fn encode_segment(id: &str) -> String {
-    let mut encoded = String::with_capacity(id.len());
-    for (index, byte) in id.bytes().enumerate() {
-        match byte {
-            b'a'..=b'z' | b'0'..=b'9' => encoded.push(byte as char),
-            b'-' | b'_' if index > 0 => encoded.push(byte as char),
-            _ => encoded.push_str(&format!("%{byte:02x}")),
-        }
-    }
-    encoded
 }

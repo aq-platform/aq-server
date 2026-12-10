@@ -189,14 +189,11 @@ async fn run(
         .ok()
         .and_then(transport::Request::operation_id);
     let pool = &state.store.pool;
-<<<<<<< HEAD
     // Fails closed: without it, the global supervisor's own control is not owner-write.
     let global = aq_supervisor_control::settings_backend::global_conversation(pool).await;
+    let available = crate::swarm_settings::available(state).await;
     let service = Service::new(pool)
-        .with(aq_role_settings::settings_backend::RoleStore::new(
-            pool,
-            crate::project_bindings::role_references,
-        ))
+        .with(backends(state, available.as_deref().unwrap_or(&[])))
         .with(aq_internal_work::settings_backend::InternalWork::new(pool))
         .with(aq_playbook_authoring::settings_backend::Routing::new(pool))
         .with(aq_playbook_authoring::settings_backend::Sources::new(state))
@@ -205,20 +202,15 @@ async fn run(
         ))
         .with(aq_machine_control::settings_backend::OwnerSwitch::new(pool))
         .global_conversation(global.as_ref().ok().copied().flatten());
-    let response = match (request, global) {
-=======
-    let available = crate::swarm_settings::available(state).await;
-    let service = Service::new(pool, backends(state, available.as_deref().unwrap_or(&[])));
-    let response = match (request, available) {
->>>>>>> refs/remotes/central/main
-        (Ok(request), Ok(_)) => {
+    let response = match (request, global, available) {
+        (Ok(request), Ok(_), Ok(_)) => {
             request
                 .run(&service, actor, (state.clock)().timestamp_millis())
                 .await
         }
-        (Err(error), _) => Err(error),
-<<<<<<< HEAD
-        (_, Err(error)) => Err(error.into()),
+        (Err(error), _, _) => Err(error),
+        (_, Err(error), _) => Err(error.into()),
+        (_, _, Err(_)) => Err(Error::Internal),
     };
     let nearest = match &response {
         Err(Error::Unknown(key)) => Some(
@@ -228,9 +220,6 @@ async fn run(
                 .unwrap_or_else(|_| json!({"prefix": "", "children": []})),
         ),
         _ => None,
-=======
-        (_, Err(_)) => Err(Error::Internal),
->>>>>>> refs/remotes/central/main
     };
     let grant = if command == transport::SET {
         "settings.admin"
