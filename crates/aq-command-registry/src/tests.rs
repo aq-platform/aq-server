@@ -1005,6 +1005,30 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
     );
 }
 
+/// `result.list` narrows to one task (`task_id`) for the owner and the
+/// supervisor read alike, as published (task 0890c907-cb15-4970-91bc-20261210e032).
+#[test]
+fn published_result_list_takes_a_task_filter() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = |doc: &Value| {
+        doc["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "result.list")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(entry(&generated), entry(&published));
+    for (principal, route) in entry(&generated)["principals"].as_object().unwrap() {
+        let task = &route["params_schema"]["properties"]["task_id"];
+        assert_eq!(task["format"], "uuid", "{principal}");
+    }
+}
+
 #[cfg(feature = "supervisor_full_access")]
 #[test]
 fn published_overlap_commands_match_the_scoped_registry() {
