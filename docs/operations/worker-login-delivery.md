@@ -122,6 +122,50 @@ nothing. A source rejected by the probe is remembered by digest and is not probe
 again until its contents change. Log in again with the CLI on the source host,
 then reload with a new operation ID.
 
+## Antigravity: one Google consumer login shared with the host
+
+Sign in once with `agy` on the host using its browser flow. Configure an enabled
+`subscription-login` credential for provider `google`, `server_material_v1`
+delivery, a `material_store`, and `secret_file` pointing to
+`$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Keep that source file
+owner-only (0600) and readable by the server. Import it with:
+
+```sh
+aq-server import-login --credential <id@version> --revision <n> \
+  --source ~/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+Import checks consumer authentication, account email, a nonempty access and
+refresh token, Bearer token type, RFC 3339 expiry with an offset, and positive
+`expires_in`. An expired access token is accepted when refresh material is
+present: the format records no refresh-token expiry, and `agy` must validate
+and refresh it. Malformed logins are refused with a fixed error; token values
+are never logged. Do not print or copy the file into task evidence.
+
+Import creates a new operator version and supersedes old leases. Container
+agents receive the whole file through the existing private material lease
+with provider `google`, purpose `model-authentication`, and
+`aq-material-version`. The worker installs only that login in its private HOME;
+no sandbox signs in. Native and confined-worktree placement remain refused.
+An API-key credential continues to use GeminiApiProxy. A subscription login
+uses the signed-in Cloud Code route directly and its usage has subscription
+allocation billing.
+
+The shared-login rules above also apply to Google, including versioned worker
+write-back, source adoption every 60 seconds, `provider.credential.reload`,
+`needs_reload`, and atomic compare-and-swap publication back to `secret_file`.
+Google freshness means the same `id_token_email` and a later token `expiry`;
+the refresh token may change. Older versions and other accounts cannot replace
+the current login through refresh. Operator import always wins. A rejected
+login can be replaced on reload by a different login of the same account.
+
+Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
+this task. Google reload validates the file locally, without a network probe
+or server-side token refresh; provider acceptance is checked by `agy`.
+If the refresh token no longer works, sign in again on the host and import or
+reload the new file. Sharing is coordinated through AQ's existing source-file
+rules; it cannot prevent an unrelated host CLI from refreshing concurrently.
+
 ## Claude: token delivery to connected workers
 
 A Claude `setup-token` does not rotate, so it stays a file on the worker. The
