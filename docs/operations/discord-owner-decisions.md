@@ -5,7 +5,8 @@ through the same revision-checked action as AQ supervisor chat:
 
 - a startup checkpoint exception (below), prompted as soon as it opens, and
 - an F5 owner question that the global supervisor escalated with
-  `supervisor.owner_escalate` (see "Escalated decisions" below).
+  `supervisor.owner_escalate`, or that a supervisor asked with `question.ask`
+  (see "Escalated decisions" below).
 
 AQ can ask the owner to allow the exact startup input for a task whose startup
 text exceeds its configured limit. A decision identifies the task revision,
@@ -60,7 +61,12 @@ project and task (if given) must be the decision's, and its `revision` must be
 the decision's current open revision (`1` for both kinds today). Otherwise the
 escalation is refused with `409 notification_conflict`. A retry of a recorded
 escalation replays, even after the owner answered. An ID that is not an AQ
-decision stays a notification only, as before.
+decision becomes a supervisor question first (migration 256): AQ records it
+with the escalation's choices and recommendation at that ID and revision, then
+escalates it as an open question. A supervisor's `question.ask` takes the same
+path. So every escalation gets a prompt with buttons; there is no
+notification-only escalation any more. See
+[supervisors.md](supervisors.md#asking-the-owner).
 
 AQ records the escalation once per decision revision (migration 0227). The
 answer adds `decision` (`kind`, `task_id`, the `choices` its prompt offers and
@@ -78,7 +84,11 @@ A selected question choice is recorded as the owner's answer at the
 question's revision, through the same answer path as the AQ inbox. The asking
 attempt wakes by its wait, or its continuation gets task mail. A startup
 choice releases or keeps only its own refusal. Either way the project's
-supervisor gets an inbox notice. A plain reply selects a choice when it is the
+supervisor gets an inbox notice. For a supervisor's own question the answer
+goes once to the asking supervisor's inbox instead, and closes the
+escalation's notification episode. The owner can also answer a supervisor's
+question in free text from AQ (`question.answer` with `answer`); on Discord a
+reply that fits no choice asks for an explicit choice. A plain reply selects a choice when it is the
 choice's text, or a clear go-ahead ("go ahead", "yes, go ahead") or refusal
 ("keep blocked", "do not proceed") that fits exactly one choice. A choice is an
 approval when it starts with words such as "approve", "allow", "proceed" or
