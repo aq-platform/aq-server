@@ -13,13 +13,18 @@ pub async fn record(
     request
         .validate()
         .map_err(|_| AppError::BadRequest("invalid phase Started report".into()))?;
-    let _permit = common::admit_work()?;
-    tokio::time::timeout(
+    let permit = common::admit_work()?;
+    let receipt = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         record_inner(state, node, request),
     )
     .await
-    .map_err(|_| AppError::IdentityUnavailable("phase Started commit outcome unknown".into()))?
+    .map_err(|_| AppError::IdentityUnavailable("phase Started commit outcome unknown".into()))??;
+    // After the commit (or exact replay), outside the commit deadline and
+    // without holding phase work capacity.
+    drop(permit);
+    enroll(state, node, &request.original).await;
+    Ok(receipt)
 }
 fn replay_bytes(row: &PgRow) -> Result<(Vec<u8>, Vec<u8>), AppError> {
     let envelope = row
@@ -187,6 +192,14 @@ async fn record_inner(
     loaded.view.active_at(final_now)?;
     tx.commit().await.map_err(common::database)?;
     Ok(receipt)
+}
+/// Accepted-preparation launches (Codex and Claude alike) report Started only
+/// here, never on the legacy route, so this route enrolls the attempt's catalog
+/// observation source too. Without it the attempt had no source until a batch
+/// was admitted, and `attempt.activity` showed `no_observation_source`.
+async fn enroll(state: &AppState, node: &AuthenticatedNode, q: &started::Request) {
+    let attempt = q.binding.attempt_id;
+    super::super::started::enroll_observation_source(state, attempt, node.id()).await;
 }
 async fn write_started(
     tx: &mut Transaction<'_, Postgres>,
