@@ -3521,7 +3521,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a745bd9cddc618b94ce7db5135e15703ba43c0485b503dc52e9afbba14a445da",
+          "params_digest": "sha256:1a4f95049aed2a40b979751581b04e4727b429ebf856ed4e52fbf68cb84eb2e2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -3531,6 +3531,11 @@
                 "type": "integer"
               },
               "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Optional: your ID for this edit; repeating it answers as the first did",
+                "format": "uuid",
                 "type": "string"
               },
               "source_id": {
@@ -6318,7 +6323,7 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:682e4d4e3c1872379cb4756dfa5be5ee2226e5021f7d92837183302ce7aba96d",
+          "params_digest": "sha256:70c03b976b4849134bf3f7542e24b27a57fda9ff6c6df81b56010c67b9ab252c",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -6341,6 +6346,11 @@
                 ]
               },
               "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "description": "Only this task's results, held or unsettled ones included",
                 "format": "uuid",
                 "type": "string"
               }
@@ -6355,7 +6365,7 @@
         },
         "supervisor": {
           "body": "query",
-          "params_digest": "sha256:682e4d4e3c1872379cb4756dfa5be5ee2226e5021f7d92837183302ce7aba96d",
+          "params_digest": "sha256:70c03b976b4849134bf3f7542e24b27a57fda9ff6c6df81b56010c67b9ab252c",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -6378,6 +6388,11 @@
                 ]
               },
               "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "description": "Only this task's results, held or unsettled ones included",
                 "format": "uuid",
                 "type": "string"
               }

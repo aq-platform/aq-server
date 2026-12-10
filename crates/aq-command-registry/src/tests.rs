@@ -738,9 +738,10 @@ fn playbook_owner_mutations_forward_the_declared_method_and_path() {
         (f.method, f.uri.as_str()),
         ("PUT", "/api/playbooks/sources/routing/markdown")
     );
+    // The edit takes the request's operation ID, so a retry replays it.
     assert_eq!(
         f.body.unwrap(),
-        json!({"markdown":"# m","expected_revision":3})
+        json!({"markdown":"# m","expected_revision":3,"operation_id":Uuid::from_u128(9)})
     );
     let f = owner_mutation(
         "playbook.source.remove",
@@ -1002,6 +1003,30 @@ fn publication_recovery_exposes_only_scoped_owner_routes_and_keeps_the_original_
             "revision"
         ]
     );
+}
+
+/// `result.list` narrows to one task (`task_id`) for the owner and the
+/// supervisor read alike, as published (task 0890c907-cb15-4970-91bc-20261210e032).
+#[test]
+fn published_result_list_takes_a_task_filter() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = |doc: &Value| {
+        doc["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "result.list")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(entry(&generated), entry(&published));
+    for (principal, route) in entry(&generated)["principals"].as_object().unwrap() {
+        let task = &route["params_schema"]["properties"]["task_id"];
+        assert_eq!(task["format"], "uuid", "{principal}");
+    }
 }
 
 #[cfg(feature = "supervisor_full_access")]

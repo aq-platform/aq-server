@@ -22,8 +22,10 @@ use std::{sync::Mutex, time::Duration};
 use uuid::Uuid;
 
 mod deliverable;
+mod recorded_merge;
 pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
+pub use recorded_merge::*;
 
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.
@@ -205,6 +207,58 @@ pub const HOLD_EXPIRED: &str = "hold_expired";
 pub fn hold_expiry_cutoff(now_ms: i64, after_ms: i64, watched_since_ms: i64) -> Option<i64> {
     let cutoff = now_ms.saturating_sub(after_ms);
     (cutoff >= watched_since_ms).then_some(cutoff)
+}
+
+/// When the hold watch of a server starting at `now_ms` began. The previous watch
+/// (`previous`: when it began and when it was last seen) continues if it was seen at
+/// most `gap_ms` ago, a routine restart or deploy; after a longer absence (an
+/// outage), or with no previous watch, a new one begins now.
+pub fn continued_hold_watch(previous: Option<(i64, i64)>, now_ms: i64, gap_ms: i64) -> i64 {
+    match previous {
+        Some((since, seen))
+            if since <= seen && seen <= now_ms && now_ms.saturating_sub(seen) <= gap_ms =>
+        {
+            since
+        }
+        _ => now_ms,
+    }
+}
+
+/// The start of this server's hold watch in `namespace`, from the persisted record
+/// ([`continued_hold_watch`]). Read once when the server first looks for expired holds.
+pub async fn hold_watch_start(
+    pool: &PgPool,
+    namespace: Uuid,
+    now_ms: i64,
+    gap_ms: i64,
+) -> Result<i64> {
+    let previous: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT watching_since_ms,last_seen_ms FROM delivery_hold_watch WHERE namespace_id=$1",
+    )
+    .bind(namespace)
+    .fetch_optional(pool)
+    .await?;
+    Ok(continued_hold_watch(previous, now_ms, gap_ms))
+}
+
+/// Persists that the server watching since `since_ms` was watching at `now_ms`.
+pub async fn record_hold_watch(
+    pool: &PgPool,
+    namespace: Uuid,
+    since_ms: i64,
+    now_ms: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO delivery_hold_watch(namespace_id,watching_since_ms,last_seen_ms) \
+         VALUES($1,$2,$3) ON CONFLICT (namespace_id) DO UPDATE \
+         SET watching_since_ms=EXCLUDED.watching_since_ms,last_seen_ms=EXCLUDED.last_seen_ms",
+    )
+    .bind(namespace)
+    .bind(since_ms)
+    .bind(now_ms.max(since_ms))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// No hold is kept for good. The oldest hold that has lasted `after_ms` while this server
@@ -671,6 +725,34 @@ mod tests {
         );
         // A server that has watched for longer ends a hold after the interval, as before.
         assert_eq!(hold_expiry_cutoff(boot, DAY, 0), Some(boot - DAY));
+    }
+
+    #[test]
+    fn a_short_restart_continues_the_hold_watch_and_an_outage_starts_a_new_one() {
+        const GAP: i64 = 300_000;
+        let (since, seen) = (10 * DAY, 10 * DAY + 900_000);
+        // A deploy a minute after the server was last seen continues its watch.
+        assert_eq!(
+            continued_hold_watch(Some((since, seen)), seen + 60_000, GAP),
+            since
+        );
+        assert_eq!(
+            continued_hold_watch(Some((since, seen)), seen + GAP, GAP),
+            since
+        );
+        // An outage longer than the gap, or no previous watch, starts a new one.
+        let back = seen + GAP + 1;
+        assert_eq!(continued_hold_watch(Some((since, seen)), back, GAP), back);
+        assert_eq!(continued_hold_watch(None, back, GAP), back);
+        // A record from the future (a clock that went back) is not trusted.
+        assert_eq!(
+            continued_hold_watch(Some((since, seen)), seen - 1, GAP),
+            seen - 1
+        );
+        // The continued watch ends a hold once the whole interval has been watched.
+        let resumed = continued_hold_watch(Some((since, seen)), seen + 60_000, GAP);
+        assert_eq!(hold_expiry_cutoff(since + DAY - 1, DAY, resumed), None);
+        assert_eq!(hold_expiry_cutoff(since + DAY, DAY, resumed), Some(since));
     }
 
     #[tokio::test]
