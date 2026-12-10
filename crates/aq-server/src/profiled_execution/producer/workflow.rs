@@ -1615,6 +1615,10 @@ async fn offers(
                 };
                 if let Some(reason) = inventory_renewal::wait(&mut snapshot, read).await? {
                     diagnostics.record(Some(task.task_id), reason);
+                    // Keep the verified export for the next poll, which derives the
+                    // same operation and reuses it instead of repeating a slow export.
+                    // Unclaimed, housekeeping releases it after the orphan grace.
+                    drop(export_owner.take());
                     return Ok(true);
                 }
             }
