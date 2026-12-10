@@ -229,3 +229,45 @@ facts. Replay the original native stop and result receipts through their
 normal routes when they are missing centrally. The diagnostic digest
 serves as compute stop evidence. The native stopped acknowledgement
 continues to own result and terminal-retention receipt handling.
+
+### Recover sealed receipts for a held attempt
+
+When a matched worker journal has stopped but the server lost its terminal
+receipts, a project or global supervisor with the `enqueue` scope calls
+`worker.receipt_recovery.request` with the held-slot `target`, a new
+`operation_id` and an audit `reason` (1 to 512 characters). The server resolves
+the project from the sealed launch and slot assignment, as for diagnosis. It
+then requires a current worker hold for that slot, a cancelling unreleased
+claim, or a recorded stop with released compute and a retained task claim.
+Migration 251 keeps these operations in `worker_receipt_recoveries`, apart from
+the read-only diagnosis queue. The reason stays in the server audit.
+
+The job goes out on the diagnostics poll only to a receiver that sends
+`X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
+`X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,
+`kind` `receipt_recovery_v1`, `node_id`, the original `boot_id`, `slot`,
+`expected_attempt_id` and `expected_generation`. It never carries `machine_id`
+or the reason. The worker checks its sealed outbox and identity and queries the
+receipt-inventory-v2 endpoint. It replays only the missing items through the
+unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
+original bytes and push headers. This operation writes no execution state.
+
+The acknowledgment uses the existing `{operation_id, report}` envelope with
+phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory
+refusal code or null), `replayed`, `release`, `handoff` and
+`inventory_contract` (`receipt-inventory-v2`). `ok` is true only for
+`recovered` or `already_complete`. A success also needs a delivered handoff for
+the current central report with delivery facts, the recorded stop on that node
+and released compute. Otherwise the acknowledgment is refused. A repeated
+identical acknowledgment is accepted, and a changed one gets 409.
+
+Read `worker.receipt_recovery.show` with the operation ID. `status` is
+`queued`, `running`, `completed`, `refused` (the receiver's typed blocker is in
+`result.details`) or `unavailable` (the server-side `blocker`, for example
+`receiver_unsupported`, `slot_reassigned`, `stale_boot` or `recovery_expired`).
+Repeat the same request after a lost response. The receiver must claim the job
+within 60 seconds, and then has five minutes to report. If the hold clears
+after dispatch and the acknowledgment is lost, a receiver that also names
+`receipt_recovery_cached_v1` is handed the job again with that kind, and it
+returns its saved report without replaying again. Task completion, effects and
+source retention still settle through their ordinary owners.
