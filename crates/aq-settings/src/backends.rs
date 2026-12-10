@@ -1,11 +1,7 @@
 //! Several store backends behind one catalog, and the unit merge they share.
 use crate::{
-<<<<<<< HEAD
-    Backend, Class, Error, Member, Pattern, Read, Receipt, Unit, WriteRequest, field_value,
-=======
-    Backend, Error, Member, Pattern, Presence, Read, Receipt, Unit, WriteRequest, field_value,
->>>>>>> refs/remotes/central/main
-    merge_field,
+    Backend, Class, Error, Member, Pattern, Presence, Read, Receipt, Unit, WriteRequest,
+    field_value, merge_field,
 };
 use async_trait::async_trait;
 use serde_json::Value;

@@ -1,9 +1,6 @@
 //! S1: real command and listener routes over the role store and journal.
-<<<<<<< HEAD
 mod controls;
-=======
 mod credentials;
->>>>>>> refs/remotes/central/main
 mod stores;
 mod values;
 use crate::common::supervisor::supervisor_token;

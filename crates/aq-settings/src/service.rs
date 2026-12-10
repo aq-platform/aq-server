@@ -401,16 +401,12 @@ impl<'a> Service<'a> {
         if after.is_some() {
             return Err(Error::Request("after applies to the settings journal."));
         }
-<<<<<<< HEAD
         let (backend, member) = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
-=======
-        let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
         if class == Class::Secret {
             if member.field.is_some() {
                 return Err(Error::Secret(key.into()));
             }
-            let read = self
-                .backend
+            let read = backend
                 .read_presence(member)
                 .await?
                 .ok_or_else(|| Error::Unknown(key.into()))?;
@@ -418,7 +414,6 @@ impl<'a> Service<'a> {
                 "key": key, "revision": read.revision, "present": read.present, "state": read.state,
             }));
         }
->>>>>>> refs/remotes/central/main
         let unit = Member {
             field: None,
             ..member
