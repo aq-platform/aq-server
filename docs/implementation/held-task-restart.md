@@ -250,3 +250,72 @@ race (`quinn`'s `.cargo-ok` already existed) while moving downloads under `/tmp`
 It was retried after the cache copy finished. The project-environment delivery
 suite, remaining database regressions and full CI were not rerun because server
 compilation already fails on the reserved catalog gap; no database is configured.
+
+## Prerequisite integration retry (retained 65754fb3)
+
+The owner-cited main `fd456885915fc5822a3571b4567805a3aed676cd` includes
+`0263_worker_receiver_capabilities.sql`. This supersedes the missing-prerequisite
+status above: 0263 belongs to merged #611, and this task keeps 0264 for
+`authoritative_owner_holds`, including its SQL state format and
+`OWNER_HOLDS_FORMAT` gate. No hold semantics or migration numbers changed in
+this retry.
+
+Neither Git metadata nor `/aq/main` is present. The GitHub compare diff from
+the previously integrated `22226101413517bf2e7420063e99160ff0ef8ae9` to that
+exact owner-cited commit passed
+`git apply --check /tmp/aq-main-integration.diff` and was applied unchanged. The reverse check
+passed afterward. All eight integrated files match upstream Git blob hashes;
+all 263 upstream migrations also match, leaving this task's 0264 as the sole
+additional migration. The complete integration diff was reviewed. This is
+source integration; the runner retains and publishes the tree. No commit,
+push or queue operation was performed.
+
+Current checks supersede the previous retry's catalog-gap failures:
+
+- `python3 scripts/migration_catalog.py`: passed, prints 264.
+- `cargo fmt --all --check`: passed.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`:
+  passed, 7 tests.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py`:
+  passed, 2 tests.
+- `python3 scripts/build-budget.py`: passed ceilings (74 test binaries,
+  139305 aq-server library lines); comparison with origin/main unavailable.
+- `python3 scripts/renumber-migrations.py --check`: exit 2, no Git metadata.
+- `AQ_RECOVERY_EVIDENCE_DIR=/tmp/aq-recovery-evidence scripts/recovery-smoke`:
+  exit 1, Docker absent; catalog preflight passed, no recovery case ran.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+  Cargo reported 21m 50s, including its wait for the initial unit-test build;
+  this local duration does not establish CI job timing. No build configuration
+  or budget was changed.
+- `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release`:
+  compiled successfully; exit 101 at missing `DATABASE_URL`, before assertions.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`:
+  passed.
+
+- `cargo test -p aq-machine-control --locked --lib holds::`: passed, 6 tests.
+- `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::`:
+  passed, 11 tests, including `no_held_task_is_returned_to_an_agent_across_a_restart`.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`:
+  passed.
+
+- `cargo test -p aq-server --locked --test it_schema task_holds_migration::`:
+  compiled successfully; exit 101, both tests failed at missing `DATABASE_URL`
+  before database assertions.
+
+- `cargo test -p aq-server --locked --test it_playbook an_owner_gated_hold_survives_restarts_and_never_returns_its_task`:
+  compiled successfully; exit 101 at missing `DATABASE_URL`, before assertions.
+
+- `cargo test -p aq-server --locked --test it_profiled stopped_dispositions::`:
+  compiled successfully; exit 101, 1 pure test passed and 9 tests failed at
+  missing `DATABASE_URL` before database assertions.
+
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::`:
+  compiled successfully; exit 101, 2 pure tests passed, 80 tests failed at
+  missing `DATABASE_URL`, and 1 measurement test was ignored. All 80 failure
+  headings have the same missing-database setup error.
+
+Rust build output and check logs remain under `/tmp/aq-target` and `/tmp`.
+Generated Python caches and downloaded registry packages were moved under
+`/tmp` after checks completed; no build output remains in the worktree.
+`DATABASE_URL` is unset and PostgreSQL is absent. Database behavior, a real
+worker restart, and full CI still require the required CI environment.

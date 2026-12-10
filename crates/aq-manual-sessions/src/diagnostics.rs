@@ -7,7 +7,14 @@ use axum::{
 };
 use sqlx::Row;
 pub mod held_slot;
+mod receiver;
 pub mod recovery;
+use receiver::Receiver;
+
+const SANDBOX_STARTUP: &str = "sandbox_startup_v1";
+const RECEIVER_UPDATE: &str = "receiver_update_v1";
+const SERVICE_RESTART: &str = "service_restart_v1";
+
 pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
@@ -40,10 +47,8 @@ struct Request {
 /// Orders the worker to free one slot it reports held: its receiver leaves the order in the
 /// slot's state and the worker archives that state instead of holding or retrying it.
 const SLOT_RELEASE: &str = "slot_release_v1";
-/// What a receiver that names no features runs: the jobs that predate the feature list.
-const LEGACY_KINDS: [&str; 2] = ["sandbox_startup_v1", "receiver_update_v1"];
 fn default_kind() -> String {
-    "sandbox_startup_v1".into()
+    SANDBOX_STARTUP.into()
 }
 impl Request {
     fn valid(&self) -> bool {
@@ -52,9 +57,9 @@ impl Request {
             self.installer_sha256.as_deref(),
             self.slot,
         ) {
-            ("sandbox_startup_v1", None, None) => true,
+            (SANDBOX_STARTUP | SERVICE_RESTART, None, None) => true,
             (SLOT_RELEASE, None, Some(slot)) => (1..=1024).contains(&slot),
-            ("receiver_update_v1", Some(hash), None) => {
+            (RECEIVER_UPDATE, Some(hash), None) => {
                 hash.len() == 64
                     && hash
                         .bytes()
@@ -81,7 +86,7 @@ async fn request(
     valid_id(req.operation_id)?;
     if !req.valid() {
         return Err(bad(
-            "Choose a supported worker check, a pinned receiver update or a slot to release",
+            "Choose a supported worker check, pinned receiver update, service restart or slot release",
         ));
     }
     let mut tx = s.pool.begin().await?;
@@ -181,28 +186,10 @@ async fn poll(
     if req.version != 1 || req.operation_id.is_some() != req.report.is_some() {
         return Err(bad("Invalid worker diagnostic receipt"));
     }
-    // A receiver that cannot run a job never acknowledges it, so it is handed only the kinds
-    // it names. The list is also what the worker deployer reads to find an updatable machine.
-    let features: Option<Vec<String>> = headers
-        .get("x-aq-receiver-features")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').map(|f| f.trim().to_owned()).collect());
-    // Typed jobs go only to a version 2 receiver that names them.
-    let names = |kind: &str| {
-        headers
-            .get("x-aq-receiver-version")
-            .is_some_and(|v| v == "2")
-            && features.iter().flatten().any(|feature| feature == kind)
-    };
-    let supports_hold = names(held_slot::KIND);
-    let supports_recovery = names(recovery::KIND);
-    let reads_cache = supports_recovery && names(recovery::CACHED);
-    // Receivers from before the list was complete name nothing, or only held-slot diagnosis,
-    // and run the older jobs all the same.
-    let mut kinds = features.unwrap_or_default();
-    if kinds.iter().all(|k| k == "held_slot_diagnosis_v1") {
-        kinds.extend(LEGACY_KINDS.map(String::from));
-    }
+    let receiver = Receiver::from_headers(&headers)?;
+    let supports_hold = receiver.supports(held_slot::KIND);
+    let supports_recovery = receiver.supports(recovery::KIND);
+    let reads_cache = supports_recovery && receiver.supports(recovery::CACHED);
     let hold_receipt = req
         .report
         .as_ref()
@@ -234,14 +221,12 @@ async fn poll(
         } else if hold_receipt {
             let report = serde_json::from_value(report)
                 .map_err(|_| bad("Invalid held-slot diagnostic receipt"))?;
-            held_slot::save(&mut tx, node, id, report).await?;
+            held_slot::save(&mut tx, node, receiver.id, id, report).await?;
         } else {
             if !valid_report(&report) {
                 return Err(bad("Invalid worker diagnostic receipt"));
             }
-            sqlx::query("INSERT INTO worker_diagnostic_receivers(node_id,seen_at_ms,version) VALUES($1,$2,1) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2")
-                .bind(node).bind(now()).execute(&mut *tx).await?;
-            save_receipt(&mut tx, node, id, report).await?;
+            save_receipt(&mut tx, node, receiver.id, id, report).await?;
         }
         tx.commit().await?;
         return Ok(Json(json!({"operation_id":null})));
@@ -251,16 +236,9 @@ async fn poll(
     } else {
         None
     };
-    // shortcut: one row per node, so two receivers of one node (local and hosted) share it and
-    // the row names what any of them advertised in the last five minutes; give each receiver
-    // its own row when they must be told apart.
-    sqlx::query("INSERT INTO worker_diagnostic_receivers AS r(node_id,seen_at_ms,version,held_slot_boot_id,features,features_at_ms) VALUES($1,$2,$3,$4,$5,$2) ON CONFLICT(node_id) DO UPDATE SET seen_at_ms=$2,version=$3,held_slot_boot_id=$4,\
-        features=CASE WHEN r.features IS NULL OR r.features_at_ms<$2-300000 THEN $5 ELSE (SELECT jsonb_agg(DISTINCT e ORDER BY e) FROM jsonb_array_elements(r.features||$5) e) END,\
-        features_at_ms=CASE WHEN r.features IS NULL OR r.features_at_ms<$2-300000 THEN $2 ELSE r.features_at_ms END")
-        .bind(node).bind(now()).bind(if supports_hold { 2 } else { req.version }).bind(boot).bind(json!(kinds)).execute(&mut *tx).await?;
-    // The receiver caches one receipt per node. Keep a dispatched diagnosis
-    // ahead of subsequently queued owner jobs until it settles or expires.
-    if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node).await? {
+    receiver.record(&mut tx, node, boot).await?;
+    // The receiver has one receipt cache. Keep its diagnosis ahead of later jobs.
+    if supports_hold && let Some(job) = held_slot::dispatch(&mut tx, node, receiver.id).await? {
         tx.commit().await?;
         return Ok(Json(job));
     }
@@ -268,12 +246,21 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(job));
     }
-    let job:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot) FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running') AND kind=ANY($2) ORDER BY created_at_ms LIMIT 1 FOR UPDATE").bind(node).bind(&kinds).fetch_optional(&mut *tx).await?;
-    if let Some(ref job) = job {
-        let id: Uuid = serde_json::from_value(job["operation_id"].clone())
-            .map_err(|_| bad("Invalid retained worker check"))?;
-        sqlx::query("UPDATE worker_diagnostic_jobs SET status='running',updated_at_ms=$2 WHERE id=$1 AND status='queued'").bind(id).bind(now()).execute(&mut *tx).await?;
-    }
+    let job: Option<Value> = sqlx::query_scalar(
+        "UPDATE worker_diagnostic_jobs SET status='running', receiver_id=$2,
+            updated_at_ms=CASE WHEN status='queued' THEN $4 ELSE updated_at_ms END
+         WHERE node_id=$1 AND (status='queued' OR (status='running' AND receiver_id=$2))
+            AND kind=ANY($3)
+         RETURNING jsonb_build_object(
+            'operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot
+         )",
+    )
+    .bind(node)
+    .bind(receiver.id)
+    .bind(receiver.job_kinds())
+    .bind(now())
+    .fetch_optional(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }
@@ -281,22 +268,29 @@ async fn poll(
 async fn save_receipt(
     conn: &mut sqlx::PgConnection,
     node: Uuid,
+    receiver_id: &str,
     id: Uuid,
     report: Value,
 ) -> Result<()> {
-    let existing: Option<Value> =
-        sqlx::query_scalar("SELECT result FROM worker_diagnostic_jobs WHERE id=$1 AND node_id=$2")
-            .bind(id)
-            .bind(node)
-            .fetch_optional(&mut *conn)
-            .await?
-            .flatten();
-    if existing.as_ref().is_some_and(|v| v != &report) {
-        return Err(conflict("Diagnostic receipt changed"));
+    let existing: Option<Value> = sqlx::query_scalar(
+        "SELECT result FROM worker_diagnostic_jobs
+         WHERE id=$1 AND node_id=$2 AND receiver_id=$3 AND status IN ('running','completed')
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(node)
+    .bind(receiver_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(missing)?;
+    if let Some(existing) = existing {
+        return if existing == report {
+            Ok(())
+        } else {
+            Err(conflict("Diagnostic receipt changed"))
+        };
     }
-    let changed=sqlx::query("UPDATE worker_diagnostic_jobs SET status='completed',result=$3,updated_at_ms=$4 WHERE id=$1 AND node_id=$2").bind(id).bind(node).bind(report).bind(now()).execute(&mut *conn).await?;
-    if changed.rows_affected() != 1 {
-        return Err(missing());
-    }
+    sqlx::query("UPDATE worker_diagnostic_jobs SET status='completed',result=$2,updated_at_ms=$3 WHERE id=$1")
+        .bind(id).bind(report).bind(now()).execute(conn).await?;
     Ok(())
 }
