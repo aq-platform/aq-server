@@ -15,16 +15,50 @@ to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
 
+## Asking the owner
+
+Every owner decision a supervisor needs is an AQ question with choices
+(owner decision 2026-12-09), answered in one place: `question.answer` (the
+Decisions page, `question.list` and `/api/questions/decisions`), a Discord
+button or reply, or AQ chat.
+
+- `question.ask` (owner route `POST /api/projects/{id}/owner-questions`,
+  reached through the owner bridge) asks for one project: the global
+  supervisor for any project, a project supervisor for its own only (the
+  bridge refuses another project's path with 403, and the handler refuses it
+  again). Name the `project_id`, an optional `task_id` (and `task_title`), the
+  exact `question` (at most 600 characters), 2 to 10 `choices`, the
+  `recommended_choice` (one of them), a short `rationale` and an
+  `operation_id`. A retry with the same operation ID replays. Fewer than two
+  choices is refused with `400 question_choices_required`.
+- `supervisor.owner_escalate` (global supervisor) with a `decision_id` that
+  names no existing AQ decision records the same question from its own choices
+  and recommendation, at that decision ID and revision. It is no longer a
+  notification-only escalation. Text-only escalations recorded before this
+  change are not converted; they lapse at their TTL.
+- AQ stores the question in `question_decisions` (migration 256) with
+  `asked_by` (`global_supervisor` or `project_supervisor`), the choices as
+  options `c1`..`c10`, `recommended_option_id` and `recommendation_reason`,
+  and escalates it at once: one `supervisor.owner_escalation` notification and
+  one Discord prompt with the choices as buttons (below and
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions)).
+- The owner answers with a choice or, instead, in free text
+  (`question.answer` with `answer`). The answer goes to the asking
+  supervisor's inbox exactly once (the project's supervisor for a project
+  supervisor's question, else the global supervisor), in the answer's
+  transaction; the question's `delivery` reads `supervisor_inbox` with the
+  message ID. The answer also closes the escalation's notification episode.
+
 ## Owner escalations to Discord
 
 When a decision is the owner's, the global supervisor calls
 `supervisor.owner_escalate` (owner route `POST /api/owner-escalations`). The
 path names no project, so the owner bridge refuses a project supervisor; a
-project supervisor escalates to the global supervisor with
-`supervisor.escalate` instead. The request names the project, an optional task
-(and its title), a `decision_id` with its `revision`, the exact decision, two
-to six choices of the supervisor's own, the `recommended_choice` (one of them)
-and an optional rationale. AQ records one notification episode
+project supervisor asks with `question.ask` (above) or escalates to the global
+supervisor with `supervisor.escalate`. The request names the project, an
+optional task (and its title), a `decision_id` with its `revision`, the exact
+decision, two to ten choices of the supervisor's own, the `recommended_choice`
+(one of them) and an optional rationale. AQ records one notification episode
 (`supervisor.owner_escalation`, migration 0221) per decision revision and sends
 it to the owner's notification routes of that project, so it reaches Discord
 through the same durable queue, rate-limit handling, retry budget and restart
@@ -52,7 +86,8 @@ the AQ link, and says that delivery is not an approval.
 - When `decision_id` is an open F5 owner question or startup exception, AQ
   checks the project, task and revision against that decision, links the
   escalation to it and has the Discord bot prompt the owner with buttons that
-  answer it directly. See
+  answer it directly. Any other `decision_id` first becomes a supervisor
+  question (see "Asking the owner"), so it gets the same prompt. See
   [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions).
 
 Deployment: the webhook URL is a protected secret, never configuration. Put
@@ -673,7 +708,11 @@ row.
   automatic delivery can use `result.delivery.ancestry` with existing passing
   CI evidence for the exact synced main commit. A definitively unpublished
   result can use `task.retry` with `fresh=true`. An exact terminal rejection
-  of a Git-granted publication can use ordinary `task.retry`. When a Git-granted result was merged outside AQ,
+  of a Git-granted publication can use ordinary `task.retry`. AQ holds automatic
+  replacement while an owner question on the task or on one of its pinned
+  checkpoint results is unanswered. Both forms of `task.retry` refuse with
+  `owner_question_pending` during that hold. The `task.work` reason names the
+  decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
   A running or queued publication returns `publication_in_flight`.

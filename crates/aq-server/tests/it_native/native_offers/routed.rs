@@ -690,6 +690,50 @@ async fn provider_capacity_can_use_an_alternate_for_legacy_owner_and_playbook_ro
     }
 }
 
+#[tokio::test]
+async fn owner_harness_order_agrees_with_admission_wait_and_uses_open_capacity() {
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let owner_route = json!({"c":"standard-high","h":["claude",roles::HARNESS],"p":[],
+        "pf":[],"l":null,"i":"any","d":null,"s":"owner","n":2});
+    *c.metadata.lock().unwrap() = json!({"aq:route": owner_route});
+
+    // The profile lists the alternate harness first. With both cells full, the
+    // capacity wait names the first otherwise eligible harness on the owner route.
+    limits(&c, 0, 0).await;
+    assert_capacity_wait(&c).await;
+    assert!(decisions().contains(&(Some(task), "admission_wait".into())));
+    let (status, body) = crate::common::selection::call(
+        &c.env.env.app,
+        &format!("/api/human/projects/{project}/tasks/{task}/work"),
+        None,
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let readiness = &body["data"]["readiness"];
+    assert_eq!(readiness["state"], "waiting", "{body}");
+    let reason = &readiness["reasons"][0];
+    assert_eq!(reason["code"], aq_swarm_settings::admission::CEILING);
+    assert_eq!(reason["provider"], "anthropic");
+    assert_eq!(reason["intelligence_class"], "standard-high");
+
+    // Open capacity for the first harness only. The other full cell must not
+    // leave a readiness wait or an admission_wait decision on the new poll.
+    limits(&c, 0, 1).await;
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "anthropic", "model-b").await;
+    assert!(!decisions().contains(&(Some(task), "admission_wait".into())));
+    let waiting: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_waiting WHERE task_id=$1)")
+            .bind(task)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert!(!waiting, "placement clears the previous readiness wait");
+}
+
 /// A current owner route (`task.route.set` stores `i: any`) limits the harnesses: the
 /// scheduler uses the routed harness when it has room, waits for its full cell, or
 /// reports that no node advertises the harnesses the route requires.

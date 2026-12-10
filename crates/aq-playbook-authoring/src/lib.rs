@@ -19,6 +19,7 @@ pub mod http;
 pub mod request;
 pub mod runs;
 pub mod save;
+pub mod settings_backend;
 pub mod source;
 pub mod store;
 pub mod view;
