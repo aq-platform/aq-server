@@ -52,7 +52,7 @@ async fn owner_pages_inbox_actions_and_notes_of_global_and_project_supervisors()
         }
     }
     let (_, out) = get(format!("/api/supervisors/{target}/inbox")).await;
-    assert_eq!(out["project_id"].is_string(), true);
+    assert!(out["project_id"].is_string(), "{out}");
 
     let global_token = session_token(&f, global).await;
     let project_token = session_token(&f, target).await;
