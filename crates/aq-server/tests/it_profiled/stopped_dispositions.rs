@@ -598,6 +598,17 @@ async fn expiry_ready(f: &Fixture, attempt: Uuid) {
         .execute(&f.db.pool().await).await.unwrap();
 }
 
+async fn expiry_facts(f: &Fixture, attempt: Uuid) -> Value {
+    let facts = include_str!("../../src/profiled_execution/disposition_expiry_facts.sql");
+    sqlx::query_scalar(&format!(
+        "SELECT {facts} FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1"
+    ))
+    .bind(attempt)
+    .fetch_one(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
 async fn assert_expiry_preserves(f: &Fixture, attempt: Uuid) {
     // Arbitrarily far past the fixed fixture clock, without sleeping.
     for cutoff in [
@@ -662,18 +673,25 @@ async fn hold_expiry_preserves_pending_retention_with_node_reported_held_slot() 
     let pool = f.db.pool().await;
     sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{retention}',$2) WHERE attempt_id=$1")
         .bind(attempt).bind(json!({"kind":"pending"})).execute(&pool).await.unwrap();
-    let slot: i32 =
-        sqlx::query_scalar("SELECT slot FROM execution_attempt_slots WHERE attempt_id=$1")
-            .bind(attempt)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    // The synthetic Started fixture predates slot allocation; seed the mapping
+    // that real admission records before the node can report this slot held.
+    let slot: i32 = sqlx::query_scalar(
+        "INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1) RETURNING slot",
+    )
+    .bind(attempt)
+    .bind(f.node.node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET report=excluded.report,received_at_ms=excluded.received_at_ms")
         .bind(f.node.node_id).bind(json!({"slot_availability":{
             "node_id":f.node.node_id,"boot_id":f.node.boot_id,
             "observed_at_ms":common::profiled::NOW,"unavailable":[{
                 "slot":slot,"code":"local_recovery","since_ms":common::profiled::NOW}]}}))
         .bind(common::profiled::NOW as i64).execute(&pool).await.unwrap();
+    let facts = expiry_facts(&f, attempt).await;
+    assert_eq!(facts["retention"], "pending");
+    assert_eq!(facts["node_slot_held"], true);
     assert_expiry_preserves(&f, attempt).await;
 }
 
@@ -684,9 +702,12 @@ async fn hold_expiry_preserves_an_open_owner_hold_without_a_result() {
     expiry_ready(&f, attempt).await;
     let pool = f.db.pool().await;
     let task = f.selection.lineage.task_id;
-    aq_machine_control::holds::hold(
-        &pool,
-        Some(aq_machine_control::holds::Decision {
+    // Record an explicit hold, rather than using the offer-path helper, which
+    // ignores reasons outside its scheduling refusal allowlist.
+    let mut conn = pool.acquire().await.unwrap();
+    aq_machine_control::holds::note(
+        &mut conn,
+        &aq_machine_control::holds::Decision {
             project: f.selection.lineage.project_id,
             task,
             reason: "owner_review_pending",
@@ -694,10 +715,15 @@ async fn hold_expiry_preserves_an_open_owner_hold_without_a_result() {
                 .await
                 .unwrap(),
             attempt: Some(attempt),
-        }),
+        },
+        None,
         (f.state.clock)(),
     )
-    .await;
+    .await
+    .unwrap()
+    .expect("the owner hold was recorded");
+    drop(conn);
+    assert_eq!(expiry_facts(&f, attempt).await["owner_hold"], true);
     assert_expiry_preserves(&f, attempt).await;
 }
 
