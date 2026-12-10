@@ -234,9 +234,10 @@ no source until a batch was admitted, and `attempt.activity` showed
 `observation_source=false` with no progress. The phase Started route now
 enrolls too. This is a different fault from the request-capacity 503s on
 `/v1/terminal-relay/upload` (task e020). Those use the `TerminalOutput`
-admission budget. Enrollment and observation batches use the `Control` and
-`Observation` budgets (`crates/aq-server/src/admission.rs`), and terminal
-output never writes `observation_sources`.
+admission budget. Phase Started falls to the `General` request class plus
+the phase terminal work capacity, legacy Started uses `Control`, and
+observation batches use `Observation` (`crates/aq-server/src/admission.rs`).
+Terminal output never writes `observation_sources`.
 
 The server warns at startup about each qualified harness missing a source
 and at launch about each selected pair missing a source. Admission warns
