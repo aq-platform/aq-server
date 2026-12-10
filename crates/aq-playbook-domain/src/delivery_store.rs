@@ -569,6 +569,12 @@ async fn recover_held_delivery(
     let row = sqlx::query(
         "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
+         EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+           AND m.command_name='pull_request.merge' AND m.status='not_mergeable'
+           AND m.request#>>'{result_ready,result_id}'=h.report_id::text
+           AND m.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+           AND m.request->>'expected_head_sha'=p.head
+           AND starts_with(m.request->>'answer_note','invalid_merge_commit_unrecovered: ')) AS queue_gate,
          COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
                   FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
@@ -696,11 +702,11 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
-                    if row.get::<bool, _>("manually_removed") {
-                        return Ok(false);
-                    }
                 }
                 _ => {}
+            }
+            if row.get::<bool, _>("queue_gate") || row.get::<bool, _>("manually_removed") {
+                return Ok(false);
             }
         }
         // Clean and green again: a transient refusal is retried by the playbook's merge.
@@ -1158,7 +1164,7 @@ pub(crate) async fn failed_check(
              AND ((o.command_name='pull_request.await_checks' AND o.status='failed'
                    AND o.request->>'result_head'=p.head)
                OR (o.command_name='pull_request.merge' AND o.status='conflict'
-                   AND o.request->>'answer_note'='merge_group_failed'
+                   AND o.request->>'answer_note' IN ('merge_group_failed','head_checks_failed')
                    AND o.request->>'expected_head_sha'=p.head))
              AND o.request#>>'{result_ready,result_id}'=p.report_id::text
              AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text)",

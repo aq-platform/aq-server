@@ -3164,6 +3164,7 @@ mod delivery {
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
+        mod queue_recovery;
         mod read_recovery;
         mod retired_pr;
 
@@ -3197,6 +3198,7 @@ mod delivery {
             publication_transport_lost: Mutex<bool>,
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
+            queue: Mutex<Option<queue_recovery::Queue>>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3369,7 +3371,7 @@ mod delivery {
                     failed,
                     required: vec![],
                     pull_request: self.pull_request(repo, pr).await?,
-                    merge_queue: false,
+                    merge_queue: self.queue.lock().unwrap().is_some(),
                     required_progress: None,
                 })
             }
@@ -3380,8 +3382,17 @@ mod delivery {
                 method: MergeMethod,
                 expected_head_sha: &str,
                 _: &str,
-                _: aq_delivery::QueueWait,
+                wait: aq_delivery::QueueWait<'_>,
             ) -> GitHubResult<MergeOutcome> {
+                if let Some(queue) = self.queue.lock().unwrap().as_mut() {
+                    return Ok(queue.merge(
+                        wait.action,
+                        expected_head_sha,
+                        &self.pr_head.lock().unwrap(),
+                        *self.pr_state.lock().unwrap(),
+                        &self.merge_sha.lock().unwrap(),
+                    ));
+                }
                 if expected_head_sha != self.pr_head.lock().unwrap().as_str() {
                     return Ok(MergeOutcome::Refused {
                         reason: aq_delivery::MergeRefusal::HeadMoved,
@@ -3482,6 +3493,28 @@ mod delivery {
                     false => Ok(()),
                 }
             }
+            async fn refresh_queue_branch(
+                &self,
+                _: &GitHubRepository,
+                pr: &PullRequest,
+                branch: &str,
+                removal: &aq_delivery::InvalidQueueRemoval,
+            ) -> GitHubResult<()> {
+                let mut queue = self.queue.lock().unwrap();
+                queue.as_mut().unwrap().refresh(pr, branch, removal)
+            }
+            async fn default_branch_checks(
+                &self,
+                _: &GitHubRepository,
+                _: &str,
+            ) -> GitHubResult<aq_delivery::commands::default_branch_checks::HeadChecks>
+            {
+                let queue = self.queue.lock().unwrap();
+                queue
+                    .as_ref()
+                    .and_then(|queue| queue.default_checks.clone())
+                    .ok_or(aq_delivery::github::GitHubApiError::Unconfigured)
+            }
             async fn commit_parents(
                 &self,
                 _: &GitHubRepository,
@@ -3564,6 +3597,7 @@ mod delivery {
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
+                queue: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

@@ -70,7 +70,7 @@ lineage could therefore be treated as new work. `hold_observation`'s
 `recovery_running` is the replacement attempt's session, not a separate recovery
 owner; preventing that new attempt prevents that recovery session too.
 
-Migration 0262 preserves owner gates on ordinary claim release and refuses new
+Migration 0264 preserves owner gates on ordinary claim release and refuses new
 attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
 owner-gated delivery decisions after claim release, before a scheduling hold has
 been projected. Historical `hold_expired` abandonments do not count as explicit
@@ -194,3 +194,59 @@ Current retry checks (superseding the earlier local-verification table):
 
 PostgreSQL and `DATABASE_URL` remain unavailable. No commits, pushes, queue
 changes, or result-client submission were made in the sandbox.
+
+## Reserved migration retry (retained 47c64f9a)
+
+The supplied startup main `fdab63d5` ends at migration 0261. Neither Git
+metadata nor the advertised `/aq/main` snapshot exists in this sandbox.
+GitHub's `main` resolved to the owner-cited `22226101413517bf2e7420063e99160ff0ef8ae9`.
+The upstream diff from previously integrated `af6bc159` to that revision passed
+`git apply --check /tmp/aq-main-integration.diff` and was applied unchanged.
+`git apply --reverse --check /tmp/aq-main-integration.diff` then passed.
+This is source integration, not a Git rebase; publication remains the runner's
+responsibility. All 262 upstream migration files match that revision's Git blob
+hashes. There is exactly one `0261_observation_attempt_usage.sql`, identical to
+main, so it contributes no duplicate branch migration and must not be deleted
+from the combined source tree.
+
+Per the owner reservation, the renumbering script's `rewriter`, `rewrite_lines`
+and `apply_changes` moved the hold migration to
+`0264_authoritative_owner_holds.sql`, changed its state format to 264, and
+changed `OWNER_HOLDS_FORMAT` and its comments to 264. Hold semantics and the
+existing regressions are retained. Main's new
+`0262_delivery_merge_queue_recoveries.sql` stays unchanged at format 262.
+
+**Unlanded prerequisite:** main has no migration 0263, reserved for #617. No
+placeholder or copy of that other task's migration was introduced. Consequently
+`python3 scripts/migration_catalog.py` exits 1 with “expected migration 0263,
+found 0264”. This is also the build-script failure for server checks and the
+preflight failure for recovery smoke. The catalog and server checks must run
+again after #617 is integrated; this tree cannot yet have green full CI.
+
+Checks in this retry (previous sections describe earlier attempts):
+
+| Command | Actual outcome |
+| --- | --- |
+| `cargo fmt --all --check` | Passed. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py` | Passed, 7 tests. |
+| `python3 scripts/migration_catalog.py` | Exit 1: reserved migration 0263 absent. |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2: no Git metadata or origin/main. |
+| `python3 scripts/build-budget.py` | Passed ceilings: 74 test binaries, aq-server 139305 library lines; origin/main comparison unavailable. |
+| `cargo test -p aq-machine-control --locked --lib holds::` | Passed, 6 tests. |
+| `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::` | Passed, 11 tests, including the no-return-across-restart regression. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Exit 101: server build script rejects missing 0263. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Retry exited 101: server build script rejects missing 0263. |
+| `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release` | Exit 101: server build script rejects missing 0263; no test assertion ran. |
+| `AQ_RECOVERY_EVIDENCE_DIR=/tmp/aq-recovery-evidence scripts/recovery-smoke` | Exit 1 at catalog preflight; no matrix case ran. |
+
+Rust build output and command logs are under `/tmp`; no commit, push, queue
+operation or result-client submission was made. `DATABASE_URL` is unset and
+Docker is absent. Database behavior, real worker restart and full CI remain
+unverified in this attempt.
+
+An initial recovery-feature Clippy invocation exited 101 on a Cargo cache-unpack
+race (`quinn`'s `.cargo-ok` already existed) while moving downloads under `/tmp`.
+It was retried after the cache copy finished. The project-environment delivery
+suite, remaining database regressions and full CI were not rerun because server
+compilation already fails on the reserved catalog gap; no database is configured.
