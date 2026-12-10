@@ -103,18 +103,7 @@ const EXPIRY_READY: &str = "(h.state#>>'{retention,kind}' IN ('retained','not_re
 /// quarantine, a delivery hold of the task's result and an unanswered owner question. Hold
 /// expiry never abandons such a task's attempt: abandoning it would start a new lineage whose
 /// budgets start again, so a restart would turn the hold into a new attempt.
-pub const OWNER_GATED_TASK_HOLDS: [&str; 10] = [
-    "lineage_retry_budget_exhausted",
-    "lineage_cost_budget_exhausted",
-    "never_granted_retry_bound_exhausted",
-    "replacement_policy_retry_budget_exhausted",
-    "replacement_policy_time_budget_exhausted",
-    "returns_exhausted",
-    "delivery_policy_held",
-    "delivery_result_held",
-    "stall_quarantined",
-    super::replacement::OWNER_QUESTION_PENDING,
-];
+pub use aq_machine_control::holds::OWNER_GATED_TASK_HOLDS;
 
 fn sql_codes(codes: &[&str]) -> String {
     let quoted = codes

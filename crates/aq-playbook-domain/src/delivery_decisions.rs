@@ -191,7 +191,14 @@ pub async fn settle(
             update_from_main: input["update_from_main"].as_bool(),
         };
         let mut tx = crate::bridge_tx(pool).await?;
-        record(&mut tx, &d, now()?).await?;
+        let at = now()?;
+        let recorded = record(&mut tx, &d, at).await?;
+        if recorded && decision == "returned" && reason != Some(HOLD_EXPIRED) {
+            // An admitted explicit work.return releases delivery's gate. Ordinary claim
+            // release and the automatic expiry sweep never authorize this transition.
+            sqlx::query("UPDATE task_holds SET cleared_at=to_timestamp($2::bigint/1000.0),cleared_by='claim_released' WHERE task_id=$1 AND cleared_at IS NULL AND reason IN ('delivery_policy_held','returns_exhausted','delivery_result_held') AND attempt_id IN (SELECT attempt_id FROM profiled_result_reports WHERE report_id=$3)")
+                .bind(task).bind(at).bind(result).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
     }
     Ok(answer)
@@ -298,6 +305,7 @@ pub async fn expire_hold(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
          WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
+           AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
            AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
@@ -305,6 +313,7 @@ pub async fn expire_hold(
     )
     .bind(cutoff)
     .bind(&OWNER_GATED_HOLDS[..])
+    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -332,11 +341,13 @@ pub async fn expire_hold(
     }
     sqlx::query(
         "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND (reason=ANY($3)) IS NOT TRUE",
+         AND (reason=ANY($3)) IS NOT TRUE
+         AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=delivery_decisions.task_id AND h.reason=ANY($4))",
     )
     .bind(result)
     .bind(now_ms)
     .bind(&OWNER_GATED_HOLDS[..])
+    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .execute(pool)
     .await?;
     ended.map(|_| None)

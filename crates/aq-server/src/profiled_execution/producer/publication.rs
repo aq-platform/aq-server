@@ -98,6 +98,12 @@ pub(super) async fn publish(
     {
         return Err(refused("runtime qualification changed"));
     }
+    if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, built.spec.task.task_id)
+        .await
+        .map_err(crate::machine_api::mapped)?
+    {
+        return Ok(Outcome::TaskBlocked(code));
+    }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
     let task_held: bool = sqlx::query_scalar(

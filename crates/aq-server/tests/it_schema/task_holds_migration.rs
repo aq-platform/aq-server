@@ -109,3 +109,175 @@ async fn pre_0106_lost_holds_become_task_holds_without_a_second_comment() {
         [(project, "lineage_retry_budget_exhausted".to_owned(), 2)]
     );
 }
+
+#[tokio::test]
+async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attempts() {
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, 105).await.unwrap();
+    let (project, task) = (Uuid::new_v4(), Uuid::new_v4());
+    let attempt = lost_hold(&pool, project, task, false).await;
+    let _store = db.store().await;
+    // lost_hold's pre-migration fixture deliberately omitted its node under replica mode.
+    // Supply it before testing an ordinary new-attempt INSERT with all triggers enabled.
+    sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) SELECT node_id,'held-task-fixture','fixture-hash','test',1,now() FROM execution_attempts WHERE attempt_id=$1")
+        .bind(attempt).execute(&pool).await.unwrap();
+    for reason in holds::OWNER_GATED_TASK_HOLDS {
+        sqlx::query("UPDATE task_holds SET reason=$2 WHERE task_id=$1")
+            .bind(task)
+            .bind(reason)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let original = holds::current(&pool, project, task).await.unwrap().unwrap();
+        sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+            .bind(attempt)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            holds::current(&pool, project, task).await.unwrap().unwrap(),
+            original,
+            "{reason}"
+        );
+        let insert = sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) SELECT gen_random_uuid(),task_id,node_id,gen_random_uuid(),gen_random_uuid(),false,state FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt).execute(&pool).await;
+        assert!(
+            matches!(insert, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("23514")),
+            "{reason}: {insert:?}"
+        );
+        assert_eq!(
+            holds::current(&pool, project, task).await.unwrap().unwrap(),
+            original
+        );
+        // Restore only this legacy fixture's claim to exercise each release predicate.
+        sqlx::query("UPDATE execution_attempts SET holds_task=true WHERE attempt_id=$1")
+            .bind(attempt)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The expiry owner shares this flag with explicit abandonment. The flag alone
+        // must not clear an owner gate without an explicit disposition receipt.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('aq.stopped_disposition_owner','1',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            holds::current(&pool, project, task).await.unwrap().unwrap(),
+            original
+        );
+        sqlx::query("UPDATE execution_attempts SET holds_task=true WHERE attempt_id=$1")
+            .bind(attempt)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // A transient hold continues to clear, preserving legitimate automatic recovery.
+    sqlx::query("UPDATE task_holds SET reason='replacement_successor_stuck' WHERE task_id=$1")
+        .bind(task)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        holds::current(&pool, project, task)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The driver can release a held result before scheduling projects a task hold.
+    // Synthetic head only: this tests gate persistence, not result admission.
+    let result = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_result_heads(attempt_id,report_id) VALUES($1,$2)")
+        .bind(attempt)
+        .bind(result)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // A historical timer abandonment is not an explicit owner release of this gate.
+    let (operation, actor) = (Uuid::new_v4(), Uuid::new_v4());
+    let receipt = json!({"operation_id":operation,"attempt_id":attempt,"task_id":task,
+        "actor_id":actor,"disposition":"abandoned","reason":"hold_expired",
+        "stop_receipt_digest":"0".repeat(64),"recorded_at_ms":1});
+    sqlx::query("INSERT INTO profiled_stopped_dispositions(attempt_id,task_id,operation_id,actor_id,receipt) VALUES($1,$2,$3,$4,$5)")
+        .bind(attempt).bind(task).bind(operation).bind(actor).bind(receipt)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    for (reason, expected) in [
+        ("policy", "delivery_policy_held"),
+        ("returns_exhausted", "returns_exhausted"),
+        ("owner_draft", "delivery_policy_held"),
+        ("actorless_lineage", "delivery_policy_held"),
+    ] {
+        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,1) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason=EXCLUDED.reason")
+            .bind(result).bind(task).bind(reason).execute(&pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(
+            holds::owner_gate(&mut conn, task).await.unwrap(),
+            Some(expected)
+        );
+        let insert = sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) SELECT gen_random_uuid(),task_id,node_id,gen_random_uuid(),gen_random_uuid(),false,state FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt).execute(&mut *conn).await;
+        assert!(
+            matches!(insert, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("23514")),
+            "{reason}: {insert:?}"
+        );
+        // A recorded explicit work.return ends the result gate.
+        sqlx::query("UPDATE delivery_decisions SET decision='returned' WHERE result_id=$1")
+            .bind(result)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+    }
+    sqlx::query("UPDATE delivery_decisions SET decision='held',reason='policy' WHERE result_id=$1")
+        .bind(result)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // The alternate historical receipt represents an explicit owner disposition.
+    sqlx::query("UPDATE profiled_stopped_dispositions SET receipt=jsonb_set(receipt,'{reason}',to_jsonb($2::text)) WHERE attempt_id=$1")
+        .bind(attempt).bind("owner explicitly releases this held task").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+    drop(conn);
+    // Starting fresh is another explicit retry command, not an automatic recovery.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_stopped_dispositions SET receipt=jsonb_set(receipt,'{reason}',to_jsonb($2::text)) WHERE attempt_id=$1")
+        .bind(attempt).bind("hold_expired").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        holds::owner_gate(&mut conn, task).await.unwrap(),
+        Some("delivery_policy_held")
+    );
+    sqlx::query("INSERT INTO task_fresh_starts(attempt_id,task_id,operation_id,released_attempt_id,hold_code,reason,actor,recorded_at_ms,project_revision) VALUES($1,$2,$3,$1,'replacement_after_unpublished_delivery_needs_new_source','owner starts fresh','owner@localhost',2,1)")
+        .bind(attempt).bind(task).bind(Uuid::new_v4()).execute(&mut *conn).await.unwrap();
+    assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+}

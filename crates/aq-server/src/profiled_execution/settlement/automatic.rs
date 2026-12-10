@@ -1364,6 +1364,15 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
     let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+    if expired
+        && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
+            .await
+            .map_err(crate::machine_api::mapped)?
+            .is_some()
+    {
+        // The owner may have held it after the expiry sweep selected this result.
+        return Ok(Settled::Stale);
+    }
     let mut held_as: Option<String> = None;
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;

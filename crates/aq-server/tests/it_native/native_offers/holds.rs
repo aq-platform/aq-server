@@ -1607,3 +1607,83 @@ async fn a_held_delivery_result_waits_for_an_owner_retry_which_resets_its_return
     assert_eq!(offered_tasks(&body), [task], "{body}");
     assert_eq!(attempts(&c).await, 2);
 }
+
+/// S8's delivery driver released the claim. Reopening the store and reconnecting the
+/// worker must not turn that held task into a new attempt/session, even when Graph is ready.
+#[tokio::test]
+async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release() {
+    use aq_server::profiled_execution::replacement::{self, Assessment};
+    for reason in [
+        "delivery_policy_held",
+        "returns_exhausted",
+        "lineage_retry_budget_exhausted",
+        "owner_question_pending",
+    ] {
+        let (mut c, predecessor) = failed_once(None).await;
+        let (pool, task, project) = (
+            c.env.env.pool.clone(),
+            c.env.lineage.task_id,
+            c.env.lineage.project_id,
+        );
+        let at = (c.env.env.state.clock)();
+        let d = Decision {
+            project,
+            task,
+            reason,
+            seen: 1,
+            attempt: Some(predecessor),
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        holds::note(&mut conn, &d, None, at).await.unwrap();
+        drop(conn);
+        let original = holds::current(&pool, project, task).await.unwrap().unwrap();
+        for _ in 0..2 {
+            c.env.env.state.store =
+                aq_server::store::Store::connect_with((*pool.connect_options()).clone())
+                    .await
+                    .unwrap();
+            let registered = super::node_slots::register(&c, 1, Some(Uuid::new_v4())).await;
+            c.request.identity = registered.identity;
+            c.request.operation_id = Uuid::new_v4();
+            let assessed =
+                replacement::assess_task(&c.env.env.state, task, at.timestamp_millis() as u64)
+                    .await
+                    .unwrap();
+            assert_eq!(assessed, Assessment::Blocked(reason), "{reason}");
+            let (status, body) = poll(&c).await;
+            assert_eq!(status, 200, "{body}");
+            assert!(offered_tasks(&body).is_empty(), "{reason}: {body}");
+            assert_eq!(
+                holds::current(&pool, project, task).await.unwrap().unwrap(),
+                original
+            );
+            let attempts: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+                    .bind(task)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(attempts, 1, "{reason}: no new recovery attempt/session");
+        }
+        if holds::is_budget_hold(reason) {
+            let mut conn = pool.acquire().await.unwrap();
+            holds::record_override(
+                &mut conn,
+                task,
+                &holds::Override {
+                    operation_id: Uuid::new_v4(),
+                    attempt_id: predecessor,
+                    hold_code: reason.into(),
+                    reason: "owner authorizes retry".into(),
+                    actor: "owner@localhost".into(),
+                    recorded_at_ms: at.timestamp_millis(),
+                    spent_microunits: None,
+                },
+                at,
+            )
+            .await
+            .unwrap();
+            assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+        }
+    }
+}

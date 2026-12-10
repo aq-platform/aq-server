@@ -25,6 +25,10 @@ new hold with a new start time. An unsuccessful expiry also updates
 holds from both selection and that update prevents these automatic resets.
 Repeated `work.hold` observations already preserve the first decision's timestamp
 in `delivery_decisions::record`.
+The reported 10–30 minute resets on `87730f89`, `c4b1d7e2`, `79c1c1da` and
+`fb0874d5` match the periodic expiry → release/relaunch → new hold cycle, rather
+than requiring another restart. Preserving the gate on claim release also stops
+that path from replacing the original hold with a new timestamp.
 
 `an_owner_gated_hold_survives_restarts_and_never_returns_its_task` checks short
 restarts, long outages, repeated observations and multiple expiry intervals. It
@@ -53,3 +57,84 @@ propagates this error when neither control nor a settled-state read provides
 stop proof. This evidence does not identify a hold-guard refusal. The standalone
 worker archive was not modified to address this worker-side failure. Local matrix
 reproduction requires Docker, which is absent in this sandbox.
+
+## Claim release and admission (this retry)
+
+The newer S8 evidence at 17:1xZ identifies a third path: the delivery driver
+released its claim at task version 8, and attempt `d4b04b9f` followed while routing
+still reported WAITING. Migration 0106's `task_holds_clear` trigger cleared every
+hold on `holds_task=false`, regardless of why the task was held. Replacement
+assessment then reconsidered the released task, and publication checked an
+attempt's claim rather than its durable owner gate. A released or abandoned
+lineage could therefore be treated as new work. `hold_observation`'s
+`recovery_running` is the replacement attempt's session, not a separate recovery
+owner; preventing that new attempt prevents that recovery session too.
+
+Migration 0261 preserves owner gates on ordinary claim release and refuses new
+attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
+owner-gated delivery decisions after claim release, before a scheduling hold has
+been projected. Historical `hold_expired` abandonments do not count as explicit
+owner releases. Because expiry and explicit abandonment share the disposition
+transaction flag, clearing an owner hold also requires a non-expiry disposition
+receipt. Recorded owner overrides, fresh retry records, explicit stopped
+dispositions and `work.return` remain release paths. Existing pending-question,
+quarantine and new-source checks keep their assessment priority. Transient recovery
+holds still clear on claim release. The shared `holds::owner_gate` check runs in replacement
+assessment, offer publication, offer redelivery, and both legacy and phase grant
+issuance. Immutable grant replay and stop/source/effect reconciliation remain
+available. The return expiry path also checks task holds in its selection and
+its final timer update, and rechecks the gate under the settlement transaction.
+Stopped-attempt expiry retains its selection and locked abandonment guards.
+
+`owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release`
+reopens the production store, registers a new worker boot, polls the mounted
+worker router, and asserts that policy, returns-exhausted, lineage-budget and
+owner-question holds preserve their timestamp and create no replacement attempt
+or session. It also checks recorded owner overrides. This uses synthetic peers,
+not a real worker process. The migration regression exercises ordinary claim
+release for all ten owner hold codes, insertion refusal, preserved `held_at`,
+transient-hold release, and result-only gates before task-hold projection. It also
+distinguishes timer abandonment and the shared transaction flag from explicit
+owner dispositions and fresh retry records.
+
+Local `AQ_RECOVERY_EVIDENCE_DIR=/tmp/aq-recovery-evidence scripts/recovery-smoke`
+exited 1 because `docker` is absent. The matrix did not reach any recovery case;
+there is no observed conflict between its expectations and these guards. The
+previous run's guardian EAGAIN failure remains unverified here. PostgreSQL is
+also absent; attempted installation failed under the sandbox's UID mapping, so
+database execution and full CI cannot be claimed from this workspace.
+
+
+## Local verification
+
+The retained patch's supplied SHA-256 matched, and
+`git apply --reverse --check /tmp/retained.patch` passed before editing: its
+changes were already present. No patch reapplication was needed.
+All Rust checks used `CARGO_TARGET_DIR=/tmp/aq-target`; logs and recovery evidence
+stayed under `/tmp`.
+
+| Command | Outcome |
+| --- | --- |
+| `cargo fmt --all --check` | Passed on the final source. |
+| `python3 scripts/migration_catalog.py` | Passed; contiguous catalog through 261. |
+| `python3 scripts/build-budget.py` | Passed ceiling checks: 74 test binaries, aq-server 138914 library lines against 150000. Main comparison unavailable. |
+| `python3 scripts/renumber-migrations.py --check` | Unavailable: no Git repository / origin/main history. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed on final source. An earlier redundant-dereference diagnostic was corrected. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed on final source. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+| `cargo test -p aq-machine-control --locked --lib holds::` | 6 passed. |
+| `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::` | 11 passed. |
+| `cargo test -p aq-server --locked --test it_native --no-run` | Compiled successfully. |
+| `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release` | Compiled; failed at setup because DATABASE_URL is unset, before assertions. |
+| `cargo test -p aq-server --locked --test it_profiled stopped_dispositions::` | 1 pure test passed; 9 tests failed at missing DATABASE_URL. |
+| `cargo test -p aq-server --locked --test it_playbook an_owner_gated_hold_survives_restarts_and_never_returns_its_task` | Compiled; failed at missing DATABASE_URL before assertions. |
+| `cargo test -p aq-server --locked --test it_schema task_holds_migration::` | Compiled; both tests failed at missing DATABASE_URL before assertions. |
+| `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::` | Compiled; 2 pure tests passed, 78 failed at missing DATABASE_URL, 1 existing measurement ignored. |
+| `AQ_RECOVERY_EVIDENCE_DIR=/tmp/aq-recovery-evidence scripts/recovery-smoke` | Exit 1: docker executable absent; no recovery case ran. |
+
+Database-backed commands stopped at setup. Final compatibility refinements were
+checked by workspace and recovery-feature Clippy, including the regression test
+sources; their database assertions still require CI. No real worker process ran.
+Full CI and the prior guardian EAGAIN failure remain unverified. Git fetch/merge,
+renumbering against main and comparative line-budget checks were unavailable;
+this workspace has no Git metadata and `/aq/main` is absent.
