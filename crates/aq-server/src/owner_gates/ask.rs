@@ -41,14 +41,14 @@ impl Asker {
     }
 }
 
-/// Whether this store has supervisor questions (migration 254).
+/// Whether this store has supervisor questions (migration 255).
 pub(super) fn supported(state: &AppState) -> bool {
     #[cfg(feature = "test-support")]
     {
         state
             .store
             .fixture_profile
-            .is_none_or(|profile| profile >= 254)
+            .is_none_or(|profile| profile >= 255)
     }
     #[cfg(not(feature = "test-support"))]
     {

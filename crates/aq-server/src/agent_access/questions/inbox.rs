@@ -45,7 +45,7 @@ const CURSOR_TTL_MS: u64 = 300_000;
 const BRIEF_TIMEOUT: Duration = Duration::from_secs(1);
 const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery,options,selected_option_id,result_id,result_revision";
 /// Supervisor question columns, read through `to_jsonb` so a store that
-/// predates them (a fixture profile below migration 254) reads them as null.
+/// predates them (a fixture profile below migration 255) reads them as null.
 const ASKER: &str = "to_jsonb(question_decisions)->>'asked_by' AS asked_by,to_jsonb(question_decisions)->>'recommended_option_id' AS recommended_option_id,to_jsonb(question_decisions)->>'recommendation_reason' AS recommendation_reason";
 fn columns() -> String {
     format!("{COLUMNS},{ASKER},{}", super::CHECKPOINT_JSON)

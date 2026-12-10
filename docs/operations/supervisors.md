@@ -36,7 +36,7 @@ button or reply, or AQ chat.
   and recommendation, at that decision ID and revision. It is no longer a
   notification-only escalation. Text-only escalations recorded before this
   change are not converted; they lapse at their TTL.
-- AQ stores the question in `question_decisions` (migration 254) with
+- AQ stores the question in `question_decisions` (migration 255) with
   `asked_by` (`global_supervisor` or `project_supervisor`), the choices as
   options `c1`..`c10`, `recommended_option_id` and `recommendation_reason`,
   and escalates it at once: one `supervisor.owner_escalation` notification and

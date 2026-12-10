@@ -27,4 +27,4 @@ ALTER TABLE question_decisions
    END);
 ALTER TABLE owner_decision_escalations ALTER COLUMN task_id DROP NOT NULL;
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='254' WHERE key='state_format_version';
+UPDATE meta SET value='255' WHERE key='state_format_version';

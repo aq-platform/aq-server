@@ -46,7 +46,7 @@ impl Recorded {
 }
 
 /// The supervisor that asked this question, if a supervisor did. Read by name
-/// so a store before migration 254 reads every question as an agent's.
+/// so a store before migration 255 reads every question as an agent's.
 pub(crate) fn asked_by(row: &PgRow) -> Option<String> {
     row.try_get::<Option<String>, _>("asked_by").ok().flatten()
 }
