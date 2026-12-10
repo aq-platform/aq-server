@@ -1094,7 +1094,7 @@ async fn offers(
                         }
                         if workspace_tasks.contains(&task)
                             && let Some(reason) =
-                                crate::task_workspace_resume::scope_at_poll(pool, project, task)
+                                crate::task_workspace_resume::scope_at_poll(state, project, task)
                                     .await?
                                     .blocker(supports_workspace)
                         {
@@ -1258,36 +1258,12 @@ async fn offers(
             }),
             None => None,
         };
-        if let Some(replacement) = &replacement {
-            // The failed predecessor's claim is released under its locks before
-            // the successor's generation; a later refusal retries idempotently.
-            match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
-                Err(AppError::Conflict(reason))
-                    if reason == replacement::OWNER_QUESTION_PENDING =>
-                {
-                    diagnostics.record(Some(task.task_id), replacement::OWNER_QUESTION_PENDING);
-                    skipped.insert(task.task_id);
-                    continue;
-                }
-                result => result?,
-            }
-            tracing::info!(
-                task_id = %task.task_id,
-                predecessor = %replacement.predecessor,
-                attempts_started = replacement.attempts_started,
-                lineage_elapsed_ms = replacement.elapsed_ms,
-                "replacement attempt admitted within the retry budget"
-            );
-        }
         let generation =
             on_heap(|| super::super::no_grant::next_generation(&state.store.pool, task.task_id))
                 .await?;
-        let workspace = crate::task_workspace_resume::scope_at_poll(
-            &state.store.pool,
-            policy.project_id,
-            task.task_id,
-        )
-        .await?;
+        let workspace =
+            crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
+                .await?;
         if let Some(reason) = workspace.blocker(supports_workspace) {
             diagnostics.record(Some(task.task_id), reason);
             skipped.insert(task.task_id);
@@ -1297,12 +1273,6 @@ async fn offers(
             .find(|r| r.revision == task)
             .map(|r| r.node["metadata"].clone())
             .ok_or_else(|| refused("ready task metadata missing"))?;
-        #[cfg(feature = "project_environments")]
-        let metadata = {
-            let mut metadata = metadata;
-            workspace.apply_service_needs(&mut metadata);
-            metadata
-        };
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
@@ -1402,6 +1372,29 @@ async fn offers(
         let policy_record = config
             .project_policy_record(policy.project_id)
             .map_err(|_| refused("project policy record"))?;
+        if let Some(replacement) = &replacement {
+            // Composition and selection must succeed before admission releases
+            // the predecessor. Unofferable tasks leave no replacement admission.
+            match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
+                Err(AppError::Conflict(reason))
+                    if reason == replacement::OWNER_QUESTION_PENDING =>
+                {
+                    diagnostics.record(Some(task.task_id), replacement::OWNER_QUESTION_PENDING);
+                    skipped.insert(task.task_id);
+                    continue;
+                }
+                result => result?,
+            }
+            if replacement.needs_release {
+                tracing::info!(
+                    task_id = %task.task_id,
+                    predecessor = %replacement.predecessor,
+                    attempts_started = replacement.attempts_started,
+                    lineage_elapsed_ms = replacement.elapsed_ms,
+                    "replacement attempt admitted within the retry budget"
+                );
+            }
+        }
         let handoff = match &replacement {
             Some(r) => {
                 on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?

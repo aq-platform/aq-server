@@ -1362,6 +1362,17 @@
           "needs": {
             "$ref": "#/components/schemas/HumanNeeds"
           },
+          "workspace_services": {
+            "type": "object",
+            "properties": {
+              "requested": { "type": "array", "items": { "type": "string" } },
+              "available": { "type": "array", "items": { "type": "string" } },
+              "unavailable": { "type": "array", "items": { "type": "string" } },
+              "message": { "type": ["string", "null"] }
+            },
+            "required": ["requested", "available", "unavailable", "message"],
+            "additionalProperties": false
+          },
           "readiness": {
             "type": "object",
             "properties": {

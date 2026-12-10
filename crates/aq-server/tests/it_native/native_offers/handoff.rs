@@ -91,7 +91,7 @@ pub(super) async fn failed_with_push(c: &mut Case, offer: &NativeOffer, checkpoi
     record_stopped_result(c, &grant, checkpoint, Completion::PolicyHold).await
 }
 
-enum Completion {
+pub(super) enum Completion {
     Handoff,
     WorkspaceExpansion,
     Unpublished,
@@ -132,7 +132,7 @@ pub(super) async fn start(
     start
 }
 
-async fn record_stopped_result(
+pub(super) async fn record_stopped_result(
     c: &Case,
     grant: &InitialGrantDelivery,
     checkpoint: &str,
@@ -567,7 +567,7 @@ async fn workspace_poll(c: &Case) -> Value {
 
 #[cfg(feature = "project_environments")]
 #[tokio::test]
-async fn workspace_service_successor_is_granted_under_the_same_pinned_role() {
+async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role() {
     use super::environments::{TEMPLATE, definition_of, on_web, ready, republish};
     use crate::common::roles;
     use aq_profiles::roles::Kind;
@@ -591,7 +591,7 @@ async fn workspace_service_successor_is_granted_under_the_same_pinned_role() {
         .execute(&c.env.env.pool)
         .await
         .unwrap();
-    ready(&c, json!([TEMPLATE])).await;
+    ready(&c, json!([])).await;
     republish(&c).await;
 
     let (status, body) = native_offer::poll_offered(&c).await;
@@ -602,14 +602,55 @@ async fn workspace_service_successor_is_granted_under_the_same_pinned_role() {
         roles::ENVIRONMENT
     );
     let first_grant = granted(&mut c, &first).await;
-    run_and_hand_off(&c, &first_grant, &"5".repeat(40), false).await;
-    // An owner adds the service after the prior result has been retained.
-    sqlx::query("INSERT INTO task_workspace_services(home_project_id,task_id,service) VALUES($1,$2,'postgres')")
-        .bind(c.env.lineage.project_id)
-        .bind(c.env.lineage.task_id)
-        .execute(&c.env.env.pool)
-        .await
-        .unwrap();
+    // An earlier agent requested postgres; the provider is now absent.
+    run_and_hand_off(&c, &first_grant, &"5".repeat(40), true).await;
+    let mut reply = workspace_poll(&c).await;
+    native_offer::assembled(&c).await;
+    if reply["body"]["offers"] == json!([]) {
+        reply = workspace_poll(&c).await;
+    }
+    let fallback = sole_offer(&reply);
+    assert_eq!(
+        fallback
+            .offered
+            .offer
+            .manifest
+            .harness
+            .environment
+            .id
+            .as_str(),
+        roles::ENVIRONMENT
+    );
+    let fallback_grant = granted(&mut c, &fallback).await;
+    let work = super::holds::full_work(&c, c.env.lineage.task_id).await;
+    assert_eq!(
+        work["workspace_services"]["unavailable"],
+        json!(["postgres"]),
+        "{work}"
+    );
+    assert!(
+        work["workspace_services"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no live worker")
+    );
+    let (status, checkout) = workspace_requests::call(
+        &c,
+        &format!(
+            "/v1/git/grants/{}/workspaces",
+            fallback.offered.offer.binding.attempt_id
+        ),
+        &c.env.env.credential,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{checkout}");
+    assert_eq!(checkout["services"], json!([]));
+    // Finish the fallback attempt, then advertise the provider. The stored
+    // request must be applied again without a new agent request.
+    record_stopped_result(&c, &fallback_grant, &"5".repeat(40), Completion::Handoff).await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
 
     c.request.operation_id = Uuid::new_v4();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);

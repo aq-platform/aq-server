@@ -894,3 +894,45 @@ async fn a_fresh_retry_in_a_newly_admitted_environment_keeps_the_task_branch_lea
     );
     assert_eq!(next.lease.as_deref(), Some(checkpoint.as_str()));
 }
+
+#[tokio::test]
+async fn unofferable_successor_is_not_readmitted_on_repeated_ticks() {
+    let mut c = setup().await;
+    environments(&mut c, roles::ENVIRONMENT).await;
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let first = super::handoff::sole_offer(&body);
+    let grant = super::handoff::granted(&mut c, &first).await;
+    super::handoff::record_stopped_result(
+        &c,
+        &grant,
+        &"5".repeat(40),
+        super::handoff::Completion::Handoff,
+    )
+    .await;
+    needs(&c, &["unprovided"]);
+    for _ in 0..3 {
+        c.request.operation_id = Uuid::new_v4();
+        let (status, body) = poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        crate::common::native_offer::assembled(&c).await;
+        assert!(offered(&body).is_empty(), "{body}");
+    }
+    let releases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
+            .bind(c.env.lineage.task_id)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(releases, 0, "a refusal must not admit a replacement");
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(c.env.lineage.task_id)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
+    needs(&c, &[]);
+    let next = offer(&mut c).await;
+    assert_ne!(next, first.offered.offer.binding.attempt_id);
+}
