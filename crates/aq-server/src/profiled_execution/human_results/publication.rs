@@ -42,6 +42,7 @@ pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()
     let page = Page {
         profile: Some(ReadProfile::RecordedNativeV2),
         project_id: Some(key.0),
+        task_id: None,
         after: None,
         limit: Some(1),
     };

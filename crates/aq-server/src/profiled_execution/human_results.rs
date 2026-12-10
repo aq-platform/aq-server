@@ -76,6 +76,7 @@ pub async fn read_project(
     let page = Page {
         profile: Some(ReadProfile::RecordedNativeV2),
         project_id: Some(project),
+        task_id: None,
         after,
         limit,
     };
@@ -107,6 +108,11 @@ async fn read_inner(
     if let Some(reason) = sql::query_error(limit, page.project_id, page.after, exact) {
         return Err(AppError::BadRequest(reason.into()));
     }
+    if page.task_id.is_some_and(|task| task.is_nil()) {
+        return Err(AppError::BadRequest(
+            "task_id must be a non-nil UUID".into(),
+        ));
+    }
     let started = tokio::time::Instant::now();
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sql::bound_waits(&mut tx).await.map_err(db)?;
@@ -121,6 +127,7 @@ async fn read_inner(
         let query = sql::ReportPage {
             with_v2: ReadProfile::includes_native_v2(page.profile),
             project: page.project_id,
+            task: page.task_id,
             after: page.after,
             limit: i64::from(limit) + 1,
         };
@@ -249,7 +256,7 @@ async fn bounded(
 fn page(query: std::result::Result<Query<Page>, QueryRejection>) -> Result<Page> {
     query.map(|Query(page)| page).map_err(|_| {
         AppError::BadRequest(
-            "invalid result query: profile is recorded_legacy_native_only or recorded_native_v2, project_id is a project UUID, after is a report UUID (the next_after of the previous page), limit is an integer from 1 to 25".into(),
+            "invalid result query: profile is recorded_legacy_native_only or recorded_native_v2, project_id is a project UUID, task_id is a task UUID, after is a report UUID (the next_after of the previous page), limit is an integer from 1 to 25".into(),
         )
     })
 }

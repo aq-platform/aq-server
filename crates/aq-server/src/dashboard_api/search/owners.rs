@@ -88,6 +88,7 @@ impl SearchRead<'_> {
             &human_results::Page {
                 profile: Some(human_results::ReadProfile::RecordedNativeV2),
                 project_id: self.query.scope.project(),
+                task_id: None,
                 after: None,
                 limit: Some(25),
             },

@@ -71,22 +71,25 @@ pub async fn is_owner(conn: &mut PgConnection, actor: Uuid) -> sqlx::Result<bool
 pub struct ReportPage {
     pub with_v2: bool,
     pub project: Option<Uuid>,
+    /// Only reports of this task's attempts, whatever their delivery state.
+    pub task: Option<Uuid>,
     pub after: Option<Uuid>,
     pub limit: i64,
 }
 
 /// Report ids after `after` in UUID order (not chronological), at most
-/// `limit` of them, in `project` when given. Reports of a v2-accepted attempt
-/// are included only with `with_v2`.
+/// `limit` of them, in `project` and of `task` when given. Reports of a
+/// v2-accepted attempt are included only with `with_v2`.
 pub async fn page_ids(conn: &mut PgConnection, page: ReportPage) -> sqlx::Result<Vec<Uuid>> {
     let ReportPage {
         with_v2,
         project,
+        task,
         after,
         limit,
     } = page;
-    sqlx::query_scalar("SELECT r.report_id FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE ($4 OR NOT EXISTS(SELECT 1 FROM profiled_v2_accepts a WHERE a.attempt_id=r.attempt_id)) AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')=$1::text) AND ($2::uuid IS NULL OR r.report_id>$2) ORDER BY r.report_id LIMIT $3")
-        .bind(project).bind(after).bind(limit).bind(with_v2)
+    sqlx::query_scalar("SELECT r.report_id FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE ($4 OR NOT EXISTS(SELECT 1 FROM profiled_v2_accepts a WHERE a.attempt_id=r.attempt_id)) AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')=$1::text) AND ($5::uuid IS NULL OR (l.execution_spec#>>'{task,task_id}')=$5::text) AND ($2::uuid IS NULL OR r.report_id>$2) ORDER BY r.report_id LIMIT $3")
+        .bind(project).bind(after).bind(limit).bind(with_v2).bind(task)
         .fetch_all(conn).await
 }
 
