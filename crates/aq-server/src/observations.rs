@@ -23,6 +23,7 @@ pub mod api;
 pub mod budget;
 pub mod catalog;
 pub mod inspection;
+pub(crate) mod quota;
 pub mod transport;
 pub mod vm_time;
 
@@ -571,14 +572,18 @@ impl BatchCommit<'_> {
                     + 4096 * projections.projection_count() as i64,
             )
             .ok_or(Error::Capacity)?;
-        let limits = aq_role_settings::observation_limits(tx).await?.0;
-        use aq_role_settings::observation::Increase;
-        limits
-            .admit_events(
-                Increase::new(row.get("event_count"), events.len() as i64),
-                Increase::new(row.get("retained_bytes"), retained),
-            )
-            .map_err(Error::Limit)?;
+        let used = quota::Held {
+            events: row.get("event_count"),
+            bytes: row.get("retained_bytes"),
+        };
+        quota::admit(
+            tx,
+            authenticated_node,
+            used,
+            (events.len(), retained),
+            recorded_at,
+        )
+        .await?;
         projections.persist(tx, recorded_at, events).await?;
         sqlx::query("INSERT INTO observation_packets(node_id,message_id,body_digest,receipt,refused) VALUES($1,$2,$3,$4,$5)").bind(authenticated_node).bind(packet.body.message_id).bind(packet.body_digest.as_str()).bind(value(&receipt)?).bind(refused_value).execute(&mut **tx).await?;
         if retention_enabled {
@@ -586,6 +591,15 @@ impl BatchCommit<'_> {
         .bind(authenticated_node).bind(packet.body.message_id).bind(integer(batch.first_sequence)?).bind(integer(batch.last_sequence)?)
         .bind(projections.current_attempts().collect::<Vec<_>>()).bind(recorded_at).bind(retained).execute(&mut **tx).await?;
         }
+        let attempts: Vec<Uuid> = projections.current_attempts().collect();
+        let charged = (retention_enabled && attempts.len() == 1).then_some(retained);
+        quota::charge(
+            tx,
+            authenticated_node,
+            events,
+            attempts.first().zip(charged),
+        )
+        .await?;
         sqlx::query("UPDATE observation_nodes SET through_sequence=$2,retained_bytes=retained_bytes+$3,event_count=event_count+$4 WHERE node_id=$1").bind(authenticated_node).bind(integer(batch.last_sequence)?).bind(retained).bind(events.len() as i64).execute(&mut **tx).await?;
         Ok(BatchReply::new(receipt, refused_sources))
     }
