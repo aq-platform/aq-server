@@ -175,13 +175,31 @@ impl Service {
     }
     /// A delivery hold ends after `hold_followup_interval_ms` held while this service
     /// watched it: its merged pull request is recorded, or its task returns to an agent.
+    /// The watch is persisted, so a restart within `hold_watch_restart_gap_ms` of the
+    /// last pass continues it; after a longer absence a new watch begins.
     async fn expire_hold(&self) {
-        use aq_playbook_domain::delivery_decisions::{expire_hold, hold_expiry_cutoff};
+        use aq_playbook_domain::delivery_decisions::{
+            expire_hold, hold_expiry_cutoff, hold_watch_start, record_hold_watch,
+        };
         let Ok((limits, _)) = aq_role_settings::delivery_limits(&self.pool).await else {
             return;
         };
         let Ok(now) = self.now() else { return };
-        let since = *self.holds_watched_since.get_or_init(|| now);
+        let (namespace, gap) = (
+            self.namespace.namespace_id,
+            limits.hold_watch_restart_gap_ms as i64,
+        );
+        let start = || hold_watch_start(&self.pool, namespace, now, gap);
+        let since = match self.holds_watched_since.get_or_try_init(start).await {
+            Ok(since) => *since,
+            Err(error) => {
+                tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not read; no hold expires this pass");
+                return;
+            }
+        };
+        if let Err(error) = record_hold_watch(&self.pool, namespace, since, now).await {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not recorded");
+        }
         let after = limits.hold_followup_interval_ms as i64;
         let owner = self.namespace.owner_user_id;
         match expire_hold(&*self.settlement, &self.pool, owner, now, (after, since)).await {
