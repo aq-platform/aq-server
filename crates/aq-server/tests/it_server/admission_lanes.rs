@@ -75,7 +75,7 @@ fn profiled_routes_keep_their_specialized_lanes_and_exact_matches() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_reports_progress_while_polling_general_bulk_and_terminal_output_are_full() {
     use aq_server::admission::{Class, classify};
     use axum::routing::get;
@@ -85,6 +85,7 @@ async fn worker_reports_progress_while_polling_general_bulk_and_terminal_output_
         bulk_transfers: 1,
         ..LaunchLimits::DEFAULT
     };
+    let admission = Arc::new(Admission::new(&limits));
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let held = {
@@ -107,10 +108,9 @@ async fn worker_reports_progress_while_polling_general_bulk_and_terminal_output_
         .route("/v1/worker/control", post(|| async {}))
         .route("/v1/worker/environments", get(|| async {}))
         .route("/v1/worker/environments/ready", post(|| async {}))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(Admission::new(&limits)),
-            gate,
-        ));
+        .route("/v1/worker/observations/batch", post(|| async {}))
+        .route("/v1/worker/observations/vm-time", post(|| async {}))
+        .layer(middleware::from_fn_with_state(admission.clone(), gate));
     let mut pending = Vec::new();
     for path in [
         "/general",
@@ -146,12 +146,34 @@ async fn worker_reports_progress_while_polling_general_bulk_and_terminal_output_
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
-    for (method, path) in [
-        ("POST", "/v1/worker/control"),
-        ("GET", "/v1/worker/environments"),
-        ("POST", "/v1/worker/environments/ready"),
+    assert_eq!(admission.terminal_upload_refusals()["queue_timeout"], 1);
+    let upload = || {
+        app.clone().oneshot(
+            HttpRequest::post("/v1/terminal-relay/upload")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let mut queued: Vec<_> = (0..8).map(|_| Box::pin(upload())).collect();
+    for request in &mut queued {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    let refused = upload().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()["retry-after"], "5");
+    assert_eq!(admission.terminal_upload_refusals()["queue_full"], 1);
+    for (method, path, class) in [
+        ("POST", "/v1/worker/control", Class::WorkerReport),
+        ("GET", "/v1/worker/environments", Class::WorkerReport),
+        ("POST", "/v1/worker/environments/ready", Class::WorkerReport),
+        ("POST", "/v1/worker/observations/batch", Class::Observation),
+        (
+            "POST",
+            "/v1/worker/observations/vm-time",
+            Class::Observation,
+        ),
     ] {
-        assert_eq!(classify(path), Class::WorkerReport);
+        assert_eq!(classify(path), class);
         assert_eq!(
             app.clone()
                 .oneshot(
@@ -182,8 +204,11 @@ async fn worker_reports_progress_while_polling_general_bulk_and_terminal_output_
         classify("/v1/worker/host-terminals/id/terminal-stream"),
         Class::TerminalInteractive
     );
-    release.add_permits(7);
+    release.add_permits(7 + queued.len());
     for task in pending {
         assert_eq!(task.await.unwrap(), StatusCode::OK);
+    }
+    for request in queued {
+        assert_eq!(request.await.unwrap().status(), StatusCode::OK);
     }
 }

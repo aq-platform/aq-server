@@ -127,7 +127,7 @@ async fn supervisor_actor(
     let caller = principal
         .project_id
         .map_or(Caller::GlobalSupervisor, Caller::ProjectSupervisor);
-    let on_behalf_of = if write && principal.project_id.is_none() {
+    let on_behalf_of = if write {
         match aq_supervisor_control::read::owner(&mut tx, principal.actor_id).await {
             Ok(owner) => Some(owner.id),
             Err(error) if error.0 == axum::http::StatusCode::FORBIDDEN => None,
@@ -199,6 +199,12 @@ async fn run(
     let available = crate::swarm_settings::available(state).await;
     let service = Service::new(pool)
         .with(backends(state, available.as_deref().unwrap_or(&[])))
+        .with(crate::project_bindings::settings::Bindings(state))
+        .with(
+            crate::dashboard_api::performance::outcomes::settings::command::DeliveryReporting(pool),
+        )
+        .with(aq_manual_sessions::ManualSlots(pool))
+        .with(aq_supervisor_control::ProjectSupervisor(pool))
         .with(aq_internal_work::settings_backend::InternalWork::new(pool))
         .with(aq_playbook_authoring::settings_backend::Routing::new(pool))
         .with(aq_playbook_authoring::settings_backend::Sources::new(state))
@@ -254,7 +260,12 @@ async fn run(
     grant_check::audit(state, &entry).await;
     match response {
         Ok(value) => {
-            if command == transport::SET && value["replayed"] == false {
+            if command == transport::SET
+                && value["replayed"] == false
+                && value["unit"]
+                    .as_str()
+                    .is_some_and(|unit| unit.starts_with("global."))
+            {
                 crate::routing::author(state).await;
                 // The same playbook authoring an owner route save starts.
                 if let Some(path) = value["unit"]

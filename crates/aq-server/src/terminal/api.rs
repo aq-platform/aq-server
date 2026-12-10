@@ -96,7 +96,7 @@ pub fn worker_routes(state: AppState) -> Router<AppState> {
                         super::peer::upload(&state, &node, &request).await
                     }),
                 )
-                .with_state(state.terminal_read_view()),
+                .with_state(state.terminal_upload_view()),
         )
         .layer(DefaultBodyLimit::max(1024 * 1024))
 }

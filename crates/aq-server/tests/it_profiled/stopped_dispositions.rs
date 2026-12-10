@@ -426,16 +426,38 @@ async fn admitted_automatic_completion_cannot_be_terminally_disposed() {
     }
 }
 
-/// Owner decision 2026-12-09: a stopped attempt nothing can settle does not keep its task
-/// for good. Hold expiry abandons it, also past a publication whose outcome stayed unknown,
-/// which the owner's own command refuses.
 #[tokio::test]
-async fn hold_expiry_releases_a_stopped_attempt_nothing_settles() {
+async fn hold_expiry_waits_for_retention_effects_and_publication_evidence() {
     let (f, start) = stopped_attempt().await;
     let attempt = start.binding.attempt_id;
     let pool = f.db.pool().await;
     let stopped_at: i64 = sqlx::query_scalar("SELECT (convert_from(receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint FROM profiled_stopped_receipts WHERE attempt_id=$1")
         .bind(attempt).fetch_one(&pool).await.unwrap();
+    let set_facts = async |retention, effects| {
+        sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
+            .bind(attempt).bind(retention).bind(effects).execute(&pool).await.unwrap();
+    };
+    let quiescent = json!({"kind":"quiescent","receipt":{
+        "id":"effects","version":"1","digest":aq_admission::Digest::of(b"settled effects")
+    }});
+    let retained = json!({"kind":"retained","receipt":{
+        "id":"source","version":"1","digest":aq_admission::Digest::of(b"retained source")
+    }});
+    for (retention, effects) in [
+        (json!({"kind":"pending"}), quiescent.clone()),
+        (retained.clone(), json!({"kind":"pending","count":1})),
+        (retained.clone(), json!({"kind":"unknown"})),
+    ] {
+        set_facts(retention, effects).await;
+        assert!(
+            disposition::expire(&f.state, f.actor, stopped_at)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(held(&f, attempt).await);
+    }
+    set_facts(retained, quiescent).await;
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
         .execute(&mut *tx)
@@ -449,8 +471,21 @@ async fn hold_expiry_releases_a_stopped_attempt_nothing_settles() {
             .await
             .0,
         409,
-        "the owner's command still refuses an unknown publication"
+        "the owner's command refuses an unknown publication"
     );
+    assert!(
+        disposition::expire(&f.state, f.actor, stopped_at)
+            .await
+            .unwrap()
+            .is_empty(),
+        "automatic expiry preserves the hold while publication is unknown"
+    );
+    assert!(held(&f, attempt).await);
+    sqlx::query("UPDATE profiled_delivery_evidence SET state='unpublished' WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(
         disposition::expire(&f.state, f.actor, stopped_at - 1)
             .await

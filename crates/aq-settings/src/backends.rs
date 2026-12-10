@@ -5,6 +5,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
+use uuid::Uuid;
 
 /// The store backends of one service. Each catalog pattern is served by the
 /// backend whose own patterns have its key.
@@ -42,8 +43,8 @@ impl Backend for Backends<'_> {
         self.catalog
     }
 
-    async fn list(&self, pattern: &Pattern) -> Result<Vec<Unit>, Error> {
-        self.part(pattern)?.list(pattern).await
+    async fn list(&self, pattern: &Pattern, project: Option<Uuid>) -> Result<Vec<Unit>, Error> {
+        self.part(pattern)?.list(pattern, project).await
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {
