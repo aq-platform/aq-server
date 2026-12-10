@@ -3199,11 +3199,8 @@ mod delivery {
             publication_transport_lost: Mutex<bool>,
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
-<<<<<<< HEAD
             dependencies_unmet: Mutex<bool>,
-=======
             queue: Mutex<Option<queue_recovery::Queue>>,
->>>>>>> refs/remotes/central/main
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3614,11 +3611,8 @@ mod delivery {
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
-<<<<<<< HEAD
                 dependencies_unmet: Mutex::default(),
-=======
                 queue: Mutex::default(),
->>>>>>> refs/remotes/central/main
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
