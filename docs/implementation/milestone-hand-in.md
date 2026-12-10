@@ -44,9 +44,11 @@ Recovered the complete retained patch through `result.review.patch` for report
 Applied the milestone changes while preserving the current checkout's already
 integrated Settings, observation and terminal changes. Kept main's
 `0259_delivery_reporting_settings_digest.sql` and
-`0260_release_unlinked_verified_source_exports.sql`. The new migration is
-`0261_milestone_presentations.sql`; its format stamp, media guard boundaries
-and upgrade regression now use 261.
+`0260_release_unlinked_verified_source_exports.sql`. The new migration was
+renumbered as main moved; after main gained `0264_task_attempt_recovery.sql`
+it is `0265_milestone_presentations.sql`, and its format stamp, media guard
+boundaries and upgrade regression use 265. The check records below name the
+numbers current when each ran.
 
 This sandbox has no Git metadata or `/aq/main`, so this is source integration,
 not a Git rebase. No commit, push or PR/merge-queue operation was performed.

@@ -28,7 +28,7 @@ The predicates live beside the queries in
 
 | Table | Age and state required for deletion |
 | --- | --- |
-| `observation_events` | Recorded more than 14 days ago; owning task settled for 14 days and freshly rechecked; original attempt has a durable closed observation window. At most one node's batch per pass, under the node lock used by ingestion. |
+| `observation_events` | Recorded more than 14 days ago; owning task settled for 14 days and freshly rechecked; original attempt has a durable closed observation window. At most one node's batch per pass, under the node locks used by ingestion: `nodes` FOR KEY SHARE (never FOR UPDATE, which would refuse the node's permit-authenticated terminal relay uploads with 503 overloaded) and `observation_nodes` FOR UPDATE, under which ingestion reads closed observation windows. |
 | `observation_facts` | Only facts belonging to the selected eligible event batch; deleted before their parent events. |
 | `observation_packets` and `observation_packet_retention` | Recorded more than 14 days ago; **every** contributing attempt has a closed window and an eligible task; no event in the packet's sequence range remains. New packets carry their exact ledger quota charge, returned on deletion. |
 | `observation_call_heads` | Original owner is fenced and its task eligible for 14 days; no original-attempt event or referencing fact remains. |
