@@ -79,13 +79,12 @@ pub(crate) async fn reobserve_readiness(
         .source_retention
         .as_ref()
         .ok_or(Failure(SourceFailure::GitServiceUnavailable))?;
-    let policy = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or(Failure(SourceFailure::PolicyChanged))?
-        .project_policy_record(binding.project_id)
-        .map_err(|_| Failure(SourceFailure::PolicyChanged))?;
+    let policy = super::config::effective::record(state, &state.store.pool, binding.project_id)
+        .await
+        .map_err(|error| match error {
+            AppError::Conflict(_) => Failure(SourceFailure::PolicyChanged),
+            error => error,
+        })?;
     if !binding.enabled || !policy.enabled {
         return Err(Failure(SourceFailure::BindingUnverified));
     }

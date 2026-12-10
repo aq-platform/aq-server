@@ -1722,7 +1722,6 @@ fn owner_escalation_commands_reach_the_owner_and_the_global_supervisor_bridge() 
     );
 }
 
-<<<<<<< HEAD
 #[cfg(feature = "research_loops")]
 #[test]
 fn published_project_execution_command_matches_the_registry() {
@@ -1759,8 +1758,6 @@ fn published_project_execution_command_matches_the_registry() {
     }
 }
 
-=======
->>>>>>> refs/remotes/central/main
 /// Increment 2 of the settings commands: every legacy `settings.<group>.*`
 /// entry names the `settings.*` command and key that replace it. That the
 /// key resolves is checked against the role store's settings catalog

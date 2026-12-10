@@ -80,6 +80,20 @@ async fn assert_empty(case: &Case) {
     assembled(case).await;
 }
 
+async fn assert_manual_project(app: &Router, project: Uuid, visible: bool) {
+    let (status, body) = call(app, "/api/manual-agents", None, "owner@localhost").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == json!(project)),
+        visible,
+        "{body}"
+    );
+}
+
 async fn first_offer(case: &Case) -> NativeOffer {
     let (status, first) = poll(case).await;
     assert_eq!(status, StatusCode::OK, "{first}");
@@ -101,8 +115,10 @@ async fn a_stored_entry_lets_a_new_project_take_work_without_restart() {
     let entry = remove_vault_entry(&mut case, project).await;
     let app = build_admin_router(case.env.env.state.clone());
     assert_empty(&case).await;
+    assert_manual_project(&app, project, false).await;
     let (status, body) = set(&app, &entry).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_manual_project(&app, project, true).await;
     let offer = first_offer(&case).await;
     assert_eq!(offer.offered.lifecycle_binding.project_id, project);
     accept(&case, &acceptance(&case, &offer)).await;
@@ -115,10 +131,25 @@ async fn a_stored_entry_overrides_the_vault_entry() {
     let state = &case.env.env.state;
     let mut entry = state.config.profiled_execution.as_ref().unwrap().projects[0].clone();
     let app = build_admin_router(state.clone());
+    assert_manual_project(&app, entry.project_id, true).await;
     entry.enabled = false;
     let (status, body) = set(&app, &entry).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_empty(&case).await;
+    assert_manual_project(&app, entry.project_id, false).await;
+    let launch = format!(
+        "/api/manual-agents/workers/{}/projects/{}",
+        case.env.env.node, entry.project_id
+    );
+    let (status, body) = call(
+        &app,
+        &launch,
+        Some(json!({"operation_id": Uuid::new_v4()})),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["message"], "Worker source setup is incomplete");
     // Re-enabling the same entry takes effect on the same server.
     entry.enabled = true;
     let (status, body) = set(&app, &entry).await;
