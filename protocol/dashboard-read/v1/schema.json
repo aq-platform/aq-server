@@ -2483,14 +2483,14 @@
           "description": "When the server decided the state, and until when to trust it."
         },
         "reason": {
-          "description": "Why, for the states that need saying: `no_observation_source`\n(unknown), `no_observation_within_grace` (stale) or\n`no_progress_within_evidence_window` (quiet).",
+          "description": "Why, for the states that need saying: `no_observation_source`\n(unknown), `no_observation_within_grace` (stale),\n`telemetry_ingress_refused` (degraded) or `no_progress_within_evidence_window` (quiet).",
           "type": [
             "string",
             "null"
           ]
         },
         "state": {
-          "description": "One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `ended`\n(`aq_stall_ladder::freshness::State`), decided from the attempt's\nobservation ledger with the stall ladder's own windows.",
+          "description": "One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `degraded`, `ended`\n(`aq_stall_ladder::freshness::State`), decided from the attempt's\nobservation ledger with the stall ladder's own windows.",
           "type": "string"
         }
       },

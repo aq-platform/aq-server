@@ -125,7 +125,7 @@ async fn conversation_mail(pool: &PgPool, conversation: Uuid) -> i64 {
 }
 
 async fn tick(pool: &PgPool, now: i64) -> Tick {
-    store::tick(pool, now, worker_scope(), digest_in)
+    store::tick(pool, now, worker_scope(), false, digest_in)
         .await
         .unwrap()
 }
