@@ -6460,6 +6460,79 @@
     {
       "cli": [
         "result",
+        "present"
+      ],
+      "grant": "task.read",
+      "kind": "mutation",
+      "name": "result.present",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "params_with_api_version",
+          "params_digest": "sha256:739ace63fce8e921da212807e7a91e38c40ccba347aee56decc77c8c07fcb736",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "demo_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "files": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "data_base64": {
+                      "type": "string"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "requirement_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "requirement_id",
+                    "filename",
+                    "data_base64"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "headline": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "headline",
+              "summary"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/agent/results/present"
+          }
+        }
+      },
+      "summary": "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt",
+      "target": {
+        "rule": "attempt_task"
+      }
+    },
+    {
+      "cli": [
+        "result",
         "publication",
         "reconcile"
       ],
@@ -11556,6 +11629,65 @@
       "target": {
         "param": "project_id",
         "rule": "project"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "milestone",
+        "set"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.milestone.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:32a1135cd1368e48ee2d69f25197fb4786cf2c71160eb5895e404d7c8736ab3b",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.milestone.set"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:32a1135cd1368e48ee2d69f25197fb4786cf2c71160eb5895e404d7c8736ab3b",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.milestone.set"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Set or clear a task milestone and its required image or video captures",
+      "target": {
+        "rule": "subject"
       }
     },
     {

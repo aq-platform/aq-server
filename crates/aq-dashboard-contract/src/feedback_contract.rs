@@ -331,6 +331,8 @@ pub struct ResultAssessment {
 #[serde(deny_unknown_fields)]
 pub struct Detail {
     #[serde(default)]
+    pub presentation: Option<serde_json::Value>,
+    #[serde(default)]
     pub feedback_read_version: FeedbackReadVersion,
     #[serde(default)]
     pub follow_up_submission: FollowUpSubmission,

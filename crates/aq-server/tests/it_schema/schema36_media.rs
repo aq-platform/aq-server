@@ -44,6 +44,40 @@ async fn fresh36_and_actual35_upgrade_preserve_conversation_and_refuse_old_reade
         serde_json::json!([])
     );
 }
+#[tokio::test]
+async fn milestone_upgrade_attests_attempt_uploaders_and_refuses_media_guard_drift() {
+    let (_db, pool) = database(260).await;
+    let media = rows(&pool, "result_media_intents").await;
+    migrate_profile(&pool, 261).await.unwrap();
+    assert_eq!(rows(&pool, "result_media_intents").await, media);
+    // Startup/restart must accept the new frozen guard and its removal of the
+    // human-only uploader FK, while older prefixes still require that FK.
+    migrate_profile(&pool, 261).await.unwrap();
+    let ledger = rows(&pool, "schema_migrations").await;
+    let meta = rows(&pool, "meta").await;
+    sqlx::query("ALTER TABLE result_media_intents ADD CONSTRAINT result_media_intents_actor_id_fkey FOREIGN KEY(actor_id) REFERENCES users(id)").execute(&pool).await.unwrap();
+    assert!(matches!(migrate_profile(&pool, 261).await,
+        Err(StoreError::Corrupt(message)) if message.contains("result media")));
+    sqlx::query(
+        "ALTER TABLE result_media_intents DROP CONSTRAINT result_media_intents_actor_id_fkey",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    migrate_profile(&pool, 261).await.unwrap();
+    // Restoring the former human-only guard must still be refused.
+    let old_body = aq_profiled_state::sql_function_body(
+        include_str!("../../migrations/0075_result_media_clips.sql"),
+        "guard_result_media_intent",
+    )
+    .unwrap();
+    sqlx::raw_sql(&format!("CREATE OR REPLACE FUNCTION guard_result_media_intent() RETURNS TRIGGER LANGUAGE plpgsql AS $${old_body}$$"))
+        .execute(&pool).await.unwrap();
+    assert!(matches!(migrate_profile(&pool, 261).await,
+        Err(StoreError::Corrupt(message)) if message.contains("result media guard body drifted")));
+    assert_eq!(rows(&pool, "schema_migrations").await, ledger);
+    assert_eq!(rows(&pool, "meta").await, meta);
+}
 async fn corrupt(sql: &str) {
     let (_db, pool) = database(36).await;
     sqlx::raw_sql(sql).execute(&pool).await.unwrap();

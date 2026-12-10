@@ -658,6 +658,9 @@ pub(super) async fn detail(state: &AppState, user: &User, p: &Pin) -> Result<Det
         vec![]
     };
     Ok(Detail {
+        presentation: crate::milestones::presentation(state, p.report)
+            .await
+            .map_err(ApiError::from)?,
         feedback_read_version: FeedbackReadVersion::V1_1,
         follow_up_submission: FollowUpSubmission::Unsupported,
         result: ResultProjection {
@@ -681,7 +684,13 @@ pub(super) async fn detail(state: &AppState, user: &User, p: &Pin) -> Result<Det
             submitted_at_ms: p.submitted as u64,
             parent_results,
             capture_policy: p.policy.clone(),
-            artifacts: vec![],
+            artifacts: artifacts
+                .iter()
+                .map(|a| ArtifactPin {
+                    artifact_id: a.get("operation_id"),
+                    digest: a.get("input_digest"),
+                })
+                .collect(),
             check_refs: vec![],
             evidence_refs: m.source_receipt_ids,
             addressed_feedback,

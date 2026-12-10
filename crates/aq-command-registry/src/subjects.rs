@@ -97,7 +97,8 @@ pub fn subject(kind: &str) -> Option<SubjectRule> {
             Some((VERSION, "knowledge")),
         ),
         // agent_access/human/graph_actions.rs::admit; task_execution.rs
-        "task.activate"
+        "task.milestone.set"
+        | "task.activate"
         | "task.activate.subtree"
         | "task.complete"
         | "task.reopen"

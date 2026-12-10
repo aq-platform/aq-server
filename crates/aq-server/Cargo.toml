@@ -78,6 +78,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+png = { path = "../../vendor/png-0.18.1-aq1" }
 chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
