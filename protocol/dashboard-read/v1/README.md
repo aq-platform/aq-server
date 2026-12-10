@@ -305,6 +305,15 @@ returns only questions linked to exactly that revision; the cursor is bound to
 the filter. A choice question is answered with `question.answer` payload
 `{operation_id, expected_revision, option_id}`.
 
+Supervisor questions (migration 254) add three item fields, null for an
+agent's question (older servers omit them): `asked_by`
+(`global_supervisor` or `project_supervisor`), `recommended_option_id`, one of
+`options[].option_id`, and `recommendation_reason`. Their `task_id` is null
+when the supervisor named no task. The owner may answer a supervisor question
+with `answer` (free text) instead of `option_id`; `selected_option_id` then
+stays null. Its `delivery` is `{kind: supervisor_inbox, message_id}`: the
+answer went to the asking supervisor's inbox.
+
 Provider usage may include `reset_credits` per account. Its state is `known`,
 `unknown`, or `unavailable`; a known count of zero is distinct from a null
 count. `grants: null` means details were not supplied and `[]` means an empty
