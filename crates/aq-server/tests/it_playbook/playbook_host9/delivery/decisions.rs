@@ -965,6 +965,14 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
     for reason in ["policy", "returns_exhausted"] {
         let mut h = delivery(false).await;
         let (result, limits) = held_and_watched(&h, reason).await;
+        let pool = h.pool().await;
+        let (task, held_since): (Uuid, i64) = sqlx::query_as(
+            "SELECT task_id,decided_at_ms FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(result)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let (after, gap) = (
             limits.hold_followup_interval_ms as i64,
             limits.hold_watch_restart_gap_ms as i64,
@@ -978,6 +986,19 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
             for _ in 0..3 {
                 h.later(after);
                 h.asked().await;
+                // A later playbook run may observe the same held result again.
+                // Neither that observation nor the expiry sweep restarts its timer.
+                let id = format!("hold-again-{}", h.clock());
+                let held = h.run(&id, "work.hold", hold(task, result, reason));
+                assert_eq!(held.await, empty("held"));
+                let decided_at: i64 = sqlx::query_scalar(
+                    "SELECT decided_at_ms FROM delivery_decisions WHERE result_id=$1",
+                )
+                .bind(result)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(decided_at, held_since, "{reason}: hold start changed");
             }
         }
         assert!(h.settled().is_empty(), "{reason}: nothing was sent back");
@@ -987,12 +1008,6 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
             "{reason}: the hold is still recorded"
         );
         // The explicit command still ends it.
-        let task: Uuid =
-            sqlx::query_scalar("SELECT task_id FROM delivery_decisions WHERE result_id=$1")
-                .bind(result)
-                .fetch_one(&h.pool().await)
-                .await
-                .unwrap();
         let sent = h.run("return", "work.return", back(task, result, reason));
         assert_eq!(sent.await, empty("returned"), "{reason}");
         assert_eq!(h.settled(), [(reason.to_owned(), result)]);

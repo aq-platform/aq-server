@@ -609,12 +609,7 @@ async fn hold_expiry_never_releases_a_task_under_an_owner_gated_hold() {
         attempt: Some(attempt),
     };
     holds::hold(&pool, Some(d), (f.state.clock)()).await;
-    assert!(
-        holds::current(&pool, project, task)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let original = holds::current(&pool, project, task).await.unwrap().unwrap();
     // Every pass after a restart, however late its cutoff, leaves the held task alone.
     for cutoff in [0, 1, 7] {
         let cutoff = (f.state.clock)().timestamp_millis() + cutoff * 86_400_000;
@@ -623,6 +618,17 @@ async fn hold_expiry_never_releases_a_task_under_an_owner_gated_hold() {
             .unwrap();
         assert!(released.is_empty(), "an owner-gated hold expired");
         assert!(held(&f, attempt).await);
+        holds::hold(
+            &pool,
+            Some(d),
+            chrono::DateTime::from_timestamp_millis(cutoff).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            holds::current(&pool, project, task).await.unwrap().unwrap(),
+            original,
+            "reobserving the task must preserve its hold and held_at"
+        );
     }
     // Once the hold is ended explicitly (here as an owner override ends it), expiry applies.
     sqlx::query(
