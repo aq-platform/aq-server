@@ -846,7 +846,7 @@ async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     let held = h.run(
         "hold-1",
         "work.hold",
-        hold(task, p.result_id, "returns_exhausted"),
+        hold(task, p.result_id, "checks_failed"),
     );
     assert_eq!(held.await, empty("held"));
     h.answers(Settled::Returned);
@@ -877,9 +877,12 @@ async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     assert_eq!(returns, 1);
 }
 
-/// A held result and the delivery limits (the live 30-minute interval), with the
-/// hold watch begun now.
-async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryLimits) {
+/// A result held for `reason` and the delivery limits (the live 30-minute interval),
+/// with the hold watch begun now.
+async fn held_and_watched(
+    h: &D,
+    reason: &str,
+) -> (Uuid, aq_role_settings::delivery::DeliveryLimits) {
     h.limits(aq_role_settings::delivery::DeliveryLimits {
         hold_followup_interval_ms: 1_800_000,
         ..Default::default()
@@ -888,11 +891,7 @@ async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryL
     h.activated().await;
     let (task, p) = h.stopped(h.scope.project_id, "failed");
     assert_eq!(h.asked().await, 1);
-    let held = h.run(
-        "hold-1",
-        "work.hold",
-        hold(task, p.result_id, "returns_exhausted"),
-    );
+    let held = h.run("hold-1", "work.hold", hold(task, p.result_id, reason));
     assert_eq!(held.await, empty("held"));
     h.answers(Settled::Returned);
     let (limits, _) = aq_role_settings::delivery_limits(&h.pool().await)
@@ -905,7 +904,7 @@ async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryL
 #[tokio::test]
 async fn a_short_restart_continues_the_hold_watch() {
     let mut h = delivery(false).await;
-    let (result, limits) = held_and_watched(&h).await;
+    let (result, limits) = held_and_watched(&h, "checks_failed").await;
     let (after, gap) = (
         limits.hold_followup_interval_ms as i64,
         limits.hold_watch_restart_gap_ms as i64,
@@ -932,7 +931,7 @@ async fn a_short_restart_continues_the_hold_watch() {
 #[tokio::test]
 async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
     let mut h = delivery(false).await;
-    let (result, limits) = held_and_watched(&h).await;
+    let (result, limits) = held_and_watched(&h, "checks_failed").await;
     let (after, gap) = (
         limits.hold_followup_interval_ms as i64,
         limits.hold_watch_restart_gap_ms as i64,
@@ -955,6 +954,49 @@ async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
     h.asked().await;
     assert_eq!(h.settled(), [("hold_expired".to_owned(), result)]);
     assert_eq!(*h.settle.released.lock().unwrap(), [back]);
+}
+
+// Task 0890c907: after the 2026-12-10 outage and deploy, a `policy` hold and a
+// `returns_exhausted` hold expired into new attempts half an hour after the restart,
+// with no retry. Such a hold is ended only by an explicit command, however many
+// restarts and intervals pass.
+#[tokio::test]
+async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
+    for reason in ["policy", "returns_exhausted"] {
+        let mut h = delivery(false).await;
+        let (result, limits) = held_and_watched(&h, reason).await;
+        let (after, gap) = (
+            limits.hold_followup_interval_ms as i64,
+            limits.hold_watch_restart_gap_ms as i64,
+        );
+        // A deploy within the gap, then an outage longer than it, each followed by
+        // the server (and its workers) watching for several whole intervals.
+        for away in [gap, gap + 1, 5 * 60 * 60 * 1000] {
+            h.service = h.service.clone().restarted();
+            h.later(away);
+            h.asked().await;
+            for _ in 0..3 {
+                h.later(after);
+                h.asked().await;
+            }
+        }
+        assert!(h.settled().is_empty(), "{reason}: nothing was sent back");
+        assert_eq!(
+            h.decision(result).await,
+            Some(held_for(reason)),
+            "{reason}: the hold is still recorded"
+        );
+        // The explicit command still ends it.
+        let task: Uuid =
+            sqlx::query_scalar("SELECT task_id FROM delivery_decisions WHERE result_id=$1")
+                .bind(result)
+                .fetch_one(&h.pool().await)
+                .await
+                .unwrap();
+        let sent = h.run("return", "work.return", back(task, result, reason));
+        assert_eq!(sent.await, empty("returned"), "{reason}");
+        assert_eq!(h.settled(), [(reason.to_owned(), result)]);
+    }
 }
 
 #[tokio::test]

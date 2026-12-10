@@ -261,8 +261,25 @@ pub async fn record_hold_watch(
     Ok(())
 }
 
-/// No hold is kept for good. The oldest hold that has lasted `after_ms` while this server
-/// watched it ([`hold_expiry_cutoff`]) ends. If the task's
+/// Delivery hold reasons that no timer ends (task 0890c907): the playbook's `policy` and
+/// `returns_exhausted` holds hand the result to the supervisor and owner, and an owner draft or
+/// an actorless lineage waits for its owner. Only an explicit command ends such a hold: the
+/// playbook's `work.return` or `work.complete`, or an owner's `task.retry`. A restart never
+/// turns one into a new attempt, however long it has been held.
+pub const OWNER_GATED_HOLDS: [&str; 4] = [
+    "policy",
+    "returns_exhausted",
+    OWNER_DRAFT,
+    ACTORLESS_LINEAGE,
+];
+
+/// Whether a delivery hold with `reason` waits for an explicit command ([`OWNER_GATED_HOLDS`]).
+pub fn owner_gated(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| OWNER_GATED_HOLDS.contains(&r))
+}
+
+/// No other hold is kept for good. The oldest hold that has lasted `after_ms` while this server
+/// watched it ([`hold_expiry_cutoff`]) ends, unless it is [`owner_gated`]. If the task's
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
 /// main merged in, told to test again. One per call. A result that can go neither way now
@@ -280,15 +297,14 @@ pub async fn expire_hold(
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND d.reason IS DISTINCT FROM $2
-           AND d.reason IS DISTINCT FROM $3 AND NOT EXISTS(\
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
+           AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
     )
     .bind(cutoff)
-    .bind(OWNER_DRAFT)
-    .bind(ACTORLESS_LINEAGE)
+    .bind(&OWNER_GATED_HOLDS[..])
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -316,12 +332,11 @@ pub async fn expire_hold(
     }
     sqlx::query(
         "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4",
+         AND (reason=ANY($3)) IS NOT TRUE",
     )
     .bind(result)
     .bind(now_ms)
-    .bind(OWNER_DRAFT)
-    .bind(ACTORLESS_LINEAGE)
+    .bind(&OWNER_GATED_HOLDS[..])
     .execute(pool)
     .await?;
     ended.map(|_| None)
@@ -725,6 +740,31 @@ mod tests {
         );
         // A server that has watched for longer ends a hold after the interval, as before.
         assert_eq!(hold_expiry_cutoff(boot, DAY, 0), Some(boot - DAY));
+    }
+
+    // Task 0890c907: a policy or returns_exhausted hold waits for an explicit command.
+    #[test]
+    fn only_holds_a_timer_may_end_are_expired() {
+        for reason in [
+            "policy",
+            "returns_exhausted",
+            OWNER_DRAFT,
+            ACTORLESS_LINEAGE,
+        ] {
+            assert!(owner_gated(Some(reason)), "{reason}");
+        }
+        for reason in [
+            "checks_failed",
+            "checks_timed_out",
+            "merge_conflict",
+            "not_mergeable",
+            "publish_conflict",
+            "pull_request_closed",
+            "publication_stuck",
+        ] {
+            assert!(!owner_gated(Some(reason)), "{reason}");
+        }
+        assert!(!owner_gated(None));
     }
 
     #[test]
