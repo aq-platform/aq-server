@@ -293,10 +293,54 @@ async fn dashboard_decision_resolve_binds_subject_and_shares_native_finality() {
     env.peer.abort();
 }
 
+/// An open question with choices, escalated by a supervisor who recommends one.
+async fn ask_escalated_question(env: &ReviewEnv) -> Uuid {
+    use aq_server::agent_access::questions;
+    let f = &env.f;
+    let option = |id: &str, label: &str| questions::ChoiceOption {
+        option_id: id.into(),
+        label: label.into(),
+        checkpoint_action: None,
+    };
+    let shape = questions::QuestionShape {
+        options: Some(vec![
+            option("postgres", "Postgres"),
+            option("sqlite", "SQLite"),
+        ]),
+        result: None,
+    };
+    let asked = questions::ask_with(
+        &f.state,
+        f.node.node_id,
+        env.report.binding.attempt_id,
+        questions::Submission::new(
+            Uuid::new_v4(),
+            "Which database should the migration target?",
+        ),
+        &shape,
+    )
+    .await
+    .unwrap();
+    let id: Uuid = asked["decision_id"].as_str().unwrap().parse().unwrap();
+    let l = &f.selection.lineage;
+    sqlx::query("INSERT INTO owner_decision_escalations(decision_id,revision,subject_kind,project_id,task_id,choices,content,created_at_ms,recommended_choice) VALUES($1,1,'question',$2,$3,$4,'AQ owner decision needed',1,'SQLite')")
+        .bind(id)
+        .bind(l.project_id)
+        .bind(l.task_id)
+        .bind(json!(["Postgres", "SQLite"]))
+        .execute(&f.db.pool().await)
+        .await
+        .unwrap();
+    id
+}
+
+/// Owner decision 2026-12-09: Needs you lists the decisions the owner answers,
+/// review decisions and open questions, and no failed result.
 #[tokio::test]
-async fn overview_attention_lists_waiting_decision_and_failed_task() {
+async fn overview_attention_lists_waiting_decision_and_open_question_not_a_failure() {
     let env = Box::pin(review_env_for_outcome(1, None, false, true)).await;
     let request = admit_decision(&env).await;
+    let question = ask_escalated_question(&env).await;
     let app = aq_server::build_admin_router_with_policy_owners(
         env.f.state.clone(),
         None,
@@ -320,8 +364,9 @@ async fn overview_attention_lists_waiting_decision_and_failed_task() {
     )
     .unwrap();
     let items = body["data"]["attention"].as_array().unwrap();
-    assert!(items.iter().any(|v| v["kind"] == "decision"), "{body}");
-    assert!(items.iter().any(|v| v["kind"] == "failed"), "{body}");
+    let mut kinds: Vec<&str> = items.iter().map(|v| v["kind"].as_str().unwrap()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["decision", "question"], "{body}");
     assert!(items.iter().all(|v| v["subject"]["revision"].is_string()));
     assert!(
         !body["data"]["recent_outcomes"]
@@ -348,6 +393,28 @@ async fn overview_attention_lists_waiting_decision_and_failed_task() {
     assert!(decision["since"].is_null());
     assert!(decision["action"].is_null());
     assert_eq!(decision["project"]["id"], json!(project));
+    let asked = items.iter().find(|v| v["kind"] == "question").unwrap();
+    let subject = json!({"type": "question", "id": question, "revision": "1"});
+    assert_eq!(asked["subject"], subject);
+    assert_eq!(asked["project"]["id"], json!(project));
+    assert_eq!(
+        asked["reason"],
+        "Which database should the migration target?"
+    );
+    assert_eq!(
+        asked["action"],
+        json!({"kind": "question.answer", "label": "Answer", "subject": subject})
+    );
+    assert!(asked.get("dismissible").is_none(), "{asked}");
+    assert_eq!(
+        asked["question"],
+        json!({
+            "task_id": env.f.selection.lineage.task_id,
+            "text": "Which database should the migration target?",
+            "choices": ["Postgres", "SQLite"],
+            "recommended_choice": "SQLite"
+        })
+    );
     assert_eq!(body["data"]["counts"]["needs_you"]["value"], items.len());
     assert_eq!(body["data"]["counts"]["needs_you"]["accuracy"], "estimated");
     let retained = Box::pin(aq_server::profiled_execution::human_results::read_as(
@@ -365,10 +432,7 @@ async fn overview_attention_lists_waiting_decision_and_failed_task() {
     .await
     .unwrap();
     let digest = format!("sha256:{}", retained.items[0].revision);
-    let failed = items.iter().find(|v| v["kind"] == "failed").unwrap();
-    assert_eq!(failed["subject"]["id"], json!(env.report.report_id));
-    assert_eq!(failed["subject"]["revision"], digest);
-    assert_eq!(failed["project"]["id"], json!(project));
+    // The failed result stays a recent outcome and on its own read.
     let outcome = body["data"]["recent_outcomes"]
         .as_array()
         .unwrap()
@@ -379,34 +443,37 @@ async fn overview_attention_lists_waiting_decision_and_failed_task() {
     assert_eq!(outcome["outcome"], "process_failed");
     // The dashboard links `sha256:<hex>` references to the results detail route
     // using the bare hex revision; every Overview result link must resolve there.
-    for subject in [&failed["subject"], &outcome["subject"]] {
-        let bare = subject["revision"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("sha256:")
-            .unwrap();
-        let uri = format!(
-            "/api/v1/results/{}/revisions/{bare}",
-            subject["id"].as_str().unwrap()
-        );
-        let detail = app
-            .clone()
-            .oneshot(
-                axum::http::Request::get(uri)
-                    .header("x-aq-dev-email", "owner@localhost")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(detail.status(), 200, "overview result link must resolve");
-    }
+    let bare = outcome["subject"]["revision"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    let uri = format!(
+        "/api/v1/results/{}/revisions/{bare}",
+        outcome["subject"]["id"].as_str().unwrap()
+    );
+    let detail = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(uri)
+                .header("x-aq-dev-email", "owner@localhost")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), 200, "overview result link must resolve");
     assert_eq!(outcome["at"], "1970-01-01T00:16:40.000Z");
     assert_eq!(body["coverage"]["state"], "partial");
     let sources = body["data"]["sources"].as_array().unwrap();
-    assert!(sources.iter().any(|v| v["source"] == "questions"
-        && v["total"]["value"].is_null()
-        && v["coverage"]["reason"] == "question_owner_not_mounted"));
+    assert!(
+        sources.iter().any(|v| v["source"] == "questions"
+            && v["total"]["value"] == 1
+            && v["coverage"]["state"] == "complete"),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("question_owner_not_mounted"));
+    assert!(!body.to_string().contains("blocked_task_owner_not_mounted"));
     assert!(sources.iter().any(|v| v["source"] == "results"
         && v["observation"]["observed_at"] == "1970-01-01T00:16:40.000Z"
         && v["total"]["value"] == 1));
@@ -454,17 +521,29 @@ fn attention_ids(items: &Value) -> Vec<String> {
 }
 
 /// Owner report: the overview counted entries that View All did not list and
-/// nothing could clear. The list is now the overview's own list, and only an
-/// informational entry can be cleared, never a pending decision.
+/// nothing could clear. The list is the overview's own list. Since 2026-12-09
+/// it holds only what the owner answers: an answer, not a dismissal, removes a
+/// question, and failed internal work stays on its own read.
 #[tokio::test]
-async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
+async fn view_all_matches_the_overview_and_an_answer_removes_the_question() {
+    use aq_server::agent_access::questions;
     let owner = "owner@localhost";
     let env = Box::pin(review_env_for_outcome(1, None, false, true)).await;
     let request = admit_decision(&env).await;
     let pool = env.f.db.pool().await;
-    // Independent informational work, not the task or result behind the review gate.
+    // Independent failed internal work: not the task or result behind the review gate.
+    let run = Uuid::new_v4();
     sqlx::query("INSERT INTO internal_tasks(id,purpose,request,candidates,status,blocking,deadline_at_ms,created_at_ms,affected_kind,affected_id,escalate,escalation,escalated_at_ms) VALUES($1,'routing_classification','{}','[]','failed',false,60000,1000,'playbook_source','routing',true,'owner',2000)")
-        .bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+        .bind(run).execute(&pool).await.unwrap();
+    let asked = questions::ask(
+        &env.f.state,
+        env.f.node.node_id,
+        env.report.binding.attempt_id,
+        questions::Submission::new(Uuid::new_v4(), "May I drop the legacy table?"),
+    )
+    .await
+    .unwrap();
+    let question: Uuid = asked["decision_id"].as_str().unwrap().parse().unwrap();
     let app = aq_server::build_admin_router_with_policy_owners(
         env.f.state.clone(),
         None,
@@ -473,7 +552,11 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
     let overview = overview_as(&app, "/api/v1/overview", owner).await;
     let list = overview_as(&app, "/api/v1/attention", owner).await;
     let entries = &overview["data"]["attention"];
-    assert!(entries.as_array().unwrap().len() >= 2, "{overview}");
+    let mut kinds: Vec<&str> = (entries.as_array().unwrap().iter())
+        .map(|v| v["kind"].as_str().unwrap())
+        .collect();
+    kinds.sort();
+    assert_eq!(kinds, ["decision", "question"], "{overview}");
     assert_eq!(
         attention_ids(&list["data"]["items"]),
         attention_ids(entries)
@@ -482,6 +565,7 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
         list["data"]["total"],
         overview["data"]["counts"]["needs_you"]
     );
+    assert_eq!(overview["data"]["counts"]["needs_you"]["value"], 2);
     assert_eq!(list["data"]["has_more"], false);
     let names = |v: &Value| -> Vec<String> {
         v.as_array()
@@ -494,6 +578,7 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
         names(&list["data"]["sources"]),
         names(&overview["data"]["sources"])
     );
+    assert!(!names(&overview["data"]["sources"]).contains(&"internal_work".to_owned()));
     // Paging visits every entry once, whatever the page size.
     let mut seen = vec![];
     let mut path = "/api/v1/attention?limit=1".to_owned();
@@ -508,9 +593,27 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
         }
     }
     assert_eq!(attention_ids(&json!(seen)), attention_ids(entries));
-    let failed_only = overview_as(&app, "/api/v1/attention?kind=failed", owner).await;
-    assert_eq!(failed_only["data"]["total"]["value"], 1);
-    assert_eq!(failed_only["data"]["items"][0]["kind"], "failed");
+    let questions_only = overview_as(&app, "/api/v1/attention?kind=question", owner).await;
+    assert_eq!(questions_only["data"]["total"]["value"], 1);
+    assert_eq!(
+        questions_only["data"]["items"][0]["subject"]["id"],
+        json!(question)
+    );
+    // Older clients may still filter by a kind that no longer has entries.
+    for kind in [
+        "failed",
+        "internal_work",
+        "worker_offline",
+        "uncertain_operation",
+        "blocked",
+    ] {
+        let none = overview_as(&app, &format!("/api/v1/attention?kind={kind}"), owner).await;
+        assert!(
+            none["data"]["items"].as_array().unwrap().is_empty(),
+            "{kind}: {none}"
+        );
+        assert_eq!(none["data"]["total"]["value"], 0, "{kind}");
+    }
     for bad in [
         "/api/v1/attention?kind=nonsense",
         "/api/v1/attention?cursor=nonsense",
@@ -518,6 +621,14 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
     ] {
         assert_eq!(send(&app, "GET", bad, owner, None).await.0, 422, "{bad}");
     }
+    // The failed internal run is unchanged: still the owner's, on its own read.
+    let escalation: String =
+        sqlx::query_scalar("SELECT escalation FROM internal_tasks WHERE id=$1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(escalation, "owner");
 
     let find = |kind: &str| {
         entries
@@ -528,70 +639,43 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
             .cloned()
             .unwrap()
     };
-    let (decision, gated_result, failed) =
-        (find("decision"), find("failed"), find("internal_work"));
-    assert!(gated_result.get("dismissible").is_none(), "{gated_result}");
-    let gated_path = format!(
-        "/api/v1/attention/{}/dismiss",
-        gated_result["id"].as_str().unwrap()
-    );
-    assert_eq!(
-        send(
-            &app,
-            "POST",
-            &gated_path,
-            owner,
-            Some(json!({"expected_revision": gated_result["subject"]["revision"]}))
-        )
-        .await
-        .0,
-        409
-    );
-    assert!(decision.get("dismissible").is_none(), "{decision}");
-    assert_eq!(failed["dismissible"], true);
-    let dismissals = format!(
-        "/api/v1/attention/{}/dismiss",
-        failed["id"].as_str().unwrap()
-    );
-    let decision_path = format!(
-        "/api/v1/attention/{}/dismiss",
-        decision["id"].as_str().unwrap()
-    );
-    // A pending decision cannot be cleared: it stays listed and open.
-    let (status, body) = send(
-        &app,
-        "POST",
-        &decision_path,
-        owner,
-        Some(json!({"expected_revision": decision["subject"]["revision"]})),
-    )
-    .await;
-    assert_eq!(
-        (status, &body["code"]),
-        (409, &json!("attention_not_dismissible"))
-    );
+    // Neither a pending decision nor an open question can be cleared.
+    for entry in [find("decision"), find("question")] {
+        assert!(entry.get("dismissible").is_none(), "{entry}");
+        let path = format!(
+            "/api/v1/attention/{}/dismiss",
+            entry["id"].as_str().unwrap()
+        );
+        let body = json!({"expected_revision": entry["subject"]["revision"]});
+        let (status, body) = send(&app, "POST", &path, owner, Some(body)).await;
+        assert_eq!(
+            (status, &body["code"]),
+            (409, &json!("attention_not_dismissible"))
+        );
+    }
     let open = env.service.inbox(env.f.actor, &query()).await.unwrap();
     assert_eq!(open.items[0].decision_id, request.decision_id);
     assert_eq!(open.items[0].state, "pending");
-    // Not an owner, and not a body the route accepts.
-    let pool = env.f.db.pool().await;
+    // The dismissal endpoint keeps working for older clients.
+    let revision: String = sqlx::query_scalar("SELECT xmin::text FROM internal_tasks WHERE id=$1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let dismissals = format!("/api/v1/attention/internal_work:{run}/dismiss");
+    let clear = json!({"expected_revision": revision});
     sqlx::query("INSERT INTO users(id,email,role,issuer,subject,created_at) VALUES($1,'attention-viewer@localhost','viewer','dev','attention-viewer@localhost',now())").bind(Uuid::new_v4()).execute(&pool).await.unwrap();
-    let clear = json!({"expected_revision": failed["subject"]["revision"]});
     let viewer = "attention-viewer@localhost";
     let (status, _) = send(&app, "POST", &dismissals, viewer, Some(clear.clone())).await;
     assert_eq!(status, 403);
     for bad in [
         json!({}),
         json!({"attention_id": ""}),
-        json!({"attention_id": failed["id"], "x": 1}),
+        json!({"attention_id": format!("internal_work:{run}"), "x": 1}),
     ] {
         let (status, _) = send(&app, "POST", &dismissals, owner, Some(bad)).await;
         assert_eq!(status, 422);
     }
-    // Clearing independent work hides only its notification from both views.
-    let before = overview["data"]["counts"]["needs_you"]["value"]
-        .as_u64()
-        .unwrap();
     let (status, body) = send(&app, "POST", &dismissals, owner, Some(clear.clone())).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["dismissed"], true);
@@ -599,24 +683,19 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
     let (status, body) = send(&app, "POST", &dismissals, owner, Some(clear)).await;
     assert_eq!(status, 200);
     assert_eq!(body, original);
-    // An entry the overview no longer lists can still be cleared.
-    let stale_path = format!(
-        "/api/v1/attention/result:{}:{}/dismiss",
-        Uuid::new_v4(),
-        Uuid::new_v4()
-    );
-    assert_eq!(
-        send(
-            &app,
-            "POST",
-            &stale_path,
-            owner,
-            Some(json!({"expected_revision":"1"}))
-        )
-        .await
-        .0,
-        200
-    );
+
+    // Answering the question removes it from both views and from the count.
+    let before = overview["data"]["counts"]["needs_you"]["value"]
+        .as_u64()
+        .unwrap();
+    questions::answer(
+        &env.f.state,
+        env.f.actor,
+        questions::DecisionRevision::new(question, 1),
+        questions::Submission::new(Uuid::new_v4(), "Yes"),
+    )
+    .await
+    .unwrap();
     let reloaded = aq_server::build_admin_router_with_policy_owners(
         env.f.state.clone(),
         None,
@@ -631,14 +710,14 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v["id"] == failed["id"])
+                .any(|v| v["subject"]["id"] == json!(question))
         );
         assert!(
             remaining
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v["id"] == decision["id"])
+                .any(|v| v["kind"] == "decision")
         );
         assert_eq!(after["data"]["counts"]["needs_you"]["value"], before - 1);
         assert_eq!(
@@ -650,13 +729,16 @@ async fn view_all_matches_the_overview_and_clearing_never_touches_a_decision() {
     env.peer.abort();
 }
 
+/// Internal work is no attention entry, but an older client may still try to
+/// dismiss one: a run whose affected record is behind an open review gate is
+/// refused, as before.
 #[tokio::test]
-async fn saved_internal_dismissals_cannot_hide_affected_review_gates() {
+async fn internal_dismissals_cannot_touch_affected_review_gates() {
     let env = Box::pin(review_env_for_outcome(1, None, false, true)).await;
     let pool = env.f.db.pool().await;
     let run = Uuid::new_v4();
-    // A result is not an openable internal-work subject: its notification links
-    // to the internal run. Gate checks must still follow its affected_id.
+    // A result is not an openable internal-work subject. Gate checks must
+    // still follow the run's affected_id.
     sqlx::query("INSERT INTO internal_tasks(id,purpose,request,candidates,status,blocking,deadline_at_ms,created_at_ms,affected_kind,affected_id,escalate,escalation,escalated_at_ms) VALUES($1,'routing_classification','{}','[]','failed',false,60000,1000,'result',$2,true,'owner',2000)")
         .bind(run).bind(env.report.report_id.to_string()).execute(&pool).await.unwrap();
     let id = format!("internal_work:{run}");
@@ -667,33 +749,23 @@ async fn saved_internal_dismissals_cannot_hide_affected_review_gates() {
     );
     let owner = "owner@localhost";
     let before = overview_as(&app, "/api/v1/overview", owner).await;
-    let item = before["data"]["attention"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == id)
+    assert!(!attention_ids(&before["data"]["attention"]).contains(&id));
+    let revision: String = sqlx::query_scalar("SELECT xmin::text FROM internal_tasks WHERE id=$1")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
         .unwrap();
-    assert_eq!(item["subject"]["id"], json!(run));
-    assert_eq!(item["dismissible"], true);
     let path = format!("/api/v1/attention/{id}/dismiss");
-    let body = json!({"expected_revision": item["subject"]["revision"]});
+    let body = json!({"expected_revision": revision});
     assert_eq!(
         send(&app, "POST", &path, owner, Some(body.clone())).await.0,
         200
     );
-    let hidden = overview_as(&app, "/api/v1/overview", owner).await;
-    assert!(!attention_ids(&hidden["data"]["attention"]).contains(&id));
 
     let request = admit_decision(&env).await;
     let after = overview_as(&app, "/api/v1/overview", owner).await;
     let list = overview_as(&app, "/api/v1/attention", owner).await;
-    let restored = after["data"]["attention"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == id)
-        .expect("new gate overrides saved dismissal");
-    assert!(restored.get("dismissible").is_none());
+    assert!(!attention_ids(&after["data"]["attention"]).contains(&id));
     assert_eq!(
         attention_ids(&after["data"]["attention"]),
         attention_ids(&list["data"]["items"])
@@ -753,13 +825,10 @@ async fn assert_overview_authorization_and_partial_sources(
     let unmounted = aq_server::build_admin_router(env.f.state.clone());
     let partial = overview_as(&unmounted, "/api/v1/overview", "owner@localhost").await;
     assert!(partial["data"]["counts"]["needs_you"]["value"].is_null());
-    assert!(
-        partial["data"]["attention"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["kind"] == "failed")
-    );
+    let kinds: Vec<&Value> = (partial["data"]["attention"].as_array().unwrap().iter())
+        .map(|v| &v["kind"])
+        .collect();
+    assert_eq!(kinds, [&json!("question")], "{partial}");
     // An unavailable result owner is contained within the source contribution.
     sqlx::query("ALTER TABLE profiled_result_reports RENAME TO unavailable_result_reports")
         .execute(&pool)

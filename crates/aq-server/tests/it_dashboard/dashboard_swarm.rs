@@ -686,6 +686,47 @@ fn internal_work_attention_is_an_additive_pinned_schema_kind() {
             serde_json::from_value(fixture["data"].clone()).unwrap();
     }
 }
+/// Owner decision 2026-12-09: the published examples list open questions with
+/// their task, text, choices and recommendation, and no kind the owner cannot
+/// answer; they decode losslessly through the strict contract types.
+#[test]
+fn published_attention_examples_list_only_what_the_owner_answers() {
+    use aq_dashboard_contract::{AttentionItem, Overview, attention::AttentionPage};
+    let check = |items: &[AttentionItem]| {
+        assert!(items.iter().all(|i| i.kind.listed() && !i.dismissible));
+        let question = (items.iter().find_map(|i| i.question.as_ref())).expect("an open question");
+        let recommended = question.recommended_choice.as_ref().unwrap();
+        assert!(question.choices.contains(recommended));
+    };
+    for fixture in [
+        include_str!("../../../../protocol/dashboard-read/v1/fixtures/overview-nonempty.json"),
+        include_str!("../../../../protocol/dashboard-read/v1/fixtures/overview-partial.json"),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        let overview: Overview = serde_json::from_value(fixture["data"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&overview).unwrap(), fixture["data"]);
+        check(&overview.attention);
+        assert_eq!(
+            overview.counts.needs_you.value,
+            Some(overview.attention.len() as u32)
+        );
+    }
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/dashboard-read/v1/fixtures/attention-nonempty.json"
+    ))
+    .unwrap();
+    let page: AttentionPage = serde_json::from_value(fixture["data"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(&page).unwrap(), fixture["data"]);
+    check(&page.items);
+    for fixture in [
+        include_str!("../../../../protocol/dashboard-read/v1/fixtures/overview-empty.json"),
+        include_str!("../../../../protocol/dashboard-read/v1/fixtures/overview-unknown.json"),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        let _: Overview = serde_json::from_value(fixture["data"].clone()).unwrap();
+        assert!(!fixture.to_string().contains("_owner_not_mounted"));
+    }
+}
 /// Spec 0014 §8: placement needs no measurement, so the swarm read shows no
 /// measurement hold: not for a node with a registered native runtime that
 /// nothing ever measured.
