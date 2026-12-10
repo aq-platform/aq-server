@@ -2,6 +2,8 @@
 pub mod activity;
 pub mod admin;
 mod api;
+mod settings;
+pub use settings::ProjectSupervisor;
 pub mod attachments;
 pub mod authority;
 pub mod delivery;
@@ -21,10 +23,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 pub use wire::Conversation;
 /// Both supervisor modes use the project discovery and scoped read routes.
-/// Full access adds the owner bridge; the limited mode adds the settings nest.
+/// The listener supplies the settings nest or owner bridge for its mode.
 pub fn machine_routes<S: Clone + Send + Sync + 'static>(
     human: axum::Router<S>,
-    settings: axum::Router<S>,
+    settings: Option<axum::Router<S>>,
     owner_app: Option<axum::Router>,
     pool: sqlx::PgPool,
     clock: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
@@ -33,17 +35,17 @@ pub fn machine_routes<S: Clone + Send + Sync + 'static>(
     let supervisor = read::projects(pool.clone(), clock.clone())
         .merge(read::routes(human, pool.clone(), clock.clone()))
         .merge(diagnostics::routes(pool.clone(), clock.clone()));
+    let supervisor = match settings {
+        Some(settings) => supervisor.merge(admin::routes(settings, pool.clone(), clock.clone())),
+        None => supervisor,
+    };
     #[cfg(feature = "supervisor_full_access")]
-    {
-        let _ = settings;
-        let bridge = owner_app.map(|app| owner::routes(app, pool, clock));
-        supervisor.merge(bridge.unwrap_or_default())
+    if let Some(app) = owner_app {
+        return supervisor.merge(owner::routes(app, pool, clock));
     }
     #[cfg(not(feature = "supervisor_full_access"))]
-    {
-        let _ = owner_app;
-        supervisor.merge(admin::routes(settings, pool, clock))
-    }
+    let _ = owner_app;
+    supervisor
 }
 /// The supervisor git route `/v1/supervisor/git` on the machine listener,
 /// forwarding fetches to aq-git's git `socket` once aq-git's operation socket

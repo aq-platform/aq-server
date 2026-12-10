@@ -196,6 +196,8 @@ pub struct Sources {
     pub worker_slots: Vec<(Uuid, String, String)>,
     pub default_branch_checks: Vec<aq_delivery::default_branch_checks::Observation>,
     pub active: Vec<ActiveAttempt>,
+    /// Recent worker ingress refusals make a lack of progress inconclusive.
+    pub telemetry_degraded: bool,
     pub failures: Vec<StepFailures>,
     pub running: Vec<RunningOperation>,
     pub holds: Vec<Hold>,
@@ -514,6 +516,20 @@ fn project_findings(
     }
     for a in sources.active.iter().filter(|a| mine(a.project)) {
         if reached(now, a.active_at_ms, limits.digest_no_progress_ms) {
+            if sources.telemetry_degraded {
+                out.push(finding(
+                    Signal::ObservationGap,
+                    "telemetry_ingress_refused",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "task {}, attempt {}: worker telemetry degraded; progress is unknown",
+                        a.task, a.attempt
+                    ),
+                ));
+                continue;
+            }
             if !a.observation_enrolled {
                 out.push(finding(
                     Signal::ObservationGap,
