@@ -9,8 +9,9 @@ use super::{
 use super::{log_excerpt, log_tail};
 use crate::policy::{
     BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, CommitPullRequest,
-    GitHubAdapter, GitHubRepository, MergeMethod, MergeObservation, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequest, PullRequestState, QueueEntry, QueueWait, TaskPullRequest,
+    GitHubAdapter, GitHubRepository, InvalidQueueRemoval, MergeMethod, MergeObservation,
+    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueAction,
+    QueueEntry, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -612,7 +613,7 @@ impl GitHubAdapter for GitHubApp {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         self.merge_observed(
             repo,
@@ -633,7 +634,7 @@ impl GitHubAdapter for GitHubApp {
         method: MergeMethod,
         expected_head_sha: &str,
         expected_base: &str,
-        queue: QueueWait,
+        queue: QueueWait<'_>,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
         let expected = commit_sha(expected_head_sha)?;
@@ -731,6 +732,56 @@ impl GitHubAdapter for GitHubApp {
         s.call::<serde::de::IgnoredAny>(ApiRequest::new(Method::PUT, &path).json(&body))
             .await
             .map(drop)
+    }
+
+    async fn refresh_queue_branch(
+        &self,
+        repo: &GitHubRepository,
+        pr: &PullRequest,
+        branch: &str,
+        removal: &InvalidQueueRemoval,
+    ) -> GitHubResult<()> {
+        let s = Session::new(self, repo).await?;
+        let pull = s.pull(pr.number).await?;
+        let repository = format!("{}/{}", repo.owner, repo.name);
+        if pull.state()? != PullRequestState::Open
+            || pull.head.sha != pr.head_sha
+            || pull.head.name != short_branch(branch)?
+            || !pull
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repository))
+            || pull.base.name != pr.base_branch
+            || pull.base.sha != pr.base_sha
+        {
+            return Err(GitHubApiError::Invalid {
+                message: "the approved pull request source or base changed before refresh".into(),
+            });
+        }
+        match pull.mergeability(PullRequestState::Open) {
+            Mergeability::Clean | Mergeability::Behind => {}
+            Mergeability::Conflict => {
+                return Err(GitHubApiError::Invalid {
+                    message: "merge conflict".into(),
+                });
+            }
+            _ => {
+                return Err(GitHubApiError::Invalid {
+                    message: "GitHub did not confirm a clean branch update".into(),
+                });
+            }
+        }
+        if !s
+            .queue_look(repo, pr.number)
+            .await?
+            .can_refresh(pr, removal)
+        {
+            return Err(GitHubApiError::Invalid {
+                message: "the queue changed before refresh".into(),
+            });
+        }
+        self.update_branch(repo, pr.number, &pr.head_sha).await
     }
 
     async fn commit_parents(
