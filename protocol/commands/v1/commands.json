@@ -13405,101 +13405,6 @@
     {
       "cli": [
         "worker",
-        "slot",
-        "release"
-      ],
-      "grant": "worker.admin",
-      "kind": "mutation",
-      "name": "worker.slot.release",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "slot_release_v1"
-              },
-              "node_id": {
-                "description": "The worker node, as worker.list shows it",
-                "format": "uuid",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "slot": {
-                "description": "The held slot's number on that node",
-                "maximum": 1024,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "node_id",
-              "operation_id",
-              "kind",
-              "slot"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/worker-diagnostics/{node}"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "slot_release_v1"
-              },
-              "node_id": {
-                "description": "The worker node, as worker.list shows it",
-                "format": "uuid",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "slot": {
-                "description": "The held slot's number on that node",
-                "maximum": 1024,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "node_id",
-              "operation_id",
-              "kind",
-              "slot"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
-          }
-        }
-      },
-      "summary": "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "worker",
         "enroll"
       ],
       "grant": "worker.admin",
@@ -13829,6 +13734,101 @@
       "summary": "Revoke every node of a machine (idempotent)",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "slot",
+        "release"
+      ],
+      "grant": "worker.admin",
+      "kind": "mutation",
+      "name": "worker.slot.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-diagnostics/{node}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
+          }
+        }
+      },
+      "summary": "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
+      "target": {
+        "rule": "own"
       }
     },
     {

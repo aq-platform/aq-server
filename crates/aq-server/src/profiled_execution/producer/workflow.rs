@@ -1428,7 +1428,7 @@ async fn offers(
             Some(_)
                 if compiled.policy_retry.is_some()
                     && matches!(
-                        policy.source,
+                        policy_record.source,
                         aq_admission::SourceSelection::NamedRef { .. }
                     ) =>
             {
@@ -1446,67 +1446,6 @@ async fn offers(
         // Past the fence, a newer revision differs only in placement: export it again.
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
-<<<<<<< HEAD
-        let mut recovered_main = None;
-        let (token, fact) = if let Some(retained) = retained.filter(|_| repin.is_none()) {
-            // Reuse the exact verified export and its operation identity.
-            retained.into_parts()
-        } else {
-            // Freeze the configured source, or a fresh export of a fixed commit.
-            let fresh = async {
-                let predecessor = replacement.as_ref().map(|r| r.predecessor);
-                let frozen = &compiled.frozen;
-                claim.stage("initial source read");
-                let observed = match (&handoff, &repin) {
-                    (Some(base), _) => {
-                        on_heap(|| source::observe_handoff(state, frozen, &policy_record, base))
-                            .await?
-                    }
-                    (None, Some(r)) => {
-                        let observe = source::observe_retained;
-                        on_heap(|| observe(state, frozen, &policy_record, r, predecessor)).await?
-                    }
-                    (None, None) => {
-                        let observed = on_heap(|| {
-                            source::Observer::new(state, frozen, &policy_record)
-                                .for_offer(&context, enrolled, None, &claim)
-                        })
-                        .await?;
-                        recovered_main = observed.recovered_main;
-                        observed.source
-                    }
-                };
-                let frozen = match (&handoff, &repin) {
-                    (Some(base), _) => Some(base.oid.as_str()),
-                    (None, Some(r)) => Some(r.base.hex.as_str()),
-                    (None, None) => frozen_commit(&policy_record.source, &observed),
-                };
-                let operation = aq_delivery::offer_source::export_operation(
-                    aq_delivery::offer_source::ExportScope {
-                        project: policy.project_id,
-                        revision: record.revision,
-                        generation,
-                        enrolled,
-                    },
-                    &task,
-                    observed.admission.policy.clone(),
-                    frozen,
-                )
-                .map_err(|_| AppError::Internal)?;
-                // Hold the operation owner through reservation, I/O and durable completion.
-                // Cancellation or process loss drops the transaction and makes it reapable.
-                claim.stage("source export ownership");
-                let (_export_owner, operation) =
-                    source_exports::orphans::own_offer(state, operation).await?;
-                claim.stage("source export reservation");
-                let reserved =
-                    on_heap(|| reservation(state, &compiled, operation, task.task_id, observed));
-                Ok(match reserved.await? {
-                    source_exports::Reservation::Pending(token) => {
-                        claim.stage("source export verification");
-                        let fact = on_heap(|| profiled_base::verify_export(state, &token))
-                            .await
-=======
         let mut export_owner = None;
         let stop_poll: Result<bool, AppError> = async {
             let mut recovered_main = None;
@@ -1542,7 +1481,7 @@ async fn offers(
                     let frozen = match (&handoff, &repin) {
                         (Some(base), _) => Some(base.oid.as_str()),
                         (None, Some(r)) => Some(r.base.hex.as_str()),
-                        (None, None) => frozen_commit(&policy.source, &observed),
+                        (None, None) => frozen_commit(&policy_record.source, &observed),
                     };
                     let operation = aq_delivery::offer_source::export_operation(
                         aq_delivery::offer_source::ExportScope {
@@ -1552,9 +1491,7 @@ async fn offers(
                             enrolled,
                         },
                         &task,
-                        config
-                            .project_policy_ref(policy.project_id)
-                            .map_err(|_| refused("project policy reference"))?,
+                        observed.admission.policy.clone(),
                         frozen,
                     )
                     .map_err(|_| AppError::Internal)?;
@@ -1591,7 +1528,6 @@ async fn offers(
                                 &reservation,
                                 &canonical_verified,
                             )
->>>>>>> refs/remotes/central/main
                             .map_err(export_error)?;
                             (reservation, fact)
                         }
@@ -1959,67 +1895,8 @@ async fn offers(
             })
             .await?;
         }
-<<<<<<< HEAD
-        // Another slot can take the last provider reservation after selection.
-        // The publication transaction rolled back. Keep polling other tasks and
-        // reconsider this task with fresh capacity on a later poll.
-        let offer = match offer {
-            Err(AppError::Conflict(reason))
-                if super::super::policy_retry::refusal_code(&reason).is_some() =>
-            {
-                diagnostics.record(
-                    Some(task.task_id),
-                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
-                );
-                skipped.insert(task.task_id);
-                continue;
-            }
-            Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
-                skipped.insert(task.task_id);
-                continue;
-            }
-            Err(AppError::Conflict(reason))
-                if aq_swarm_settings::admission::is_wait_reason(&reason) =>
-            {
-                diagnostics.record(Some(task.task_id), "admission_wait");
-                skipped.insert(task.task_id);
-                continue;
-            }
-            result => result?,
-        };
-        aq_machine_control::recent::forget(auth.id()).await;
-        let offer = match offer {
-            publication::Outcome::Published(offer) => *offer,
-            publication::Outcome::Unavailable => {
-                diagnostics.record(Some(task.task_id), "publication_unavailable");
-                return Ok(page);
-            }
-            publication::Outcome::TaskBlocked(reason) => {
-                diagnostics.record(Some(task.task_id), reason);
-                skipped.insert(task.task_id);
-                continue;
-            }
-            publication::Outcome::NeedsGitAuthor => {
-                diagnostics.record(Some(task.task_id), "git_author_unsupported");
-                skipped.insert(task.task_id);
-                continue;
-            }
-        };
-        tracing::info!(
-            task_id = %task.task_id,
-            attempt_id = %offer.native.offered.lifecycle_binding.attempt_id,
-            source_commit = %token.request().base.hex,
-            %source_operation,
-            "offer assembly: offer published"
-        );
-        skip_memo::forget(task.task_id);
-        if crate::role_settings::tables(state) {
-            aq_role_settings::refusals::clear(&state.store.pool, task.task_id).await;
-=======
         if stop_poll? {
             return Ok(page);
->>>>>>> refs/remotes/central/main
         }
     }
 }

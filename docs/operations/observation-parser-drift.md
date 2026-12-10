@@ -224,8 +224,6 @@ configured parsers omit the worker's full reference can enroll, then its
 observations are refused with `RefusalReason::Parser`. The server's attempt
 view will show that a source was enrolled.
 
-<<<<<<< HEAD
-=======
 A correct catalog was not enough before task 0890c907. The server enrolls an
 attempt's source when the attempt reports Started, and again before it
 ingests a batch. Worker 0.5.1 launches through accepted preparation
@@ -241,7 +239,6 @@ the phase terminal work capacity, legacy Started uses `Control`, and
 observation batches use `Observation` (`crates/aq-server/src/admission.rs`).
 Terminal output never writes `observation_sources`.
 
->>>>>>> refs/remotes/central/main
 The server warns at startup about each qualified harness missing a source
 and at launch about each selected pair missing a source. Admission warns
 with the attempt ID, provider, catalog reference and rejected parser ID,
@@ -276,11 +273,8 @@ in `crates/aq-server/tests/fixtures/observations`. They exercise module
 selection, the authenticated batch route, source enrollment and the
 persisted observations for both harnesses. They also distinguish a missing
 source from a parser refusal.
-<<<<<<< HEAD
-=======
 
 `crates/aq-server/tests/it_phase/phase_terminal_started/observation_source.rs`
 starts a Codex attempt through the phase Started route. It checks that the
 source is enrolled before any batch, and that a Codex usage record then gives
 the attempt progress.
->>>>>>> refs/remotes/central/main

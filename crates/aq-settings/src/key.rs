@@ -82,34 +82,3 @@ pub fn encode_segment(segment: &str) -> String {
     }
     encoded
 }
-
-/// `text` as one key segment: bytes outside the segment alphabet, a leading
-/// `-` or `_` and the empty text are percent-encoded (design §5.1).
-pub fn encode_segment(text: &str) -> String {
-    let mut segment = String::with_capacity(text.len());
-    for (index, byte) in text.bytes().enumerate() {
-        match byte {
-            b'a'..=b'z' | b'0'..=b'9' => segment.push(byte as char),
-            b'-' | b'_' if index > 0 => segment.push(byte as char),
-            _ => segment.push_str(&format!("%{byte:02x}")),
-        }
-    }
-    segment
-}
-
-/// The text a key segment stands for; `None` when its encoding is invalid.
-pub fn decode_segment(segment: &str) -> Option<String> {
-    let mut decoded = Vec::with_capacity(segment.len());
-    let mut bytes = segment.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let digit = |b: u8| (b as char).to_digit(16).map(|v| v as u8);
-            let high = bytes.next().and_then(digit)?;
-            let low = bytes.next().and_then(digit)?;
-            decoded.push(high * 16 + low);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    String::from_utf8(decoded).ok()
-}

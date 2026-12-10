@@ -199,15 +199,12 @@ async fn run(
     let available = crate::swarm_settings::available(state).await;
     let service = Service::new(pool)
         .with(backends(state, available.as_deref().unwrap_or(&[])))
-<<<<<<< HEAD
-=======
         .with(crate::project_bindings::settings::Bindings(state))
         .with(
             crate::dashboard_api::performance::outcomes::settings::command::DeliveryReporting(pool),
         )
         .with(aq_manual_sessions::ManualSlots(pool))
         .with(aq_supervisor_control::ProjectSupervisor(pool))
->>>>>>> refs/remotes/central/main
         .with(aq_internal_work::settings_backend::InternalWork::new(pool))
         .with(aq_playbook_authoring::settings_backend::Routing::new(pool))
         .with(aq_playbook_authoring::settings_backend::Sources::new(state))

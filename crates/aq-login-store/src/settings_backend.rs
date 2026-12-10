@@ -8,10 +8,7 @@ use aq_settings::{
 use async_trait::async_trait;
 use serde_json::json;
 use sqlx::PgPool;
-<<<<<<< HEAD
-=======
 use uuid::Uuid;
->>>>>>> refs/remotes/central/main
 
 pub static PATTERNS: &[Pattern] = &[Pattern {
     key: "global.credentials",
@@ -59,20 +56,6 @@ impl Backend for Credentials<'_> {
         PATTERNS
     }
 
-<<<<<<< HEAD
-    async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
-        let Some(registry) = self.registry else {
-            return Ok(Vec::new());
-        };
-        Ok(registry
-            .credentials
-            .iter()
-            .map(|credential| Unit {
-                id: segment(credential, &registry.credentials),
-                revision: credential.revision.to_string(),
-            })
-            .collect())
-=======
     async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
         let mut units = vec![Unit::collection(pattern.key.into())];
         if let Some(registry) = self.registry {
@@ -82,7 +65,6 @@ impl Backend for Credentials<'_> {
             }));
         }
         Ok(units)
->>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {

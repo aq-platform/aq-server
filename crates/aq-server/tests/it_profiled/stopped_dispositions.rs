@@ -426,23 +426,13 @@ async fn admitted_automatic_completion_cannot_be_terminally_disposed() {
     }
 }
 
-<<<<<<< HEAD
-/// Owner decision 2026-12-09: a stopped attempt nothing can settle does not keep its task
-/// for good. Hold expiry abandons it, also past a publication whose outcome stayed unknown,
-/// which the owner's own command refuses.
-#[tokio::test]
-async fn hold_expiry_releases_a_stopped_attempt_nothing_settles() {
-=======
 #[tokio::test]
 async fn hold_expiry_waits_for_retention_effects_and_publication_evidence() {
->>>>>>> refs/remotes/central/main
     let (f, start) = stopped_attempt().await;
     let attempt = start.binding.attempt_id;
     let pool = f.db.pool().await;
     let stopped_at: i64 = sqlx::query_scalar("SELECT (convert_from(receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint FROM profiled_stopped_receipts WHERE attempt_id=$1")
         .bind(attempt).fetch_one(&pool).await.unwrap();
-<<<<<<< HEAD
-=======
     let set_facts = async |retention, effects| {
         sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
             .bind(attempt).bind(retention).bind(effects).execute(&pool).await.unwrap();
@@ -468,7 +458,6 @@ async fn hold_expiry_waits_for_retention_effects_and_publication_evidence() {
         assert!(held(&f, attempt).await);
     }
     set_facts(retained, quiescent).await;
->>>>>>> refs/remotes/central/main
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
         .execute(&mut *tx)
@@ -482,11 +471,6 @@ async fn hold_expiry_waits_for_retention_effects_and_publication_evidence() {
             .await
             .0,
         409,
-<<<<<<< HEAD
-        "the owner's command still refuses an unknown publication"
-    );
-    assert!(
-=======
         "the owner's command refuses an unknown publication"
     );
     assert!(
@@ -503,7 +487,6 @@ async fn hold_expiry_waits_for_retention_effects_and_publication_evidence() {
         .await
         .unwrap();
     assert!(
->>>>>>> refs/remotes/central/main
         disposition::expire(&f.state, f.actor, stopped_at - 1)
             .await
             .unwrap()

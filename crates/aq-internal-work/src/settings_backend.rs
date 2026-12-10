@@ -15,10 +15,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
-<<<<<<< HEAD
-=======
 use uuid::Uuid;
->>>>>>> refs/remotes/central/main
 
 pub const KEY: &str = "global.internal_work";
 /// Receipts `internal_work_settings_operations` keeps, as `settings::save`.
@@ -183,23 +180,12 @@ impl Backend for InternalWork<'_> {
         PATTERNS
     }
 
-<<<<<<< HEAD
-    async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
-=======
     async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
->>>>>>> refs/remotes/central/main
         let revision: i64 =
             sqlx::query_scalar("SELECT revision FROM internal_work_settings WHERE singleton")
                 .fetch_one(self.pool)
                 .await?;
-<<<<<<< HEAD
-        Ok(vec![Unit {
-            id: String::new(),
-            revision: revision.to_string(),
-        }])
-=======
         Ok(vec![Unit::new(pattern.key.into(), revision)])
->>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, _: Member<'_>) -> Result<Option<Read>, Error> {
@@ -216,10 +202,7 @@ impl Backend for InternalWork<'_> {
             default: Some(unit_value(&Document::default())),
             parsed: Some(json!({"missing": missing})),
             problem: None,
-<<<<<<< HEAD
-=======
             ..Read::default()
->>>>>>> refs/remotes/central/main
         }))
     }
 
