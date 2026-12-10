@@ -38,7 +38,7 @@ pub async fn record(
     let mut tx = state.store.observation_pool.begin().await?;
     crate::worker_api::lock_current_node(&mut tx, node)
         .await
-        .map_err(|_| Error::Refused)?;
+        .map_err(Error::Authentication)?;
     let kind: Option<String> = sqlx::query_scalar(
         "SELECT registration#>>'{backend,kind}' FROM delegated_node_boots WHERE node_id=$1",
     )
