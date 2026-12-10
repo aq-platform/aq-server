@@ -3,8 +3,10 @@ use aq_server::{
     row_retention::{self, TaskState},
     test_support::TestDb,
 };
+use axum::{http::StatusCode, response::IntoResponse};
+use http_body_util::BodyExt;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 const DAY: i64 = 86_400_000;
@@ -194,4 +196,152 @@ async fn mailbox_retention_keeps_unread_fresh_and_open_task_mail() {
     assert_eq!(e.count("mailbox_messages").await, 2); // unread and recent-read
     assert_eq!(e.count("mailbox_receipts").await, 1);
     assert_eq!(e.count("mailbox_heads").await, 1); // cursors never reset
+}
+
+/// The node row lock a permit-authenticated terminal relay upload takes
+/// (`lock_owner` and `lock_current_node`: `nodes` FOR KEY SHARE). Production
+/// waits up to its `lock_timeout`; NOWAIT gives the same refusal without a clock.
+async fn relay_lock(
+    pool: &PgPool,
+    node: Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, (StatusCode, String)> {
+    let mut tx = pool.begin().await.unwrap();
+    let sql = "SELECT id FROM nodes WHERE id=$1 AND revoked_at IS NULL FOR KEY SHARE NOWAIT";
+    match sqlx::query(sql).bind(node).execute(&mut *tx).await {
+        Ok(_) => Ok(tx),
+        Err(error) => {
+            let response = aq_server::error::db(error).into_response();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            Err((
+                status,
+                body["error"].as_str().unwrap_or_default().to_owned(),
+            ))
+        }
+    }
+}
+
+/// Polls until a statement waits on `blocker`'s row lock (a condition, not a delay).
+async fn wait_blocked_by(
+    pool: &PgPool,
+    blocker: i32,
+    sweep: &tokio::task::JoinHandle<anyhow::Result<row_retention::Report>>,
+) {
+    let sql = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))";
+    while !sqlx::query_scalar::<_, bool>(sql)
+        .bind(blocker)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    {
+        assert!(!sweep.is_finished(), "retention never reached the held row");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Task 0890c907-…e536: two nodes and nine running attempts upload terminal
+/// output while retention removes the desktop node's observation history. A
+/// sweep held `nodes` FOR UPDATE through its batch, so every upload of that
+/// node was refused with 503 overloaded. Retention parks here mid-transaction
+/// (in its event and then its packet phase) and all nine uploads are admitted.
+#[tokio::test]
+async fn observation_retention_does_not_block_terminal_relay_node_locks() {
+    let e = Env::new().await;
+    let other = Uuid::new_v4();
+    sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) VALUES($1,'retention-b','retention-hash-b','0.1.0',1,now())").bind(other).execute(&e.pool).await.unwrap();
+    // Nine attempts: the settled one plus four running on the desktop node, four on the other.
+    let mut uploads = vec![e.node];
+    for node in [e.node, e.node, e.node, e.node, other, other, other, other] {
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,true,$6)")
+            .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(node).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(json!({"status":"running"})).execute(&e.pool).await.unwrap();
+        uploads.push(node);
+    }
+    let lineage = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO observation_nodes(node_id,event_count,retained_bytes) VALUES($1,2,12000)",
+    )
+    .bind(e.node)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO observation_call_heads(call_key,fact,owner_attempt_id,lineage_id) VALUES($1,'{}',$2,$3)").bind("a".repeat(64)).bind(e.attempt).bind(lineage).execute(&e.pool).await.unwrap();
+    let mut events = Vec::new();
+    for seq in 1..=2i64 {
+        let event = Uuid::new_v4();
+        sqlx::query("INSERT INTO observation_events(event_id,node_id,sequence,lineage_id,attempt_id,recorded_at_ms,record,decision) VALUES($1,$2,$3,$4,$5,$6,'{}','{}')")
+            .bind(event).bind(e.node).bind(seq).bind(lineage).bind(e.attempt).bind(START-DAY).execute(&e.pool).await.unwrap();
+        sqlx::query("INSERT INTO observation_facts(event_id,call_key,fact) VALUES($1,$2,'{}')")
+            .bind(event)
+            .bind("a".repeat(64))
+            .execute(&e.pool)
+            .await
+            .unwrap();
+        events.push(event);
+    }
+    let packet = Uuid::new_v4();
+    sqlx::query("INSERT INTO observation_packets(node_id,message_id,body_digest,receipt) VALUES($1,$2,$3,'{\"through_sequence\":4}')").bind(e.node).bind(packet).bind("a".repeat(64)).execute(&e.pool).await.unwrap();
+    sqlx::query("INSERT INTO observation_packet_retention(node_id,message_id,first_sequence,last_sequence,attempt_ids,recorded_at_ms,charged_bytes) VALUES($1,$2,3,4,$3,$4,12000)")
+        .bind(e.node).bind(packet).bind(vec![e.attempt]).bind(START-DAY).execute(&e.pool).await.unwrap();
+    e.collect(START).await; // starts the settlement clock
+
+    let pool = PgPoolOptions::new()
+        .max_connections(12)
+        .connect_with(e._db.options())
+        .await
+        .unwrap();
+    // Hold the rows retention deletes next, so it parks with its node locks taken.
+    let mut fact = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM observation_facts WHERE event_id=$1 FOR UPDATE")
+        .bind(events[0])
+        .execute(&mut *fact)
+        .await
+        .unwrap();
+    let mut row = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM observation_packets WHERE node_id=$1 AND message_id=$2 FOR UPDATE")
+        .bind(e.node)
+        .bind(packet)
+        .execute(&mut *row)
+        .await
+        .unwrap();
+    let pid = "SELECT pg_backend_pid()";
+    let fact_pid: i32 = sqlx::query_scalar(pid).fetch_one(&mut *fact).await.unwrap();
+    let row_pid: i32 = sqlx::query_scalar(pid).fetch_one(&mut *row).await.unwrap();
+    let sweep = {
+        let pool = e._db.pool().await;
+        tokio::spawn(async move {
+            let tasks = Tasks(AtomicBool::new(true));
+            row_retention::collect(&pool, &tasks, START + 15 * DAY, 2).await
+        })
+    };
+    for (phase, blocker, held) in [("events", fact_pid, fact), ("packets", row_pid, row)] {
+        wait_blocked_by(&pool, blocker, &sweep).await;
+        let mut admitted = Vec::new();
+        let mut refused = Vec::new();
+        for node in &uploads {
+            match relay_lock(&pool, *node).await {
+                Ok(tx) => admitted.push(tx),
+                Err(refusal) => refused.push((*node, refusal)),
+            }
+        }
+        assert_eq!(
+            refused,
+            vec![],
+            "relay uploads refused during {phase} retention"
+        );
+        assert_eq!(admitted.len(), 9);
+        drop(admitted);
+        held.commit().await.unwrap();
+    }
+    let report = sweep.await.unwrap().unwrap();
+    assert_eq!(report["observation_events"], 2);
+    assert_eq!(report["observation_packets"], 1);
+    assert_eq!(e.count("observation_packets").await, 0);
+    let counters: (i64, i64) =
+        sqlx::query_as("SELECT event_count,retained_bytes FROM observation_nodes WHERE node_id=$1")
+            .bind(e.node)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(counters, (0, 0));
 }
