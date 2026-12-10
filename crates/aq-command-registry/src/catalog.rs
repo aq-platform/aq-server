@@ -207,6 +207,7 @@ pub fn catalog() -> Vec<CommandSpec> {
             command.supervisor = Some(Route { path, ..owner });
         }
     }
+    settings::deprecate(&mut commands);
     commands
 }
 

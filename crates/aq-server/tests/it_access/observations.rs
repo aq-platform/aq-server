@@ -2107,6 +2107,111 @@ mod state_limits_and_release {
     };
     use std::sync::atomic::Ordering;
 
+    #[tokio::test]
+    async fn quota_responses_are_distinct_from_maintenance_and_contention() {
+        use aq_server::error::AppError;
+        use axum::response::IntoResponse;
+        for error in [
+            observations::Error::Capacity,
+            observations::Error::Limit("max_events_per_node reached".into()),
+        ] {
+            let error = AppError::from(error);
+            let body = error.to_api_error();
+            assert_eq!(body.error, "observation_quota_exhausted");
+            assert!(
+                body.message
+                    .contains("retry the same batch after observation capacity is released")
+            );
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "30");
+        }
+        let maintenance = AppError::Maintenance("release activation".into());
+        assert_eq!(maintenance.to_api_error().error, "maintenance");
+        assert!(
+            maintenance
+                .into_response()
+                .headers()
+                .get("retry-after")
+                .is_none()
+        );
+        assert_eq!(AppError::Busy.into_response().headers()["retry-after"], "1");
+    }
+
+    #[tokio::test]
+    async fn observation_ingress_after_boot_bypasses_maintenance_but_preserves_quota() {
+        use http_body_util::BodyExt;
+        let (mut f, s) = setup().await;
+        let spool = tempfile::tempdir().unwrap();
+        std::fs::create_dir(spool.path().join("status")).unwrap();
+        std::fs::write(spool.path().join("status/maintenance"), "").unwrap();
+        std::sync::Arc::make_mut(&mut f.state.config).updates =
+            Some(aq_server::config::UpdatesConfig {
+                spool_dir: spool.path().into(),
+            });
+        save(&f, |limits| limits.max_events_per_node = 1).await;
+        let post = |router: axum::Router, p: &Packet| {
+            router.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/worker/observations/batch")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", f.credential))
+                    .body(Body::from(serde_json::to_vec(p).unwrap()))
+                    .unwrap(),
+            )
+        };
+        let first = packet(&f, vec![event(&s, 1, 10)]);
+        let router = aq_server::build_worker_router(f.state.clone());
+        let gated = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/worker/enroll")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gated.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&gated.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "maintenance");
+        assert_eq!(post(router, &first).await.unwrap().status(), StatusCode::OK);
+        // Reconnect/migrate as at boot, with retained history and a leftover
+        // activation marker. Replaying must not charge quota twice.
+        let mut restarted_state = f.state.clone();
+        restarted_state.store = f.db.store().await;
+        let restarted = aq_server::build_worker_router(restarted_state);
+        assert_eq!(
+            post(restarted.clone(), &first).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(counts(&f).await, (1, 1));
+        let next = packet(&f, vec![event(&s, 2, 20)]);
+        let response = post(restarted.clone(), &next).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "30");
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"], "observation_quota_exhausted");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_events_per_node")
+        );
+        assert_eq!(counts(&f).await, (1, 1));
+        save(&f, |limits| limits.max_events_per_node = 2).await;
+        assert_eq!(
+            post(restarted, &next).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(counts(&f).await, (2, 2));
+    }
+
     fn session(source: &OwnerSource) -> Uuid {
         match source.binding.session {
             SessionIdentity::Remote { session_id, .. } => session_id,
