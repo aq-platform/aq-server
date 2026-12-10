@@ -25,6 +25,46 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "conversation_id")],
     ))),
 
+    // The dashboard supervisor Inbox, Actions and Notes tabs (aq-supervisor-control
+    // `panes.rs`). Owner reads; the bridge refuses a project supervisor because
+    // the paths name no project.
+    read(
+        "supervisor.inbox",
+        "supervisor.control",
+        TargetRule::Own,
+        "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): sender, subject line, time and read state, without bodies; never marks mail read (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/inbox",
+        &[("id", "conversation_id")],
+    ))),
+    read(
+        "supervisor.inbox.body",
+        "supervisor.control",
+        TargetRule::Own,
+        "One message of a supervisor's mailbox with its body and attachments; never marks it read (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/inbox/{message_id}",
+        &[("id", "conversation_id")],
+    ))),
+    read(
+        "supervisor.actions",
+        "supervisor.control",
+        TargetRule::Own,
+        "Page the commands a supervisor issued, newest first: command, target, time and outcome (ok, refused, failed or running) (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/actions",
+        &[("id", "conversation_id")],
+    ))),
+    read(
+        "supervisor.notes",
+        "supervisor.control",
+        TargetRule::Own,
+        "A supervisor's notes: the latest copy of its notes.md, as one item, or none before it wrote any (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/notes",
+        &[("id", "conversation_id")],
+    ))),
+
     owner_write(
         "supervisor.nudge",
         "supervisor.control",
