@@ -96,7 +96,6 @@ struct Register {
     markdown: String,
     commands: BTreeSet<String>,
     events: BTreeSet<String>,
-    #[cfg(feature = "playbook_calls")]
     #[serde(default)]
     callees: Vec<String>,
 }
@@ -141,7 +140,6 @@ async fn register<S: Server, O, E: From<Error>>(
         events: body.events,
         capabilities,
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: body.callees,
         revision: 0,
     };
@@ -162,6 +160,8 @@ async fn register<S: Server, O, E: From<Error>>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Markdown {
+    #[serde(default)]
+    callees: Option<Vec<String>>,
     markdown: String,
     expected_revision: u64,
     /// Optional: a repeat of the same edit answers as the first did.
@@ -182,6 +182,7 @@ async fn markdown<S: Server, O, E: From<Error>>(
         &body.markdown,
         body.expected_revision,
         operation,
+        body.callees.as_deref(),
     )
     .await?;
     complete::author(&s, &id).await?;

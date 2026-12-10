@@ -3545,10 +3545,17 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:1a4f95049aed2a40b979751581b04e4727b429ebf856ed4e52fbf68cb84eb2e2",
+          "params_digest": "sha256:4b8caab89412c6c78d83efeed7791e22c89f9212ca559b2274e07a43b10689be",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
+              "callees": {
+                "description": "Bindings of other sources this playbook may call",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "expected_revision": {
                 "description": "The source's revision as last read",
                 "minimum": 0,
@@ -3582,7 +3589,7 @@
           }
         }
       },
-      "summary": "Replace a registered source's document at an expected revision and start authoring it",
+      "summary": "Replace a registered source's document and optional callees at an expected revision and start authoring it",
       "target": {
         "rule": "own"
       }
@@ -3632,7 +3639,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:109f1a4e92768f2d246bee709eb3d8dc67fdf32a8137d32325afde5b71dbac5a",
+          "params_digest": "sha256:616cdd5a0d7255f0593376a619e3a5678d8c96bd3b932ae4f7ef991a938c5bca",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -3641,6 +3648,13 @@
                 "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
+              },
+              "callees": {
+                "description": "Bindings of other sources this playbook may call",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               "commands": {
                 "description": "Host catalog commands the playbook may call; its abilities follow from these",
