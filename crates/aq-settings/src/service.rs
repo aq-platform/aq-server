@@ -104,6 +104,12 @@ pub struct Read {
     pub problem: Option<String>,
 }
 
+pub struct Presence {
+    pub revision: String,
+    pub present: bool,
+    pub state: Value,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Set {
@@ -129,6 +135,10 @@ pub trait Backend: Sync {
     fn patterns(&self) -> &'static [Pattern];
     async fn list(&self, pattern: &Pattern) -> Result<Vec<Unit>, Error>;
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error>;
+    /// The public presence and state of a secret unit.
+    async fn read_presence(&self, _member: Member<'_>) -> Result<Option<Presence>, Error> {
+        Err(Error::Internal)
+    }
     async fn write(&self, request: WriteRequest<'_>) -> Result<Receipt, Error>;
     /// The class of a field key when it differs from its unit's and, for a
     /// read-only field, the command that changes it.
@@ -293,6 +303,7 @@ impl<'a> Service<'a> {
                 }
                 if depth == Depth::Fields
                     && pattern.fields
+                    && pattern.class != Class::Secret
                     && (under(&key, prefix) || under(prefix, &key))
                 {
                     let member = Member {
@@ -390,7 +401,24 @@ impl<'a> Service<'a> {
         if after.is_some() {
             return Err(Error::Request("after applies to the settings journal."));
         }
+<<<<<<< HEAD
         let (backend, member) = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
+=======
+        let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
+        if class == Class::Secret {
+            if member.field.is_some() {
+                return Err(Error::Secret(key.into()));
+            }
+            let read = self
+                .backend
+                .read_presence(member)
+                .await?
+                .ok_or_else(|| Error::Unknown(key.into()))?;
+            return Ok(json!({
+                "key": key, "revision": read.revision, "present": read.present, "state": read.state,
+            }));
+        }
+>>>>>>> refs/remotes/central/main
         let unit = Member {
             field: None,
             ..member
