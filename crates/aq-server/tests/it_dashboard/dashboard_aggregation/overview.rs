@@ -12,13 +12,10 @@ async fn overview_empty_and_bounded_project_sources_are_truthful() {
     assert_eq!(empty["data"]["counts"]["running"]["accuracy"], "exact");
     assert!(empty["data"]["counts"]["ready"]["value"].is_null());
     assert!(empty["data"]["counts"]["needs_you"]["value"].is_null());
-    // The fixture's enrolled worker has never sent a heartbeat (SO-06).
+    // The fixture's enrolled worker has never sent a heartbeat; an offline
+    // worker is no attention entry (owner decision 2026-12-09).
     assert!(
-        empty["data"]["attention"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| v["kind"] == "worker_offline" && v["project"].is_null()),
+        empty["data"]["attention"].as_array().unwrap().is_empty(),
         "{empty}"
     );
     common::profiled::insert(&f).await;

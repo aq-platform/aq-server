@@ -399,6 +399,17 @@
             }
           ]
         },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The open owner question behind a `question` entry. Absent for other kinds."
+        },
         "reason": {
           "type": "string"
         },
@@ -430,6 +441,7 @@
       "type": "object"
     },
     "AttentionKind": {
+      "description": "Kinds an attention entry can have. Since 2026-12-09 the list carries the\ndecisions the owner answers (`decision`, `question`) and\n`sandbox_admission_deferred`, whose threshold is an owner Setting.\n`blocked`, `failed`, `uncertain_operation`, `worker_offline` and\n`internal_work` stay valid values for older clients and filters, but no\nentry has them: those records stay on their own reads.",
       "enum": [
         "decision",
         "question",
@@ -478,6 +490,41 @@
         "has_more",
         "total",
         "sources"
+      ],
+      "type": "object"
+    },
+    "AttentionQuestion": {
+      "additionalProperties": false,
+      "description": "An open owner question as the attention list shows it. The entry's\n`project` is the question's project and `subject` its decision; answering\nit (`question.answer`) removes the entry.",
+      "properties": {
+        "choices": {
+          "description": "The answer choices, in order: a choice question's options, else the\nchoices of a supervisor's escalation of this revision. Empty for a\nfree-text question nobody offered choices for.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recommended_choice": {
+          "description": "The choice the escalating supervisor recommends, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "description": "The task the question is about.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "description": "The question, as asked.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "text",
+        "choices"
       ],
       "type": "object"
     },

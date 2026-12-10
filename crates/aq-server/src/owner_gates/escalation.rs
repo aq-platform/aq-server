@@ -37,7 +37,7 @@ fn supported(state: &AppState) -> bool {
         state
             .store
             .fixture_profile
-            .is_none_or(|profile| profile >= 227)
+            .is_none_or(|profile| profile >= 254)
     }
     #[cfg(not(feature = "test-support"))]
     {
@@ -230,8 +230,8 @@ pub(super) async fn escalate_as(
         }
         sqlx::query(
             "INSERT INTO owner_decision_escalations
-                (decision_id,revision,subject_kind,project_id,task_id,choices,content,created_at_ms)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
+                (decision_id,revision,subject_kind,project_id,task_id,choices,content,created_at_ms,recommended_choice)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING",
         )
         .bind(request.decision_id)
         .bind(revision)
@@ -241,6 +241,7 @@ pub(super) async fn escalate_as(
         .bind(&recorded.0)
         .bind(&recorded.1)
         .bind((state.clock)().timestamp_millis())
+        .bind(&request.recommended_choice)
         .execute(pool)
         .await?;
         // A concurrent escalation of this revision may have won.

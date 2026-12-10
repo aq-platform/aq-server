@@ -1,0 +1,139 @@
+//! Delivery's hold on a human-controlled branch or an unattended retry.
+use crate::commands::{Completion, Delivery, DeliveryTarget, task_branch};
+use crate::{DeliveryError, Result};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+pub const OWNER_DRAFT: &str = "owner_draft";
+pub const ACTORLESS_LINEAGE: &str = "actorless_lineage";
+
+/// AQ opens ready PRs. An open draft on the task branch is a forge-side hold.
+/// A branch lookup also finds drafts that AQ has never recorded locally.
+pub(crate) async fn owner_draft(
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    task: Uuid,
+) -> Result<bool> {
+    delivery
+        .forge()
+        .branch_has_draft(&target.github, &task_branch(task))
+        .await
+        .map_err(|error| {
+            tracing::warn!(%task, %error, "could not verify the task branch's draft state");
+            DeliveryError::Transport
+        })
+}
+
+/// A wait handoff continues the same run. Every other successor needs an
+/// actual owner retry or fresh start of its predecessor. Read launch and
+/// action history so results retained by older servers get the same check.
+async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE lineage(attempt_id) AS (
+           SELECT $2::uuid
+           UNION
+           SELECT h.predecessor_attempt_id FROM lineage
+           JOIN hibernation_suspensions h ON h.handoff_attempt_id=lineage.attempt_id
+           JOIN execution_attempts a ON a.attempt_id=h.predecessor_attempt_id AND a.task_id=$1
+         )
+         SELECT NOT COALESCE((
+           SELECT pr.attempt_id IS NULL OR EXISTS(
+             SELECT 1 FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
+             WHERE i.task_id=$1 AND i.predecessor=pr.attempt_id AND d.kind='task.retry'
+               AND i.released_at IS NOT NULL
+               AND extract(epoch FROM i.released_at)*1000 < l.offer_expires_at_ms
+           ) OR EXISTS(
+             SELECT 1 FROM task_fresh_starts f WHERE f.task_id=$1 AND f.attempt_id=pr.attempt_id
+               AND f.recorded_at_ms < l.offer_expires_at_ms
+           ) OR EXISTS(
+             SELECT 1 FROM task_limit_overrides o JOIN dashboard_operations d USING(operation_id)
+             WHERE o.task_id=$1 AND o.attempt_id=pr.attempt_id AND o.recorded_at_ms<l.offer_expires_at_ms
+               AND d.kind IN ('task.retry','task.dependency.add')
+           ) OR EXISTS(
+             SELECT 1 FROM profiled_stopped_dispositions s WHERE s.task_id=$1 AND s.attempt_id=pr.attempt_id
+               AND (s.receipt->>'recorded_at_ms')::bigint < l.offer_expires_at_ms
+           )
+           FROM lineage JOIN profiled_launches l USING(attempt_id)
+           JOIN execution_attempts a USING(attempt_id)
+           LEFT JOIN LATERAL (
+             SELECT p.attempt_id FROM execution_attempts p JOIN profiled_launches pl USING(attempt_id)
+             WHERE p.task_id=a.task_id AND (pl.offer_expires_at_ms,p.attempt_id)<(l.offer_expires_at_ms,a.attempt_id)
+             ORDER BY pl.offer_expires_at_ms DESC,p.attempt_id DESC LIMIT 1
+           ) pr ON TRUE
+           WHERE a.task_id=$1 AND NOT EXISTS(
+             SELECT 1 FROM hibernation_suspensions h WHERE h.handoff_attempt_id=a.attempt_id
+           )
+         ),false)",
+    )
+    .bind(task)
+    .bind(attempt)
+    .fetch_one(db)
+    .await
+}
+
+/// Record a protected hold under the caller's result fence. It remains
+/// visible until an owner acts, including if the forge later changes again.
+pub async fn hold_if_protected(
+    db: &mut PgConnection,
+    (task, attempt, report): (Uuid, Uuid, Uuid),
+    forge: Option<(&Delivery, &DeliveryTarget)>,
+    now_ms: i64,
+) -> Result<Option<&'static str>> {
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'",
+    )
+    .bind(report)
+    .bind(task)
+    .fetch_optional(&mut *db)
+    .await?
+    .flatten();
+    match recorded.as_deref() {
+        Some(OWNER_DRAFT) => return Ok(Some(OWNER_DRAFT)),
+        Some(ACTORLESS_LINEAGE) => return Ok(Some(ACTORLESS_LINEAGE)),
+        _ => {}
+    }
+    let draft = match forge {
+        Some((delivery, target)) => owner_draft(delivery, target, task).await,
+        None => Ok(false),
+    };
+    let reason = if matches!(draft, Ok(true)) {
+        OWNER_DRAFT
+    } else if actorless(db, task, attempt).await? {
+        ACTORLESS_LINEAGE
+    } else {
+        draft?;
+        return Ok(None);
+    };
+    record_hold(db, task, report, reason, now_ms).await?;
+    Ok(Some(reason))
+}
+
+pub(crate) async fn record_hold(
+    db: &mut PgConnection,
+    task: Uuid,
+    report: Uuid,
+    reason: &'static str,
+    now_ms: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held',$3,$4) ON CONFLICT(result_id) DO UPDATE
+         SET reason=EXCLUDED.reason,decided_at_ms=EXCLUDED.decided_at_ms
+         WHERE delivery_decisions.task_id=$2 AND delivery_decisions.decision='held'
+           AND delivery_decisions.reason IS DISTINCT FROM EXCLUDED.reason",
+    )
+    .bind(report)
+    .bind(task)
+    .bind(reason)
+    .bind(now_ms.max(1))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn completion(reason: &'static str) -> Completion {
+    Completion {
+        diagnostic: Some(reason),
+        ..Completion::refused("unreachable")
+    }
+}
