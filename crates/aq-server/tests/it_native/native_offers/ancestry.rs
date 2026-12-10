@@ -50,6 +50,7 @@ struct Fixture {
     retain_entered: Arc<tokio::sync::Notify>,
     retain_resume: Arc<tokio::sync::Notify>,
     task_heads: Arc<Mutex<BTreeMap<String, String>>>,
+    retry_patch: Arc<Mutex<Vec<u8>>>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -210,6 +211,8 @@ impl Fixture {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let task_heads = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
         let peer_heads = task_heads.clone();
+        let retry_patch = Arc::new(Mutex::new(PATCH.to_vec()));
+        let peer_patch = retry_patch.clone();
         let unavailable_on_old_base = Arc::new(AtomicBool::new(false));
         let retention_fault = Arc::new(AtomicU8::new(0));
         let pause_retain = Arc::new(Mutex::new(None));
@@ -247,14 +250,15 @@ impl Fixture {
                     "capabilities" => json!({"operations":["diff.patch"],
                         "limits":{"diff_patch_bytes":aq_delivery::diff_patch::MAX_PATCH_BYTES}}),
                     "diff.patch" => {
+                        let patch = peer_patch.lock().unwrap().clone();
                         assert_eq!(request["repository_id"], json!(repository));
                         assert_eq!(request["expected_binding_generation"], 1);
                         assert_eq!(params["base"], oid(OLD));
                         assert_eq!(params["target"], oid(MERGE));
                         json!({"format":aq_delivery::diff_patch::FORMAT,
-                            "base":oid(OLD),"target":oid(MERGE),"size":PATCH.len(),
-                            "sha256":aq_admission::Digest::of(PATCH),
-                            "patch":{"encoding":"base64","value":base64::engine::general_purpose::STANDARD.encode(PATCH)}})
+                            "base":oid(OLD),"target":oid(MERGE),"size":patch.len(),
+                            "sha256":aq_admission::Digest::of(&patch),
+                            "patch":{"encoding":"base64","value":base64::engine::general_purpose::STANDARD.encode(&patch)}})
                     }
                     "repo.observation" => {
                         assert_eq!(
@@ -412,6 +416,7 @@ impl Fixture {
             retain_entered,
             retain_resume,
             task_heads,
+            retry_patch,
             tasks: [graph_task, git_task],
         }
     }
@@ -1627,6 +1632,15 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
 
 #[tokio::test]
 async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
+    policy_hold_retry(false).await;
+}
+
+#[tokio::test]
+async fn oversized_policy_retry_is_visible_and_can_start_fresh_from_the_published_branch() {
+    policy_hold_retry(true).await;
+}
+
+async fn policy_hold_retry(oversized: bool) {
     let mut f = Fixture::new(true, false).await;
     super::holds::owner_actions(&mut f.case).await;
     let pool = f.case.env.env.pool.clone();
@@ -1642,6 +1656,10 @@ async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
         &crate::common::roles::execution(32768),
     )
     .await;
+    if oversized {
+        *f.retry_patch.lock().unwrap() = PATCH.repeat(200);
+    }
+    let expected_patch = f.retry_patch.lock().unwrap().clone();
     let first = f.offer().await;
     let first_binding = &first.offered.offer.binding;
     let predecessor = first_binding.attempt_id;
@@ -1730,9 +1748,102 @@ async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
         base64::engine::general_purpose::STANDARD
             .decode(plan["patch_base64"].as_str().unwrap())
             .unwrap(),
-        PATCH,
+        expected_patch,
     );
-    assert_eq!(plan["patch_sha256"], json!(aq_admission::Digest::of(PATCH)));
+    assert_eq!(
+        plan["patch_sha256"],
+        json!(aq_admission::Digest::of(&expected_patch))
+    );
+
+    if oversized {
+        use aq_playbook_domain::supervisor_digest::{self, Scope, Settings, WorkerScope};
+        let state = &f.case.env.env.state;
+        let budget = super::launches::startup_text(&f.case, &first).await.len() as u64 + 4096;
+        crate::common::roles::save(
+            &pool,
+            f.case.env.actor,
+            aq_profiles::roles::Kind::Execution,
+            "sandbox",
+            &crate::common::roles::execution(budget),
+        )
+        .await;
+        // This poll must refuse the patch. `poll_offered` would wait forever
+        // for an offer; wait only for this poll's assembly to finish instead.
+        let (status, body) = poll(&f.case).await;
+        assembled(&f.case).await;
+        assert_eq!(status, 200, "{body}");
+        let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+        else {
+            panic!("{body}")
+        };
+        assert!(page.offers.is_empty(), "{body}");
+        let readiness = super::holds::work(&f.case, task).await;
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        let reason = readiness["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reason| reason["code"] == "retry_patch_exceeds_budget")
+            .unwrap();
+        assert_eq!(reason["predecessor"], json!(predecessor));
+        assert!(reason["bytes"].as_u64().unwrap() > budget);
+        assert_eq!(reason["limit"], budget);
+        let settings = Settings {
+            limits: aq_role_settings::settings(&pool)
+                .await
+                .unwrap()
+                .supervisor_limits,
+            longest_merge_queue_wait_ms: 0,
+        };
+        let sources = supervisor_digest::store::gather(
+            &pool,
+            now,
+            &settings.limits,
+            WorkerScope {
+                projects: &state.config.projects,
+                offline_after_secs: state.config.workers.offline_after_secs,
+            },
+        )
+        .await
+        .unwrap();
+        let findings =
+            supervisor_digest::compose(Scope::Project(project), now, &settings, &sources);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.cause == "retry_patch_exceeds_budget"
+                    && finding.subject == task.to_string()),
+            "{findings:?}"
+        );
+        let (status, refusal) =
+            super::holds::retry_with(&f.case, Uuid::new_v4(), None, false).await;
+        assert_eq!(status, 422, "{refusal}");
+        assert!(refusal["message"].as_str().unwrap().contains("fresh=true"));
+        let operation = Uuid::new_v4();
+        let token = crate::common::supervisor::supervisor_token(state, &pool, Some(project)).await;
+        let request = json!({"operation_id":operation,"reason":"Use published branch",
+            "params":{"project_id":project,"task_id":task,"expected_version":"1","fresh":true}});
+        for _ in 0..2 {
+            let receipt =
+                super::holds::supervisor_command(&f.case, &token, "task.retry", &request).await;
+            assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+        }
+        assert!(f.refusal().await.is_none());
+        let second = f.offer().await;
+        assert_eq!(
+            f.grant(&second).await,
+            (OLD.into(), Some(MERGE.into()), true)
+        );
+        let startup = super::launches::startup_text(&f.case, &second).await;
+        assert!(!startup.contains("Retained retry input (JSON):"));
+        assert!(!startup.contains("patch_base64"));
+        let grant = super::handoff::granted(&mut f.case, &second).await;
+        let started = super::handoff::start(&f.case, &grant).await;
+        assert_eq!(started.binding, second.offered.offer.binding);
+        assert_ne!(started.binding.attempt_id, predecessor);
+        assert_eq!(f.operations("diff.patch").len(), 1);
+        return;
+    }
 
     *f.remote.lock().unwrap() = NEW;
     main_sync::record(
@@ -2064,4 +2175,34 @@ async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref()
     let offer = f.offer().await;
     assert_eq!(offer.offered.lifecycle_binding.task_id, task);
     assert_eq!(f.granted_base(&offer).await.as_deref(), Some(OLD));
+}
+
+#[test]
+fn retry_patch_refusal_matches_the_work_contract() {
+    let reason = aq_role_settings::refusals::OfferRefusal::RetryPatchExceedsBudget {
+        predecessor: Uuid::new_v4(),
+        bytes: 2048,
+        limit: 1024,
+    }
+    .shown(1000);
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(
+        aq_agent_api::check(
+            &schema,
+            &schema["components"]["schemas"]["HumanOfferRefusalReason"],
+            &reason,
+        ),
+        "{reason}"
+    );
+    let ready = aq_human_work::readiness(
+        Some("active"),
+        None,
+        [reason],
+        aq_human_work::TaskDependencies::new(vec![], true),
+    );
+    assert_eq!(ready["state"], "held");
+    assert_eq!(ready["reasons"][0]["code"], "retry_patch_exceeds_budget");
 }

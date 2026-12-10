@@ -376,6 +376,13 @@ pub(crate) async fn release_with_policy_input(
             "unpublished delivery hold changed".into(),
         ));
     }
+    if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::RETRY_PATCH_HOLD)
+        && super::policy_retry::retry_assessment(&mut tx, task, Assessment::Replace(locked.clone()))
+            .await?
+            != Assessment::Blocked(aq_machine_control::fresh::RETRY_PATCH_HOLD)
+    {
+        return Err(AppError::Conflict("retry patch hold changed".into()));
+    }
     if locked.predecessor != replacement.predecessor {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
     }
@@ -418,6 +425,10 @@ pub(crate) async fn release_with_policy_input(
             at,
         );
         recorded.await.map_err(internal)?;
+        if f.hold_code == aq_machine_control::fresh::RETRY_PATCH_HOLD {
+            sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND refusal->>'code'='retry_patch_exceeds_budget'")
+                .bind(task).execute(&mut *tx).await.map_err(db)?;
+        }
     }
     if let Some(operation) = owner_operation {
         aq_machine_control::owner_retry::released(

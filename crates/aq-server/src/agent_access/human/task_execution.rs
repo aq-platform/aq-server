@@ -66,6 +66,16 @@ async fn authorize(
         let assessment =
             replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
                 .await?;
+        let assessment = if crate::role_settings::tables(state) {
+            policy_retry::retry_assessment(
+                &mut *state.store.pool.acquire().await.map_err(crate::error::db)?,
+                task,
+                assessment,
+            )
+            .await?
+        } else {
+            assessment
+        };
         if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -555,6 +565,14 @@ async fn execute(
         let now = now(state)?;
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
+        if crate::role_settings::tables(state) {
+            assessment = policy_retry::retry_assessment(
+                &mut *state.store.pool.acquire().await.map_err(crate::error::db)?,
+                task,
+                assessment,
+            )
+            .await?;
+        }
         let held = assessment.blocked();
         if held == Some(replacement::OWNER_QUESTION_PENDING) {
             return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));

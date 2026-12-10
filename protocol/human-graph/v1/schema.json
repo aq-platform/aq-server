@@ -2641,6 +2641,19 @@
           {
             "type": "object",
             "properties": {
+              "code": { "const": "retry_patch_exceeds_budget" },
+              "predecessor": { "type": "string", "format": "uuid" },
+              "bytes": { "type": "integer", "minimum": 0 },
+              "limit": { "type": "integer", "minimum": 0 },
+              "message": { "type": "string", "maxLength": 4096 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "predecessor", "bytes", "limit", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
               "code": { "enum": ["startup_over_limit"] },
               "bytes": { "type": "integer", "minimum": 0 },
               "limit": { "type": "integer", "minimum": 0 },

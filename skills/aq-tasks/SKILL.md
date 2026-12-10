@@ -75,3 +75,14 @@ Use the worker result claim for assigned execution work as described in
 `aq task complete` applies only when no attempt holds the task. Task completion,
 retry after a settled attempt, and reopening a task that never had an attempt
 have different preconditions. Inspect each command's live help before use.
+
+## Recover an oversized retained retry patch
+
+For a ready task that is routed but receives no attempt, read `task.work` and
+its digest finding. `retry_patch_exceeds_budget` means retained retry input
+exceeds the configured startup budget. A supervisor can use `task.retry` with
+`fresh=true`, the current expected task version, and a reason to discard that
+input. The next attempt checks out the published task branch head (merging the
+current source as required), without applying the retained patch. Earlier
+results and retained evidence remain on record. Verify a new Started receipt.
+Alternatively, raise the startup budget in Settings and let admission try again.
