@@ -13,6 +13,15 @@ pub async fn with_endpoint<F: std::future::Future>(endpoint: String, future: F) 
 }
 
 pub(super) async fn validate(provider: &str, login: &[u8]) -> Result<(), ReloadError> {
+    // No read-only signed-in Google probe is qualified. The CLI owns refresh
+    // and provider validation; never send this login to the Gemini API route.
+    if provider == crate::antigravity::PROVIDER {
+        return if crate::antigravity::valid(login) {
+            Ok(())
+        } else {
+            Err(ReloadError::SourceInvalid)
+        };
+    }
     let endpoint = match provider {
         "openai" => "https://chatgpt.com/backend-api/wham/usage",
         "anthropic" => "https://api.anthropic.com/api/oauth/usage",

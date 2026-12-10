@@ -1,14 +1,16 @@
 //! Owner-started persistent sessions. Queue tasks and their authority are separate.
 mod api;
+pub use api::settings::ManualSlots;
 mod attempt;
 mod conversation;
 mod diagnostics;
-pub use diagnostics::held_slot as held_slot_diagnostics;
+pub use diagnostics::{held_slot as held_slot_diagnostics, recovery as receipt_recovery};
 mod history;
 mod host;
 pub mod intelligence;
 pub mod logins;
 mod management;
+pub mod settings_backend;
 mod stream;
 pub mod terminal_stream;
 

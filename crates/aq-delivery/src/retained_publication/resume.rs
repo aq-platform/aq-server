@@ -137,6 +137,18 @@ pub(super) async fn bound_dispatch(
     {
         return Ok(None);
     }
+    if !super::explicit_dispatch(db, identity.report_id).await?
+        && crate::result_guard::hold_if_protected(
+            db,
+            (identity.task_id, identity.attempt_id, identity.report_id),
+            Some((delivery, target)),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
     // The original aq-git request, under its own operation UUID and lease.
     let _ = delivery
         .branch_publish_from(

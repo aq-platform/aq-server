@@ -2,7 +2,7 @@
 //! Worker bearer credentials only. The batch route enrolls only catalog-derived
 //! sources for the caller's own attempts; workers never supply source policy.
 use super::*;
-use crate::{admin_api::ApiJson, authz::CurrentUser, error::AppError};
+use crate::{admission::telemetry::TelemetryJson as ApiJson, authz::CurrentUser, error::AppError};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -64,7 +64,7 @@ async fn transport_status(
     ))
 }
 pub fn admin_routes(mut state: AppState) -> Router<AppState> {
-    state.store = state.store.observation_view();
+    state.store = state.store.observation_read_view();
     Router::new()
         .route("/api/observations/sessions/{attempt}/events", get(events))
         .route("/api/observations/sessions/{attempt}/usage", get(usage))
@@ -96,11 +96,14 @@ impl From<Error> for AppError {
         match error {
             Error::Refused => Self::Forbidden("observation source is not admitted".into()),
             Error::Conflict => Self::Conflict("observation identity or cursor conflicts".into()),
-            Error::Capacity => Self::Maintenance("observation retention quota exhausted".into()),
-            Error::Limit(message) => Self::Maintenance(message),
+            Error::Capacity => {
+                Self::ObservationQuota("observation retention capacity exhausted".into())
+            }
+            Error::Limit(message) => Self::ObservationQuota(message),
             Error::Invalid => Self::BadRequest("invalid observation document".into()),
             Error::Authority(v) => v.into(),
-            Error::Database(_) => Self::Internal,
+            Error::Database(error) => crate::error::db(error),
+            Error::Authentication(error) => error,
         }
     }
 }
@@ -115,7 +118,8 @@ async fn batch(
         aq_admission_sandbox::sandbox::RunnerOperation::Observe,
         None,
     )
-    .await?;
+    .await
+    .map_err(|error| batch_refusal(None, "authentication", error))?;
     let Message::Batch(batch) = &packet.body.message else {
         return Err(crate::delegated_permits::runtime::refused());
     };
@@ -140,10 +144,51 @@ async fn batch(
     for attempt in attempts {
         // A limit refusal is reported as itself, not as "source not admitted".
         let enrolled = catalog::register_attempt(&state, attempt, Some(node.id())).await;
-        if let Err(limit @ Error::Limit(_)) = enrolled {
-            return Err(limit.into());
+        if let Err(error) = enrolled {
+            // Scope refusals stay per-source; unavailable infrastructure must
+            // leave this batch pending rather than acknowledging lost events.
+            if !matches!(
+                error,
+                Error::Limit(_)
+                    | Error::Capacity
+                    | Error::Database(_)
+                    | Error::Authority(authority::AuthorityError::Database(_))
+                    | Error::Authentication(_)
+            ) {
+                continue;
+            }
+            return Err(batch_refusal(
+                Some(node.id()),
+                "source_enrollment",
+                error.into(),
+            ));
         }
     }
-    let receipt = ingest_authenticated(&state, &node, &packet).await?;
+    let receipt = ingest_authenticated(&state, &node, &packet)
+        .await
+        .map_err(|error| batch_refusal(Some(node.id()), "batch_ingest", error.into()))?;
+    for source in &receipt.refused_sources {
+        tracing::warn!(node_id = %batch.node_id, boot_id = %batch.boot_id,
+            reason = ?source.reason, source_id = %source.source_id,
+            "telemetry source refused");
+    }
     Ok(no_store(receipt))
+}
+
+fn batch_refusal(worker: Option<Uuid>, gate: &'static str, error: AppError) -> AppError {
+    if error.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+        // Only server-owned quota/maintenance text is safe to log. Other errors
+        // are classified by code; never log credentials, packets or SQL errors.
+        let reason = match &error {
+            AppError::ObservationQuota(reason) | AppError::Maintenance(reason) => reason.as_str(),
+            AppError::Busy => "database contention or saturation",
+            _ => "temporarily unavailable",
+        };
+        tracing::warn!(
+            route = "/v1/worker/observations/batch", status = 503,
+            code = %error.to_api_error().error, gate, ?worker, reason,
+            "observation batch refused"
+        );
+    }
+    error
 }

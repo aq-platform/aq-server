@@ -97,6 +97,15 @@ const RESULT_PROFILE: QueryParam = opt(
     r#"{"enum":["recorded_native_v2","recorded_legacy_native_only"]}"#,
 );
 
+/// aq-supervisor-control panes.rs `PageQuery`.
+const SUPERVISOR_PANE: &[QueryParam] = &[
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":100,"default":25}"#,
+    ),
+    opt("cursor", CURSOR),
+];
+
 const TASK_GRAPH: &[QueryParam] = &[opt(
     "limit",
     r#"{"type":"integer","minimum":1,"maximum":63,"default":63}"#,
@@ -186,6 +195,10 @@ const RESULT_FEED: &[QueryParam] = &[
 const HUMAN_RESULTS: &[QueryParam] = &[
     RESULT_PROFILE,
     PROJECT,
+    opt(
+        "task_id",
+        r#"{"type":"string","format":"uuid","description":"Only this task's results, held or unsettled ones included"}"#,
+    ),
     opt(
         "after",
         r#"{"type":"string","format":"uuid","description":"The last result of the previous page"}"#,
@@ -357,7 +370,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
         // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
-        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}"
+        | "/v1/supervisor/receipt-recoveries/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -476,6 +490,9 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
         // aq-supervisor-control activity.rs::read
         "/api/supervisors/{id}/activity" => NONE,
+        // aq-supervisor-control panes.rs::inbox, ::actions (`PageQuery`); ::body, ::notes
+        "/api/supervisors/{id}/inbox" | "/api/supervisors/{id}/actions" => SUPERVISOR_PANE,
+        "/api/supervisors/{id}/inbox/{message_id}" | "/api/supervisors/{id}/notes" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect

@@ -8,7 +8,6 @@
 //! superseded by a newer request, and found again after a restart
 //! ([`stranded`]). At most one saved run per source is active (§4.5).
 pub mod builtin;
-#[cfg(feature = "playbook_calls")]
 mod calls;
 pub mod complete;
 pub mod config;
@@ -19,6 +18,7 @@ pub mod http;
 pub mod request;
 pub mod runs;
 pub mod save;
+pub mod settings_backend;
 pub mod source;
 pub mod store;
 pub mod view;

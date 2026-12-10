@@ -25,6 +25,46 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "conversation_id")],
     ))),
 
+    // The dashboard supervisor Inbox, Actions and Notes tabs (aq-supervisor-control
+    // `panes.rs`). Owner reads; the bridge refuses a project supervisor because
+    // the paths name no project.
+    read(
+        "supervisor.inbox",
+        "supervisor.control",
+        TargetRule::Own,
+        "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): sender, subject line, time and read state, without bodies; never marks mail read (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/inbox",
+        &[("id", "conversation_id")],
+    ))),
+    read(
+        "supervisor.inbox.body",
+        "supervisor.control",
+        TargetRule::Own,
+        "One message of a supervisor's mailbox with its body and attachments; never marks it read (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/inbox/{message_id}",
+        &[("id", "conversation_id")],
+    ))),
+    read(
+        "supervisor.actions",
+        "supervisor.control",
+        TargetRule::Own,
+        "Page the commands a supervisor issued, newest first: command, target, time and outcome (ok, refused, failed or running) (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/actions",
+        &[("id", "conversation_id")],
+    ))),
+    read(
+        "supervisor.notes",
+        "supervisor.control",
+        TargetRule::Own,
+        "A supervisor's notes: the latest copy of its notes.md, as one item, or none before it wrote any (global supervisor and owner)",
+    ).with_owner(Some(Route::get(
+        "/api/supervisors/{id}/notes",
+        &[("id", "conversation_id")],
+    ))),
+
     owner_write(
         "supervisor.nudge",
         "supervisor.control",
@@ -63,11 +103,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "supervisor.owner_escalate",
         op::MESSAGE_SEND,
-        "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+        "Ask the owner for a decision that is theirs, naming the project, the task, the exact decision and revision, your choices and your recommendation. A decision_id that is no open AQ decision records a question (as question.ask) whose answer reaches your inbox; the owner gets one AQ notification and a Discord prompt with the choices as buttons. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
         post_route(
             "/api/owner-escalations",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","decision_id","revision","decision","choices","recommended_choice"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"task_title":{"type":"string","minLength":1,"maxLength":120,"description":"Only with task_id"},"decision_id":{"type":"string","format":"uuid","description":"The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it"},"revision":{"type":"integer","minimum":1,"description":"The decision's revision; raise it when the decision or choices change"},"decision":{"type":"string","minLength":1,"maxLength":600,"description":"The exact decision needed"},"choices":{"type":"array","minItems":2,"maxItems":10,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200}},"recommended_choice":{"type":"string","minLength":1,"maxLength":200,"description":"One of choices"},"rationale":{"type":"string","minLength":1,"maxLength":300},"resolved":{"type":"boolean","default":false,"description":"true closes this decision revision once the owner answered"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","decision_id","revision","decision","choices","recommended_choice"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"task_title":{"type":"string","minLength":1,"maxLength":120,"description":"Only with task_id"},"decision_id":{"type":"string","format":"uuid","description":"The decision ID of an open AQ owner question or startup exception, with its current revision. For a new decision, your stable ID: AQ records it as a question with your choices. Either way the owner answers from Discord buttons, a reply or AQ"},"revision":{"type":"integer","minimum":1,"description":"The decision's revision; raise it when the decision or choices change"},"decision":{"type":"string","minLength":1,"maxLength":600,"description":"The exact decision needed"},"choices":{"type":"array","minItems":2,"maxItems":10,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200}},"recommended_choice":{"type":"string","minLength":1,"maxLength":200,"description":"One of choices"},"rationale":{"type":"string","minLength":1,"maxLength":300},"resolved":{"type":"boolean","default":false,"description":"true closes this decision revision once the owner answered"}}}"#,
         ),
     ),
     read(
@@ -80,13 +120,21 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/owner-escalations/{decision_id}/revisions/{revision}",
         &[],
     ))),
+    // A supervisor asks through the owner bridge (`supervisor_full_access`):
+    // the path names the project, so a project supervisor reaches only its
+    // own. The owner's answer reaches the asking supervisor's inbox.
     agent(
         mutation(
             "question.ask",
             op::QUESTION_ASK,
             TargetRule::Own,
-            "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
-        ),
+            "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show. A supervisor asks for a project (its own, for a project supervisor) with 2-10 choices and the one it recommends; the answer, a choice or the owner's free text, reaches its inbox",
+        )
+        .with_owner(Some(post_route(
+            "/api/projects/{id}/owner-questions",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","question","choices","recommended_choice"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The project the decision is about (a project supervisor's own)"},"operation_id":{"type":"string","format":"uuid","description":"Retry with the same ID to ask once"},"task_id":{"type":"string","format":"uuid","description":"The task the decision is about, if any"},"task_title":{"type":"string","minLength":1,"maxLength":120,"description":"Only with task_id"},"question":{"type":"string","minLength":1,"maxLength":600,"description":"The exact decision needed"},"choices":{"type":"array","minItems":2,"maxItems":10,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200},"description":"2-10 choices in display order; the owner may also answer in free text"},"recommended_choice":{"type":"string","minLength":1,"maxLength":200,"description":"One of choices"},"rationale":{"type":"string","minLength":1,"maxLength":300,"description":"Why you recommend it, briefly"}}}"#,
+        ))),
         Route::post(
             "/v1/agent/questions",
             Body::Versioned,

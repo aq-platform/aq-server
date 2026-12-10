@@ -128,6 +128,27 @@ pub struct Checks {
     /// The base branch's rules require a merge queue: a head behind its base
     /// needs no refresh, the queue merges it onto the base it builds.
     pub merge_queue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_progress: Option<CheckProgress>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckProgress {
+    pub passed: usize,
+    pub total: usize,
+    /// At least one required check actually reported a pending state.
+    pub running: bool,
+}
+
+#[derive(Default)]
+pub struct MergeObservation {
+    pub pull: Option<PullRequest>,
+    pub queue_entry: Option<QueueEntry>,
+    pub required_progress: Option<CheckProgress>,
+}
+
+pub struct QueueEntry {
+    pub position: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -304,6 +325,14 @@ pub trait GitHubAdapter: Send + Sync {
     }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
+    /// Whether the branch backs an open draft PR in this repository.
+    async fn branch_has_draft(
+        &self,
+        _repo: &GitHubRepository,
+        _head_branch: &str,
+    ) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Read a numbered PR and its merge metadata. Both branches must belong
     /// to this repository. Missing PRs and PRs from forks return `None`.
     async fn delivery_pull_request(
@@ -394,6 +423,20 @@ pub trait GitHubAdapter: Send + Sync {
         expected_base: &str,
         queue: QueueWait,
     ) -> GitHubResult<MergeOutcome>;
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_observed(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        method: MergeMethod,
+        expected_head_sha: &str,
+        expected_base: &str,
+        queue: QueueWait,
+        _observation: &mut MergeObservation,
+    ) -> GitHubResult<MergeOutcome> {
+        self.merge(repo, pr, method, expected_head_sha, expected_base, queue)
+            .await
+    }
     async fn close(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;
     /// Take the pull request out of its base branch's merge queue (GraphQL
     /// `dequeuePullRequest`). `false` when it had no queue entry, so nothing

@@ -9,8 +9,8 @@ use super::*;
 use crate::policy::{QueueRemoval, RemovalProvenance};
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id isMergeQueueEnabled mergeQueueEntry{state} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
-const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state enqueuedAt headCommit{oid}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id headRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{createdAt} ... on RemovedFromMergeQueueEvent{reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
+const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state position enqueuedAt headCommit{oid}}}}";
 const ENTRY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id merged mergeQueueEntry{state}}}}";
 const DEQUEUE: &str =
     "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{state}}}";
@@ -71,7 +71,8 @@ struct Repository {
 struct QueuedPull {
     id: String,
     is_merge_queue_enabled: bool,
-    merge_queue_entry: Option<Value>,
+    head_ref_oid: Option<String>,
+    merge_queue_entry: Option<QueueEntrySnapshot>,
     timeline_items: Timeline,
 }
 #[derive(Deserialize)]
@@ -106,13 +107,27 @@ struct Enqueued {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnqueuedEntry {
-    merge_queue_entry: Option<EnqueuedQueueEntry>,
+    merge_queue_entry: Option<QueueEntrySnapshot>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EnqueuedQueueEntry {
+struct QueueEntrySnapshot {
     enqueued_at: Option<DateTime<Utc>>,
     head_commit: Option<Commit>,
+    position: Option<i64>,
+}
+impl QueueEntrySnapshot {
+    fn at_head(&self, head: &str) -> Option<QueueEntry> {
+        self.head_commit
+            .as_ref()
+            .filter(|commit| commit.oid == head)?;
+        Some(QueueEntry {
+            position: self
+                .position
+                .filter(|position| *position > 0)
+                .map(|p| p as u64),
+        })
+    }
 }
 #[derive(Deserialize)]
 struct Commit {
@@ -202,7 +217,7 @@ impl Session<'_> {
             .map_err(|_| GitHubApiError::Protocol("merge group head is not an object id".into()))?;
         let required = self.required_checks(base).await?;
         let reported = self.reported_checks(group).await?;
-        let (_, failed) = checks::evaluate(&required, &reported);
+        let (_, failed, _) = checks::evaluate(&required, &reported);
         Ok((failed, Some(group.to_owned())))
     }
 }
@@ -214,6 +229,7 @@ impl MergeTarget<'_> {
         &self,
         s: &Session<'_>,
         pull: &WirePull,
+        observation: &mut MergeObservation,
     ) -> GitHubResult<Option<MergeOutcome>> {
         let variables =
             json!({"owner": self.repo.owner, "name": self.repo.name, "number": pull.number});
@@ -251,27 +267,36 @@ impl MergeTarget<'_> {
             (false, Since::Nothing) => {
                 let enqueue = json!({"id": queued.id, "head": self.head});
                 match s.graphql::<Enqueued>(ENQUEUE, enqueue).await {
-                    Ok(answer) => self.enqueued(answer),
+                    Ok(answer) => self.enqueued(answer, observation),
                     // For example a required check has not concluded on the
                     // head yet: that waits, any other refusal does not.
-                    Err(GitHubApiError::Invalid { message }) => self.refused(s, message).await,
+                    Err(GitHubApiError::Invalid { message }) => {
+                        self.refused(s, message, observation).await
+                    }
                     Err(e) => return Err(e),
                 }
             }
         };
+        if outcome == MergeOutcome::Queued
+            && queued.head_ref_oid.as_deref() == Some(self.head)
+            && let Some(entry) = queued.merge_queue_entry.as_ref()
+        {
+            observation.queue_entry = entry.at_head(self.head);
+        }
         Ok(Some(outcome))
     }
     /// GitHub's enqueue time for the entry it made at exactly the expected
     /// head; without one the entry is waited on but nothing is recorded.
-    fn enqueued(&self, answer: Enqueued) -> MergeOutcome {
+    fn enqueued(&self, answer: Enqueued, observation: &mut MergeObservation) -> MergeOutcome {
         let entry = answer
             .enqueue_pull_request
             .and_then(|e| e.merge_queue_entry);
-        match entry {
-            Some(EnqueuedQueueEntry {
-                enqueued_at: Some(at),
-                head_commit: Some(head),
-            }) if head.oid == self.head => MergeOutcome::Enqueued {
+        let Some(entry) = entry else {
+            return MergeOutcome::Queued;
+        };
+        observation.queue_entry = entry.at_head(self.head);
+        match entry.enqueued_at {
+            Some(at) if observation.queue_entry.is_some() => MergeOutcome::Enqueued {
                 enqueued_at_ms: at.timestamp_millis(),
             },
             _ => MergeOutcome::Queued,

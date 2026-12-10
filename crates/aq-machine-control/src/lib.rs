@@ -35,6 +35,7 @@ pub mod offer_assembly;
 pub mod owner_retry;
 pub mod platform_retry;
 pub mod recent;
+pub mod settings_backend;
 pub mod skip_memo;
 pub mod slots;
 

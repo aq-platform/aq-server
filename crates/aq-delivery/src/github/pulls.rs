@@ -9,8 +9,8 @@ use super::{
 use super::{log_excerpt, log_tail};
 use crate::policy::{
     BaseProtection, BranchDeletion, Checks, ChecksState, CommitComparison, CommitPullRequest,
-    GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal, Mergeability,
-    PullRequest, PullRequestState, QueueWait, TaskPullRequest,
+    GitHubAdapter, GitHubRepository, MergeMethod, MergeObservation, MergeOutcome, MergeRefusal,
+    Mergeability, PullRequest, PullRequestState, QueueEntry, QueueWait, TaskPullRequest,
 };
 use reqwest::Method;
 use serde::Deserialize;
@@ -55,6 +55,8 @@ struct WirePull {
     number: u64,
     html_url: String,
     state: String,
+    #[serde(default)]
+    draft: Option<bool>,
     #[serde(default)]
     merged: Option<bool>,
     #[serde(default)]
@@ -105,7 +107,7 @@ impl WirePull {
         })
     }
     fn mergeability(&self, state: PullRequestState) -> Mergeability {
-        if state != PullRequestState::Open {
+        if state != PullRequestState::Open || self.draft == Some(true) {
             return Mergeability::Blocked;
         }
         match (self.mergeable, self.mergeable_state.as_deref()) {
@@ -241,6 +243,57 @@ impl<'a> Session<'a> {
 
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
+    async fn branch_has_draft(
+        &self,
+        repo: &GitHubRepository,
+        head_branch: &str,
+    ) -> GitHubResult<bool> {
+        let head = short_branch(head_branch)?;
+        let head_filter = format!("{}:{head}", repo.owner);
+        let repository = format!("{}/{}", repo.owner, repo.name);
+        let s = Session::new(self, repo).await?;
+        let per_page = GITHUB_MAX_PER_PAGE.to_string();
+        for page in 1.. {
+            let page = page.to_string();
+            let pulls: Vec<WirePull> = s
+                .call(ApiRequest::new(Method::GET, "/pulls").query(&[
+                    ("state", "open"),
+                    ("head", &head_filter),
+                    ("per_page", &per_page),
+                    ("page", &page),
+                ]))
+                .await?;
+            for pull in &pulls {
+                if pull.head.name != head || pull.state != "open" {
+                    return Err(GitHubApiError::Protocol(
+                        "unexpected task branch pull request".into(),
+                    ));
+                }
+                if pull
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|head| !head.full_name.eq_ignore_ascii_case(&repository))
+                {
+                    continue;
+                }
+                match pull.draft {
+                    Some(true) => return Ok(true),
+                    Some(false) => {}
+                    None => {
+                        return Err(GitHubApiError::Protocol(
+                            "pull request without draft state".into(),
+                        ));
+                    }
+                }
+            }
+            if pulls.len() < GITHUB_MAX_PER_PAGE {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     async fn default_branch_checks(
         &self,
         repo: &GitHubRepository,
@@ -256,7 +309,7 @@ impl GitHubAdapter for GitHubApp {
             .ok_or_else(|| GitHubApiError::Protocol("branch without a head".into()))?;
         commit_sha(head)?;
         let reported = s.reported_checks(head).await?;
-        let (state, failing) = checks::evaluate(&BTreeMap::new(), &reported);
+        let (state, failing, _) = checks::evaluate(&BTreeMap::new(), &reported);
         Ok(crate::default_branch_checks::HeadChecks {
             head: head.to_owned(),
             state,
@@ -486,7 +539,7 @@ impl GitHubAdapter for GitHubApp {
             requirements.entry(name.clone()).or_default();
         }
         let reported = s.reported_checks(head_sha).await?;
-        let (state, failed) = checks::evaluate(&requirements, &reported);
+        let (state, failed, required_progress) = checks::evaluate(&requirements, &reported);
         let state = checks::unblocked(state, requirements.is_empty(), &pull_request);
         Ok(Checks {
             state,
@@ -494,6 +547,7 @@ impl GitHubAdapter for GitHubApp {
             required: requirements.into_keys().collect(),
             pull_request,
             merge_queue,
+            required_progress,
         })
     }
 
@@ -560,6 +614,28 @@ impl GitHubAdapter for GitHubApp {
         expected_base: &str,
         queue: QueueWait,
     ) -> GitHubResult<MergeOutcome> {
+        self.merge_observed(
+            repo,
+            pr,
+            method,
+            expected_head_sha,
+            expected_base,
+            queue,
+            &mut MergeObservation::default(),
+        )
+        .await
+    }
+
+    async fn merge_observed(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        method: MergeMethod,
+        expected_head_sha: &str,
+        expected_base: &str,
+        queue: QueueWait,
+        observation: &mut MergeObservation,
+    ) -> GitHubResult<MergeOutcome> {
         let expected = commit_sha(expected_head_sha)?;
         let s = Session::new(self, repo).await?;
         merge::MergeTarget {
@@ -568,7 +644,7 @@ impl GitHubAdapter for GitHubApp {
             base: expected_base,
             queue,
         }
-        .merge(&s, pr, method)
+        .merge(&s, pr, method, observation)
         .await
     }
 

@@ -100,7 +100,6 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [features]
-playbook_calls = ["aq-playbook-authoring/playbook_calls", "aq-playbook-host/playbook_calls"]
 default = ["supervisor_full_access"]
 # Spec 0017 (sandbox environments per project and per task), off by default.
 project_environments = ["aq-agent-grants/project_environments", "aq-playbook-authoring/project_environments", "aq-playbook-domain/project_environments", "aq-command-registry/project_environments", "aq-environments/project_environments", "aq-human-work/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments", "aq-profiles/project_environments", "aq-selection/project_environments"]
@@ -118,7 +117,7 @@ tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 nix = { workspace = true, features = ["signal", "process"] }
 aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
-aq-server = { path = ".", features = ["test-support"] }
+aq-server = { path = ".", default-features = false, features = ["test-support"] }
 http-body-util.workspace = true
 rsa.workspace = true
 tempfile.workspace = true
