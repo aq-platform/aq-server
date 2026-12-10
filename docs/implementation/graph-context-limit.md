@@ -1,9 +1,10 @@
 # Graph Context limit
 
-`settings.profiles.limits.show` includes `limits.graph.context_relationship_limit`.
+`settings.get global.store_limits.graph.context_relationship_limit` reads the limit and revision.
 Its default is 200, the Context maximum in the pinned Graph API specification.
-`settings.profiles.limits.set` replaces the limits object at its current revision;
-keep the other fields from show and change `graph.context_relationship_limit`.
+`settings.set` changes `global.store_limits.graph.context_relationship_limit` at its
+current string `expected_revision`, with the new integer `value` and a fresh outer
+`operation_id`.
 Values outside 1 through 200 are rejected. Older stored limits use the default.
 Human work/graph reads and production scheduling Context reads use this value on
 each request, so changes require no restart. Explicit bounded adapter reads may
