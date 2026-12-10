@@ -6,7 +6,7 @@
 //!
 //! "Held" has one definition, the `task_holds_current` view: the task view ([`current`]) and the
 //! swarm read ([`counts`]) both read it. A hold is cleared when the task gets a new attempt or
-//! its claim is released (owner gates survive ordinary releases since migration 0261), and when
+//! its claim is released (owner gates survive ordinary releases since migration 0262), and when
 //! AQ observes the task closed or retired in Graph ([`clear_closed`] from the task view, [`sweep`]).
 use crate::Error;
 use chrono::{DateTime, Utc};
@@ -14,10 +14,10 @@ use sqlx::{Connection, PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// First format with owner gates independent of the attempt's claim.
-pub const OWNER_HOLDS_FORMAT: u32 = 261;
+pub const OWNER_HOLDS_FORMAT: u32 = 262;
 
 /// Holds whose release requires an explicit owner or delivery command. Keep in sync with
-/// migration 0261's claim-release predicate; transient recovery holds still clear normally.
+/// migration 0262's claim-release predicate; transient recovery holds still clear normally.
 pub const OWNER_GATED_TASK_HOLDS: [&str; 10] = [
     "lineage_retry_budget_exhausted",
     "lineage_cost_budget_exhausted",

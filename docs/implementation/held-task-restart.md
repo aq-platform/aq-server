@@ -70,7 +70,7 @@ lineage could therefore be treated as new work. `hold_observation`'s
 `recovery_running` is the replacement attempt's session, not a separate recovery
 owner; preventing that new attempt prevents that recovery session too.
 
-Migration 0261 preserves owner gates on ordinary claim release and refuses new
+Migration 0262 preserves owner gates on ordinary claim release and refuses new
 attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
 owner-gated delivery decisions after claim release, before a scheduling hold has
 been projected. Historical `hold_expired` abandonments do not count as explicit
@@ -116,7 +116,7 @@ stayed under `/tmp`.
 | Command | Outcome |
 | --- | --- |
 | `cargo fmt --all --check` | Passed on the final source. |
-| `python3 scripts/migration_catalog.py` | Passed; contiguous catalog through 261. |
+| `python3 scripts/migration_catalog.py` | Passed; contiguous catalog through 261 (before this retry). |
 | `python3 scripts/build-budget.py` | Passed ceiling checks: 74 test binaries, aq-server 138914 library lines against 150000. Main comparison unavailable. |
 | `python3 scripts/renumber-migrations.py --check` | Unavailable: no Git repository / origin/main history. |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed on final source. An earlier redundant-dereference diagnostic was corrected. |
@@ -138,3 +138,59 @@ sources; their database assertions still require CI. No real worker process ran.
 Full CI and the prior guardian EAGAIN failure remain unverified. Git fetch/merge,
 renumbering against main and comparative line-budget checks were unavailable;
 this workspace has no Git metadata and `/aq/main` is absent.
+
+## Migration collision retry (2026-12-10)
+
+This sandbox has no Git metadata and no `/aq/main` copy. The GitHub compare
+API supplied the upstream diff from retained `8566f7e4` to owner-cited merge
+`af6bc159`; `git apply --check /tmp/aq-merged-main.diff` passed, then that diff
+was applied without changing its contents. The startup main `1ee8817a` ends at
+migration 0260; `af6bc159` includes #671's
+`0261_observation_attempt_usage.sql`. Both revisions were checked using the
+GitHub contents API rather than assuming the startup main included #671.
+
+The hold migration is now `0262_authoritative_owner_holds.sql`, its state-format
+update is 262, and `aq_machine_control::holds::OWNER_HOLDS_FORMAT` is 262.
+The existing renumbering module's `rewriter`, `rewrite_lines`, and `apply_changes`
+functions performed these edits; its Git-dependent CLI cannot run here. The
+upstream observation migration retains its original format 261. No hold-guard
+semantics were changed in this retry.
+
+Current retry checks (superseding the earlier local-verification table):
+
+- `python3 scripts/migration_catalog.py`: passed, 262 contiguous migrations.
+- `cargo fmt --all --check`: passed after upstream integration and renumbering.
+- `python3 scripts/build-budget.py`: passed ceilings (74 integration binaries,
+  139305 aq-server library lines); comparison to origin/main unavailable.
+- `python3 scripts/renumber-migrations.py --check`: exit 2, no Git metadata.
+- `AQ_RECOVERY_EVIDENCE_DIR=/tmp/aq-recovery-evidence scripts/recovery-smoke`:
+  exit 1, missing `docker`; no matrix cases ran.
+
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`:
+  passed, 7 tests.
+- `git apply --reverse --check /tmp/aq-merged-main.diff`: passed; the integrated
+  upstream patch remains unchanged. All 261 upstream migration files also match
+  their GitHub contents-API blob hashes for `af6bc159`.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`:
+  passed.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`:
+  passed.
+- `cargo test -p aq-machine-control --locked --lib holds::`: 6 passed.
+- `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::`:
+  11 passed, including `no_held_task_is_returned_to_an_agent_across_a_restart`.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::`:
+  compiled; 2 passed, 78 failed at missing `DATABASE_URL`, 1 ignored.
+
+- `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release`:
+  compiled; 1 failed at missing `DATABASE_URL`, before assertions.
+- `cargo test -p aq-server --locked --test it_playbook an_owner_gated_hold_survives_restarts_and_never_returns_its_task`:
+  compiled; 1 failed at missing `DATABASE_URL`, before assertions.
+- `cargo test -p aq-server --locked --test it_profiled stopped_dispositions::`:
+  compiled; 1 passed, 9 failed at missing `DATABASE_URL`.
+
+- `cargo test -p aq-server --locked --test it_schema task_holds_migration::`:
+  compiled; 2 failed at missing `DATABASE_URL`, before assertions.
+
+PostgreSQL and `DATABASE_URL` remain unavailable. No commits, pushes, queue
+changes, or result-client submission were made in the sandbox.
