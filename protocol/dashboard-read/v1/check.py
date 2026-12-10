@@ -59,8 +59,22 @@ overview = json.loads((root / "fixtures" / "overview-nonempty.json").read_text()
 jsonschema.validate(overview, schema)
 assert any(i["kind"] == "decision" and i["since"] is None and i["action"] is None
            for i in overview["data"]["attention"])
-assert any(i["kind"] == "failed" and i["subject"]["revision"].startswith("sha256:")
+# Owner decision 2026-12-09: the list holds what the owner answers. An open
+# question names its project, task, text, choices and recommended choice.
+assert any(i["kind"] == "question" and i["project"] and i["question"]["task_id"]
+           and i["question"]["recommended_choice"] in i["question"]["choices"]
+           and i["action"]["kind"] == "question.answer"
            for i in overview["data"]["attention"])
+UNLISTED = {"blocked", "failed", "uncertain_operation", "worker_offline", "internal_work"}
+assert not any(i["kind"] in UNLISTED for i in overview["data"]["attention"])
+assert overview["data"]["counts"]["needs_you"]["value"] == len(overview["data"]["attention"])
+assert any(s["source"] == "questions" and s["coverage"]["state"] == "complete"
+           for s in overview["data"]["sources"])
+assert not any(s["coverage"].get("reason") == "question_owner_not_mounted"
+               for s in overview["data"]["sources"])
+invalid = deepcopy(overview)
+next(i for i in invalid["data"]["attention"] if i["kind"] == "question")["question"]["extra"] = 1
+assert not jsonschema.Draft202012Validator(schema).is_valid(invalid)
 for revision in ("0", "01", "x", "a" * 64, "sha256:" + "G" * 64):
     invalid = deepcopy(overview)
     invalid["data"]["attention"][0]["subject"]["revision"] = revision
@@ -71,19 +85,19 @@ assert not jsonschema.Draft202012Validator(schema).is_valid(invalid)
 bootstrap = json.loads((root / "fixtures" / "bootstrap.json").read_text())
 bootstrap["data"]["principal"]["authorization_revision"] = "sha256:" + "a" * 64
 assert not jsonschema.Draft202012Validator(schema).is_valid(bootstrap)
-print("Owner overview, null transition time, reference digest pins and strict numeric revisions checked")
+print("Owner overview, open questions, null transition time, reference digest pins and strict numeric revisions checked")
 
 # View All: the attention page carries the overview's entries, in order, with the
-# overview's per-source coverage; only informational entries are clearable.
+# overview's per-source coverage; nothing listed is clearable any more.
 attention = json.loads((root / "fixtures" / "attention-nonempty.json").read_text())
 jsonschema.validate(attention, schema)
 items = attention["data"]["items"]
 assert attention["data"]["total"]["value"] == len(items) and not attention["data"]["has_more"]
-assert all(i.get("dismissible", False) == (i["kind"] == "failed") for i in items)
+assert not any(i.get("dismissible", False) or i["kind"] in UNLISTED for i in items)
 invalid = deepcopy(attention)
 invalid["data"]["extra"] = True
 assert not jsonschema.Draft202012Validator(schema).is_valid(invalid)
-print("Attention page fixture, clearable entries and invalid fields checked")
+print("Attention page fixture, listed kinds and invalid fields checked")
 
 search = json.loads((root / "fixtures" / "search.json").read_text())
 jsonschema.validate(search, schema)

@@ -34,32 +34,6 @@
         },
         "observation": null,
         "project": null,
-        "source": "questions",
-        "total": {
-          "accuracy": "unknown",
-          "value": null
-        }
-      },
-      {
-        "coverage": {
-          "reason": "owner_unavailable",
-          "state": "unknown"
-        },
-        "observation": null,
-        "project": null,
-        "source": "blocked_tasks",
-        "total": {
-          "accuracy": "unknown",
-          "value": null
-        }
-      },
-      {
-        "coverage": {
-          "reason": "owner_unavailable",
-          "state": "unknown"
-        },
-        "observation": null,
-        "project": null,
         "source": "attempts",
         "total": {
           "accuracy": "unknown",
@@ -103,6 +77,19 @@
           "label": "Synthetic authority fixture"
         },
         "source": "reviews",
+        "total": {
+          "accuracy": "unknown",
+          "value": null
+        }
+      },
+      {
+        "coverage": {
+          "reason": "owner_unavailable",
+          "state": "unknown"
+        },
+        "observation": null,
+        "project": null,
+        "source": "questions",
         "total": {
           "accuracy": "unknown",
           "value": null
