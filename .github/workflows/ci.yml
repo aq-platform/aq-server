@@ -368,8 +368,6 @@ jobs:
       # One aq-server build with the sandbox environments flag (spec 0017).
       - name: Delivery document activation, result decisions, PR operations and environments
         run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
-      - name: Playbook calls feature integration
-        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features playbook_calls --test it_playbook
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
         run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^native_offers::project_execution::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'

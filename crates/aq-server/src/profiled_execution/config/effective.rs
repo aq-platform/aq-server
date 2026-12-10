@@ -11,7 +11,7 @@ use aq_research::project_execution as stored;
 
 #[cfg(feature = "research_loops")]
 pub(crate) fn tables(_state: &AppState) -> bool {
-    const PROJECT_EXECUTION_FORMAT: u32 = 261;
+    const PROJECT_EXECUTION_FORMAT: u32 = 262;
     #[cfg(feature = "test-support")]
     if let Some(format) = _state.store.fixture_profile {
         return format >= PROJECT_EXECUTION_FORMAT;

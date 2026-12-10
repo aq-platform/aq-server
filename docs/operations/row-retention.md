@@ -35,6 +35,7 @@ The predicates live beside the queries in
 | `observation_attempt_projections` | Last record and settled-task age exceed 14 days; attempt fenced; no event or canonical call head still needs the aggregate. |
 | `observation_projections` | Last record exceeds 14 days; a retained source identifies an eligible fenced owner; no lineage event or canonical call head remains. |
 | `observation_sources`, `observation_source_revocations`, `observation_source_releases` | Never deleted. A source is released (one `observation_source_releases` row) when its attempt ends: it stops counting against the node's source limit (Settings, `observation-limits`), and its batches are accepted for the final drain grace only. Its events stay until the rows above remove them. |
+| `observation_attempt_usage` | Never deleted. Each node's retained event count and byte charge split by attempt (migration 0261). Ingest adds under the node lock; the event and packet deletes above subtract what they remove. |
 | `agent_graph_outbox` | Both `delivered` and `notification_observed` have been observed complete for seven days; original task is eligible for seven days. An independent notification consumer can therefore delay collection. |
 | `playbook_outbox` | `engine_accepted` **and** `fanout_complete` observed for seven days. All consumers are done, and each producer dedupes on its own source row. The playbook drive also deletes these rows on a rolling basis (`[playbooks.retention]`, B1b); there is no namespace counter to return any more. |
 | `profiled_presence_operations` (the worker heartbeat log) | Rolling, not by age: each node keeps its newest `[workers.heartbeat_log] keep` operations (default 256) and one sweep deletes at most `delete_batch` older ones (default 4096, above what 250 nodes add between sweeps), on the same 10-minute tick (`aq_row_retention::presence_operations`, migration 0127). Never deleted: an operation a head row names (the node's accepted inventory, each lease's latest report) and a receipt that has not expired. A repeat of a deleted operation id finds no receipt, is judged as a new report and is refused by the sequence the node snapshot or the lease head keeps. UPDATE and an ordinary DELETE are still refused by the trigger. |
@@ -92,3 +93,42 @@ aq test docs/implementation/D1a-checks/run_cargo.py -q
 The existing AQ pytest subprocess wrapper supplies the test semaphore, two Cargo
 build jobs and two Rust test threads. Tests use fake task state and explicit
 clock values, with no sleeps, large writes or external services.
+
+## Node observation quota
+
+The node limits in Settings (`observation-limits`: `max_events_per_node`,
+`max_retained_bytes_per_node`, `max_sources_per_node`) are consumed and
+released as follows (`aq_row_retention::observation_quota`):
+
+- **Consumed** by ingest: each accepted batch adds its events and byte charge
+  to the node's retained totals (`observation_nodes.event_count`,
+  `retained_bytes`) and to its attempts' shares (`observation_attempt_usage`;
+  a packet's bytes go to its attempt when it has exactly one). Enrolling a
+  source adds its size to the node's bytes and counts against the source limit.
+- **Released at attempt end**: when an attempt's source on the node is released
+  (`observation_source_releases`, written by the stall sweep, by enrollment,
+  and by an ingest whose batch would otherwise pass a limit), the attempt's
+  share stops counting. Its history stays readable. A node whose quota is full
+  of ended attempts' history therefore recovers on its next batch, without an
+  operator raising the limit. Before 0261 the event count only went down when
+  the deletes above ran (task completed and settled for 14 days), so a busy
+  node stayed refused (`observation_quota_exhausted`) indefinitely.
+- **Returned by row retention**: the deletes above subtract from the totals and
+  from the attempt's share.
+- **Not reset by a worker boot**: a new boot keeps the node's history and the
+  quota it uses.
+
+Mixed-attempt packets, source enrollment bytes and packets charged before
+0261 count until row retention returns them. `worker.list` (`/api/workers`)
+shows each node's `observation_quota`: `used` (what admission counts),
+`retained` and `limit` for events and bytes, live sources, and `next_release`
+(the live attempt whose end releases the most).
+
+The 404 POSTs to an unmatched route seen alongside the quota refusals
+(platform.diagnostics, 2026-12-10, about every 100-200 s, worker unknown) are
+not traced to aq-worker telemetry here. The server mounts all three worker
+telemetry routes (`/v1/worker/observations/batch`, `/vm-time` and
+`/transport`, `crates/aq-server/src/lib.rs` worker router). The aq-worker
+client is not in this repository, and the fallback (`not_found`) authenticates
+no one, so a 404 carries no node identity. Attributing them needs the worker's
+request log or a node identity on 404 diagnostics (follow-up).
