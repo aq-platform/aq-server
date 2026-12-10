@@ -32,7 +32,8 @@ enum RunStart {
     /// An owner or supervisor action (retry, fresh start, limit override or
     /// stopped disposition) released the predecessor before this launch.
     Authorized,
-    /// Delivery or settlement returned the predecessor's result for rework
+    /// Delivery or settlement returned the predecessor's result for rework,
+    /// or the replacement owner released a failed execution,
     /// and the replacement started without an action of its own: the run
     /// carries whatever authorized the predecessor.
     Recovered(Uuid),
@@ -46,6 +47,9 @@ enum RunStart {
 /// `work.return` (for example after `checks_failed`) and settlement rework
 /// replace the attempt without an action, and the lineage stays authorized
 /// by the action that started it (task 0890c907-cb15-4970-91bc-20261210e151).
+/// Execution recovery instead records `profiled_replacement_releases`, even
+/// when no result reached settlement. That release also carries the lineage's
+/// authorization; it does not supply a new owner action or reset its budget.
 /// A chain with no owner or supervisor action anywhere is held, including
 /// a recovery of the scheduler's first attempt. Read launch and action
 /// history so results retained by older servers get the same check.
@@ -99,11 +103,15 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            ) OR EXISTS(
              SELECT 1 FROM profiled_stopped_dispositions s WHERE s.task_id=$1 AND s.attempt_id=pr.attempt_id
                AND (s.receipt->>'recorded_at_ms')::bigint < l.offer_expires_at_ms
-           )), EXISTS(
+           )), (EXISTS(
              SELECT 1 FROM profiled_auto_settlements s
              WHERE s.attempt_id=pr.attempt_id AND s.disposition='rework_required'
                AND s.updated_at_ms < l.offer_expires_at_ms
-           )
+           ) OR EXISTS(
+             SELECT 1 FROM profiled_replacement_releases r
+             WHERE r.attempt_id=pr.attempt_id AND r.task_id=$1
+               AND r.recorded_at_ms < l.offer_expires_at_ms
+           ))
            FROM lineage JOIN profiled_launches l USING(attempt_id)
            JOIN execution_attempts a USING(attempt_id)
            LEFT JOIN LATERAL (
