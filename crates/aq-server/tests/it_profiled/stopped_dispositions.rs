@@ -596,6 +596,12 @@ async fn expiry_ready(f: &Fixture, attempt: Uuid) {
         .bind(json!({"kind":"quiescent","receipt":{"id":"effects","version":"1",
             "digest":aq_admission::Digest::of(b"settled effects")}}))
         .execute(&f.db.pool().await).await.unwrap();
+    assert!(
+        aq_playbook_domain::delivery_decisions::stopped_hold_expires(
+            expiry_facts(f, attempt).await
+        ),
+        "the baseline must be expirable before adding the protective fact"
+    );
 }
 
 async fn expiry_facts(f: &Fixture, attempt: Uuid) -> Value {
@@ -660,6 +666,7 @@ async fn hold_expiry_preserves_recorded_results_with_held_or_no_auto_settlement(
                 .bind(report).bind(attempt).bind(reason).execute(&mut *tx).await.unwrap();
         }
         tx.commit().await.unwrap();
+        assert_eq!(expiry_facts(&f, attempt).await["has_result"], true);
         assert_expiry_preserves(&f, attempt).await;
     }
 }
@@ -738,5 +745,6 @@ async fn hold_expiry_preserves_a_pending_owner_decision_without_a_result() {
         .bind(f.selection.lineage.project_id).bind(f.selection.lineage.workspace_id)
         .bind(f.selection.lineage.task_id).bind((common::profiled::NOW + 86_400_000) as i64)
         .bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+    assert_eq!(expiry_facts(&f, attempt).await["owner_decision"], true);
     assert_expiry_preserves(&f, attempt).await;
 }
