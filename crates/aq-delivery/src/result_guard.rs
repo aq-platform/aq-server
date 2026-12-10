@@ -27,6 +27,14 @@ pub(crate) async fn owner_draft(
 /// A wait handoff continues the same run. Every other successor needs an
 /// actual owner retry or fresh start of its predecessor. Read launch and
 /// action history so results retained by older servers get the same check.
+///
+/// The predecessor is the attempt the launch's own selection decision
+/// replaced (`inputs.replacement.predecessor_attempt_id`), as the owner or
+/// supervisor `task.retry` intent names it. Without that record it is the
+/// task's previous launch that was not a never-granted offer: an offer that
+/// expired unclaimed between the retry's release and the replacement is not
+/// what the retry released, and the B4 history skips it too
+/// (task 0890c907-cb15-4970-91bc-20261210e032).
 async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "WITH RECURSIVE lineage(attempt_id) AS (
@@ -56,9 +64,16 @@ async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            FROM lineage JOIN profiled_launches l USING(attempt_id)
            JOIN execution_attempts a USING(attempt_id)
            LEFT JOIN LATERAL (
-             SELECT p.attempt_id FROM execution_attempts p JOIN profiled_launches pl USING(attempt_id)
-             WHERE p.task_id=a.task_id AND (pl.offer_expires_at_ms,p.attempt_id)<(l.offer_expires_at_ms,a.attempt_id)
-             ORDER BY pl.offer_expires_at_ms DESC,p.attempt_id DESC LIMIT 1
+             SELECT COALESCE((
+               SELECT r.attempt_id FROM intelligence_decisions d JOIN execution_attempts r
+                 ON r.attempt_id=(d.decision#>>'{inputs,replacement,predecessor_attempt_id}')::uuid
+               WHERE d.decision_id=l.decision_id AND r.task_id=a.task_id AND r.attempt_id<>a.attempt_id
+             ),(
+               SELECT p.attempt_id FROM execution_attempts p JOIN profiled_launches pl USING(attempt_id)
+               WHERE p.task_id=a.task_id AND (pl.offer_expires_at_ms,p.attempt_id)<(l.offer_expires_at_ms,a.attempt_id)
+                 AND (p.holds_task OR NOT profiled_never_granted_valid(p.attempt_id))
+               ORDER BY pl.offer_expires_at_ms DESC,p.attempt_id DESC LIMIT 1
+             )) AS attempt_id
            ) pr ON TRUE
            WHERE a.task_id=$1 AND NOT EXISTS(
              SELECT 1 FROM hibernation_suspensions h WHERE h.handoff_attempt_id=a.attempt_id

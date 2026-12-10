@@ -187,6 +187,10 @@ const HUMAN_RESULTS: &[QueryParam] = &[
     RESULT_PROFILE,
     PROJECT,
     opt(
+        "task_id",
+        r#"{"type":"string","format":"uuid","description":"Only this task's results, held or unsettled ones included"}"#,
+    ),
+    opt(
         "after",
         r#"{"type":"string","format":"uuid","description":"The last result of the previous page"}"#,
     ),
