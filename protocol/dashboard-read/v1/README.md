@@ -355,8 +355,12 @@ revision: <decision_revision>}`, the question's `project`, the question text as
 (a choice question's option labels in order, else the choices of a supervisor's
 `supervisor.owner_escalate` of that revision, else empty) and
 `recommended_choice` (the escalating supervisor's recommendation, else null).
+`task_id` is omitted when the question is about no task (a supervisor may ask
+without naming one, 2026-12-10); a client must not require it.
 The `questions` source reports the coverage of this read: at most 100 open
-questions of the listed projects, oldest asked first. Answering the question
+questions of the listed projects, oldest asked first. A question row the server
+cannot read is left out, and the source is then partial with reason
+`unreadable_questions_skipped`. Answering the question
 removes the entry and lowers `needs_you` by one.
 
 `GET /api/v1/attention[?scope=…&kind=…&limit=1..100&cursor=…]` returns the
