@@ -9,6 +9,11 @@ pub(super) struct Receiver {
 impl Receiver {
     pub(super) fn from_headers(headers: &HeaderMap) -> Result<Self> {
         let invalid = || bad("Invalid worker receiver advertisement");
+        for name in ["x-aq-receiver-id", "x-aq-receiver-version"] {
+            if headers.get_all(name).iter().nth(1).is_some() {
+                return Err(invalid());
+            }
+        }
         let id = match headers.get("x-aq-receiver-id") {
             None => "legacy",
             Some(v) if v == "hosted" => "hosted",

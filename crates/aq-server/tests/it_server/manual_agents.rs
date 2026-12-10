@@ -1850,6 +1850,27 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
                 .0,
             StatusCode::OK
         );
+        for (header, value) in [
+            ("x-aq-receiver-id", "local_diagnosis"),
+            ("x-aq-receiver-version", "1"),
+        ] {
+            let response = worker
+                .clone()
+                .oneshot(
+                    Request::post("/v1/worker/diagnostics")
+                        .header("authorization", format!("Bearer {}", f.credential))
+                        .header("content-type", "application/json")
+                        .header("x-aq-receiver-id", "hosted")
+                        .header("x-aq-receiver-version", "2")
+                        .header("x-aq-receiver-features", kind)
+                        .header(header, value)
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{header}");
+        }
         assert_eq!(local(json!({})).await, empty);
         assert_eq!(hosted("sandbox_startup_v1", json!({})).await, empty);
         assert_eq!(

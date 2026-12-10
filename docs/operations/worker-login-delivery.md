@@ -200,7 +200,8 @@ requires the matching feature. An ineligible poll returns HTTP 200 with
 polls. Dispatch binds the operation to the receiver ID. An unclaimed job
 or receipt from another node or receiver returns HTTP 404 on the owner-job
 receipt path. A changed receipt from the assigned receiver returns HTTP 409.
-A malformed receiver advertisement returns HTTP 400.
+A malformed receiver advertisement, including a repeated receiver ID or
+version header, returns HTTP 400.
 The feed exposes the assigned `receiver_id` and preserves the submitted report,
 including distinct `unsupported` and `identity_mismatch` outcomes.
 
