@@ -305,6 +305,12 @@ metadata bytes, base commit, binding generation, whether a launch links it,
 whether a live owner holds it, its central Git journal status
 (`operation.show`) and an `action`.
 
+When offer assembly ends without a launch link, AQ releases the export under
+the assembly's owner lock and returns its staging reservation. Housekeeping
+also releases pending and verified exports without a link or live owner once
+the configured orphan age elapses. The `settled_operations` field lists up to
+64 recent release receipts, including the release time, actor and zero charge.
+
 For an export whose action is `reconcile`, invoke `source.export.reconcile`
 with `project_id` and `operation_id`. The Server takes the operation's owner
 lock without waiting and replays the original `artifact.export` under the same
