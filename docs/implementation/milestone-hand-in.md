@@ -174,3 +174,75 @@ focused Rust cases that do not need a database passed. The PostgreSQL hand-in
 case failed at fixture setup; database feature suites, HTTP authorization,
 Docker/Graph integration, CodeScene and merge-group CI were not verified here.
 The external delivery-document rule still needs applying by the installation.
+
+## Work response contract repair (2026-12-10)
+
+The retained tree already contains the exact milestone `work.read` admission
+repair above. A second defect remained: the human Work endpoint always emits
+`milestone` and `capture_policy`, but `HumanWork` in `human-graph-1` declares
+neither and disallows additional properties. Ordinary tasks therefore also
+produce invalid Work responses. The environment and result-fact tests named
+in the failed feature-on run validate these responses in shared helpers
+(`native_offers::holds::work` and
+`auto_settlement56::playbook::result_facts::work_reasons`).
+
+The repair publishes both optional Work fields, preserving older response
+examples, and reuses the existing results-feedback capture policy definitions
+verbatim. A deterministic regression in the existing `it_dashboard` binary
+covers ordinary tasks, summary-only milestones, image/video requirements,
+and rejection of malformed nested policies. It also checks equality with
+the results-feedback policy definitions to prevent the two contracts drifting.
+
+The linked GitHub job page requires sign-in to view logs; the AQ task comment
+provides failing test names but no assertion traces. This diagnosis is based
+on the retained source and local regression, not a claim to have read those
+traces. The sandbox has no PostgreSQL executables or `DATABASE_URL`, only
+UID 0 mapped, no Git metadata, and no `/aq/main`. Database feature suites and
+comparison/rebase against current main remain unavailable. Publication and
+requeueing PR #666 belong to the runner; no commit or push was attempted.
+
+Checks for this repair (Rust builds use
+`export CARGO_TARGET_DIR=/tmp/aq-target`):
+
+- `cargo test -p aq-server --locked --features project_environments --test it_dashboard human_work::work_schema_accepts_milestone_capture_policy -- --exact`:
+  before the schema fix, exit 101, one failure on the ordinary task response;
+  after the fix, exit 0, one passed. The latter also checks summary-only,
+  image/video and malformed-policy cases, and shared definition equality.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_environments::host12_is_catalog_2_5_0_and_serves_the_delivery_record -- --exact`:
+  exit 0, one passed on the retained admission repair.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_10_0 -- --exact`:
+  exit 0, one passed.
+- `cargo test -p aq-playbook-authoring --lib --locked --features project_environments builtin::`:
+  exit 0, 12 passed, including the milestone fact contract.
+- `cargo test -p aq-server --locked --features project_environments --test it_profiled profiled_results::results_feedback::milestones::`:
+  exit 101, three passed (scoping, codecs/Settings, startup); one failed at
+  fixture setup (`DATABASE_URL` unset), so PostgreSQL attachment and evidence
+  behavior remain unverified. Policy set/clear and HTTP authorization also
+  remain unverified against PostgreSQL.
+- `cargo fmt --all --check`: exit 0.
+- `python3 scripts/migration_catalog.py`: exit 0, 261 contiguous migrations.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py`:
+  exit 0, two passed.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`:
+  exit 0, seven passed.
+- `python3 scripts/build-budget.py`: exit 0, ceilings pass (74 integration
+  binaries, 139803 aq-server library lines); main comparison unavailable.
+- `python3 scripts/renumber-migrations.py --check`: exit 2, no Git repository.
+- `cargo nextest --version`: exit 101, nextest unavailable. The full matching
+  feature-on CI command could not run here; its database-dependent failures
+  have not been classified as flaky or claimed resolved by a full rerun.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`:
+  exit 0, no warnings.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`:
+  exit 0, no warnings.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`:
+  exit 0, no warnings.
+- `cargo test -p aq-server --locked --features project_environments --test it_dashboard human_work::work_and_history_examples_match_the_schema -- --exact`:
+  exit 0, one passed; older Work and history responses remain valid.
+
+Reviewed the final diff: only the human Work schema, its README, one regression
+in the existing dashboard test binary and this evidence note changed in this
+repair. The retained Settings and both skill updates remain in place. No
+timing-sensitive test or integration binary was added. No generated Python
+cache or Cargo output remains in the worktree. The installation's external
+delivery-document rule described above is still pending.
