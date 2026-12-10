@@ -41,7 +41,7 @@ impl Asker {
     }
 }
 
-/// Whether this store has supervisor questions (migration 255).
+/// Whether this store has supervisor questions (migration 256).
 pub(super) fn supported(state: &AppState) -> bool {
     #[cfg(feature = "test-support")]
     {

@@ -61,7 +61,7 @@ project and task (if given) must be the decision's, and its `revision` must be
 the decision's current open revision (`1` for both kinds today). Otherwise the
 escalation is refused with `409 notification_conflict`. A retry of a recorded
 escalation replays, even after the owner answered. An ID that is not an AQ
-decision becomes a supervisor question first (migration 255): AQ records it
+decision becomes a supervisor question first (migration 256): AQ records it
 with the escalation's choices and recommendation at that ID and revision, then
 escalates it as an open question. A supervisor's `question.ask` takes the same
 path. So every escalation gets a prompt with buttons; there is no
