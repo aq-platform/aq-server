@@ -334,6 +334,9 @@ fn profiled_class(path: &str) -> Option<Class> {
 }
 
 fn busy(path: &str, message: &str) -> Response {
+    if path == "/v1/worker/observations/batch" {
+        tracing::warn!(route = %path, status = 503, code = "overloaded", gate = "request_admission", worker = "unauthenticated", reason = message, "observation batch refused");
+    }
     tracing::warn!(%path, "request refused with 503: {message}");
     let mut response = if matches!(
         path,

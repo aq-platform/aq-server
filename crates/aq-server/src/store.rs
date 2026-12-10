@@ -319,6 +319,7 @@ pub struct Store {
     pub(crate) fixture_profile: Option<u32>,
     pub(crate) pool: PgPool,
     control_pool: PgPool,
+    pub(crate) offer_export_owners: std::sync::Arc<tokio::sync::Semaphore>,
     renewal_pool: PgPool,
     presence_pool: PgPool,
     pub(crate) notification_pool: PgPool,
@@ -598,6 +599,12 @@ impl Store {
             notification_pool,
             pool,
             control_pool,
+            // Each export owner holds one control connection while its assembler
+            // uses other connections for reads and publication.
+            offer_export_owners: tokio::sync::Semaphore::new(
+                (limits.control_connections / 2).max(1),
+            )
+            .into(),
             renewal_pool,
             presence_pool,
             admission: crate::admission::Admission::new(&aq_machine_control::limits::current())

@@ -96,8 +96,10 @@ impl From<Error> for AppError {
         match error {
             Error::Refused => Self::Forbidden("observation source is not admitted".into()),
             Error::Conflict => Self::Conflict("observation identity or cursor conflicts".into()),
-            Error::Capacity => Self::Maintenance("observation retention quota exhausted".into()),
-            Error::Limit(message) => Self::Maintenance(message),
+            Error::Capacity => {
+                Self::ObservationQuota("observation retention capacity exhausted".into())
+            }
+            Error::Limit(message) => Self::ObservationQuota(message),
             Error::Invalid => Self::BadRequest("invalid observation document".into()),
             Error::Authority(v) => v.into(),
             Error::Database(_) => Self::Internal,
@@ -115,7 +117,8 @@ async fn batch(
         aq_admission_sandbox::sandbox::RunnerOperation::Observe,
         None,
     )
-    .await?;
+    .await
+    .map_err(|error| batch_refusal(None, "authentication", error))?;
     let Message::Batch(batch) = &packet.body.message else {
         return Err(crate::delegated_permits::runtime::refused());
     };
@@ -141,9 +144,33 @@ async fn batch(
         // A limit refusal is reported as itself, not as "source not admitted".
         let enrolled = catalog::register_attempt(&state, attempt, Some(node.id())).await;
         if let Err(limit @ Error::Limit(_)) = enrolled {
-            return Err(limit.into());
+            return Err(batch_refusal(
+                Some(node.id()),
+                "source_enrollment",
+                limit.into(),
+            ));
         }
     }
-    let receipt = ingest_authenticated(&state, &node, &packet).await?;
+    let receipt = ingest_authenticated(&state, &node, &packet)
+        .await
+        .map_err(|error| batch_refusal(Some(node.id()), "batch_ingest", error.into()))?;
     Ok(no_store(receipt))
+}
+
+fn batch_refusal(worker: Option<Uuid>, gate: &'static str, error: AppError) -> AppError {
+    if error.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+        // Only server-owned quota/maintenance text is safe to log. Other errors
+        // are classified by code; never log credentials, packets or SQL errors.
+        let reason = match &error {
+            AppError::ObservationQuota(reason) | AppError::Maintenance(reason) => reason.as_str(),
+            AppError::Busy => "database contention or saturation",
+            _ => "temporarily unavailable",
+        };
+        tracing::warn!(
+            route = "/v1/worker/observations/batch", status = 503,
+            code = %error.to_api_error().error, gate, ?worker, reason,
+            "observation batch refused"
+        );
+    }
+    error
 }

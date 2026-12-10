@@ -65,6 +65,13 @@ pub fn issue_for_selection_from(
             material.bytes(),
         )?;
     }
+    if selection.choice.harness == "antigravity"
+        && credential.kind == aq_selection::CredentialKind::SubscriptionLogin
+        && (registry.config.material_store.is_none()
+            || !aq_login_store::antigravity::valid(material.bytes()))
+    {
+        return Err(MaterialError::Scope);
+    }
     let lease = MaterialLease {
         schema_version: 1,
         lease_id,
