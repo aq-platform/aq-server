@@ -123,3 +123,12 @@ Mixed-attempt packets, source enrollment bytes and packets charged before
 shows each node's `observation_quota`: `used` (what admission counts),
 `retained` and `limit` for events and bytes, live sources, and `next_release`
 (the live attempt whose end releases the most).
+
+The 404 POSTs to an unmatched route seen alongside the quota refusals
+(platform.diagnostics, 2026-12-10, about every 100-200 s, worker unknown) are
+not traced to aq-worker telemetry here. The server mounts all three worker
+telemetry routes (`/v1/worker/observations/batch`, `/vm-time` and
+`/transport`, `crates/aq-server/src/lib.rs` worker router). The aq-worker
+client is not in this repository, and the fallback (`not_found`) authenticates
+no one, so a 404 carries no node identity. Attributing them needs the worker's
+request log or a node identity on 404 diagnostics (follow-up).

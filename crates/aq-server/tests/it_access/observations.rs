@@ -2556,8 +2556,9 @@ mod state_limits_and_release {
         send(&f, vec![progress(&s, 2)]).await.unwrap();
         let next = successor(&mut f, &s).await;
         send(&f, vec![progress(&next, 3)]).await.unwrap();
+        let (state, node_id) = (f.state.clone(), f.node.node_id);
         let read = || async {
-            let response = aq_server::build_admin_router(f.state.clone())
+            let response = aq_server::build_admin_router(state.clone())
                 .oneshot(
                     Request::get("/api/workers")
                         .header("x-aq-dev-email", "owner@localhost")
@@ -2573,7 +2574,7 @@ mod state_limits_and_release {
             rows.as_array()
                 .unwrap()
                 .iter()
-                .find(|row| row["id"] == json!(f.node.node_id))
+                .find(|row| row["id"] == json!(node_id))
                 .unwrap()["observation_quota"]
                 .clone()
         };
