@@ -176,12 +176,19 @@ optional fields use their defaults.
 The stored entry takes effect immediately. Set `enabled` to `false` to disable
 execution even if the vault entry is enabled. The manual launch picker and
 new manual launches also use the effective entry. The vault still supplies
-runtime qualifications. Enabled entries require terminal protection. The
-Settings value `limits.profiled_projects`, available through
-`settings.profiles.limits.show` and `settings.profiles.limits.set`, defaults to
-128 and accepts values from 1 through 128. Each project counts once across
-both sources, including disabled entries. A lower limit restricts new
-entries and future vault revisions.
+runtime qualifications. Enabled entries require terminal protection.
+`profiled_projects` in the `global.store_limits` Settings value defaults to
+128 and accepts values from 1 through 128. Read and write that value with
+`settings.get` and `settings.set`. Each project counts once across both
+sources, including disabled entries. A lower limit restricts new entries
+and future vault revisions.
+
+The vault configuration digest identifies the installed revision during startup
+and admission. It covers the revision, runtime qualifications, vault project
+entries, and definition references. Vault-backed policy artifacts keep that
+same digest and revision. A stored entry has its own digest and revision, so
+adding or editing it leaves other projects' existing policy artifacts valid.
+Retrying the same entry preserves its revision.
 
 Per-project instructions go in the binding's `role_notes` (Markdown per role
 id, added after the role's prompt), not in a role.

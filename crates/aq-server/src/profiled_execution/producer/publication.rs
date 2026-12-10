@@ -8,7 +8,10 @@ use crate::{
     source_retention::profiled_base::{RetentionObservation, VerifiedExport},
     worker_api::AuthenticatedNode,
 };
-use aq_profiled_state::{git_author::*, replacement_sql::repins_retained};
+use aq_profiled_state::{
+    git_author::*,
+    replacement_sql::{OWNER_QUESTION_PENDING, pending_owner_question, repins_retained},
+};
 use aq_role_settings::refusals::SourceFailure;
 use aq_selection::ExecutionTarget;
 
@@ -19,7 +22,7 @@ pub(super) enum Outcome {
     Published(Box<OfferDelivery>),
     Unavailable,
     NeedsGitAuthor,
-    WorkspaceBlocked(&'static str),
+    TaskBlocked(&'static str),
 }
 
 pub(super) async fn publish(
@@ -111,6 +114,13 @@ pub(super) async fn publish(
     } else if task_held {
         return Err(refused("task already held"));
     }
+    if pending_owner_question(&mut tx, built.spec.task.task_id, None)
+        .await
+        .map_err(|_| AppError::Internal)?
+        .is_some()
+    {
+        return Ok(Outcome::TaskBlocked(OWNER_QUESTION_PENDING));
+    }
     crate::intelligence::resolver::fence_for_offer(state, &mut tx, &built.decision)
         .await
         .map_err(|error| match error {
@@ -200,17 +210,15 @@ pub(super) async fn publish(
             .await
             .map_err(db)?
         {
-            return Ok(Outcome::WorkspaceBlocked(needs::PENDING));
+            return Ok(Outcome::TaskBlocked(needs::PENDING));
         }
     }
     let scope = crate::task_workspace_resume::scope(&mut tx, project, task).await?;
     if let Some(reason) = scope.blocker(true) {
-        return Ok(Outcome::WorkspaceBlocked(reason));
+        return Ok(Outcome::TaskBlocked(reason));
     }
     if scope.evidence != built.workspace.evidence {
-        return Ok(Outcome::WorkspaceBlocked(
-            crate::task_workspace_resume::CHANGED,
-        ));
+        return Ok(Outcome::TaskBlocked(crate::task_workspace_resume::CHANGED));
     }
     // Confirmation can land during assembly. Fence it inside publication
     // before recording a task or slot claim.

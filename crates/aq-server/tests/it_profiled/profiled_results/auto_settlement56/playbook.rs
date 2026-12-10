@@ -222,6 +222,144 @@ async fn work_return_retries_a_contended_settlement_for_the_same_result() {
 }
 
 #[tokio::test]
+async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held() {
+    use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
+    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+
+    let env = auto_env("not_required", axum::http::StatusCode::OK).await;
+    let pool = env.f.db.pool().await;
+    let prior = Uuid::new_v4();
+    let attempt = env.report.binding.attempt_id;
+    let report = env.report.report_id;
+    let task = env.f.selection.lineage.task_id;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state,holds_task)
+        SELECT $2,task_id,node_id,$3,$4,kind,state,false FROM execution_attempts WHERE attempt_id=$1")
+        .bind(attempt).bind(prior).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO profiled_launches
+        SELECT (jsonb_populate_record(NULL::profiled_launches,to_jsonb(l)||
+            jsonb_build_object('attempt_id',$2::uuid,'offer_expires_at_ms',l.offer_expires_at_ms-1))).*
+        FROM profiled_launches l WHERE l.attempt_id=$1")
+        .bind(attempt).bind(prior).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
+    let mut db = pool.acquire().await.unwrap();
+    let (held, reason) = aq_playbook_domain::delivery_store::result_wait(&mut db, attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((held, reason.as_deref()), (report, Some(ACTORLESS_LINEAGE)));
+
+    // A held draft still blocks a return after the PR becomes ready or the
+    // forge is unavailable. Only an owner action can clear its protection.
+    sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
+        .bind(report)
+        .bind(OWNER_DRAFT)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    drop(db);
+    for reason in ["checks_failed", "merge_conflict", HOLD_EXPIRED] {
+        assert_eq!(send_back(&env, reason).await, Settled::Stale);
+    }
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let reworked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='rework_required')",
+    ).bind(report).fetch_one(&pool).await.unwrap();
+    assert_eq!(attempts, 2);
+    assert!(!reworked);
+    assert!(env.holds_task().await);
+}
+
+/// Task 0890c907-cb15-4970-91bc-20261210e032: a supervisor's `task.retry`
+/// (it runs under its approving owner) released the cancelled attempt; an
+/// offer published after the release expired unclaimed, and the next offer
+/// replaced the released attempt. The guard read the unclaimed offer as the predecessor and held the
+/// replacement's result as `actorless_lineage`. The replacement's selection
+/// decision names the attempt it replaced, and the retry released that one.
+#[tokio::test]
+async fn a_replacement_of_an_attempt_a_recorded_retry_released_is_not_held_actorless() {
+    use aq_delivery::result_guard::ACTORLESS_LINEAGE;
+
+    let env = auto_env("not_required", axum::http::StatusCode::OK).await;
+    let pool = env.f.db.pool().await;
+    let (released, unclaimed) = (Uuid::new_v4(), Uuid::new_v4());
+    let attempt = env.report.binding.attempt_id;
+    let report = env.report.report_id;
+    let task = env.f.selection.lineage.task_id;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Launch order: the released attempt, the unclaimed offer, the replacement.
+    for (prior, before) in [(released, 2_i64), (unclaimed, 1)] {
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state,holds_task)
+            SELECT $2,task_id,node_id,$3,$4,kind,state,false FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt).bind(prior).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO profiled_launches
+            SELECT (jsonb_populate_record(NULL::profiled_launches,to_jsonb(l)||
+                jsonb_build_object('attempt_id',$2::uuid,'offer_expires_at_ms',l.offer_expires_at_ms-$3))).*
+            FROM profiled_launches l WHERE l.attempt_id=$1")
+            .bind(attempt).bind(prior).bind(before).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE intelligence_decisions d SET decision=d.decision||jsonb_build_object('inputs',
+           COALESCE(d.decision->'inputs','{}')||jsonb_build_object('replacement',
+             jsonb_build_object('predecessor_attempt_id',$2::text)))
+         FROM profiled_launches l WHERE l.attempt_id=$1 AND d.decision_id=l.decision_id",
+    )
+    .bind(attempt)
+    .bind(released)
+    .execute(&mut *tx)
+    .await
+    .map(|done| assert_eq!(done.rows_affected(), 1))
+    .unwrap();
+    // The retry's receipt: its intent names the released attempt.
+    let operation = Uuid::new_v4();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    sqlx::query("INSERT INTO dashboard_operations(
+        operation_id,principal_id,owner_id,kind,scope,request_digest,disposition,response,created_at,updated_at)
+        VALUES($1,$2,$2,'task.retry','{}',$3,'confirmed',
+            jsonb_build_object('operation_id',$1::text,'request_digest',$3::text,'disposition','confirmed','scope','{}'::jsonb),
+            to_timestamp(1),to_timestamp(1))")
+        .bind(operation).bind(env.f.actor).bind(digest).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO owner_task_retry_intents(
+        operation_id,project_id,project_revision,task_id,predecessor,request,next_check_at,released_at)
+        VALUES($1,$2,1,$3,$4,'{}',to_timestamp(1),to_timestamp(1))")
+        .bind(operation).bind(env.f.selection.lineage.project_id).bind(task).bind(released)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(send_back(&env, "policy").await, Settled::Returned);
+    let reason: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
+    )
+    .bind(report)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_ne!(reason.flatten().as_deref(), Some(ACTORLESS_LINEAGE));
+    assert_eq!(
+        settlement_row(&env.f, report).await.0,
+        "rework_required",
+        "the result was returned, not held"
+    );
+}
+
+#[tokio::test]
 async fn work_return_reworks_the_result_once_and_leaves_the_claim_to_the_replacement() {
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     assert_eq!(

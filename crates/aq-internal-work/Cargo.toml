@@ -13,6 +13,8 @@ aq-intelligence-config = { path = "../aq-intelligence-config" }
 aq-role-settings = { path = "../aq-role-settings" }
 aq-profiles = { path = "../aq-profiles" }
 aq-selection = { path = "../aq-selection" }
+aq-settings = { path = "../aq-settings" }
+async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

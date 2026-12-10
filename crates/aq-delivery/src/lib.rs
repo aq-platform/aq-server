@@ -32,6 +32,7 @@ pub mod publication_evidence;
 pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
+pub mod result_guard;
 pub mod result_patch;
 pub mod result_work;
 pub mod retained_publication;
@@ -41,9 +42,9 @@ pub mod source_checks;
 pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
-    BaseProtection, BranchDeletion, Checks, CommitPullRequest, GitHubRepository, MergeMethod,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueRemoval,
-    QueueWait, RemovalProvenance, TaskPullRequest,
+    BaseProtection, BranchDeletion, CheckProgress, Checks, CommitPullRequest, GitHubRepository,
+    MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
+    PullRequestState, QueueEntry, QueueRemoval, QueueWait, RemovalProvenance, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,

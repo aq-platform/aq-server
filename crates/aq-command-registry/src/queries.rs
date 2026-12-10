@@ -187,6 +187,10 @@ const HUMAN_RESULTS: &[QueryParam] = &[
     RESULT_PROFILE,
     PROJECT,
     opt(
+        "task_id",
+        r#"{"type":"string","format":"uuid","description":"Only this task's results, held or unsettled ones included"}"#,
+    ),
+    opt(
         "after",
         r#"{"type":"string","format":"uuid","description":"The last result of the previous page"}"#,
     ),
@@ -357,7 +361,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
         // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
-        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}"
+        | "/v1/supervisor/receipt-recoveries/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail

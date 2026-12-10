@@ -92,6 +92,130 @@ async fn opening() -> Recovery {
     }
 }
 
+impl Recovery {
+    // Simulate a retained result already in storage when the host starts. The
+    // fixtures use immutable launch and retry rows, with no policy-era fields.
+    async fn prior_launch(&self, hold_expired: bool, owner_retry: bool) {
+        let previous = Uuid::new_v4();
+        let attempt = self.original.attempt_id;
+        let pool = self.h.pool().await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state,holds_task)
+            SELECT $2,task_id,node_id,$3,$4,kind,state,false FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt).bind(previous).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO profiled_launches
+            SELECT (jsonb_populate_record(NULL::profiled_launches,to_jsonb(l)||
+                jsonb_build_object('attempt_id',$2::uuid,'offer_expires_at_ms',l.offer_expires_at_ms-1))).*
+            FROM profiled_launches l WHERE l.attempt_id=$1")
+            .bind(attempt).bind(previous).execute(&mut *tx).await.unwrap();
+        if hold_expired {
+            sqlx::query("INSERT INTO profiled_auto_settlements(
+                report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms)
+                VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','hold_expired',
+                    '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1,1)")
+                .bind(Uuid::new_v4()).bind(previous).execute(&mut *tx).await.unwrap();
+        }
+        if owner_retry {
+            let prior = Pending {
+                attempt_id: previous,
+                ..self.original
+            };
+            self.h.record_owner_retry(&mut tx, &prior).await;
+        }
+        tx.commit().await.unwrap();
+    }
+
+    async fn assert_protected_hold(&self, reason: &str) {
+        for _ in 0..40 {
+            self.driver.quantum().await.unwrap();
+            if self
+                .publications()
+                .await
+                .iter()
+                .any(|p| p.status == "refused")
+            {
+                break;
+            }
+        }
+        assert_eq!(self.task_read().await["hold_reason"], reason);
+        assert!(self.dispatched(self.original.result_id).await.is_empty());
+        assert!(self.pushes().is_empty());
+        assert!(self.settled().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn owner_draft_holds_an_actorless_result_until_explicit_publication() {
+    use aq_delivery::retained_publication;
+    let r = opening().await;
+    r.prior_launch(true, false).await;
+    *r.fake.owner_draft.lock().unwrap() = true;
+    r.assert_protected_hold(aq_delivery::result_guard::OWNER_DRAFT)
+        .await;
+
+    let pool = r.h.pool().await;
+    let report = r.original.result_id;
+    let revision: String =
+        sqlx::query_scalar("SELECT report_digest FROM profiled_result_reports WHERE report_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let identity = retained_publication::identity(
+        &pool,
+        r.original.project_id,
+        report,
+        &revision,
+        Uuid::from_u128(1),
+    )
+    .await
+    .unwrap();
+    let receipt =
+        retained_publication::authorize_redispatch(&pool, &identity, Uuid::new_v4(), r.h.f.actor)
+            .await
+            .unwrap();
+    assert_eq!(receipt["hold_cleared"], true);
+    assert_ne!(
+        r.task_read().await["hold_reason"],
+        aq_delivery::result_guard::OWNER_DRAFT
+    );
+    let publication = r.until_published(report).await;
+    assert_eq!(r.dispatched(report).await, [publication.operation]);
+    assert_eq!(r.pushes().len(), 1);
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_unattributed_retry_is_held_on_a_ready_pr() {
+    let r = opening().await;
+    r.prior_launch(false, false).await;
+    r.assert_protected_hold(aq_delivery::result_guard::ACTORLESS_LINEAGE)
+        .await;
+    r.driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_started_retry_publishes_on_a_ready_pr() {
+    let r = opening().await;
+    r.prior_launch(true, true).await;
+    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,updated_at_ms)
+        VALUES($1,7,'https://example.test/pr/7','open','mergeable','none',$2)")
+        .bind(r.task).bind(r.h.clock())
+        .execute(&r.h.pool().await).await.unwrap();
+    let publication = r.until_published(r.original.result_id).await;
+    assert_eq!(
+        r.dispatched(r.original.result_id).await,
+        [publication.operation]
+    );
+    assert_eq!(r.pushes().len(), 1);
+    r.driver.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_ordinary_delivery_reads_publishes_and_settles_after_restart() {
     let mut r = opening().await;

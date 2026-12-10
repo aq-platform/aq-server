@@ -15,17 +15,25 @@ const CLOCK_SKEW_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Target {
-    machine_id: String,
-    node_id: Uuid,
-    boot_id: Uuid,
-    slot: u32,
-    expected_attempt_id: Uuid,
-    expected_generation: u64,
+pub(super) struct Target {
+    pub(super) machine_id: String,
+    pub(super) node_id: Uuid,
+    pub(super) boot_id: Uuid,
+    pub(super) slot: u32,
+    pub(super) expected_attempt_id: Uuid,
+    pub(super) expected_generation: u64,
+}
+
+/// Why the hold is checked: receipt recovery also accepts an assignment the
+/// server already recorded as stopped and released, whose slot may be reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Diagnosis,
+    ReceiptRecovery,
 }
 
 impl Target {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         aq_machine_control::valid_machine_key(&self.machine_id)
             && !self.node_id.is_nil()
             && !self.boot_id.is_nil()
@@ -36,7 +44,7 @@ impl Target {
 
     /// Project scope comes from the immutable launch, including the slot's
     /// stored assignment. The supervisor never supplies a project claim.
-    async fn project(&self, conn: &mut PgConnection) -> Result<Option<Uuid>> {
+    pub(super) async fn project(&self, conn: &mut PgConnection) -> Result<Option<Uuid>> {
         Ok(sqlx::query_scalar::<_, Option<Uuid>>(
             "SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid
              FROM profiled_launches l JOIN execution_attempt_slots s USING(attempt_id)
@@ -55,12 +63,13 @@ impl Target {
         .flatten())
     }
 
-    async fn current_hold(
+    pub(super) async fn current_hold(
         &self,
         conn: &mut PgConnection,
         expected_boot: Option<Uuid>,
         received_available: bool,
         at: i64,
+        purpose: Purpose,
     ) -> Result<Hold> {
         if let Err(error) = crate::logins::live(conn, self.node_id).await {
             return if error.0 == StatusCode::FORBIDDEN {
@@ -88,6 +97,23 @@ impl Target {
         let Some(report) = observation.report.filter(|r| r.boot_id == boot) else {
             return Ok(Hold::Missing("fresh_slot_report_missing"));
         };
+        // A stopped assignment can still own its task after its physical slot
+        // has been reused. The worker verifies the original sealed journal.
+        if purpose == Purpose::ReceiptRecovery {
+            let archived: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM execution_attempts a
+                 JOIN profiled_stopped_receipts s USING(attempt_id,node_id)
+                 JOIN execution_attempt_compute c USING(attempt_id)
+                 WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.holds_task AND c.released)",
+            )
+            .bind(self.expected_attempt_id)
+            .bind(self.node_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if archived {
+                return Ok(Hold::Present { boot, since: None });
+            }
+        }
         let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
             if self.boot_id != boot {
                 return Ok(Hold::Missing("stale_boot"));
@@ -170,7 +196,7 @@ pub struct Request {
     target: Target,
 }
 
-enum Hold {
+pub(super) enum Hold {
     Present { boot: Uuid, since: Option<i64> },
     Missing(&'static str),
 }
@@ -233,6 +259,7 @@ impl Job {
                     self.receiver_boot,
                     self.result.is_some() && self.hold_since.is_none(),
                     at,
+                    Purpose::Diagnosis,
                 )
                 .await?
             {
@@ -292,7 +319,7 @@ impl Job {
     }
 }
 
-fn require_project(scope: Option<Uuid>, project: Option<Uuid>) -> Result<()> {
+pub(super) fn require_project(scope: Option<Uuid>, project: Option<Uuid>) -> Result<()> {
     if scope.is_some() && scope != project {
         return Err(Error(
             StatusCode::FORBIDDEN,
@@ -332,11 +359,13 @@ pub async fn request(
         Err(Error(StatusCode::NOT_FOUND, _)) => {}
         Err(error) => return Err(error),
     }
-    let legacy: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1)")
-            .bind(req.operation_id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let legacy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1
+             UNION ALL SELECT 1 FROM worker_receipt_recoveries WHERE operation_id=$1)",
+    )
+    .bind(req.operation_id)
+    .fetch_one(&mut *conn)
+    .await?;
     if legacy {
         return Err(conflict(
             "Operation was used for a different worker request",
@@ -354,13 +383,15 @@ pub async fn request(
     let hold = if project.is_none() {
         Hold::Missing("assignment_mismatch")
     } else {
-        req.target.current_hold(conn, None, false, at).await?
+        req.target
+            .current_hold(conn, None, false, at, Purpose::Diagnosis)
+            .await?
     };
     let (receiver_boot, hold_since, reason) = match hold {
         Hold::Present { boot, since } => (
             Some(boot),
             since,
-            receiver_unavailable(conn, node, boot, at).await?,
+            receiver_unavailable(conn, node, boot, at, KIND).await?,
         ),
         Hold::Missing(reason) => (None, None, Some(reason)),
     };
@@ -412,21 +443,27 @@ pub async fn request(
         .await
 }
 
-async fn receiver_unavailable(
+/// Whether the node's receiver was seen recently, runs `kind` and confirmed `boot`.
+pub(super) async fn receiver_unavailable(
     conn: &mut PgConnection,
     node: Uuid,
     boot: Uuid,
     at: i64,
+    kind: &str,
 ) -> Result<Option<&'static str>> {
-    let receiver: Option<(i64, i32, Option<Uuid>)> = sqlx::query_as(
-        "SELECT seen_at_ms,version,held_slot_boot_id FROM worker_diagnostic_receivers WHERE node_id=$1",
+    let receiver: Option<(i64, i32, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT seen_at_ms,version,held_slot_boot_id,COALESCE(features ? $2,false)
+         FROM worker_diagnostic_receivers WHERE node_id=$1",
     )
     .bind(node)
+    .bind(kind)
     .fetch_optional(conn)
     .await?;
     Ok(match receiver {
-        Some((seen, version, receiver_boot)) if (at - WINDOW_MS < seen) && (seen <= at) => {
-            if version < 2 {
+        Some((seen, version, receiver_boot, named)) if (at - WINDOW_MS < seen) && (seen <= at) => {
+            // Version 2 is recorded only for a receiver naming held-slot diagnosis;
+            // other typed jobs need their own kind in the receiver's feature list.
+            if (kind == KIND && version < 2) || (kind != KIND && !named) {
                 Some("receiver_unsupported")
             } else if receiver_boot != Some(boot) {
                 Some("receiver_boot_unconfirmed")

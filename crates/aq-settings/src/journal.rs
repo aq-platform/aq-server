@@ -14,6 +14,20 @@ pub const fn default_kept() -> u32 {
     5000
 }
 
+/// The kept count, `global.store_limits.settings_journal_kept`, for backends
+/// outside the role store. A store that never saved its limits keeps the default.
+pub async fn kept(conn: &mut PgConnection) -> Result<u32, sqlx::Error> {
+    let kept: Option<i64> = sqlx::query_scalar(
+        "SELECT (limits->>'settings_journal_kept')::bigint FROM role_settings WHERE singleton",
+    )
+    .fetch_optional(conn)
+    .await?
+    .flatten();
+    Ok(kept
+        .and_then(|kept| u32::try_from(kept).ok())
+        .unwrap_or(default_kept()))
+}
+
 fn digest(value: &Value) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(value.to_string())))
 }

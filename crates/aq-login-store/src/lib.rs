@@ -9,6 +9,7 @@ pub mod opencode_chatgpt_auth;
 pub mod operator;
 pub mod refresh;
 pub mod rotation;
+pub mod settings_backend;
 pub mod sources;
 pub mod store;
 

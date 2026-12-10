@@ -447,7 +447,9 @@ impl<'a> PollDiagnostics<'a> {
             if let Some(&reason) = reasons.get(&task)
                 && !matches!(
                     reason,
-                    "task_assembly_contention" | "source_export_in_flight"
+                    "task_assembly_contention"
+                        | "source_export_in_flight"
+                        | replacement::OWNER_QUESTION_PENDING
                 )
             {
                 skip_memo::remember(node, task, reason, at);
@@ -554,9 +556,9 @@ async fn refused_successor(
             diagnostics.harness_unavailable(task);
         } else {
             let reason = match route_refusal {
+                _ if waiting => "admission_wait",
                 Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
                 Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
-                None if waiting => "admission_wait",
                 None => "route_unserved",
             };
             diagnostics.record(Some(task), reason);
@@ -1254,6 +1256,18 @@ async fn offers(
             None => None,
         };
         if let Some(replacement) = &replacement {
+            // The failed predecessor's claim is released under its locks before
+            // the successor's generation; a later refusal retries idempotently.
+            match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
+                Err(AppError::Conflict(reason))
+                    if reason == replacement::OWNER_QUESTION_PENDING =>
+                {
+                    diagnostics.record(Some(task.task_id), replacement::OWNER_QUESTION_PENDING);
+                    skipped.insert(task.task_id);
+                    continue;
+                }
+                result => result?,
+            }
             tracing::info!(
                 task_id = %task.task_id,
                 predecessor = %replacement.predecessor,
@@ -1261,9 +1275,6 @@ async fn offers(
                 lineage_elapsed_ms = replacement.elapsed_ms,
                 "replacement attempt admitted within the retry budget"
             );
-            // The failed predecessor's claim is released under its locks before
-            // the successor's generation; a later refusal retries idempotently.
-            on_heap(|| replacement::release(state, task.task_id, replacement)).await?;
         }
         let generation =
             on_heap(|| super::super::no_grant::next_generation(&state.store.pool, task.task_id))
@@ -1820,7 +1831,7 @@ async fn offers(
                 diagnostics.record(Some(task.task_id), "publication_unavailable");
                 return Ok(page);
             }
-            publication::Outcome::WorkspaceBlocked(reason) => {
+            publication::Outcome::TaskBlocked(reason) => {
                 diagnostics.record(Some(task.task_id), reason);
                 skipped.insert(task.task_id);
                 continue;

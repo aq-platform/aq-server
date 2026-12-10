@@ -23,6 +23,7 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod hold_observation;
 mod offer_waits;
 
 #[derive(Clone, Default)]
@@ -249,8 +250,12 @@ async fn graph_runtime(url: String, dir: &tempfile::TempDir) -> Runtime {
     .unwrap()
 }
 async fn setup() -> Fixture {
-    let mut f = common::profiled::fixture().await;
+    let f = common::profiled::fixture().await;
     common::profiled::insert(&f).await;
+    setup_graph(f).await
+}
+
+async fn setup_graph(mut f: common::profiled::Fixture) -> Fixture {
     let graph = Graph::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
