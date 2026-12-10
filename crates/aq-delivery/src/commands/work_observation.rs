@@ -62,7 +62,7 @@ pub(super) async fn checks(
 pub(super) async fn merge(
     db: &mut PgConnection,
     frozen: FrozenCommand<'_>,
-    scope: TaskOperation<'_>,
+    (scope, expected_head): (TaskOperation<'_>, &str),
     delivery: &Delivery,
     observation: &MergeObservation,
     outcome: &MergeAttempt,
@@ -78,10 +78,7 @@ pub(super) async fn merge(
         ..
     }) = &observation.pull
     {
-        let expected_head = frozen.request["pull_request_head"]
-            .as_str()
-            .or(frozen.request["expected_head_sha"].as_str());
-        if Some(head_sha.as_str()) != expected_head
+        if head_sha != expected_head
             || Some(*number) != frozen.request["pull_request"].as_u64()
             || base_branch != &scope.target.default_branch
         {
@@ -91,7 +88,11 @@ pub(super) async fn merge(
             poll.url = Some(url);
             poll.confirmed = match outcome {
                 MergeAttempt::Confirmed(_) => true,
-                MergeAttempt::Enqueued(_) | MergeAttempt::Unconfirmed(Step::Retry(_)) => false,
+                MergeAttempt::Enqueued(_)
+                | MergeAttempt::InvalidMergeCommit(_)
+                | MergeAttempt::QueueReady
+                | MergeAttempt::EnqueueDeferred
+                | MergeAttempt::Unconfirmed(Step::Retry(_)) => false,
                 MergeAttempt::Unconfirmed(Step::Done(done)) => {
                     *state != PullRequestState::Open
                         || !matches!(

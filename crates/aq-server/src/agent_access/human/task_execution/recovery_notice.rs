@@ -14,7 +14,7 @@ use uuid::Uuid;
 const CHECK_MS: i64 = 60_000;
 const UNCHANGED_CHECK_MS: i64 = 300_000;
 #[cfg(feature = "test-support")]
-const FORMAT: u32 = 263;
+const FORMAT: u32 = 264;
 
 pub(crate) fn available(_state: &AppState) -> bool {
     #[cfg(feature = "test-support")]
