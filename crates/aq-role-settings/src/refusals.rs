@@ -15,6 +15,12 @@ use uuid::Uuid;
 pub enum OfferRefusal {
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
+    /// Retained retry evidence does not fit the configured startup budget.
+    RetryPatchExceedsBudget {
+        predecessor: Uuid,
+        bytes: u64,
+        limit: u64,
+    },
     /// The assembled startup text is `bytes` long; `limit` is the smaller of
     /// the execution profile's `startup_context_bytes` (`profile_limit`) and
     /// the startup ceiling Setting (`project_ceiling`, so named since before
@@ -275,6 +281,7 @@ impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::ContextTruncated => "context_truncated",
+            Self::RetryPatchExceedsBudget { .. } => "retry_patch_exceeds_budget",
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
@@ -300,6 +307,9 @@ impl OfferRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
+            Self::RetryPatchExceedsBudget { bytes, limit, .. } => format!(
+                "Retained retry startup needs {bytes} bytes, over the configured limit of {limit}. Retry with fresh=true to start from the published task branch without the retained patch, or raise the startup budget Setting."
+            ),
             Self::StartupOverLimit {
                 bytes,
                 limit,
@@ -564,6 +574,27 @@ pub async fn shown(pool: &PgPool, task: Uuid) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_patch_refusal_exposes_budget_and_recovery() {
+        let predecessor = uuid::Uuid::new_v4();
+        let reason = super::OfferRefusal::RetryPatchExceedsBudget {
+            predecessor,
+            bytes: 2048,
+            limit: 1024,
+        };
+        let shown = reason.shown(1000);
+        assert_eq!(shown["code"], "retry_patch_exceeds_budget");
+        assert_eq!(shown["predecessor"], serde_json::json!(predecessor));
+        assert_eq!(shown["bytes"], 2048);
+        assert_eq!(shown["limit"], 1024);
+        assert!(shown["message"].as_str().unwrap().contains("fresh=true"));
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&reason).unwrap())
+                .unwrap(),
+            reason
+        );
+    }
+
     use super::{OfferRefusal, SourceBytes};
 
     #[test]

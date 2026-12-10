@@ -310,7 +310,25 @@ pub async fn compile(
         .await?;
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
         let startup = if let Some((input, _)) = &policy_retry {
-            let text = input.startup(admitted_startup_limit, startup.rendered.len())?;
+            let text = match input.startup(admitted_startup_limit, startup.rendered.len()) {
+                Ok(text) => text,
+                Err(error) => {
+                    let refusal =
+                        aq_role_settings::refusals::OfferRefusal::RetryPatchExceedsBudget {
+                            predecessor: predecessor.ok_or(AppError::Internal)?,
+                            bytes: input.startup_bytes(startup.rendered.len())?,
+                            limit: admitted_startup_limit,
+                        };
+                    crate::role_settings::offer_refused(
+                        state,
+                        context.revision.task_id,
+                        project,
+                        &refusal,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
             startup.with_retry_evidence(|_| Some(text))
         } else if let Some(plan) = &integration {
             let text = plan

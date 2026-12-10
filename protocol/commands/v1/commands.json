@@ -11738,7 +11738,7 @@
           }
         }
       },
-      "summary": "Release a task whose attempt has settled for a replacement attempt; overrides a budget hold and records the reason; with fresh, starts a task held by a changed project binding from the current source",
+      "summary": "Release a task whose attempt has settled for a replacement attempt; overrides a budget hold and records the reason; with fresh, starts from current source after a changed binding or unpublished delivery, or discards an oversized retained retry patch and resumes the published task branch",
       "target": {
         "rule": "subject"
       }

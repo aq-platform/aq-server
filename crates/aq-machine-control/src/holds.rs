@@ -55,6 +55,9 @@ pub fn phrase(code: &str) -> String {
         "replacement_after_unpublished_delivery_needs_new_source" => {
             "its delivery was not published (retry with fresh=true to use the current target branch head)"
         }
+        "retry_patch_exceeds_budget" => {
+            "its retained patch exceeds the startup budget (retry with fresh=true to discard the patch)"
+        }
         "replacement_lineage_history_unknown" => "its attempt history cannot be read",
         "replacement_prior_execution_uncertain" => "its last attempt may still be running",
         "replacement_effects_unreconciled" => "its last attempt's effects are not reconciled",
@@ -303,6 +306,7 @@ pub fn is_hold(code: &str) -> bool {
         || matches!(
             code,
             "never_granted_retry_bound_exhausted"
+                | "retry_patch_exceeds_budget"
                 | "replacement_project_revision_changed"
                 | "replacement_after_unpublished_delivery_needs_new_source"
                 | "stall_quarantined"
