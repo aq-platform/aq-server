@@ -45,7 +45,6 @@ pub fn routing() -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![ROUTING_OPTIONS.into()],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     };
@@ -120,7 +119,6 @@ pub fn delivery(environments: bool) -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     };

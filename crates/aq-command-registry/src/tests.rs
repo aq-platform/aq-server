@@ -1248,6 +1248,62 @@ fn global_supervisor_tools_are_owner_and_supervisor_only() {
     }
 }
 
+/// The dashboard supervisor Inbox, Actions and Notes tabs read these; each is
+/// an owner GET on one conversation, published with its params schema.
+#[test]
+fn supervisor_pane_reads_are_owner_conversation_reads() {
+    let r = Registry::new(&actions()).unwrap();
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let conversation = Uuid::new_v4();
+    let message = Uuid::new_v4();
+    for (name, suffix, paged) in [
+        ("supervisor.inbox", "inbox".to_owned(), true),
+        ("supervisor.inbox.body", format!("inbox/{message}"), false),
+        ("supervisor.actions", "actions".to_owned(), true),
+        ("supervisor.notes", "notes".to_owned(), false),
+    ] {
+        let command = r.get(name).unwrap();
+        assert_eq!(command.kind, Kind::Read, "{name}");
+        assert!(command.agent.is_none(), "{name}");
+        let owner = command.owner.unwrap();
+        assert_eq!(owner.method, "GET");
+        let schema = params_schema(&owner, &BTreeMap::new(), name);
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("conversation_id")),
+            "{name}: {schema}"
+        );
+        assert_eq!(
+            schema["properties"].get("cursor").is_some(),
+            paged,
+            "{name}: {schema}"
+        );
+        let mut params = json!({"conversation_id":conversation});
+        if name == "supervisor.inbox.body" {
+            params["message_id"] = json!(message);
+        }
+        let forwarded = command.forward(&owner, &request(params), None).unwrap();
+        assert_eq!(
+            forwarded.uri,
+            format!("/api/supervisors/{conversation}/{suffix}")
+        );
+        assert!(forwarded.body.is_none());
+        let entry = published["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not in commands.json"));
+        assert_eq!(
+            entry["principals"]["owner"]["params_schema"], schema,
+            "{name}"
+        );
+    }
+}
+
 /// `supervisor.activity` is a read of one conversation: the owner and, by
 /// the bridge, the global supervisor and a project supervisor for its own.
 #[test]
@@ -1839,5 +1895,62 @@ fn section_nine_legacy_commands_are_deprecated() {
             "{name}"
         );
         assert_eq!(entry["summary"], spec.summary, "{name}");
+    }
+}
+
+#[test]
+fn playbook_source_register_and_edit_publish_optional_callees_and_forward_them() {
+    let registry = Registry::new(&actions()).unwrap();
+    for (name, params, method, uri) in [
+        (
+            "playbook.source.register",
+            json!({
+                "id": "caller", "binding": "aq.caller", "purpose": "Call a child",
+                "markdown": "Call the child and return.", "commands": ["work.read"],
+                "events": [], "callees": ["aq.callee"]
+            }),
+            "POST",
+            "/api/playbooks/sources",
+        ),
+        (
+            "playbook.source.edit",
+            json!({
+                "source_id": "caller", "markdown": "Call the child and return.",
+                "expected_revision": 1, "callees": []
+            }),
+            "PUT",
+            "/api/playbooks/sources/caller/markdown",
+        ),
+    ] {
+        let command = registry.get(name).unwrap();
+        let route = command.owner.unwrap();
+        let schema = params_schema(&route, &BTreeMap::new(), name);
+        let published: Value =
+            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
+                .unwrap();
+        let published = published["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        assert_eq!(published["principals"]["owner"]["params_schema"], schema);
+        assert_eq!(
+            published["principals"]["owner"]["params_digest"],
+            digest(&schema)
+        );
+        assert_eq!(schema["properties"]["callees"]["type"], "array");
+        assert_eq!(schema["properties"]["callees"]["items"]["type"], "string");
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("callees"))
+        );
+        let forwarded = command
+            .forward(&route, &request(params.clone()), None)
+            .unwrap();
+        assert_eq!((forwarded.method, forwarded.uri.as_str()), (method, uri));
+        assert_eq!(forwarded.body.unwrap()["callees"], params["callees"]);
     }
 }

@@ -13,6 +13,7 @@ pub mod extract;
 pub mod git;
 #[cfg(feature = "supervisor_full_access")]
 pub mod owner;
+pub mod panes;
 pub mod read;
 pub mod settings_backend;
 pub mod wire;

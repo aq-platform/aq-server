@@ -360,7 +360,6 @@ pub(crate) fn workspace_files_with_callables(
             "Omit `hold` when authoring a new route. AQ accepts the field in older drafts as a preference.\n",
         ));
     }
-    #[cfg(feature = "playbook_calls")]
     notes.push_str(&docs::callables(&compiler_record.callables));
     put("CATALOG.md", notes);
     for (path, text) in docs::example_files() {
@@ -433,7 +432,6 @@ mod tests {
             events: names(&["aq.work.changed"]),
             capabilities: names(&["message.send", "work.read"]),
             facts: vec![],
-            #[cfg(feature = "playbook_calls")]
             callees: vec![],
             revision: 1,
         }

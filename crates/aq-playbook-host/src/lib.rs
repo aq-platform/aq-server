@@ -322,7 +322,6 @@ enum Envelope {
         request: Request,
         reply: oneshot::Sender<Result<Value, Error>>,
     },
-    #[cfg(feature = "playbook_calls")]
     ActiveArtifacts {
         bindings: Vec<String>,
         reply: oneshot::Sender<Result<std::collections::BTreeMap<String, Artifact>, Error>>,
@@ -571,7 +570,6 @@ impl Owner {
             .map_err(|_| Error::Stopped)?
     }
     /// Reads the artifacts selected by the requested bindings in one engine snapshot.
-    #[cfg(feature = "playbook_calls")]
     pub async fn active_artifacts(
         &self,
         bindings: &[String],

@@ -1,6 +1,8 @@
 use super::{Result, StoreError};
 use sqlx::{Postgres, Transaction};
 
+const PRESENTATION_FORMAT: u32 = 262;
+
 pub(super) async fn media36_storage_guard(
     tx: &mut Transaction<'_, Postgres>,
     version: u32,
@@ -14,12 +16,12 @@ fn function_body(name: &str, version: u32) -> Result<&'static str> {
     let migration = include_str!("../../migrations/0036_result_media_owner.sql");
     let clips = include_str!("../../migrations/0075_result_media_clips.sql");
     let rebind = include_str!("../../migrations/0193_result_media_root_fingerprint_v2.sql");
-    let presentations = include_str!("../../migrations/0261_milestone_presentations.sql");
+    let presentations = include_str!("../../migrations/0262_milestone_presentations.sql");
     let replaced = format!("CREATE OR REPLACE FUNCTION {name}()");
     // 0075 replaces the intent guard to admit video clips; 0193 the storage
-    // guard to admit a root fingerprint rebind. 0261 admits attempt uploaders.
+    // guard to admit a root fingerprint rebind. Presentations admit attempt uploaders.
     let (source, marker) = match name {
-        "guard_result_media_intent" if version >= 261 => (presentations, replaced),
+        "guard_result_media_intent" if version >= PRESENTATION_FORMAT => (presentations, replaced),
         "guard_result_media_intent" if version >= 75 => (clips, replaced),
         "guard_result_media_storage" if version >= 193 => (rebind, replaced),
         _ => (migration, format!("CREATE FUNCTION {name}()")),
@@ -106,9 +108,9 @@ async fn validate_schema(tx: &mut Transaction<'_, Postgres>, version: u32) -> Re
       ) expected(name,columns,predicate) WHERE NOT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid JOIN pg_am am ON am.oid=ic.relam WHERE i.indexrelid=to_regclass(expected.name) AND i.indrelid=to_regclass('result_media_intents') AND i.indisvalid AND i.indisready AND NOT i.indisunique AND i.indexprs IS NULL AND i.indnatts=i.indnkeyatts AND am.amname='btree' AND pg_get_expr(i.indpred,i.indrelid) IS NOT DISTINCT FROM expected.predicate AND ARRAY(SELECT a.attname::TEXT FROM unnest(i.indkey) WITH ORDINALITY k(num,ord) JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num ORDER BY k.ord)=expected.columns))
       AND NOT EXISTS(SELECT 1 FROM (VALUES
         ('result_media_intents_actor_id_fkey','users','actor_id','id'),('result_media_intents_report_id_fkey','profiled_result_reports','report_id','report_id'),('result_media_intents_storage_id_fkey','result_media_storage','storage_id','storage_id')
-      ) expected(name,target,local_column,foreign_column) WHERE (expected.name<>'result_media_intents_actor_id_fkey' OR $1<261) AND NOT EXISTS(SELECT 1 FROM pg_constraint c WHERE c.conrelid=to_regclass('result_media_intents') AND c.conname=expected.name AND c.contype='f' AND c.convalidated AND c.confrelid=to_regclass(expected.target) AND NOT c.condeferrable AND c.confupdtype='a' AND c.confdeltype='a' AND c.confmatchtype='s' AND c.conkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=c.conrelid AND attname=expected.local_column)] AND c.confkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=c.confrelid AND attname=expected.foreign_column)]))
-      AND ($1<261 OR NOT EXISTS(SELECT 1 FROM pg_constraint c WHERE c.conrelid=to_regclass('result_media_intents') AND c.contype='f' AND (SELECT attnum FROM pg_attribute WHERE attrelid=c.conrelid AND attname='actor_id')=ANY(c.conkey)))
-    "#).bind(version as i64).fetch_one(&mut **tx).await?;
+      ) expected(name,target,local_column,foreign_column) WHERE (expected.name<>'result_media_intents_actor_id_fkey' OR NOT $1) AND NOT EXISTS(SELECT 1 FROM pg_constraint c WHERE c.conrelid=to_regclass('result_media_intents') AND c.conname=expected.name AND c.contype='f' AND c.convalidated AND c.confrelid=to_regclass(expected.target) AND NOT c.condeferrable AND c.confupdtype='a' AND c.confdeltype='a' AND c.confmatchtype='s' AND c.conkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=c.conrelid AND attname=expected.local_column)] AND c.confkey=ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid=c.confrelid AND attname=expected.foreign_column)]))
+      AND (NOT $1 OR NOT EXISTS(SELECT 1 FROM pg_constraint c WHERE c.conrelid=to_regclass('result_media_intents') AND c.contype='f' AND (SELECT attnum FROM pg_attribute WHERE attrelid=c.conrelid AND attname='actor_id')=ANY(c.conkey)))
+    "#).bind(version >= PRESENTATION_FORMAT).fetch_one(&mut **tx).await?;
     if !complete {
         return Err(StoreError::Corrupt(
             "result media owner storage/guards missing or disabled".into(),

@@ -246,7 +246,6 @@ impl Driver {
         }
     }
 
-    #[cfg(feature = "playbook_calls")]
     pub(crate) async fn active_artifacts(
         &self,
         bindings: &[String],
