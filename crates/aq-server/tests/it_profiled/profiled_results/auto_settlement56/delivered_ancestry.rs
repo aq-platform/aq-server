@@ -15,10 +15,18 @@ use aq_server::profiled_execution::{
 use std::collections::HashMap;
 use tower::ServiceExt;
 
+#[path = "delivered_ancestry/managed_overlap.rs"]
+mod managed_overlap;
 #[path = "delivered_ancestry/retained.rs"]
 mod retained;
 #[path = "delivered_ancestry/reviewed_correction.rs"]
 mod reviewed_correction;
+
+#[path = "delivered_ancestry/alternate_integration.rs"]
+mod alternate_integration;
+#[cfg(feature = "supervisor_full_access")]
+#[path = "delivered_ancestry/independent_delivery.rs"]
+mod independent_delivery;
 
 const MAIN: &str = "5555555555555555555555555555555555555555";
 
@@ -209,6 +217,7 @@ struct Git {
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
+    retained_heads: Arc<Mutex<HashMap<Uuid, String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     pause_contains: Arc<Mutex<Option<Arc<GitPause>>>>,
 }
@@ -235,6 +244,7 @@ impl Git {
             ancestry: Arc::default(),
             patches: Arc::default(),
             path_reads: Arc::default(),
+            retained_heads: Arc::default(),
             requests: Arc::default(),
             pause_contains: Arc::default(),
         };
@@ -244,6 +254,7 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
         let followed = git.followed.clone();
         let ancestry = git.ancestry.clone();
@@ -348,6 +359,16 @@ impl Git {
                             },
                         );
                         json!({"contains":contains,"semantics":"strict_commit_ancestry_v1"})
+                    }
+                    "retention.inspect" => {
+                        let handle: Uuid = serde_json::from_value(p["handle_id"].clone()).unwrap();
+                        let heads = retained_heads.lock().unwrap();
+                        let refs = heads.get(&handle).map(|head| {
+                            json!([{"name":format!("refs/aq-git/retained/{handle}"),"oid":head}])
+                        });
+                        json!({"version":1,"id":handle,"repository_id":req["repository_id"],
+                            "binding_generation":req["expected_binding_generation"],"generation":1,
+                            "state":"active","refs":refs,"release_operation":null,"release_reason":null})
                     }
                     "inspect" => {
                         let repo = repo.lock().unwrap();
@@ -525,13 +546,15 @@ async fn synced(mut env: AutoEnv, head: String) -> Held {
 
 /// A result behind the owner's human review gate (no D3 policy actor).
 async fn human_gated() -> AutoEnv {
-    let (mut f, _, mut report) = Box::pin(prepare_with_policy_checks(
+    let (mut f, _, mut report) = Box::pin(prepare_on_checks(
+        fixture().await,
         true,
         true,
         None,
         false,
         Some(settlement_owner39::policy()),
         false,
+        Some((vec![], true)),
     ))
     .await;
     let source = Uuid::new_v4();
@@ -825,18 +848,6 @@ async fn granted_with(outcome: transport::ProcessOutcome) -> Held {
 
 async fn granted_on(f: Fixture, outcome: transport::ProcessOutcome) -> Held {
     Box::pin(granted_profiled(f, outcome, None)).await
-}
-
-/// The read-only Graph profile of the delivery fixture, whose launch binding
-/// [`super::replacement::seed_agent_binding`] records for an effect ledger.
-fn read_only_profile() -> Value {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../../protocol/agent-access/v1/fixtures/mutation-delivery.json"
-    ))
-    .unwrap();
-    let mut profile = fixture["proposal_profiles"][0]["profile"].clone();
-    profile["capabilities"] = json!(["read.get", "read.context"]);
-    profile
 }
 
 async fn granted_profiled(
@@ -1357,6 +1368,8 @@ async fn external_merge_keeps_the_admitted_first_push_fence_after_an_uncertain_a
     assert!(held.git.operations().is_empty());
 }
 
+#[path = "delivered_ancestry/external_settlement.rs"]
+mod external_settlement;
 #[path = "delivered_ancestry/path_proof.rs"]
 mod path_proof;
 #[path = "delivered_ancestry/squash.rs"]

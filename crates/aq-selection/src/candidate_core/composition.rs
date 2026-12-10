@@ -130,8 +130,39 @@ impl Composition<'_> {
         if let Some(reason) = refusal {
             return Err((CandidateState::PolicyDenied, reason));
         }
+        if harness.harness == "opencode"
+            && crate::harness_catalog::OpenCodeRoute::resolve(
+                candidate.provider,
+                crate::CredentialKind::ApiKey,
+            )
+            .is_err()
+        {
+            return Err((CandidateState::Unsupported, "opencode_route_unqualified"));
+        }
         self.validate_placement(context)?;
         let (credential, delivery) = self.delivery(input)?;
+        if harness.harness == "antigravity" {
+            use crate::harness_catalog::{AntigravityRoute, validate_antigravity_model};
+            let refuse = |e| {
+                (
+                    CandidateState::Unsupported,
+                    crate::placement::antigravity_reason(e),
+                )
+            };
+            validate_antigravity_model(candidate.model).map_err(refuse)?;
+            AntigravityRoute::resolve(candidate.provider, credential.kind).map_err(refuse)?;
+            if delivery.is_none() {
+                return Err((
+                    CandidateState::MissingCredentials,
+                    match credential.kind {
+                        crate::CredentialKind::ApiKey => "antigravity_api_key_lease_required",
+                        crate::CredentialKind::SubscriptionLogin => {
+                            "antigravity_login_lease_required"
+                        }
+                    },
+                ));
+            }
+        }
         let native_reasoning = self.reasoning(policy)?;
         let resources = self.resources(input, policy)?;
         let estimate = input.estimates.iter().find(|e| {

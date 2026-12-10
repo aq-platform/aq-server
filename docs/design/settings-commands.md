@@ -151,7 +151,8 @@ These stay where they are and get no key:
 
 - **Controls.** These are actions with a reason and side effects, not
   configuration, so they keep their commands:
-  - project: `project.pause`, `project.resume`, `project.disable`
+  - project: `project.pause`, `project.resume`, `project.disable`,
+    `project.delete`
   - machines: `worker.start`, `worker.stop`, `worker.drain`
   - server: `server.restart`, `server.deploy`
   - supervisors: `supervisor.restart`

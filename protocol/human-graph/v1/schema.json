@@ -1077,6 +1077,265 @@
         ],
         "additionalProperties": false
       },
+      "HumanHoldObservation": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "enum": [
+              "checks_running",
+              "merge_queued",
+              "branch_missing",
+              "owner_approval",
+              "task_dependency",
+              "recovery_running",
+              "recovery_retry_scheduled",
+              "recovery_stalled",
+              "result_capture",
+              "delivery_pending"
+            ]
+          },
+          "freshness": {
+            "enum": [
+              "current",
+              "stale"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "blocker_owner": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HumanResultHoldReason/properties/blocker_owner"
+              },
+              {
+                "$ref": "#/components/schemas/HumanOwnerRetryWait/properties/blocker_owner"
+              },
+              {
+                "$ref": "#/components/schemas/HumanAttemptRecoveryWait/properties/blocker_owner"
+              },
+              {
+                "$ref": "#/components/schemas/HumanSupervisorFollowup/properties/blocker_owner"
+              },
+              {
+                "enum": [
+                  "repository_maintainer",
+                  "ci",
+                  "merge_queue"
+                ]
+              }
+            ]
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "valid_until_ms": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "implementation_finished_at_ms": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "next_check_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "next_retry_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "checks": {
+            "type": "object",
+            "properties": {
+              "passed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "passed",
+              "total"
+            ],
+            "additionalProperties": false
+          },
+          "queue_position": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "retry": {
+            "type": "object",
+            "properties": {
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "number",
+              "limit"
+            ],
+            "additionalProperties": false
+          },
+          "pr_url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://",
+            "maxLength": 2048,
+            "description": "Authorized URL of the tracked pull request, without credentials."
+          },
+          "decision_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "dependency_task_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "recovery_session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "decision_kind": {
+            "enum": [
+              "review",
+              "playbook"
+            ]
+          },
+          "successful_result_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "code",
+          "freshness"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "checks_running",
+                    "merge_queued",
+                    "recovery_running"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "valid_until_ms"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "task_dependency"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "dependency_task_id"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "recovery_retry_scheduled"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "next_retry_at_ms"
+              ],
+              "properties": {
+                "next_retry_at_ms": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "recovery_stalled"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "next_retry_at_ms"
+              ],
+              "properties": {
+                "next_retry_at_ms": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "delivery_pending"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "successful_result_id"
+              ]
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "decision_id"
+              ]
+            },
+            "then": {
+              "required": [
+                "decision_kind"
+              ]
+            }
+          }
+        ],
+        "additionalProperties": false
+      },
       "HumanWork": {
         "type": "object",
         "properties": {
@@ -1253,6 +1512,24 @@
                   "additionalProperties": false
                 }
               },
+              "offer_assembly": {
+                "type": "object",
+                "description": "Live scheduling observation of the current process-local offer assembler. The task and project are those of this work read.",
+                "properties": {
+                  "claim_id": { "type": "string", "format": "uuid" },
+                  "poll_operation_id": { "type": "string", "format": "uuid" },
+                  "owner_node": { "type": "string", "format": "uuid" },
+                  "owner_slot": { "type": "integer", "minimum": 1 },
+                  "stage": { "type": "string", "minLength": 1, "maxLength": 96 },
+                  "waiting_for": { "type": "string", "minLength": 1, "maxLength": 96 },
+                  "git_operation_id": { "type": "string", "format": "uuid" },
+                  "wait_ms": { "type": "integer", "minimum": 0 },
+                  "stage_ms": { "type": "integer", "minimum": 0 },
+                  "claim_ms": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["claim_id", "poll_operation_id", "owner_node", "owner_slot", "stage", "waiting_for", "wait_ms", "stage_ms", "claim_ms"],
+                "additionalProperties": false
+              },
               "reasons": {
                 "type": "array",
                 "maxItems": 8,
@@ -1277,10 +1554,16 @@
                       "$ref": "#/components/schemas/HumanAdmissionWait"
                     },
                     {
+                      "$ref": "#/components/schemas/HumanHarnessUnavailable"
+                    },
+                    {
                       "$ref": "#/components/schemas/HumanResultHoldReason"
                     },
                     {
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
+                    },
+                    {
+                      "$ref": "#/components/schemas/HumanOwnerQuestionWait"
                     },
                     {
                       "$ref": "#/components/schemas/HumanAttemptRecoveryWait"
@@ -1299,6 +1582,9 @@
               "reasons"
             ],
             "additionalProperties": false
+          },
+          "hold_observation": {
+            "$ref": "#/components/schemas/HumanHoldObservation"
           },
           "parent": {
             "$ref": "#/components/schemas/HumanParent"
@@ -1319,6 +1605,26 @@
           "completed_without_changes": {
             "const": true,
             "description": "Present on a completed task whose latest confirmed default-policy settlement found no file change (delivery state no_change)."
+          },
+          "pull_request_interventions": {
+            "type": "array",
+            "maxItems": 10,
+            "description": "Present when the owner or the global supervisor closed or dequeued a pull request that backed this task's delivery (pull_request.close, pull_request.dequeue): the newest first.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "operation_id": {"type": "string", "format": "uuid"},
+                "action": {"enum": ["close", "dequeue"]},
+                "repository": {"type": "string"},
+                "number": {"type": "integer", "minimum": 1},
+                "reason": {"type": "string", "minLength": 1},
+                "actor": {"enum": ["owner", "supervisor"]},
+                "recorded_at_ms": {"type": "integer", "minimum": 1},
+                "forge": {"type": "object"}
+              },
+              "required": ["operation_id", "action", "repository", "number", "reason", "actor", "recorded_at_ms", "forge"],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
@@ -1429,6 +1735,52 @@
                 },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
+                },
+                "started_by": {
+                  "type": "object",
+                  "properties": {
+                    "mechanism": {
+                      "type": "string",
+                      "enum": [
+                        "first_attempt",
+                        "wait_resume",
+                        "task_retry",
+                        "hold_expiry",
+                        "delivery_return",
+                        "settlement_rework",
+                        "automatic_replacement",
+                        "unknown"
+                      ]
+                    },
+                    "actor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 128
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 64
+                    },
+                    "predecessor_attempt_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "uuid"
+                    }
+                  },
+                  "required": [
+                    "mechanism",
+                    "actor",
+                    "reason",
+                    "predecessor_attempt_id"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [
@@ -2085,20 +2437,45 @@
         ],
         "additionalProperties": false
       },
+      "HumanOwnerQuestionWait": {
+        "type": "object",
+        "description": "An unanswered owner question that blocks replacement of the task's attempt.",
+        "properties": {
+          "code": { "const": "owner_question_pending" },
+          "decision_id": { "type": "string", "format": "uuid" },
+          "blocker_owner": { "const": "project_owner" },
+          "wake_condition": { "const": "owner_question_answered" },
+          "message": { "type": "string", "maxLength": 512 }
+        },
+        "required": ["code", "decision_id", "blocker_owner", "wake_condition", "message"],
+        "additionalProperties": false
+      },
       "HumanOwnerRetryWait": {
         "type": "object",
-        "description": "An original owner retry approval awaiting its automatic check.",
+        "description": "An original owner retry approval awaiting its automatic check or escalated after verification expired.",
         "properties": {
-          "code": { "const": "owner_retry_pending" },
+          "code": { "enum": ["owner_retry_pending", "owner_retry_evidence_wait_expired"] },
           "operation_id": { "type": "string", "format": "uuid" },
           "attempt_id": { "type": ["string", "null"], "format": "uuid" },
           "hold_reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 96 },
-          "blocker_owner": { "enum": ["aq_scheduler", "project_owner", "aq_worker", "aq_effects", "aq_operator"] },
-          "wake_condition": { "enum": ["scheduled_owner_retry_check", "original_retry_authority_restored", "prior_execution_verified", "original_effects_reconciled", "original_source_retained", "original_lineage_history_restored"] },
+          "blocker_owner": { "enum": ["aq_scheduler", "project_owner", "aq_worker", "aq_effects", "aq_operator", "aq_git", "delivery_playbook"] },
+          "wake_condition": { "enum": ["scheduled_owner_retry_check", "original_retry_authority_restored", "prior_execution_verified", "original_effects_reconciled", "original_source_retained", "original_lineage_history_restored", "original_retry_evidence_reviewed", "failed_checkpoint_source_imported", "failed_checkpoint_head_reconciled", "current_result_reviewed", "delivery_decision_recorded"] },
           "next_check_at_ms": { "type": "integer", "minimum": 1 },
           "message": { "type": "string", "maxLength": 512 }
         },
-        "required": ["code", "operation_id", "blocker_owner", "wake_condition", "next_check_at_ms", "message"],
+        "required": ["code", "operation_id", "blocker_owner", "wake_condition", "message"],
+        "if": { "properties": { "code": { "const": "owner_retry_evidence_wait_expired" } } },
+        "then": {
+          "properties": {
+            "blocker_owner": { "const": "aq_operator" },
+            "wake_condition": { "const": "original_retry_evidence_reviewed" }
+          },
+          "not": { "required": ["next_check_at_ms"] }
+        },
+        "else": {
+          "properties": { "wake_condition": { "not": { "const": "original_retry_evidence_reviewed" } } },
+          "required": ["next_check_at_ms"]
+        },
         "additionalProperties": false
       },
       "HumanAttemptRecoveryWait": {
@@ -2240,6 +2617,24 @@
         "required": ["code", "provider", "intelligence_class", "message"],
         "additionalProperties": false
       },
+      "HumanHarnessUnavailable": {
+        "type": "object",
+        "description": "No enrolled node with a current inventory advertises any of the harnesses required by the task's route.",
+        "properties": {
+          "code": { "const": "harness_unavailable" },
+          "harnesses": {
+            "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "intelligence_class": { "type": "string", "maxLength": 128 },
+          "message": { "type": "string", "maxLength": 4096 }
+        },
+        "required": ["code", "harnesses", "intelligence_class", "message"],
+        "additionalProperties": false
+      },
+      "HumanSourceFailure": {
+        "enum": ["read_contention", "git_service_unavailable", "git_read_busy", "git_operation_failed", "git_transport", "git_protocol", "source_database", "binding_expired", "binding_changed", "binding_unverified", "policy_changed", "commit_mismatch", "retained_object_mismatch", "observation_expired", "invalid_observation", "export_unavailable", "export_mismatch"]
+      },
       "HumanOfferRefusalReason": {
         "description": "Why the last offer of an active task was refused before any attempt existed (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
         "oneOf": [
@@ -2284,6 +2679,15 @@
                       "reason": { "enum": ["graph_context_incomplete", "merge_evidence_unavailable", "main_sync_unavailable", "source_base_changed"] }
                     },
                     "required": ["reason"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "reason": { "const": "main_sync_failed" },
+                      "failure": { "$ref": "#/components/schemas/HumanSourceFailure" }
+                    },
+                    "required": ["reason", "failure"],
                     "additionalProperties": false
                   },
                   {
@@ -2352,9 +2756,7 @@
             "type": "object",
             "properties": {
               "code": { "const": "source_observation" },
-              "reason": {
-                "enum": ["read_contention", "git_service_unavailable", "git_read_busy", "git_operation_failed", "binding_expired", "binding_changed", "binding_unverified", "policy_changed", "commit_mismatch", "retained_object_mismatch", "observation_expired", "invalid_observation", "export_unavailable", "export_mismatch"]
-              },
+              "reason": { "$ref": "#/components/schemas/HumanSourceFailure" },
               "message": { "type": "string", "maxLength": 512 },
               "recorded_at_ms": { "type": "integer" }
             },

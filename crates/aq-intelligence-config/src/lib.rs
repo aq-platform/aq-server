@@ -146,6 +146,17 @@ pub struct IntelligenceConfig {
     #[serde(default)]
     pub material_store: Option<PathBuf>,
 }
+/// The provider the worker stamps on the observation records of each harness
+/// it observes (aq-worker `native::launch::claude_docker::observe`). A launch
+/// carries an observation source only when the catalog has a source for this
+/// exact (provider, harness) pair.
+pub const WORKER_OBSERVED_PROVIDERS: [(&str, &str); 2] =
+    [("claude", "anthropic"), ("codex", "openai")];
+pub fn worker_observed_provider(harness: &str) -> Option<&'static str> {
+    (WORKER_OBSERVED_PROVIDERS.iter())
+        .find(|(h, _)| *h == harness)
+        .map(|(_, p)| *p)
+}
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountingCatalog {
@@ -258,6 +269,7 @@ impl CredentialConfig {
     }
     fn load(&self) -> Result<(AuthorizedCredential, Option<String>), String> {
         let mut credential = self.credential.clone();
+        credential.kind = self.kind;
         // Canonical order keeps policy-identical spellings digest-identical.
         credential.allowed_backends =
             aq_selection::canonical_allowed_backends(&self.allowed_backends);
@@ -310,6 +322,16 @@ impl IntelligenceConfig {
         if !valid_revision(self.revision) || !within_capacity {
             return Err("invalid intelligence registry bounds/revision".into());
         }
+        for harness in &self.qualified_harnesses {
+            if harness.harness == "antigravity" {
+                aq_selection::harness_catalog::validate_antigravity(harness)
+                    .map_err(|e| e.to_string())?;
+            }
+            if harness.harness == "opencode" {
+                aq_selection::harness_catalog::validate_opencode(harness)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.accounting.validate()?;
         let mut keys = BTreeSet::new();
         for item in &self.credentials {
@@ -330,16 +352,43 @@ impl IntelligenceConfig {
             .map(|c| format!("intelligence credential {} lists allowed_node_ids, but allow_enrolled_nodes is on (the default since spec 0007 Q3), so every enrolled node may use it; set allow_enrolled_nodes = false on the credential to keep only the listed nodes", c.credential.profile.id.as_str()))
             .collect()
     }
-    /// One line per qualified harness that no accounting source names. The
-    /// server enrolls no observation source for its sessions, so their batches
-    /// are refused and stall detection has no progress evidence.
+    /// One line per qualified harness whose sessions the server cannot
+    /// observe: no accounting source names it or, for a harness the worker
+    /// observes ([`WORKER_OBSERVED_PROVIDERS`]), none names the pair of the
+    /// harness and the provider the worker stamps on its records. The server
+    /// enrolls no observation source for its sessions, so their batches are
+    /// refused and stall detection has no progress evidence.
     pub fn unobserved_harnesses(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         (self.qualified_harnesses.iter())
             .map(|h| h.harness.as_str())
-            .filter(|h| seen.insert(*h) && !self.accounting.sources.iter().any(|s| s.harness == *h))
-            .map(|h| format!("qualified harness {h} has no [[intelligence.accounting.sources]] entry: observations from its sessions are refused and stall detection cannot see their progress; add a source with harness = \"{h}\" and the provider of its credential"))
+            .filter(|h| seen.insert(*h))
+            .filter_map(|h| match worker_observed_provider(h) {
+                Some(p) if self.accounting.source(p, h).is_none() => Some(format!("qualified harness {h} has no [[intelligence.accounting.sources]] entry with provider = \"{p}\" and harness = \"{h}\": its launches carry no observation source, observations from its sessions are refused and stall detection cannot see their progress; add that source with the parser reference the deployed worker's observation engine stamps (scripts/check-observation-parsers.py)")),
+                None if !self.accounting.sources.iter().any(|s| s.harness == h) => Some(format!("qualified harness {h} has no [[intelligence.accounting.sources]] entry: observations from its sessions are refused and stall detection cannot see their progress; add a source with harness = \"{h}\" and the provider of its credential")),
+                _ => None,
+            })
             .collect()
+    }
+    /// The owner's observation catalog as inspection shows it: each source's
+    /// (provider, harness), its reference and the parser references it
+    /// authorizes, and the [`Self::unobserved_harnesses`] warnings. A worker
+    /// whose parser digest is not listed has its sources refused (`parser`);
+    /// compare these digests with the worker's `capabilities.json`.
+    pub fn observation_catalog(&self) -> serde_json::Value {
+        let sources: Vec<_> = (self.accounting.sources.iter())
+            .map(|s| {
+                serde_json::json!({
+                    "provider": s.provider,
+                    "harness": s.harness,
+                    "reference": s.reference,
+                    "parsers": s.parsers.iter().map(|p| serde_json::json!({
+                        "parser": p.parser, "category_claim": p.category_claim, "priority": p.priority,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        serde_json::json!({"sources": sources, "warnings": self.unobserved_harnesses()})
     }
     /// Call once at daemon startup, never while selecting. Missing files are a
     /// missing-credentials fact; unsafe objects and oversized input fail closed.
@@ -459,11 +508,11 @@ mod tests {
         assert!(on(2, std::slice::from_ref(&negative), 1_000).is_empty());
         assert_eq!(on(2, std::slice::from_ref(&negative), 2_000).len(), 1);
     }
-    /// The `vault.production.example/config.toml` shape: a Claude and a Codex
+    /// The `vault.production.example/config.toml` shape, extended with OpenCode:
     /// docker-local qualification side by side, each found by its own exact
     /// qualification reference.
     #[test]
-    fn claude_and_codex_qualified_harnesses_register_side_by_side() {
+    fn claude_codex_and_opencode_qualified_harnesses_register_side_by_side() {
         let artifact = |id: &str| {
             format!(
                 "{{ id = \"{id}\", version = \"1\", digest = \"{}\" }}",
@@ -483,7 +532,7 @@ mod tests {
             )
         };
         let text = format!(
-            "revision = 2\n{}{}",
+            "revision = 2\n{}{}{}",
             harness(
                 "claude",
                 "2.1.318",
@@ -496,8 +545,14 @@ mod tests {
                 "aq.codex-docker-result-local-adapter",
                 "codex-q"
             ),
+            harness(
+                "opencode",
+                aq_selection::harness_catalog::OPENCODE_VERSION,
+                aq_selection::harness_catalog::OPENCODE_ADAPTER,
+                "opencode-q"
+            ),
         );
-        let config: IntelligenceConfig = toml::from_str(&text).unwrap();
+        let mut config: IntelligenceConfig = toml::from_str(&text).unwrap();
         config.validate().unwrap();
         let found = |qualification: &str| {
             config
@@ -508,6 +563,30 @@ mod tests {
         };
         assert_eq!(found("claude-q").as_deref(), Some("claude"));
         assert_eq!(found("codex-q").as_deref(), Some("codex"));
+        assert_eq!(found("opencode-q").as_deref(), Some("opencode"));
+        let mut antigravity = config.qualified_harnesses[2].clone();
+        antigravity.harness = "antigravity".into();
+        antigravity.cli_version = aq_selection::harness_catalog::ANTIGRAVITY_VERSION.into();
+        antigravity.adapter.id =
+            aq_selection::Text::new(aq_selection::harness_catalog::ANTIGRAVITY_ADAPTER).unwrap();
+        config.qualified_harnesses.push(antigravity);
+        config.validate().unwrap();
+        config.qualified_harnesses[3].cli_version = "unknown".into();
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "antigravity_version_unqualified"
+        );
+        config.qualified_harnesses.pop();
+        let qualification = config.qualified_harnesses[2].qualification.clone();
+        assert_eq!(
+            config.installed_harnesses(&[qualification]).unwrap()[0].harness,
+            "opencode"
+        );
+        config.qualified_harnesses[2].cli_version = "unknown".into();
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "opencode_version_unqualified"
+        );
     }
     /// The example's accounting block is the text an operator pastes: it must
     /// parse, validate, and cover the docker-local Claude and Codex harnesses.
@@ -563,8 +642,40 @@ mod tests {
         let lines = config.unobserved_harnesses();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("qualified harness gemini has no"));
+        let catalog = config.observation_catalog();
+        let codex = (catalog["sources"].as_array().unwrap().iter())
+            .find(|s| s["provider"] == "openai" && s["harness"] == "codex")
+            .expect("the codex source is shown");
+        assert_eq!(
+            codex["parsers"][0]["parser"],
+            serde_json::to_value(
+                &config.accounting.source("openai", "codex").unwrap().parsers[0].parser
+            )
+            .unwrap()
+        );
+        assert_eq!(catalog["warnings"].as_array().unwrap().len(), 1);
+        // a4c7e2b9: a codex source under another provider than the worker's
+        // `openai` attaches no module to Codex launches. Naming the harness is
+        // not enough; the warning names the exact pair.
+        config.qualified_harnesses = vec![harness("claude"), harness("codex")];
+        assert!(config.unobserved_harnesses().is_empty());
+        let codex = (config.accounting.sources.iter_mut())
+            .find(|s| s.harness == "codex")
+            .unwrap();
+        codex.provider = "openai-codex".into();
+        let lines = config.unobserved_harnesses();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("qualified harness codex")
+                && lines[0].contains("provider = \"openai\" and harness = \"codex\""),
+            "{lines:?}"
+        );
         config.accounting = Default::default();
         assert_eq!(config.unobserved_harnesses().len(), 2);
+        assert_eq!(
+            config.observation_catalog()["sources"],
+            serde_json::json!([])
+        );
     }
     #[test]
     fn widened_lists_name_each_overridden_credential_and_admits_needs_enrollment() {

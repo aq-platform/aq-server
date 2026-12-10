@@ -16,6 +16,14 @@ pub struct HostResult {
 
 /// An asynchronous host command's `accepted` outcome is its durable handle.
 pub fn dispatch_result(result: HostResult, intent: &Intent) -> DispatchResult {
+    if intent.command.name == "work.read"
+        && result.outcome == "refused"
+        && let Some(reason) = result.output["host_refusal"].as_str()
+    {
+        return DispatchResult::Rejected {
+            reason: reason.into(),
+        };
+    }
     let expired = aq_playbook_host::DELIVERY_ADMISSION_EXPIRED;
     if result.outcome == "expired"
         && result.output["reason"] == expired

@@ -121,7 +121,10 @@ impl<'a> CheckRequest<'a> {
         }
         let head = self.head().unwrap_or(&pr.head_sha);
         if !self.matches(pr, base, head) {
-            return Break(None);
+            return Break(Some(moved_head(
+                "conflict",
+                "The PR head differs from the retained result. Retry delivery with a frozen check target to verify the updated head, or reconcile the branch with the retained result.",
+            )));
         }
         if pr.state == PullRequestState::Open {
             return self.repair(pr.mergeability, seen);
@@ -137,6 +140,13 @@ impl<'a> CheckRequest<'a> {
         let pr = &checks.pull_request;
         let head = self.head().unwrap_or(&initial.head_sha);
         if !self.matches(pr, base, head) {
+            if pr.state == PullRequestState::Merged
+                && pr.number == self.number
+                && pr.base_branch == base
+            {
+                seen.state = "merged";
+                return Break(Some(Completion::closed()));
+            }
             return Break(None);
         }
         if self.closed(pr.state) {
@@ -196,6 +206,8 @@ impl PullRequestObserved {
             checks_state: "none",
             checks_failed: vec![],
             checks_head: None,
+            hold_head: None,
+            required_progress: None,
             checks_log: None,
         }
     }
@@ -207,6 +219,7 @@ impl PullRequestObserved {
             .map(|n| n.chars().take(NAME_BYTES).collect())
             .collect();
         self.checks_head = Some(checks.pull_request.head_sha.clone());
+        self.required_progress = checks.required_progress;
         self.checks_state = match checks.state {
             ChecksState::Passed => "passed",
             ChecksState::Failed => "failed",
@@ -419,6 +432,11 @@ impl Delivery {
             return Some(Completion::closed());
         }
         self.accept_head(target, request, initial).await;
+        // Exact results and recorded refreshes can replay a confirmed merge.
+        // An older merged PR cannot carry this result, so skip ancestry checks.
+        if initial.state == PullRequestState::Merged && request.pin.is_none() {
+            return Some(Completion::closed());
+        }
         let ancestry = if let Some(published) = request.expected_head
             && request.pin.is_none()
             && request.repair_behind
@@ -447,6 +465,11 @@ impl Delivery {
         } else {
             None
         };
+        if let Some(head) = request.pin.as_deref()
+            && request.matches(initial, &target.default_branch, head)
+        {
+            seen.hold_head = Some(head.to_owned());
+        }
         if let Break(result) = request.initial(initial, &target.default_branch, seen) {
             return result;
         }

@@ -1,5 +1,5 @@
-//! One read-only journal diagnosis of a held slot. Only enum values from the
-//! enrolled receiver can become supervisor evidence.
+//! Scoped journal diagnosis. Only verified receipts from the enrolled
+//! receiver can supply stop evidence for a cancelling compute claim.
 use super::*;
 use aq_machine_control::{allocation, slot_availability};
 use sqlx::{PgConnection, types::Json as DbJson};
@@ -15,17 +15,25 @@ const CLOCK_SKEW_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Target {
-    machine_id: String,
-    node_id: Uuid,
-    boot_id: Uuid,
-    slot: u32,
-    expected_attempt_id: Uuid,
-    expected_generation: u64,
+pub(super) struct Target {
+    pub(super) machine_id: String,
+    pub(super) node_id: Uuid,
+    pub(super) boot_id: Uuid,
+    pub(super) slot: u32,
+    pub(super) expected_attempt_id: Uuid,
+    pub(super) expected_generation: u64,
+}
+
+/// Why the hold is checked: receipt recovery also accepts an assignment the
+/// server already recorded as stopped and released, whose slot may be reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Diagnosis,
+    ReceiptRecovery,
 }
 
 impl Target {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         aq_machine_control::valid_machine_key(&self.machine_id)
             && !self.node_id.is_nil()
             && !self.boot_id.is_nil()
@@ -36,7 +44,7 @@ impl Target {
 
     /// Project scope comes from the immutable launch, including the slot's
     /// stored assignment. The supervisor never supplies a project claim.
-    async fn project(&self, conn: &mut PgConnection) -> Result<Option<Uuid>> {
+    pub(super) async fn project(&self, conn: &mut PgConnection) -> Result<Option<Uuid>> {
         Ok(sqlx::query_scalar::<_, Option<Uuid>>(
             "SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid
              FROM profiled_launches l JOIN execution_attempt_slots s USING(attempt_id)
@@ -55,11 +63,13 @@ impl Target {
         .flatten())
     }
 
-    async fn current_hold(
+    pub(super) async fn current_hold(
         &self,
         conn: &mut PgConnection,
         expected_boot: Option<Uuid>,
+        received_available: bool,
         at: i64,
+        purpose: Purpose,
     ) -> Result<Hold> {
         if let Err(error) = crate::logins::live(conn, self.node_id).await {
             return if error.0 == StatusCode::FORBIDDEN {
@@ -84,12 +94,53 @@ impl Target {
         if observation.state != slot_availability::SlotAvailabilityState::Fresh {
             return Ok(Hold::Missing("fresh_slot_report_missing"));
         }
-        let slot = observation
-            .report
-            .filter(|report| report.boot_id == boot)
-            .and_then(|report| report.unavailable.into_iter().find(|s| s.slot == self.slot));
-        let Some(slot) = slot else {
-            return Ok(Hold::Missing("slot_not_reported_held"));
+        let Some(report) = observation.report.filter(|r| r.boot_id == boot) else {
+            return Ok(Hold::Missing("fresh_slot_report_missing"));
+        };
+        // A stopped assignment can still own its task after its physical slot
+        // has been reused. The worker verifies the original sealed journal.
+        if purpose == Purpose::ReceiptRecovery {
+            let archived: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM execution_attempts a
+                 JOIN profiled_stopped_receipts s USING(attempt_id,node_id)
+                 JOIN execution_attempt_compute c USING(attempt_id)
+                 WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.holds_task AND c.released)",
+            )
+            .bind(self.expected_attempt_id)
+            .bind(self.node_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if archived {
+                return Ok(Hold::Present { boot, since: None });
+            }
+        }
+        let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
+            if self.boot_id != boot {
+                return Ok(Hold::Missing("stale_boot"));
+            }
+            if received_available {
+                return Ok(Hold::Present { boot, since: None });
+            }
+            // Inspect only the immutable assignment's unreleased, cancelling claim.
+            // A fresh available-slot report by itself proves nothing about its process.
+            let cancelling: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM execution_attempts a
+                    JOIN profiled_authority_hot h USING(attempt_id)
+                    WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.holds_task
+                      AND a.kind='profiled_v1' AND h.state->>'status'='cancelling'
+                      AND h.state->'revoked'='true'::jsonb
+                      AND NOT EXISTS(SELECT 1 FROM execution_attempt_compute c
+                                     WHERE c.attempt_id=a.attempt_id AND c.released))",
+            )
+            .bind(self.expected_attempt_id)
+            .bind(self.node_id)
+            .fetch_one(conn)
+            .await?;
+            return Ok(if cancelling {
+                Hold::Present { boot, since: None }
+            } else {
+                Hold::Missing("slot_not_reported_held")
+            });
         };
         let other_claim: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -111,7 +162,10 @@ impl Target {
             return Ok(Hold::Missing("slot_reassigned"));
         }
         Ok(i64::try_from(slot.since_ms)
-            .map(|since| Hold::Present { boot, since })
+            .map(|since| Hold::Present {
+                boot,
+                since: Some(since),
+            })
             .unwrap_or(Hold::Missing("fresh_slot_report_missing")))
     }
 }
@@ -142,8 +196,8 @@ pub struct Request {
     target: Target,
 }
 
-enum Hold {
-    Present { boot: Uuid, since: i64 },
+pub(super) enum Hold {
+    Present { boot: Uuid, since: Option<i64> },
     Missing(&'static str),
 }
 
@@ -200,10 +254,16 @@ impl Job {
         Ok(
             match self
                 .target
-                .current_hold(conn, self.receiver_boot, at)
+                .current_hold(
+                    conn,
+                    self.receiver_boot,
+                    self.result.is_some() && self.hold_since.is_none(),
+                    at,
+                    Purpose::Diagnosis,
+                )
                 .await?
             {
-                Hold::Present { since, .. } if Some(since) == self.hold_since => None,
+                Hold::Present { since, .. } if since == self.hold_since => None,
                 Hold::Present { .. } => Some("hold_changed"),
                 Hold::Missing(reason) => Some(reason),
             },
@@ -223,16 +283,43 @@ impl Job {
             (None, None, Some(_)) => "running",
             _ => "queued",
         };
+        // An archived journal can name another project's current occupant.
+        // The scoped read exposes the fact of reuse while the original receipt
+        // remains available for replay verification.
+        let mut visible_result = json!(result);
+        if let Some(evidence) = visible_result
+            .pointer_mut("/diagnosis/available_slot")
+            .and_then(Value::as_object_mut)
+        {
+            let reused = evidence
+                .remove("reused_by_attempt_id")
+                .is_some_and(|id| !id.is_null());
+            evidence.insert("slot_reused".into(), json!(reused));
+        }
+        if result.is_some_and(Details::proves_stop) {
+            let (released, blockers): (bool, Vec<String>) = sqlx::query_as(
+                "SELECT NOT a.holds_task OR COALESCE(c.released, false),
+                        held_slot_compute_blockers(h.state)
+                 FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+                 LEFT JOIN execution_attempt_compute c USING(attempt_id)
+                 WHERE a.attempt_id=$1",
+            )
+            .bind(self.target.expected_attempt_id)
+            .fetch_one(conn)
+            .await?;
+            visible_result["compute_settlement"] =
+                json!({"released": released, "blockers": blockers});
+        }
         Ok(json!({
             "operation_id":self.operation_id, "target":self.target, "project_id":self.project_id,
-            "status":status, "reason":reason, "result":result,
+            "status":status, "reason":reason, "result":visible_result,
             "requested_at_ms":self.requested_at, "expires_at_ms":self.expires_at,
             "received_at_ms":self.received_at,
         }))
     }
 }
 
-fn require_project(scope: Option<Uuid>, project: Option<Uuid>) -> Result<()> {
+pub(super) fn require_project(scope: Option<Uuid>, project: Option<Uuid>) -> Result<()> {
     if scope.is_some() && scope != project {
         return Err(Error(
             StatusCode::FORBIDDEN,
@@ -272,11 +359,13 @@ pub async fn request(
         Err(Error(StatusCode::NOT_FOUND, _)) => {}
         Err(error) => return Err(error),
     }
-    let legacy: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1)")
-            .bind(req.operation_id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let legacy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1
+             UNION ALL SELECT 1 FROM worker_receipt_recoveries WHERE operation_id=$1)",
+    )
+    .bind(req.operation_id)
+    .fetch_one(&mut *conn)
+    .await?;
     if legacy {
         return Err(conflict(
             "Operation was used for a different worker request",
@@ -294,13 +383,15 @@ pub async fn request(
     let hold = if project.is_none() {
         Hold::Missing("assignment_mismatch")
     } else {
-        req.target.current_hold(conn, None, at).await?
+        req.target
+            .current_hold(conn, None, false, at, Purpose::Diagnosis)
+            .await?
     };
     let (receiver_boot, hold_since, reason) = match hold {
         Hold::Present { boot, since } => (
             Some(boot),
-            Some(since),
-            receiver_unavailable(conn, node, boot, at).await?,
+            since,
+            receiver_unavailable(conn, node, boot, at, KIND).await?,
         ),
         Hold::Missing(reason) => (None, None, Some(reason)),
     };
@@ -352,21 +443,27 @@ pub async fn request(
         .await
 }
 
-async fn receiver_unavailable(
+/// Whether the node's receiver was seen recently, runs `kind` and confirmed `boot`.
+pub(super) async fn receiver_unavailable(
     conn: &mut PgConnection,
     node: Uuid,
     boot: Uuid,
     at: i64,
+    kind: &str,
 ) -> Result<Option<&'static str>> {
-    let receiver: Option<(i64, i32, Option<Uuid>)> = sqlx::query_as(
-        "SELECT seen_at_ms,version,held_slot_boot_id FROM worker_diagnostic_receivers WHERE node_id=$1",
+    let receiver: Option<(i64, i32, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT seen_at_ms,version,held_slot_boot_id,COALESCE(features ? $2,false)
+         FROM worker_diagnostic_receivers WHERE node_id=$1",
     )
     .bind(node)
+    .bind(kind)
     .fetch_optional(conn)
     .await?;
     Ok(match receiver {
-        Some((seen, version, receiver_boot)) if (at - WINDOW_MS < seen) && (seen <= at) => {
-            if version < 2 {
+        Some((seen, version, receiver_boot, named)) if (at - WINDOW_MS < seen) && (seen <= at) => {
+            // Version 2 is recorded only for a receiver naming held-slot diagnosis;
+            // other typed jobs need their own kind in the receiver's feature list.
+            if (kind == KIND && version < 2) || (kind != KIND && !named) {
                 Some("receiver_unsupported")
             } else if receiver_boot != Some(boot) {
                 Some("receiver_boot_unconfirmed")
@@ -430,13 +527,29 @@ pub(super) async fn save(
         return Err(missing());
     }
     let mut details = report.details;
-    let task: Uuid =
-        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
-            .bind(job.target.expected_attempt_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    details.verify(report.ok, &job.target, task)?;
+    let available = job.hold_since.is_none();
+    let task_query = if available && job.result.is_none() && job.reason.is_none() {
+        // Order the first receipt against authority and gate changes before
+        // checking that this is still the cancelling, unreleased assignment.
+        "SELECT a.task_id FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.attempt_id=$1 FOR UPDATE OF a,h"
+    } else {
+        "SELECT task_id FROM execution_attempts WHERE attempt_id=$1"
+    };
+    let attempt = job.target.expected_attempt_id;
+    let task: Uuid = sqlx::query_scalar(task_query)
+        .bind(attempt)
+        .fetch_one(&mut *conn)
+        .await?;
+    details.verify(report.ok, &job.target, task, available)?;
     details.scope_marker();
+    let proves_stop = details.proves_stop();
+    if proves_stop && job.result.is_none() {
+        sqlx::query("SELECT 1 FROM node_machine_reports WHERE node_id=$1 FOR SHARE")
+            .bind(node)
+            .fetch_optional(&mut *conn)
+            .await?;
+    }
     let at = now();
     let Some(dispatched_at) = job.dispatched_at else {
         return Err(conflict("Held-slot diagnostic was not dispatched"));
@@ -464,7 +577,17 @@ pub(super) async fn save(
     .bind(id)
     .bind(DbJson(details))
     .bind(at)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if proves_stop {
+        sqlx::query(
+            "INSERT INTO held_slot_stop_proofs (attempt_id, operation_id) VALUES ($1,$2)
+             ON CONFLICT (attempt_id) DO NOTHING",
+        )
+        .bind(attempt)
+        .bind(id)
+        .execute(conn)
+        .await?;
+    }
     Ok(())
 }

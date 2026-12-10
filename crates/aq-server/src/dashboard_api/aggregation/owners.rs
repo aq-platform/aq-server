@@ -59,6 +59,7 @@ impl OverviewRead<'_> {
                 &human_results::Page {
                     profile: Some(human_results::ReadProfile::RecordedNativeV2),
                     project_id: Some(p.label.id),
+                    task_id: None,
                     after: None,
                     limit: Some(25),
                 },
@@ -170,38 +171,6 @@ impl OverviewRead<'_> {
     }
 }
 
-impl OverviewRead<'_> {
-    /// Spec 0012 §8 step 3 surfaces each internal run a supervisor could not fix.
-    /// The link opens the affected item when the dashboard supports it. Otherwise
-    /// it opens the run and the impact description identifies the affected item.
-    pub(super) async fn internal_work(&self) -> Result<Contribution> {
-        let (state, runtime, _) = self.request.parts();
-        let scope = self.scope;
-        let labels = &self.labels;
-
-        let mut transaction = tx(runtime).await?;
-        let rows = sqlx::query("SELECT id,xmin::text AS revision,affected_kind,affected_id,project_id,diagnosis,escalated_at_ms,CASE WHEN purpose='routing_classification' AND affected_kind='task' AND request->>'input' ~ '^(not_offered|unroutable|unrouted)@' THEN left(detail,600) END AS unrouted FROM internal_tasks WHERE escalation='owner' AND ($1::uuid IS NULL OR project_id=$1) ORDER BY escalated_at_ms DESC,id LIMIT 101")
-        .bind(scope.project()).fetch_all(&mut *transaction).await?;
-        transaction.commit().await?;
-        let mut c = Contribution::default();
-        for row in rows.iter().take(MEMBERS) {
-            c.attention.push(internal_attention(row, labels)?);
-        }
-        let (n, more) = (c.attention.len(), rows.len() > MEMBERS);
-        c.sources.push(source(
-            "internal_work",
-            None,
-            SourceSample {
-                at: stamp(state)?,
-                count: n,
-                truncated: more,
-            },
-            None,
-        )?);
-        Ok(c)
-    }
-}
-
 fn add_decision(
     c: &mut Contribution,
     project: &ProjectRef,
@@ -241,81 +210,14 @@ fn add_result(
         subject: TitledRef {
             kind: "result".into(),
             id: r.report_id,
-            revision: Some(revision.clone()),
+            revision: Some(revision),
             title: "Recorded process result".into(),
         },
         project: project.clone(),
         outcome: format!("process_{}", r.process_outcome),
-        at: at.clone(),
+        at,
     });
-    if r.current_report_head && r.process_outcome == "failed" {
-        let detail = AttentionDescription {
-            title: "Failed process result",
-            reason: "The current retained result reports process failure; task settlement is separate",
-            since: Some(at),
-        };
-        c.attention.push(attention(
-            AttentionKind::Failed,
-            reference("result", r.report_id, revision),
-            Some(project.clone()),
-            detail,
-        ));
-    }
     Ok(())
-}
-
-fn internal_attention(
-    row: &sqlx::postgres::PgRow,
-    labels: &BTreeMap<Uuid, ProjectRef>,
-) -> Result<AttentionItem> {
-    const OPENABLE: [&str; 5] = ["task", "decision", "session", "knowledge", "playbook_run"];
-    let (run, kind, id): (Uuid, String, String) = (
-        row.get("id"),
-        row.get("affected_kind"),
-        row.get("affected_id"),
-    );
-    let project = row
-        .get::<Option<Uuid>, _>("project_id")
-        .and_then(|id| labels.get(&id).cloned());
-    let affected = id
-        .parse::<Uuid>()
-        .ok()
-        .filter(|_| OPENABLE.contains(&kind.as_str()));
-    let subject = EntityRef {
-        kind: if affected.is_some() {
-            kind.clone()
-        } else {
-            "internal_run".into()
-        },
-        id: affected.unwrap_or(run),
-        revision: Some(Revision(row.get("revision")).into()),
-    };
-    let diagnosis: Option<String> = row.get("diagnosis");
-    let since = row.get::<Option<i64>, _>("escalated_at_ms");
-    let since = since.map(|ms| timestamp(ms as u64)).transpose()?;
-    // Spec 0011 §4 W6: a task routing could not route says why, in words.
-    let unrouted: Option<String> = row.get("unrouted");
-    let reason =
-        (unrouted.as_deref().or(diagnosis.as_deref())).unwrap_or("A supervisor could not fix it");
-    let title = match unrouted {
-        Some(_) => "A task could not be routed",
-        None => "Internal work failed",
-    };
-    let mut item = attention(
-        AttentionKind::InternalWork,
-        subject,
-        project,
-        AttentionDescription {
-            title,
-            reason,
-            since,
-        },
-    );
-    item.id = format!("internal_work:{run}");
-    if affected.is_none() {
-        item.impact = aq_internal_work::Affected::describe(&kind, &id);
-    }
-    Ok(item)
 }
 
 fn pending_operation(

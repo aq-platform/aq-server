@@ -1,7 +1,8 @@
 //! An F5 owner question that a supervisor escalated with its own choices. The
 //! selected choice is recorded as the owner's answer at the question's exact
 //! revision, through the same answer path as the AQ inbox, so the asking task
-//! wakes by its wait (or gets task mail when that attempt ended).
+//! wakes by its wait (or gets task mail when that attempt ended), and a
+//! supervisor's own question reaches that supervisor's inbox.
 use super::*;
 use crate::agent_access::questions::{
     DecisionRevision, QuestionError, Reply as QuestionReply, record_in,
@@ -16,7 +17,7 @@ pub(super) async fn reply(
     reply: &Reply<'_>,
     now: i64,
 ) -> Result<Outcome> {
-    let question: (Uuid, Uuid, String, i64, i64, QuestionOptions) = sqlx::query_as(
+    let question: (Uuid, Option<Uuid>, String, i64, i64, QuestionOptions) = sqlx::query_as(
         "SELECT project_id,task_id,state,decision_revision,expires_at_ms,
                 NULLIF(to_jsonb(q)->'options','null'::jsonb)
          FROM question_decisions q WHERE decision_id=$1 FOR UPDATE",
@@ -81,12 +82,24 @@ pub(super) async fn reply(
     )
     .await
     .map_err(error)?;
-    let status = blockers(tx, task, paused).await?;
-    let message = format!(
-        "Owner decision {} answers the question of task {task} at revision {}: \"{}\". AQ wakes the waiting task or mails its continuation. {status}",
-        reply.decision, reply.revision, item.label
-    );
-    system_message_in(tx, Some(project), &message, now as u64).await?;
+    // A supervisor's question already put the answer in its inbox.
+    let supervisor = answered.as_ref().is_some_and(|answer| answer.supervisor);
+    let status = match task {
+        Some(task) => blockers(tx, task, paused).await?,
+        None => String::new(),
+    };
+    if let Some(task) = task
+        && !supervisor
+        && !answered
+            .as_ref()
+            .is_some_and(|answer| answer.checkpoint_wake)
+    {
+        let message = format!(
+            "Owner decision {} answers the question of task {task} at revision {}: \"{}\". AQ wakes the waiting task or mails its continuation. {status}",
+            reply.decision, reply.revision, item.label
+        );
+        system_message_in(tx, Some(project), &message, now as u64).await?;
+    }
     Ok(Outcome {
         answered,
         ..Outcome::of(
@@ -95,7 +108,9 @@ pub(super) async fn reply(
             format!(
                 "Answer \"{}\" recorded. Supervisor notified. {status}",
                 item.label
-            ),
+            )
+            .trim_end()
+            .to_owned(),
         )
     })
 }

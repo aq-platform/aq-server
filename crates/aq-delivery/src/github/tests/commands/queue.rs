@@ -8,6 +8,14 @@ const AFTER: &str = "2026-11-26T00:05:00Z";
 const BEFORE: &str = "2026-11-25T23:55:00Z";
 
 async fn merge(delivery: &Delivery, give_up: bool, check_log_bytes: u64) -> Step {
+    let queue = QueueWait {
+        since_ms: SINCE_MS,
+        give_up,
+        ..QueueWait::default()
+    };
+    merge_with(delivery, queue, check_log_bytes).await
+}
+async fn merge_with(delivery: &Delivery, queue: QueueWait, check_log_bytes: u64) -> Step {
     delivery
         .pull_request_merge(
             TaskOperation::new(Uuid::from_u128(6), &target(), TASK),
@@ -16,11 +24,15 @@ async fn merge(delivery: &Delivery, give_up: bool, check_log_bytes: u64) -> Step
                 method: MergeMethod::Merge,
                 expected_head: &sha('a'),
                 result_head: None,
+<<<<<<< HEAD
                 queue: QueueWait {
                     since_ms: SINCE_MS,
                     give_up,
                     ..QueueWait::default()
                 },
+=======
+                queue,
+>>>>>>> refs/remotes/central/main
                 check_log_bytes,
             },
         )
@@ -245,6 +257,7 @@ async fn a_merge_past_its_deadline_observes_existing_entries_without_mutating_th
     assert!(git.operations().is_empty());
 }
 
+<<<<<<< HEAD
 fn event(id: &str, at: &str, reason: Option<&str>) -> Value {
     match reason {
         Some(reason) => json!({
@@ -449,4 +462,277 @@ async fn invalid_queue_refresh_is_fenced_to_the_same_repository_branch_and_remov
         "/api/v3/repos/Acme/widgets/pulls/7/update-branch"
     );
     assert_eq!(writes[0].body, json!({"expected_head_sha": head}));
+=======
+/// GitHub's clock 10 minutes behind the host's: AQ's enqueue at 23:50 GitHub
+/// time, after the host accepted the merge at 00:00 host time.
+const ENQUEUED_AT: &str = "2026-11-25T23:50:00Z";
+const ENQUEUED_MS: i64 = SINCE_MS - 10 * 60 * 1000;
+/// AQ's own GitHub App bot user ID (`delivery-limits.pr_head_owner_id`).
+const AQ_APP: u64 = 42;
+
+fn enqueued_at(mock: &Mock, at: &str, head: &str) {
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+            "state": "QUEUED", "enqueuedAt": at, "headCommit": {"oid": head}}}}}),
+    );
+}
+/// A `manual` removal at `at` (GitHub's clock) by `login` with user ID `id`.
+fn removed_by(mock: &Mock, at: &str, login: &str, id: Option<u64>) {
+    let mut look = queue_look(
+        true,
+        None,
+        Some(("RemovedFromMergeQueueEvent", "manual", at)),
+    );
+    look["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"][0]["actor"] =
+        json!({"login": login, "databaseId": id});
+    mock.reply(200, vec![], pull(7, json!({})));
+    mock.reply(200, vec![], look);
+}
+fn recorded(give_up: bool, enqueued_at_ms: Option<i64>) -> QueueWait {
+    QueueWait {
+        since_ms: SINCE_MS,
+        give_up,
+        enqueued_at_ms,
+        aq_actor_id: Some(AQ_APP),
+    }
+}
+
+/// The enqueue answers GitHub's own enqueue time for the entry at exactly the
+/// expected head; the host keeps it with the operation. An answer for another
+/// head, or without a time, is waited on but proves nothing.
+#[tokio::test]
+async fn an_enqueue_reports_githubs_enqueue_time_for_the_exact_head() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    queued(&mock, None, None);
+    enqueued_at(&mock, ENQUEUED_AT, &sha('a'));
+    let step = merge(&delivery, false, 0).await;
+    assert_eq!(step, Step::Retry("enqueued in the merge queue".into()));
+    let asked = graphql_bodies(&mock)[1]["query"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(asked.contains("enqueuedAt") && asked.contains("headCommit{oid}"));
+
+    queued(&mock, None, None);
+    enqueued_at(&mock, ENQUEUED_AT, &sha('b'));
+    assert_eq!(
+        merge(&delivery, false, 0).await,
+        Step::Retry("in the merge queue".into())
+    );
+    queued(&mock, None, None);
+    enqueue(&mock);
+    assert_eq!(
+        merge(&delivery, false, 0).await,
+        Step::Retry("in the merge queue".into())
+    );
+    assert!(git.operations().is_empty());
+}
+
+/// Once the operation has recorded its enqueue, queue events count from
+/// GitHub's enqueue time on GitHub's clock, whatever the host's clock says
+/// and across a restart (the bound comes from the record, not the process).
+#[tokio::test]
+async fn the_recorded_enqueue_bounds_queue_events_on_githubs_clock() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    // 23:55 GitHub time is after AQ's enqueue though before the host's
+    // acceptance: it is this operation's removal, not an earlier one.
+    removed_by(&mock, BEFORE, "owner", Some(7));
+    let c = done(merge_with(&delivery, recorded(false, Some(ENQUEUED_MS)), 0).await);
+    assert_eq!(
+        (c.outcome, c.diagnostic),
+        ("not_mergeable", Some("merge_queue_manual_removal"))
+    );
+    // A removal before the recorded enqueue is an earlier one's. Past the
+    // deadline nothing is enqueued again; before it, the operation enqueues.
+    removed_by(&mock, "2026-11-25T23:45:00Z", "owner", Some(7));
+    assert_eq!(
+        done(merge_with(&delivery, recorded(true, Some(ENQUEUED_MS)), 0).await).outcome,
+        "not_mergeable"
+    );
+    removed_by(&mock, "2026-11-25T23:45:00Z", "owner", Some(7));
+    enqueue(&mock);
+    assert!(matches!(
+        merge_with(&delivery, recorded(false, Some(ENQUEUED_MS)), 0).await,
+        Step::Retry(_)
+    ));
+    // The enqueue's own event may carry the second before the entry's time.
+    queued(
+        &mock,
+        None,
+        Some(("AddedToMergeQueueEvent", "", "2026-11-25T23:49:59Z")),
+    );
+    assert_eq!(
+        merge_with(&delivery, recorded(true, Some(ENQUEUED_MS)), 0).await,
+        Step::Retry("in the merge queue".into())
+    );
+    // A live entry stays past the deadline: a runner backlog that keeps the
+    // merge group waiting is no reason to take it out.
+    queued(
+        &mock,
+        Some("AWAITING_CHECKS"),
+        Some(("AddedToMergeQueueEvent", "", ENQUEUED_AT)),
+    );
+    assert!(matches!(
+        merge_with(&delivery, recorded(true, Some(ENQUEUED_MS)), 0).await,
+        Step::Retry(_)
+    ));
+    assert!(
+        graphql_bodies(&mock)
+            .iter()
+            .filter(|b| b["query"].as_str().unwrap().starts_with("mutation"))
+            .all(|b| b["query"].as_str().unwrap().contains("enqueuePullRequest")),
+        "never a dequeue"
+    );
+    assert!(git.operations().is_empty());
+}
+
+/// Only AQ's App (by user ID) removing the entry this operation recorded it
+/// enqueued is AQ's own removal. The same actor without the record (as for
+/// #570 and #571, removed before records were kept), another actor, or an
+/// unknown AQ App ID keeps unknown provenance and holds as an owner removal.
+#[tokio::test]
+async fn a_manual_removal_is_aqs_only_with_its_app_id_and_this_operations_enqueue() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    removed_by(&mock, AFTER, "agent-queue-train", Some(AQ_APP));
+    let c = done(merge_with(&delivery, recorded(false, Some(ENQUEUED_MS)), 0).await);
+    assert_eq!(
+        (c.outcome, c.diagnostic),
+        ("not_mergeable", Some("merge_queue_aq_removal"))
+    );
+    let detail = c.detail.unwrap();
+    for part in [
+        "actor agent-queue-train (GitHub user 42)",
+        "removed pull request #7",
+        &format!("at head {}", sha('a')),
+        &Uuid::from_u128(6).to_string(),
+        &format!("enqueued that head at {ENQUEUED_MS} ms"),
+    ] {
+        assert!(detail.contains(part), "{part}: {detail}");
+    }
+
+    let unknown = [
+        // The bot's login and an elapsed deadline, without an enqueue record.
+        (recorded(true, None), "agent-queue-train", Some(AQ_APP)),
+        // Another actor, or one GitHub names without an ID.
+        (recorded(false, Some(ENQUEUED_MS)), "owner", Some(7)),
+        (
+            recorded(false, Some(ENQUEUED_MS)),
+            "agent-queue-train",
+            None,
+        ),
+        // AQ's App ID unknown to the operation.
+        (
+            QueueWait {
+                aq_actor_id: None,
+                ..recorded(false, Some(ENQUEUED_MS))
+            },
+            "agent-queue-train",
+            Some(AQ_APP),
+        ),
+    ];
+    for (queue, login, id) in unknown {
+        removed_by(&mock, AFTER, login, id);
+        let c = done(merge_with(&delivery, queue, 0).await);
+        assert_eq!(
+            (c.outcome, c.diagnostic),
+            ("not_mergeable", Some("merge_queue_manual_removal")),
+            "{login} {id:?} {queue:?}"
+        );
+        assert!(c.detail.unwrap().contains("provenance unknown"));
+    }
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
+async fn queue_observation_requires_a_live_entry_on_the_exact_head() {
+    let (app, mock) = app().await;
+    mock.token(
+        &format!("forge-{}", Uuid::new_v4()),
+        Utc::now() + Span::hours(1),
+    );
+    for (head, entry_head, expected_position) in [
+        (sha('a'), Some(sha('a')), Some(3)),
+        (sha('b'), Some(sha('a')), None),
+        (sha('a'), Some(sha('b')), None),
+        (sha('a'), None, None),
+    ] {
+        mock.reply(200, vec![], pull(7, json!({})));
+        let mut look = queue_look(
+            true,
+            entry_head.as_ref().map(|_| "AWAITING_CHECKS"),
+            Some(("AddedToMergeQueueEvent", "", AFTER)),
+        );
+        let pr = &mut look["data"]["repository"]["pullRequest"];
+        pr["headRefOid"] = json!(head);
+        if let Some(entry_head) = entry_head {
+            pr["mergeQueueEntry"]["position"] = json!(3);
+            pr["mergeQueueEntry"]["headCommit"] = json!({"oid": entry_head});
+        }
+        mock.reply(200, vec![], look);
+        let mut observation = crate::policy::MergeObservation::default();
+        let outcome = app
+            .merge_observed(
+                &target().github,
+                7,
+                MergeMethod::Merge,
+                &sha('a'),
+                "main",
+                recorded(false, None),
+                &mut observation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, crate::policy::MergeOutcome::Queued);
+        assert_eq!(
+            observation.queue_entry.and_then(|entry| entry.position),
+            expected_position
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_enqueue_reports_position_and_time_from_the_same_entry() {
+    let (app, mock) = app().await;
+    mock.token(
+        &format!("forge-{}", Uuid::new_v4()),
+        Utc::now() + Span::hours(1),
+    );
+    for (entry_head, expected) in [
+        (
+            sha('a'),
+            crate::policy::MergeOutcome::Enqueued {
+                enqueued_at_ms: ENQUEUED_MS,
+            },
+        ),
+        (sha('b'), crate::policy::MergeOutcome::Queued),
+    ] {
+        queued(&mock, None, None);
+        mock.reply(200, vec![], json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+            "state": "QUEUED", "position": 4, "enqueuedAt": ENQUEUED_AT, "headCommit": {"oid": entry_head}
+        }}}}));
+        let mut observation = crate::policy::MergeObservation::default();
+        let outcome = app
+            .merge_observed(
+                &target().github,
+                7,
+                MergeMethod::Merge,
+                &sha('a'),
+                "main",
+                recorded(false, None),
+                &mut observation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            observation.queue_entry.map(|entry| entry.position),
+            (entry_head == sha('a')).then_some(Some(4))
+        );
+    }
+>>>>>>> refs/remotes/central/main
 }

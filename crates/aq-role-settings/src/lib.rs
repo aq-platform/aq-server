@@ -18,6 +18,7 @@ pub mod driver;
 pub mod environments;
 pub mod graph;
 pub mod http;
+pub use store::settings_backend;
 pub mod node;
 pub mod observation;
 pub mod refusals;
@@ -73,6 +74,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     NotFound(String),
+    /// A supervisor's change to this owner-write key (its full settings key).
+    #[error("only the owner may change {0}")]
+    Forbidden(String),
     #[error("database")]
     Database(#[from] sqlx::Error),
     #[error("invalid stored role settings")]
@@ -93,6 +97,9 @@ pub struct StoreLimits {
     pub snapshots_kept: u32,
     /// Save receipts kept for recognising a repeated operation id.
     pub operations_kept: u32,
+    /// Applied settings command journal entries kept across all keys.
+    #[serde(default = "aq_settings::journal::default_kept")]
+    pub settings_journal_kept: u32,
     /// Tasks whose last refused offer is kept for the work read
     /// ([`refusals`]); the oldest go first.
     #[serde(default = "default_refusals_kept")]
@@ -117,6 +124,7 @@ impl Default for StoreLimits {
             documents: DocumentLimits::default(),
             snapshots_kept: 20,
             operations_kept: 200,
+            settings_journal_kept: aq_settings::journal::default_kept(),
             refusals_kept: default_refusals_kept(),
             driver: driver::DriverLimits::default(),
             startup: startup::StartupLimits::default(),
@@ -218,6 +226,9 @@ pub struct Writer<'a> {
     pool: &'a sqlx::PgPool,
     actor: Uuid,
     now_ms: i64,
+    /// A supervisor acts for `actor`: a change to an owner-write field
+    /// (`aq_settings::OWNER_WRITE_KEYS`) is refused with [`Error::Forbidden`].
+    supervisor: bool,
 }
 impl<'a> Writer<'a> {
     pub fn new(pool: &'a sqlx::PgPool, actor: Uuid, now_ms: i64) -> Self {
@@ -225,7 +236,13 @@ impl<'a> Writer<'a> {
             pool,
             actor,
             now_ms,
+            supervisor: false,
         }
+    }
+    /// The change comes from a supervisor acting as the owner `actor`.
+    pub fn for_supervisor(mut self) -> Self {
+        self.supervisor = true;
+        self
     }
     pub fn edit(self, expected_revision: i64, operation_id: Uuid) -> Edit<'a> {
         Edit {

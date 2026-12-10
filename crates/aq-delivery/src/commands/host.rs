@@ -6,13 +6,14 @@
 //! and the completion event). Nothing here decides anything about a result.
 use super::requeue::{QueueRecovery, Recovery};
 use super::{
-    Completion, Delivery, DeliveryTarget, FrozenCommand, GitTarget, MergeGuard,
+    Completion, Delivery, DeliveryTarget, FrozenCommand, GitTarget, MergeGuard, MergeObservation,
     PullRequestObserved, Refreshed, Run, SocketGit, Step, TaskOperation, bounded_text,
     bounded_wait_ms, merge_method, without_delivery, without_target,
 };
 use crate::DeliveryError;
 use crate::github::{GitHubApp, GitHubAppConfig};
 use crate::policy::{GitHubAdapter, GitHubRepository, UnconfiguredGitHub};
+use crate::result_guard;
 use crate::retained_publication::{self, PublicationRead};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -48,12 +49,12 @@ impl Delivery {
 /// default branch onboarding recorded for the binding's repository. `None`
 /// when onboarding recorded neither.
 pub async fn onboarded_target(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     git: GitTarget,
 ) -> Result<Option<DeliveryTarget>, sqlx::Error> {
     let Some(state) = crate::repository_onboarding::delivery_state(
-        pool,
+        db,
         project,
         git.repository_id,
         git.binding_generation,
@@ -142,6 +143,11 @@ pub struct Accepting<'a> {
     /// `branch.publish`: the task's recorded pull request, when an earlier
     /// result finished it ([`super::retirement`]).
     pub retired: Option<super::RetiredPullRequest>,
+    /// `branch.publish` after an expired hold returned the task: the head the
+    /// forge branch is at now (`Some(None)`: the branch is gone). The
+    /// publication leases on it, so commits pushed to the pull request since
+    /// the last publication are replaced and cannot hold the task again.
+    pub overwrite: Option<Option<String>>,
 }
 
 /// The request the host freezes when it accepts a command from the playbook's
@@ -194,6 +200,8 @@ pub async fn frozen_request(
                 request["expected_old"] = json!(retired.lease);
                 request["pull_request"] = Value::Null;
                 request["retired_pull_request"] = json!(retired.number);
+            } else if let Some(lease) = &accepting.overwrite {
+                request["expected_old"] = json!(lease);
             }
         }
         "pull_request.open" => {
@@ -205,10 +213,9 @@ pub async fn frozen_request(
             request["pull_request"] = json!(known.as_ref().map(number));
             if let Some(task) = task {
                 let retired = super::retired::retired_numbers(pool, task).await?;
-                if known
-                    .as_ref()
-                    .is_some_and(|k| k.1 != "open" && retired.contains(&number(k)))
-                {
+                // Publication reads the forge. The cached PR may still say open
+                // after an external merge.
+                if known.as_ref().is_some_and(|k| retired.contains(&number(k))) {
                     request["pull_request"] = Value::Null;
                 }
                 if !retired.is_empty() {
@@ -335,6 +342,8 @@ impl Accepting<'_> {
         request["queue_deadline_at_ms"] =
             json!(now_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)));
         request["check_log_bytes"] = json!(self.check_log_bytes.unwrap_or(0));
+        // AQ's own App, so that a queue removal it made can be told apart.
+        request["pr_head_owner_id"] = json!(self.pr_head_owner_id);
         Ok(Ok(()))
     }
 }
@@ -536,17 +545,57 @@ pub async fn run_step(
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {
-            if command == "branch.publish" {
+            let report = request_uuid(&request["result_ready"], "result_id");
+            let explicit = match (command, report) {
+                ("branch.publish", Some(report)) => {
+                    retained_publication::explicit_dispatch(db, report).await?
+                }
+                _ => false,
+            };
+            if matches!(command, "branch.publish" | "branch.renumber_migrations")
+                && !explicit
+                && let (Some(task), Some(attempt), Some(report)) = (
+                    task,
+                    request_uuid(&request["result_ready"], "attempt_id"),
+                    report,
+                )
+            {
+                let mut blocked = match result_guard::hold_if_protected(
+                    db,
+                    (task, attempt, report),
+                    Some((delivery, target)),
+                    now_ms,
+                )
+                .await
+                {
+                    Ok(Some(reason)) => Some(result_guard::completion(reason)),
+                    Err(DeliveryError::Transport) => Some(Completion::refused("unreachable")),
+                    Err(error) => return Err(error),
+                    Ok(None) => None,
+                };
+                if let Some(completion) = &mut blocked {
+                    if command == "branch.publish"
+                        && !retained_publication::dispatched(&mut *db, operation, report).await?
+                    {
+                        // Preserve first-dispatch eligibility for an explicit
+                        // publication request of the held result.
+                        completion.diagnostic = Some("publication_not_dispatched");
+                    }
+                    return Ok(blocked);
+                }
+            }
+            let admitted = if command == "branch.publish" {
                 if request
                     .get("publication_target")
                     .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
                 {
                     return Ok(Some(Completion::refused("no_branch")));
                 }
-                let report = crate::retained_publication::validate_target(pool, frozen, target)
+                let identity =
+                    crate::retained_publication::validate_target(pool, frozen, target).await?;
+                if crate::retained_publication::dispatched(pool, operation, identity.report_id)
                     .await?
-                    .report_id;
-                if crate::retained_publication::dispatched(pool, operation, report).await? {
+                {
                     return Ok(Some(
                         crate::retained_publication::recover_step(
                             pool, db, delivery, target, frozen, now_ms,
@@ -554,7 +603,10 @@ pub async fn run_step(
                         .await?,
                     ));
                 }
-            }
+                Some(identity)
+            } else {
+                None
+            };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
             let with = match task.filter(|_| refreshing) {
                 Some(task) => {
@@ -567,8 +619,7 @@ pub async fn run_step(
                 None => None,
             };
             let prepared = FrozenCommand::new(operation, command, with.as_ref().unwrap_or(request));
-            let run = if command == "branch.publish" {
-                let task = task.ok_or(DeliveryError::InvalidInput("task"))?;
+            let run = if let Some(identity) = admitted {
                 let step = if let Some(mut step) = prepared.branch_preflight(delivery, target).await
                 {
                     // Only a terminal read-only refusal proves this request
@@ -589,6 +640,24 @@ pub async fn run_step(
                         }
                     }
                     step
+                } else if identity.prepare_source(delivery, target).await.is_err() {
+                    Step::Retry("prepare the retained checkpoint".into())
+                } else if !explicit
+                    && request["expected_old"].is_string()
+                    && result_guard::owner_draft(delivery, target, identity.task_id).await?
+                {
+                    result_guard::record_hold(
+                        db,
+                        identity.task_id,
+                        identity.report_id,
+                        result_guard::OWNER_DRAFT,
+                        now_ms,
+                    )
+                    .await?;
+                    Step::Done(Completion {
+                        diagnostic: Some("publication_not_dispatched"),
+                        ..Completion::refused("unreachable")
+                    })
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
@@ -598,10 +667,11 @@ pub async fn run_step(
                     )
                 } else {
                     delivery
-                        .branch_publish(
-                            TaskOperation::new(operation, target, task),
+                        .branch_publish_from(
+                            TaskOperation::new(operation, target, identity.task_id),
                             request["expected_old"].as_str(),
                             request["result_head"].as_str(),
+                            identity.candidate(),
                         )
                         .await
                 };
@@ -616,6 +686,15 @@ pub async fn run_step(
                     .await
                     .ok_or(DeliveryError::InvalidInput("request"))?
             };
+            if command == "branch.renumber_migrations"
+                && let Some(Step::Done(answer)) = &run.step
+                && answer.diagnostic == Some(result_guard::OWNER_DRAFT)
+                && let (Some(task), Some(report)) =
+                    (task, request_uuid(&request["result_ready"], "result_id"))
+            {
+                result_guard::record_hold(db, task, report, result_guard::OWNER_DRAFT, now_ms)
+                    .await?;
+            }
             if let (Some(task), Some(refreshed)) = (task, &run.refreshed) {
                 let result = request["result_head"]
                     .as_str()
@@ -623,7 +702,23 @@ pub async fn run_step(
                 record_refresh(db, result, (project, task, target), refreshed, now_ms).await?;
             }
             if let (Some(task), Some(seen)) = (task, &run.observed) {
-                record_pull_request(pool, task, seen, now_ms).await?;
+                // A wait polls its frozen PR number. If a newer PR replaced it,
+                // the old observation must not replace the current row.
+                record_pull_request(pool, task, seen, now_ms, true).await?;
+            }
+            if command == "pull_request.await_checks"
+                && request.get("check_target") == Some(&serde_json::to_value(target)?)
+                && let Some(task) = task
+            {
+                super::work_observation::checks(
+                    db,
+                    frozen,
+                    TaskOperation::new(operation, target, task),
+                    delivery,
+                    run.observed.as_ref(),
+                    now_ms,
+                )
+                .await;
             }
             run.step
         }
@@ -659,7 +754,7 @@ pub async fn run_step(
         completion = Completion::pull_request_validation_failed();
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
-        record_pull_request(pool, task, seen, now_ms).await?;
+        record_pull_request(pool, task, seen, now_ms, false).await?;
     }
     // A close or the publication of another head ends the branch's refresh.
     // A merge keeps it, so that a replay still accepts the merged head;
@@ -784,6 +879,7 @@ impl MergeStep<'_> {
         if retained.is_none() && project_paused(pool, self.project).await? {
             return Ok(Some(Step::Retry("project paused".into())));
         }
+<<<<<<< HEAD
         let (result, frozen_pin) = self.heads()?;
         let recovery = QueueRecovery {
             merge: self,
@@ -845,6 +941,14 @@ impl MergeStep<'_> {
             if !self.record(pool, target, evidence).await? {
                 return Ok(None);
             }
+=======
+        if retained.is_none()
+            && let std::ops::ControlFlow::Break(step) = self
+                .confirm(pool, db, (delivery, target), (pr, &current))
+                .await?
+        {
+            return Ok(step);
+>>>>>>> refs/remotes/central/main
         }
 
         if let Err(error) = delivery
@@ -899,6 +1003,109 @@ impl MergeStep<'_> {
         };
         Continue((delivery, target))
     }
+<<<<<<< HEAD
+=======
+    // A failed confirmation either produces a final/retry step or waits for a concurrent evidence insert.
+    async fn confirm(
+        &self,
+        pool: &PgPool,
+        db: &mut PgConnection,
+        (delivery, target): (&Delivery, &DeliveryTarget),
+        (pr, current): (u64, &Value),
+    ) -> Result<std::ops::ControlFlow<Option<Step>>, DeliveryError> {
+        let request = self.frozen.request;
+        let method = request["method"]
+            .as_str()
+            .ok_or(DeliveryError::InvalidInput("method"))?;
+        let (head, pin) = self.heads()?;
+        let mut observation = MergeObservation::default();
+        let outcome = delivery
+            .merge_on_github(
+                target,
+                (self.frozen.operation, pr),
+                MergeGuard {
+                    method: merge_method(method),
+                    expected_head: pin,
+                    result_head: Some(head),
+                    queue: self.frozen.queue_wait(self.now_ms),
+                    check_log_bytes: request["check_log_bytes"].as_u64().unwrap_or(0),
+                },
+                &mut observation,
+            )
+            .await;
+        super::work_observation::merge(
+            db,
+            self.frozen,
+            TaskOperation::new(self.frozen.operation, target, self.task),
+            delivery,
+            &observation,
+            &outcome,
+            self.now_ms,
+        )
+        .await;
+        let sha = match outcome {
+            super::MergeAttempt::Confirmed(sha) => sha,
+            super::MergeAttempt::Unconfirmed(Step::Done(completion))
+                if completion.output["reason"] == "head_changed" =>
+            {
+                return Ok(std::ops::ControlFlow::Break(Some(Step::Done(
+                    super::checks::moved_head(
+                        "not_mergeable",
+                        "The PR head changed after the merge was pinned.",
+                    ),
+                ))));
+            }
+            super::MergeAttempt::Unconfirmed(step) => {
+                return Ok(std::ops::ControlFlow::Break(Some(step)));
+            }
+            super::MergeAttempt::Enqueued(enqueued_at_ms) => {
+                self.record_enqueue(pool, (pr, pin), enqueued_at_ms).await?;
+                return Ok(std::ops::ControlFlow::Break(Some(Step::Retry(
+                    "enqueued in the merge queue".into(),
+                ))));
+            }
+        };
+        let number = i64::try_from(pr).map_err(|_| DeliveryError::InvalidInput("number"))?;
+        let evidence = MergeEvidence {
+            number,
+            current,
+            head,
+            sha,
+        };
+        let inserted = self.record(pool, target, evidence).await?;
+        Ok(if inserted {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            std::ops::ControlFlow::Break(None)
+        })
+    }
+    /// Keeps this operation's own enqueue with the operation, so that it
+    /// survives a restart: GitHub's enqueue time for the entry at exactly the
+    /// pinned head. Later looks count queue events from it on GitHub's clock
+    /// ([`FrozenCommand::queue_wait`]) and prove a removal of that entry by
+    /// AQ's App to be AQ's own.
+    async fn record_enqueue(
+        &self,
+        pool: &PgPool,
+        (pr, head): (u64, &str),
+        enqueued_at_ms: i64,
+    ) -> Result<(), DeliveryError> {
+        let operation = self.frozen.operation;
+        let record = json!({
+            "operation": operation,
+            "pull_request": pr,
+            "head": head,
+            "enqueued_at_ms": enqueued_at_ms,
+            "recorded_at_ms": self.now_ms,
+        });
+        sqlx::query("UPDATE playbook_host_operations SET request=request||jsonb_build_object('queue_enqueue',$2::jsonb) WHERE operation_id=$1 AND status='running'")
+            .bind(operation)
+            .bind(record)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+>>>>>>> refs/remotes/central/main
     async fn record(
         &self,
         pool: &PgPool,
@@ -964,6 +1171,7 @@ async fn record_pull_request(
     task: Uuid,
     seen: &PullRequestObserved,
     now_ms: i64,
+    preserve_other_number: bool,
 ) -> Result<(), DeliveryError> {
     let number = i64::try_from(seen.number).map_err(|_| DeliveryError::InvalidInput("number"))?;
     let failed = json!(seen.checks_failed);
@@ -976,8 +1184,8 @@ async fn record_pull_request(
     // The head `checks_state` was evaluated on; none when this command did not evaluate checks.
     let checks_head = seen.checks_head.as_deref();
     let query = match &seen.url {
-        Some(url) => sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(task_id) DO UPDATE SET number=$2,url=$3,state=$4,mergeable=$5,checks_state=$6,checks_failed=$7,checks_head=$8,checks_log_head=$9,checks_log_tail=$10,updated_at_ms=$11")
-            .bind(task).bind(number).bind(url.clone()).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms),
+        Some(url) => sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,checks_head,checks_log_head,checks_log_tail,updated_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(task_id) DO UPDATE SET number=$2,url=$3,state=$4,mergeable=$5,checks_state=$6,checks_failed=$7,checks_head=$8,checks_log_head=$9,checks_log_tail=$10,updated_at_ms=$11 WHERE NOT $12 OR delivery_pull_requests.number=EXCLUDED.number")
+            .bind(task).bind(number).bind(url.clone()).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms).bind(preserve_other_number),
         None => sqlx::query("UPDATE delivery_pull_requests SET state=$3,mergeable=$4,checks_state=$5,checks_failed=$6,checks_head=$7,checks_log_head=$8,checks_log_tail=$9,updated_at_ms=$10 WHERE task_id=$1 AND number=$2")
             .bind(task).bind(number).bind(seen.state).bind(seen.mergeable).bind(seen.checks_state).bind(failed).bind(checks_head).bind(log_head).bind(log_tail).bind(now_ms),
     };

@@ -7,6 +7,7 @@ description = "Central delivery primitives over the aq-git socket: candidates, p
 
 [dependencies]
 async-trait.workspace = true
+aq-agent-api = { path = "../aq-agent-api" }
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
 aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.0" }
 aq-role-settings = { path = "../aq-role-settings" }
@@ -15,6 +16,7 @@ base64.workspace = true
 bytes = "1"
 chrono.workspace = true
 hex.workspace = true
+hmac = "=0.12.1"
 http = "1"
 http-body = "=1.1.0"
 http-body-util.workspace = true

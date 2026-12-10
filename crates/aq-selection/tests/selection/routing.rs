@@ -1,22 +1,18 @@
 use super::*;
 
-/// Spec 0011 §4: the fixture with a second installed harness for each candidate
-/// (`claude` beside `codex` for the primary, `gemini` beside `opencode` for the
-/// fallback), so a route can choose between harnesses.
+/// Spec 0011 §4: two installed harnesses (`claude` and `codex`) for the
+/// primary candidate, so a route can choose between them.
 fn two_harnesses() -> (Fx, SelectionInputs) {
     let (mut fx, mut input) = fixture();
-    for (index, (harness, credential)) in [("claude", "account-a"), ("gemini", "account-b")]
-        .into_iter()
-        .enumerate()
-    {
-        fx.intelligence.candidates[index]
-            .harnesses
-            .push(harness.into());
-        fx.execution.harnesses.push(harness.into());
-        (fx.execution.credentials).insert(harness.into(), credential.into());
-        input.node.harnesses.push(installed(harness));
-        input.launches.push(prepared(harness));
-    }
+    fx.intelligence.candidates[0]
+        .harnesses
+        .push("claude".into());
+    fx.execution.harnesses.push("claude".into());
+    fx.execution
+        .credentials
+        .insert("claude".into(), "account-a".into());
+    input.node.harnesses.push(installed("claude"));
+    input.launches.push(prepared("claude"));
     (fx, input)
 }
 fn route(edit: impl FnOnce(&mut RouteLimits)) -> Option<RouteLimits> {
@@ -30,7 +26,7 @@ fn legacy_preferences_do_not_prioritize_a_provider() {
     input.route = route(|r| {
         r.pinned = true;
         r.providers = vec!["fixture-b".into()];
-        r.harnesses = vec!["opencode".into()];
+        r.harnesses = vec!["gemini".into()];
     });
     assert_eq!(
         select(&catalog, &input)
@@ -82,6 +78,25 @@ fn node_advertising_both_sandbox_harnesses_is_selected_for_either() {
     input.node.harnesses.retain(|h| h.harness == "codex");
     assert!(select(&catalog, &input).unwrap().resolved.is_none());
 }
+
+fn owner(harnesses: &[&str], providers: &[&str]) -> Option<RouteLimits> {
+    let route = aq_routing::CompactRoute {
+        balancing: None,
+        c: "standard-high".parse().unwrap(),
+        h: harnesses.iter().map(|h| h.to_string()).collect(),
+        p: providers.iter().map(|p| p.to_string()).collect(),
+        pf: vec![],
+        l: None,
+        i: aq_routing::ProviderIntent::Any,
+        d: None,
+        s: aq_routing::Source::Owner,
+        n: 1,
+        a: 0,
+        e: None,
+    };
+    Some(route.limits())
+}
+
 /// An owner route (`task.route.set`) limits the harness and provider, also on a
 /// retry: its stored lists, not a router's legacy preferences, filter candidates.
 #[test]
@@ -89,23 +104,6 @@ fn an_owner_routes_harnesses_and_providers_limit_selection() {
     let (catalog, mut input) = two_harnesses();
     let unrouted = select(&catalog, &input).unwrap().resolved.unwrap().choice;
     assert_eq!(unrouted.harness, "codex");
-    let owner = |harnesses: &[&str], providers: &[&str]| {
-        let route = aq_routing::CompactRoute {
-            balancing: None,
-            c: "complex-high".parse().unwrap(),
-            h: harnesses.iter().map(|h| h.to_string()).collect(),
-            p: providers.iter().map(|p| p.to_string()).collect(),
-            pf: vec![],
-            l: None,
-            i: aq_routing::ProviderIntent::Any,
-            d: None,
-            s: aq_routing::Source::Owner,
-            n: 1,
-            a: 0,
-            e: None,
-        };
-        Some(route.limits())
-    };
     input.route = owner(&["claude"], &[]);
     let chosen = select(&catalog, &input).unwrap().resolved.unwrap().choice;
     assert_eq!(chosen.harness, "claude");
@@ -119,6 +117,28 @@ fn an_owner_routes_harnesses_and_providers_limit_selection() {
     assert!(outcome.resolved.is_none());
     assert_eq!(route_refusal(&outcome), Some(RouteRefusal::AllExcluded));
 }
+
+#[test]
+fn owner_harness_order_applies_to_candidates_with_capacity() {
+    use std::collections::BTreeMap;
+
+    let (catalog, mut input) = fixture();
+    input.route = owner(&["gemini", "codex"], &[]);
+    let launch = catalog.launch();
+    let choose = |capped: Option<&str>| {
+        let capacity = capped
+            .into_iter()
+            .map(|provider| (provider.to_owned(), "swarm_concurrency_limit_reached"))
+            .collect::<BTreeMap<_, _>>();
+        let result = select_for_offer_with_capacity(&launch, &input, &capacity).unwrap();
+        assert!(result.reason_codes.is_empty());
+        result.resolved.unwrap().choice.harness
+    };
+    assert_eq!(choose(Some("fixture-a")), "gemini");
+    assert_eq!(choose(None), "gemini");
+    assert_eq!(choose(Some("fixture-b")), "codex");
+}
+
 #[test]
 fn legacy_harness_preferences_leave_deterministic_ties_in_profile_order() {
     let (catalog, mut input) = two_harnesses();

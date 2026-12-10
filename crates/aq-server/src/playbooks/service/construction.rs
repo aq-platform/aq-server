@@ -223,6 +223,7 @@ impl Service {
                 state.store.pool.clone(),
             )),
             settlement: Arc::new(host::ServerSettlement(state.clone())),
+            holds_watched_since: Arc::default(),
         })
     }
     /// Replaces the delivery port of a freshly built host service (tests).
@@ -231,6 +232,12 @@ impl Service {
         port: Arc<dyn aq_playbook_domain::delivery_store::DeliveryPort>,
     ) -> Self {
         self.delivery = port;
+        self
+    }
+    /// This service as a freshly started server: its hold watch is read again from
+    /// the persisted record when it next looks for expired holds (tests).
+    pub fn restarted(mut self) -> Self {
+        self.holds_watched_since = Arc::default();
         self
     }
     /// Replaces the settlement port of a freshly built host service (tests).

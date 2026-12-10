@@ -8,7 +8,7 @@ pub(super) async fn load(
     tx: &mut Transaction<'_, Postgres>,
     node: Uuid,
     binding: &LaunchBinding,
-    history: phase_owner::history::PhaseExecutionHistory,
+    history: Box<phase_owner::history::PhaseExecutionHistory>,
 ) -> Result<Verified> {
     let registration =
         native::closure::history::load_locked(tx, history.provenance.registration_id).await?;

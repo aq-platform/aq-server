@@ -187,6 +187,10 @@ const HUMAN_RESULTS: &[QueryParam] = &[
     RESULT_PROFILE,
     PROJECT,
     opt(
+        "task_id",
+        r#"{"type":"string","format":"uuid","description":"Only this task's results, held or unsettled ones included"}"#,
+    ),
+    opt(
         "after",
         r#"{"type":"string","format":"uuid","description":"The last result of the previous page"}"#,
     ),
@@ -284,6 +288,24 @@ const INTERNAL_RUNS: &[QueryParam] = &[
     opt("limit", r#"{"type":"integer","minimum":1,"maximum":100}"#),
 ];
 
+const SETTINGS_LIST: &[QueryParam] = &[
+    opt("prefix", r#"{"type":"string","default":""}"#),
+    PROJECT,
+    opt("depth", r#"{"enum":["units","fields"],"default":"units"}"#),
+    opt("after", CURSOR),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":200,"default":100}"#,
+    ),
+];
+const SETTINGS_GET: &[QueryParam] = &[
+    req("key", r#"{"type":"string","minLength":1}"#),
+    opt(
+        "after",
+        r#"{"type":"string","pattern":"^[1-9][0-9]*$","description":"Journal page cursor from the previous settings.get"}"#,
+    ),
+];
+
 /// The declared query of the GET route at `path`. A supervisor read
 /// (`/v1/supervisor/read/...`, or the owner bridge) is the owner's handler
 /// behind a gate that passes the query string through, so it takes the owner
@@ -294,6 +316,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         .or_else(|| path.strip_prefix(crate::OWNER_PREFIX))
         .unwrap_or(path);
     Some(match path {
+        "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
+        "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
         // agent_access/human.rs::tasks, ::knowledge
         "/api/human/projects/{project}/tasks" | "/api/human/projects/{project}/knowledge" => {
             HUMAN_PAGE
@@ -337,7 +361,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
         // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
-        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}"
+        | "/v1/supervisor/receipt-recoveries/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -348,8 +373,13 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/v1/results" => RESULT_FEED,
         // profiled_execution/human_results.rs::list (`Page`)
         "/api/human/results" => HUMAN_RESULTS,
-        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction" => {
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction"
+        | "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap" => {
             const { &[req("repository_id", UUID)] }
+        }
+        // profiled_execution/human_results/independent.rs::inspect (no query)
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent" => {
+            NONE
         }
         // profiled_execution/human_results/publication.rs::inspect (`Inspection`)
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication" => {
@@ -419,6 +449,9 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // source_retention/finalize.rs::observe, ::reconcile accept only path parameters.
         "/api/projects/{project}/source-transfers/{transfer}"
         | "/api/projects/{project}/source-transfers/{transfer}/reconcile" => NONE,
+        // profiled_execution/source_exports/pressure.rs::show, ::reconcile
+        "/api/projects/{project}/source-exports"
+        | "/api/projects/{project}/source-exports/{operation}/reconcile" => NONE,
         // observations/activity.rs::read (`ActivityQuery`)
         "/api/projects/{project}/attempt-activity" => {
             const {

@@ -30,6 +30,19 @@ impl DeliverySettlement for ServerSettlement {
         let settled = send_back(&self.0, result, reason).await;
         settled.map_err(|e| pending("work.return", result, e))
     }
+    async fn merged_elsewhere(&self, result: Uuid, owner: Uuid) -> Result<bool> {
+        crate::profiled_execution::human_results::record_task_branch_merge(&self.0, result, owner)
+            .await
+            .map_err(|e| pending("hold expiry", result, e))
+    }
+    async fn release_stopped(&self, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
+        crate::profiled_execution::disposition::expire(&self.0, owner, cutoff_ms)
+            .await
+            .map_err(|error| {
+                tracing::warn!(?error, "expired stopped attempts not released");
+                Error::Unknown
+            })
+    }
 }
 fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error {
     tracing::warn!(command, %result, ?error, "playbook decision remains pending");

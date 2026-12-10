@@ -30,7 +30,7 @@ pub use validate::{
 };
 
 /// The harnesses an execution profile or candidate may name (spec 0014 §5.3).
-pub const HARNESSES: [&str; 4] = ["claude", "codex", "gemini", "opencode"];
+pub const HARNESSES: [&str; 5] = ["claude", "codex", "gemini", "opencode", "antigravity"];
 /// The one source operation a profile permission names. It is scoped to the
 /// project's repository; it is not an agent grant, so `aq-agent-grants` does
 /// not list it.
@@ -51,7 +51,7 @@ pub fn harness_supports(harness: &str, effort: &str) -> bool {
     let supported: &[&str] = match harness {
         "claude" => &["default", "off", "low", "medium", "high", "xhigh", "max"],
         "codex" | "opencode" => &["default", "low", "medium", "high"],
-        "gemini" => &["default"],
+        "gemini" | "antigravity" => &["default"],
         _ => return false,
     };
     supported.contains(&effort)
@@ -63,6 +63,7 @@ pub fn provider_fits_harness(provider: &str, harness: &str) -> bool {
     match harness {
         "claude" => provider == "anthropic",
         "codex" => provider == "openai",
+        "antigravity" => provider == "google",
         _ => true,
     }
 }

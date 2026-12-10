@@ -1,7 +1,9 @@
 //! Revisioned central project policy. Graph tasks and Git bindings remain external.
 pub use aq_project_policy as domain;
 mod external;
+pub(crate) mod settings;
 
+pub(crate) mod delete;
 pub(crate) mod pause;
 pub(crate) mod workspace;
 use crate::{AppState, authz::RequireOwner, error::AppError};
@@ -45,7 +47,7 @@ struct Page {
 pub fn admin_routes() -> Router<AppState> {
     let routes = Router::new().merge(workspace::owner_routes());
 
-    let routes = routes.merge(pause::routes());
+    let routes = routes.merge(pause::routes()).merge(delete::routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))
@@ -100,7 +102,7 @@ async fn admission_capacity(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Path(id): Path<Uuid>,
-) -> Result<Json<Option<aq_dashboard_contract::AdmissionCapacity>>> {
+) -> Result<Json<aq_dashboard_contract::AdmissionCapacity>> {
     let _project = current(&state, id).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sqlx::query("SET LOCAL statement_timeout='500ms'")
@@ -112,7 +114,7 @@ async fn admission_capacity(
             .await
             .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(Json(capacity.into_iter().next()))
+    Ok(Json(capacity.into_iter().next().ok_or(AppError::Internal)?))
 }
 async fn history(
     State(state): State<AppState>,
@@ -144,7 +146,8 @@ async fn list(
     if !(1..=100).contains(&limit) || page.after.is_some_and(|id| id.is_nil()) {
         return Err(bad("invalid project page"));
     }
-    let rows=sqlx::query("SELECT project_id,revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE ($1::uuid IS NULL OR project_id>$1) ORDER BY project_id LIMIT $2").bind(page.after).bind(limit as i64+1).fetch_all(&state.store.pool).await.map_err(db)?;
+    // A deleted project is not listed; `inspect` and `history` still read it by id.
+    let rows=sqlx::query(&format!("SELECT project_id,revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings b WHERE ($1::uuid IS NULL OR project_id>$1) AND {} ORDER BY project_id LIMIT $2",delete::NOT_DELETED)).bind(page.after).bind(limit as i64+1).fetch_all(&state.store.pool).await.map_err(db)?;
     let more = rows.len() > limit as usize;
     let items: Vec<_> = rows
         .into_iter()
@@ -174,16 +177,23 @@ async fn list(
     ))
 }
 
-async fn existing_receipt(
-    state: &AppState,
+async fn existing_receipt<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     actor: Uuid,
     operation: Uuid,
     digest: &str,
 ) -> Result<Option<Value>> {
-    let row=sqlx::query("SELECT payload_digest,response FROM project_execution_operations WHERE actor_id=$1 AND operation_id=$2").bind(actor).bind(operation).fetch_optional(&state.store.pool).await.map_err(db)?;
-    row.map(|r| {
-        if r.get::<String, _>("payload_digest") == digest {
-            Ok(r.get("response"))
+    let row: Option<(String, Value)> = sqlx::query_as(
+        "SELECT payload_digest,response FROM project_execution_operations WHERE actor_id=$1 AND operation_id=$2",
+    )
+    .bind(actor)
+    .bind(operation)
+    .fetch_optional(executor)
+    .await
+    .map_err(db)?;
+    row.map(|(saved_digest, response)| {
+        if saved_digest == digest {
+            Ok(response)
         } else {
             Err(conflict("operation ID reused with changed content"))
         }
@@ -232,42 +242,16 @@ async fn put_request(
     }
     let digest = aq_profiles::digest(&json!({"kind":"put","project_id":id,"request":request}))
         .map_err(|_| bad("invalid project mutation"))?;
-    if let Some(receipt) = existing_receipt(&state, actor_id, request.operation_id, &digest).await?
+    if let Some(receipt) =
+        existing_receipt(&state.store.pool, actor_id, request.operation_id, &digest).await?
     {
         install_profiled_policies_after_commit(&state).await;
         return Ok(receipt);
     }
-    request
-        .binding
-        .validate(&state.config.projects)
-        .map_err(|_| bad("invalid project execution policy"))?;
-    let mut nodes = request.binding.allowed_node_ids.clone();
-    for group in &request.binding.allowed_worker_groups {
-        nodes.extend(&state.config.projects.worker_groups[group]);
-    }
-    nodes.sort();
-    nodes.dedup();
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE id=ANY($1) AND revoked_at IS NULL")
-            .bind(&nodes)
-            .fetch_one(&state.store.pool)
-            .await
-            .map_err(db)?;
-    if count != nodes.len() as i64 {
-        return Err(conflict(ABSENT_WORKER));
-    }
-    let observation = external::observe(&state, &request.binding).await;
-    if observation.repository != ExternalStatus::Verified
-        || observation.graph != ExternalStatus::Verified
-    {
-        return Err(conflict(&format!(
-            "project external binding refused: repository={:?}, graph={:?}",
-            observation.repository, observation.graph
-        )));
-    }
-    if (state.clock)().timestamp_millis().max(1) as u64 >= observation.expires_at_ms {
-        return Err(conflict("external validation expired before commit"));
-    }
+    let observation = {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        prepare_binding(&state, &mut conn, &request.binding).await?
+    };
     let response = mutate(
         &state,
         actor_id,
@@ -282,6 +266,44 @@ async fn put_request(
     install_profiled_policies_after_commit(&state).await;
     Ok(response)
 }
+async fn prepare_binding(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    binding: &ProjectBinding,
+) -> Result<BindingObservation> {
+    binding
+        .validate(&state.config.projects)
+        .map_err(|_| bad("invalid project execution policy"))?;
+    let mut nodes = binding.allowed_node_ids.clone();
+    for group in &binding.allowed_worker_groups {
+        nodes.extend(&state.config.projects.worker_groups[group]);
+    }
+    nodes.sort();
+    nodes.dedup();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE id=ANY($1) AND revoked_at IS NULL")
+            .bind(&nodes)
+            .fetch_one(conn)
+            .await
+            .map_err(db)?;
+    if count != nodes.len() as i64 {
+        return Err(conflict(ABSENT_WORKER));
+    }
+    let observation = external::observe(state, binding).await;
+    if observation.repository != ExternalStatus::Verified
+        || observation.graph != ExternalStatus::Verified
+    {
+        return Err(conflict(&format!(
+            "project external binding refused: repository={:?}, graph={:?}",
+            observation.repository, observation.graph
+        )));
+    }
+    if (state.clock)().timestamp_millis().max(1) as u64 >= observation.expires_at_ms {
+        return Err(conflict("external validation expired before commit"));
+    }
+    Ok(observation)
+}
+
 async fn disable(
     State(state): State<AppState>,
     RequireOwner(actor): RequireOwner,
@@ -297,7 +319,8 @@ async fn disable(
     }
     let digest = aq_profiles::digest(&json!({"kind":"disable","project_id":id,"request":request}))
         .map_err(|_| bad("invalid project mutation"))?;
-    if let Some(receipt) = existing_receipt(&state, actor.id, request.operation_id, &digest).await?
+    if let Some(receipt) =
+        existing_receipt(&state.store.pool, actor.id, request.operation_id, &digest).await?
     {
         install_profiled_policies_after_commit(&state).await;
         return Ok(Json(receipt));
@@ -340,15 +363,42 @@ async fn mutate(
     disable: bool,
 ) -> Result<Value> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
+    lock_binding(&mut tx).await?;
+    let response = mutate_locked(
+        state, &mut tx, actor, id, op, expected, digest, new, disable,
+    )
+    .await?;
+    tx.commit().await.map_err(db)?;
+    Ok(response)
+}
+
+async fn lock_binding(tx: &mut sqlx::PgConnection) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('aq-project-binding-write-v1',0))")
-        .execute(&mut *tx)
+        .execute(tx)
         .await
         .map_err(db)?;
-    if let Some(row)=sqlx::query("SELECT payload_digest,response FROM project_execution_operations WHERE actor_id=$1 AND operation_id=$2").bind(actor).bind(op).fetch_optional(&mut *tx).await.map_err(db)? {
-        if row.get::<String,_>("payload_digest")!=digest{return Err(conflict("operation ID reused with changed content"));}
-        return Ok(row.get("response"));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mutate_locked(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    actor: Uuid,
+    id: Uuid,
+    op: Uuid,
+    expected: u64,
+    digest: &str,
+    new: Option<(ProjectBinding, BindingObservation)>,
+    disable: bool,
+) -> Result<Value> {
+    if let Some(response) = existing_receipt(&mut *tx, actor, op, digest).await? {
+        return Ok(response);
     }
-    let old=sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+    let old=sqlx::query(&format!("SELECT revision,binding,validated_at_ms,binding_observation,NOT ({}) AS deleted FROM project_execution_bindings b WHERE project_id=$1 FOR UPDATE",delete::NOT_DELETED)).bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
+    if old.as_ref().is_some_and(|r| r.get::<bool, _>("deleted")) {
+        return Err(conflict(delete::DELETED));
+    }
     if old
         .as_ref()
         .map_or(0, |r| r.get::<i64, _>("revision") as u64)
@@ -363,7 +413,7 @@ async fn mutate(
         // of one of them waits and then sees this binding.
         let (role, level) = (&binding.default_role, &binding.default_intelligence);
         if crate::role_settings::tables(state) {
-            aq_role_settings::check_binding(&mut tx, role, level, &binding.role_notes)
+            aq_role_settings::check_binding(tx, role, level, &binding.role_notes)
                 .await
                 .map_err(crate::role_settings::error)?;
         }
@@ -425,7 +475,6 @@ async fn mutate(
             "external validation expired before project commit",
         ));
     }
-    tx.commit().await.map_err(db)?;
     Ok(response)
 }
 /// What the bindings name in the role store; it refuses to delete these.

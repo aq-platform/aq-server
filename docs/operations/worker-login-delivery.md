@@ -122,6 +122,58 @@ nothing. A source rejected by the probe is remembered by digest and is not probe
 again until its contents change. Log in again with the CLI on the source host,
 then reload with a new operation ID.
 
+## Antigravity: one Google consumer login shared with the host
+
+Sign in once with `agy` on the host using its browser flow. Configure an enabled
+`subscription-login` credential for provider `google`, `server_material_v1`
+delivery, a `material_store`, and `secret_file` pointing to
+`$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Keep that source file
+owner-only (0600) and readable by the server. Import it with:
+
+```sh
+aq-server import-login --credential <id@version> --revision <n> \
+  --source ~/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+Import checks consumer authentication, account email, a nonempty access and
+refresh token, Bearer token type, RFC 3339 expiry with an offset, and positive
+`expires_in`. An expired access token is accepted when refresh material is
+present: the format records no refresh-token expiry, and `agy` must validate
+and refresh it. Malformed logins are refused with a fixed error; token values
+are never logged. Do not print or copy the file into task evidence.
+
+Import creates a new operator version and supersedes old leases. Container
+agents receive the whole file through the existing private material lease
+with provider `google`, purpose `model-authentication`, and
+`aq-material-version`. The worker installs only that login in its private HOME;
+no sandbox signs in. Native and confined-worktree placement remain refused.
+An API-key credential continues to use GeminiApiProxy. A subscription login
+uses the signed-in Cloud Code route directly and its usage has subscription
+allocation billing.
+
+The shared-login rules above also apply to Google, including versioned worker
+write-back, source adoption every 60 seconds, `provider.credential.reload`,
+`needs_reload`, and atomic compare-and-swap publication back to `secret_file`.
+Google freshness means the same `id_token_email` and a later token `expiry`;
+the refresh token may change. Older versions and other accounts cannot replace
+the current login through refresh. Operator import always wins. A rejected
+login can be replaced on reload by a different login of the same account.
+Retrying bytes already accepted from the same lease acknowledges their original
+version without replacing the newest stored login or the shared source file.
+
+On 2026-12-10, agy 1.5.27 refreshed the owner's login about four minutes before
+access-token expiry and rewrote its access token and expiry in place. The refresh
+token stayed unchanged in that single observation. Copies therefore kept working
+across that refresh; the newest-wins rules still allow a future refresh to rotate
+the refresh token.
+
+Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
+this task. Google reload validates the file locally, without a network probe
+or server-side token refresh; provider acceptance is checked by `agy`.
+If the refresh token no longer works, sign in again on the host and import or
+reload the new file. Sharing is coordinated through AQ's existing source-file
+rules; it cannot prevent an unrelated host CLI from refreshing concurrently.
+
 ## Claude: token delivery to connected workers
 
 A Claude `setup-token` does not rotate, so it stays a file on the worker. The
@@ -194,8 +246,10 @@ new `operation_id` and a `target` containing `machine_id`, `node_id`, the
 launch's `boot_id`, the runtime `slot`, `expected_attempt_id` and
 `expected_generation`. The server resolves the project's identity from the
 sealed launch and slot assignment. The current receiver boot can differ from
-the launch boot when a hold survives a restart. The slot must be held in a
-fresh report from the current boot.
+the launch boot when a hold survives a restart. For a cancelling attempt
+with a compute claim, the supervisor can also request diagnosis when a
+fresh report shows the slot available. This requires the receiver to be
+on the launch boot.
 
 Repeat the operation ID with the same target to retry. Poll
 `worker.hold_diagnosis.show` with that operation ID. A completed diagnosis can
@@ -212,5 +266,60 @@ The worker uses the same diagnostic endpoint and empty v1 poll body, with
 only its kind, operation ID, node, historical boot, slot, expected attempt and
 generation. Acknowledgements use the existing envelope with phase
 `held_slot_diagnosis`. Readback is limited to the worker's enumerated codes and
-typed IDs, timestamps, receipt digest and journal flags. Diagnosis leaves the
-slot and node allocation unchanged.
+typed IDs, timestamps, receipt digest and journal flags.
+
+For an available slot, inspect `result.diagnosis.available_slot`. A
+`stopped` result carries a stop-proof digest validated by the worker for the targeted
+attempt, boot and generation. An unknown or running state leaves the
+compute claim held. `slot_reused` describes another occupant without
+disclosing its identity.
+
+After a positive stop, `result.compute_settlement` reports whether the
+compute claim was released and lists the remaining effects or source
+blockers. The existing effect and retention owners still supply those
+facts. Replay the original native stop and result receipts through their
+normal routes when they are missing centrally. The diagnostic digest
+serves as compute stop evidence. The native stopped acknowledgement
+continues to own result and terminal-retention receipt handling.
+
+### Recover sealed receipts for a held attempt
+
+When a matched worker journal has stopped but the server lost its terminal
+receipts, a project or global supervisor with the `enqueue` scope calls
+`worker.receipt_recovery.request` with the held-slot `target`, a new
+`operation_id` and an audit `reason` (1 to 512 characters). The server resolves
+the project from the sealed launch and slot assignment, as for diagnosis. It
+then requires a current worker hold for that slot, a cancelling unreleased
+claim, or a recorded stop with released compute and a retained task claim.
+Migration 251 keeps these operations in `worker_receipt_recoveries`, apart from
+the read-only diagnosis queue. The reason stays in the server audit.
+
+The job goes out on the diagnostics poll only to a receiver that sends
+`X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
+`X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,
+`kind` `receipt_recovery_v1`, `node_id`, the original `boot_id`, `slot`,
+`expected_attempt_id` and `expected_generation`. It never carries `machine_id`
+or the reason. The worker checks its sealed outbox and identity and queries the
+receipt-inventory-v2 endpoint. It replays only the missing items through the
+unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
+original bytes and push headers. This operation writes no execution state.
+
+The acknowledgment uses the existing `{operation_id, report}` envelope with
+phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory
+refusal code or null), `replayed`, `release`, `handoff` and
+`inventory_contract` (`receipt-inventory-v2`). `ok` is true only for
+`recovered` or `already_complete`. A success also needs a delivered handoff for
+the current central report with delivery facts, the recorded stop on that node
+and released compute. Otherwise the acknowledgment is refused. A repeated
+identical acknowledgment is accepted, and a changed one gets 409.
+
+Read `worker.receipt_recovery.show` with the operation ID. `status` is
+`queued`, `running`, `completed`, `refused` (the receiver's typed blocker is in
+`result.details`) or `unavailable` (the server-side `blocker`, for example
+`receiver_unsupported`, `slot_reassigned`, `stale_boot` or `recovery_expired`).
+Repeat the same request after a lost response. The receiver must claim the job
+within 60 seconds, and then has five minutes to report. If the hold clears
+after dispatch and the acknowledgment is lost, a receiver that also names
+`receipt_recovery_cached_v1` is handed the job again with that kind, and it
+returns its saved report without replaying again. Task completion, effects and
+source retention still settle through their ordinary owners.

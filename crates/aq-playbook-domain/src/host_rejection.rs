@@ -183,7 +183,7 @@ pub async fn notify_supervisor(
     raised.await.map_err(|_| crate::Error::Unknown)
 }
 
-/// The recorded causes of the named intents that recovery closed, by intent.
+/// The recorded causes of the named intents the host refused or closed.
 pub async fn closed_causes(
     db: &mut sqlx::PgConnection,
     namespace: &crate::Namespace,
@@ -191,7 +191,8 @@ pub async fn closed_causes(
 ) -> crate::Result<std::collections::BTreeMap<String, RejectionView>> {
     let rows: Vec<(String, Value)> = sqlx::query_as(
         "SELECT intent_id,receipt FROM playbook_effects WHERE namespace_id=$1 AND generation=$2 \
-         AND intent_id=ANY($3) AND status='expired'",
+         AND intent_id=ANY($3) AND (status='expired' OR
+             (command_name='work.read' AND status='refused' AND receipt ? 'host_refusal'))",
     )
     .bind(namespace.namespace_id)
     .bind(namespace.generation)

@@ -256,6 +256,7 @@ name = "aq-delivery"
 version = "0.1.0"
 dependencies = [
  "aq-admission 0.1.13",
+ "aq-agent-api",
  "aq-dashboard-contract",
  "aq-role-settings",
  "aq-worker-protocol",
@@ -265,6 +266,7 @@ dependencies = [
  "bytes",
  "chrono",
  "hex",
+ "hmac 0.12.1",
  "http",
  "http-body",
  "http-body-util",
@@ -440,6 +442,8 @@ dependencies = [
  "aq-profiles",
  "aq-role-settings",
  "aq-selection",
+ "aq-settings",
+ "async-trait",
  "axum",
  "jsonschema",
  "nix",
@@ -486,7 +490,9 @@ dependencies = [
  "aq-intelligence-config",
  "aq-selection",
  "aq-session-host",
+ "aq-settings",
  "aq-swarm-settings",
+ "async-trait",
  "chrono",
  "nix",
  "reqwest",
@@ -511,7 +517,9 @@ dependencies = [
  "aq-protocol",
  "aq-row-retention",
  "aq-selection",
+ "aq-settings",
  "aq-task-comments",
+ "async-trait",
  "chrono",
  "serde",
  "serde_json",
@@ -548,7 +556,9 @@ dependencies = [
  "aq-project-policy",
  "aq-role-settings",
  "aq-session-protocol",
+ "aq-settings",
  "aq-swarm-settings",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -558,6 +568,7 @@ dependencies = [
  "sqlx",
  "sqlx-postgres",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -653,6 +664,8 @@ dependencies = [
  "aq-playbooks-model",
  "aq-playbooks-simulation",
  "aq-role-settings",
+ "aq-settings",
+ "async-trait",
  "axum",
  "serde",
  "serde_json",
@@ -927,8 +940,11 @@ dependencies = [
 name = "aq-role-settings"
 version = "0.1.0"
 dependencies = [
+ "aq-command-registry",
  "aq-profiles",
+ "aq-settings",
  "aq-task-thread",
+ "async-trait",
  "axum",
  "serde",
  "serde_json",
@@ -1031,6 +1047,7 @@ dependencies = [
  "aq-session-api",
  "aq-session-host",
  "aq-session-protocol",
+ "aq-settings",
  "aq-stall-ladder",
  "aq-supervisor-control",
  "aq-swarm",
@@ -1137,6 +1154,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-settings"
+version = "0.1.0"
+dependencies = [
+ "aq-agent-grants",
+ "async-trait",
+ "axum",
+ "hex",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "sqlx",
+ "sqlx-postgres",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aq-stall-ladder"
 version = "0.1.0"
 dependencies = [
@@ -1155,6 +1190,7 @@ dependencies = [
  "aq-delivery",
  "aq-manual-sessions",
  "aq-role-settings",
+ "aq-settings",
  "async-trait",
  "axum",
  "chrono",
@@ -1202,6 +1238,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.10.9",
  "sqlx",
  "sqlx-postgres",
@@ -1238,12 +1275,15 @@ version = "0.1.0"
 dependencies = [
  "aq-profiles",
  "aq-selection",
+ "aq-settings",
+ "async-trait",
  "axum",
  "serde",
  "serde_json",
  "sqlx",
  "sqlx-postgres",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 

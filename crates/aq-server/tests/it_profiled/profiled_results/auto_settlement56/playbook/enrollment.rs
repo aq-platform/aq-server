@@ -127,6 +127,7 @@ async fn two_projects_keep_distinct_result_paths_after_enrollment_changes() {
             .unwrap()["source"]["checkpoint"],
         enrolled.checkpoint
     );
+    record_merge(&enrolled).await;
     assert_eq!(complete(&enrolled).await, Settled::Completed);
     assert_eq!(enrolled.writes.load(Ordering::SeqCst), 1);
     assert!(port.pending(None, 8).await.unwrap().is_empty());

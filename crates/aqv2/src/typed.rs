@@ -523,7 +523,8 @@ pub enum Question {
         text: String,
         /// One choice the owner picks from, as `ID=LABEL` (ID matches
         /// `^[a-z0-9][a-z0-9_-]{0,63}$`, LABEL is at most 200 bytes). Give it
-        /// 2 to 10 times, in display order; without it the question is free text.
+        /// 2 to 10 times, in display order. Without it, checkpoints offer
+        /// Approve and Request changes, and ordinary questions take free text.
         /// The answer's `selected_option_id` names the chosen ID.
         #[arg(long = "option", value_name = "ID=LABEL")]
         options: Vec<String>,
@@ -540,6 +541,12 @@ pub enum Question {
         /// The reviewed result revision (64 hex characters).
         #[arg(long, requires = "checkpoint_result")]
         checkpoint_revision: Option<String>,
+        /// ID of the approval choice when supplying custom checkpoint options.
+        #[arg(long, requires_all = ["checkpoint_result", "options"])]
+        approve_option: Option<String>,
+        /// ID of the request-changes choice among custom checkpoint options.
+        #[arg(long, requires = "approve_option")]
+        request_changes_option: Option<String>,
         /// Only the owner's own answer approves the checkpoint, never a
         /// supervisor reading the owner's Results comment.
         #[arg(long, requires = "checkpoint_result")]
@@ -572,11 +579,15 @@ fn state(value: &Value) -> Option<&str> {
     })
 }
 /// `ID=LABEL` choices, in the order given.
-fn choices(options: &[String]) -> Result<Option<Value>> {
+fn choices(
+    options: &[String],
+    approve: Option<&str>,
+    request_changes: Option<&str>,
+) -> Result<Option<Value>> {
     if options.is_empty() {
         return Ok(None);
     }
-    let parsed = options
+    let mut parsed = options
         .iter()
         .map(|o| {
             o.split_once('=')
@@ -584,6 +595,18 @@ fn choices(options: &[String]) -> Result<Option<Value>> {
                 .ok_or_else(|| invalid(&format!("--option {o:?}: expected ID=LABEL")))
         })
         .collect::<Result<Vec<_>>>()?;
+    for (id, action) in [(approve, "approve"), (request_changes, "request_changes")] {
+        if let Some(id) = id {
+            let option = parsed
+                .iter_mut()
+                .find(|o| o["option_id"] == id)
+                .ok_or_else(|| invalid(&format!("No --option has ID {id:?}")))?;
+            if option.get("checkpoint_action").is_some() {
+                return Err(invalid("Checkpoint actions require different option IDs"));
+            }
+            option["checkpoint_action"] = json!(action);
+        }
+    }
     Ok(Some(Value::Array(parsed)))
 }
 pub fn question_invocation(c: &Question) -> Result<Option<Invocation>> {
@@ -595,10 +618,20 @@ pub fn question_invocation(c: &Question) -> Result<Option<Invocation>> {
             result_revision,
             checkpoint_result,
             checkpoint_revision,
+            approve_option,
+            request_changes_option,
             explicit_signoff,
         } => {
             let mut p = obj(json!({"question":input::text(text)?}));
-            put(&mut p, "options", choices(options)?);
+            put(
+                &mut p,
+                "options",
+                choices(
+                    options,
+                    approve_option.as_deref(),
+                    request_changes_option.as_deref(),
+                )?,
+            );
             if let (Some(id), Some(revision)) = (result_id, result_revision) {
                 p.insert("result".into(), json!({"result_id":id,"revision":revision}));
             }
@@ -991,4 +1024,103 @@ pub async fn operation(ctx: &Ctx, c: &Operation) -> Result<Value> {
         }
         Operation::Other(rest) => other(ctx, "operation", rest).await,
     }
+}
+
+#[derive(Subcommand)]
+pub enum Settings {
+    /// List settings keys and revisions.
+    List {
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        project_id: Option<Uuid>,
+        #[arg(long, value_parser = ["units", "fields"])]
+        depth: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=200))]
+        limit: Option<u16>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Read a setting and its revision.
+    Get {
+        key: String,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Set a setting using the revision returned by get.
+    Set {
+        key: String,
+        #[arg(long)]
+        expected_revision: String,
+        /// Read Markdown from a file or stdin (-).
+        #[arg(long, required_unless_present = "value", conflicts_with = "value")]
+        value_file: Option<String>,
+        /// Pass a JSON value, for example null to delete a document.
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        operation_id: Option<Uuid>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    #[command(external_subcommand)]
+    Other(Vec<String>),
+}
+
+pub async fn settings(ctx: &Ctx, command: &Settings) -> Result<Value> {
+    let invocation = match command {
+        Settings::List {
+            prefix,
+            project_id,
+            depth,
+            limit,
+            after,
+        } => {
+            let mut params = Map::new();
+            put(&mut params, "prefix", prefix.as_ref());
+            put(&mut params, "project_id", *project_id);
+            put(&mut params, "depth", depth.as_ref());
+            put(&mut params, "limit", *limit);
+            put(&mut params, "after", after.as_ref());
+            Invocation::read("settings.list", params)
+        }
+        Settings::Get { key, after } => {
+            let mut params = obj(json!({"key": key}));
+            put(&mut params, "after", after.as_ref());
+            Invocation::read("settings.get", params)
+        }
+        Settings::Set {
+            key,
+            expected_revision,
+            value_file,
+            value,
+            operation_id,
+            reason,
+        } => {
+            let value = match (value_file, value) {
+                (Some(path), None) => json!(input::markdown_source(path)?),
+                (None, Some(value)) => {
+                    serde_json::from_str::<crate::json::UniqueJson>(value)
+                        .map_err(|_| invalid("--value requires a JSON value"))?
+                        .0
+                }
+                _ => return Err(invalid("Supply either --value or --value-file")),
+            };
+            let mut request = Invocation::mutation(
+                "settings.set",
+                obj(json!({"key": key, "expected_revision": expected_revision, "value": value})),
+                false,
+            );
+            if let Some(id) = operation_id {
+                request.operation_id = Some(*id);
+                request.request.insert("operation_id".into(), json!(id));
+            }
+            if let Some(reason) = reason {
+                request = request.reason(reason);
+            }
+            request
+        }
+        Settings::Other(rest) => return other(ctx, "settings", rest).await,
+    };
+    invoke(ctx, &invocation).await
 }

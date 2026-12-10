@@ -235,16 +235,14 @@ async fn a_merged_pr_is_recovered_only_at_the_checked_head_without_another_forge
     let (delivery, mock) = delivery(&git).await;
     let target = target();
     mock.reply(200, vec![], recovery::merged('b'));
-    assert_eq!(
-        done(
-            recovery::poll_merged(&delivery, &target)
-                .await
-                .step
-                .unwrap()
-        )
-        .outcome,
-        "timeout"
+    let closed = done(
+        recovery::poll_merged(&delivery, &target)
+            .await
+            .step
+            .unwrap(),
     );
+    assert_eq!((closed.outcome, closed.diagnostic), ("closed", None));
+    assert_eq!(paths(&mock), [("GET".into(), "/pulls/7".into())]);
     mock.reply(200, vec![], recovery::merged('b'));
     assert_eq!(
         recovery::reconcile(&delivery, &target).await.output["reason"],

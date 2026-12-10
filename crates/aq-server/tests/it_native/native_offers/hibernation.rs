@@ -354,6 +354,28 @@ async fn retain(c: &Case, attempt: Uuid, role: &str, bytes: &[u8]) -> lc::Retent
     serde_json::from_value(done["receipt"].clone()).unwrap()
 }
 
+#[tokio::test]
+async fn ordinary_native_admission_has_no_continuation() {
+    let (mut c, offer) = native_offer::published().await;
+    let _grant = granted(&mut c, &offer).await;
+    let digest = aq_session_protocol::canonical_digest(&offer.offered.offer).unwrap();
+    let (status, body) = worker(
+        &c,
+        Request::post("/v1/worker/lifecycle/continuation/lookup"),
+        serde_json::to_vec(&json!({
+            "successor": offer.offered.lifecycle_binding,
+            "fresh_offer_digest": digest,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"continuation_id": null})
+    );
+}
+
 async fn parked() -> Parked {
     let (mut c, first) = native_offer::published().await;
     let (grant, clock) = granted(&mut c, &first).await;
@@ -523,6 +545,15 @@ async fn stopped_writer_proof_without_retained_parking_releases_no_compute() {
 /// continuation; every replay returns the same successor and identity.
 #[tokio::test]
 async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answer() {
+    Box::pin(verify_retained_parking_handoff(false)).await;
+}
+
+#[tokio::test]
+async fn pending_owner_question_blocks_a_parked_task_even_when_its_wait_is_ready() {
+    Box::pin(verify_retained_parking_handoff(true)).await;
+}
+
+async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     let mut p = Box::pin(parked()).await;
     p.stop().await;
 
@@ -573,19 +604,38 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
         "{before}"
     );
 
-    // Criterion 4: before the answer the claim and the open question stay,
-    // B4 is held, and the poll offers nothing for the task.
-    let now = p.clock.load(Ordering::SeqCst) as u64;
-    let assessed = replacement::assess_task(p.state(), p.task(), now)
-        .await
-        .unwrap();
-    assert_eq!(assessed, Assessment::Blocked(hibernation::SUSPENDED));
+    if wait_deadline_reached {
+        // A wait deadline readies the continuation even though the owner has not answered.
+        // Advance only the wait reconciler so the worker's observations remain fresh.
+        let deadline: i64 =
+            sqlx::query_scalar("SELECT deadline_ms FROM agent_waits WHERE wait_id=$1")
+                .bind(p.wait_id)
+                .fetch_one(p.pool())
+                .await
+                .unwrap();
+        let mut later = p.state().clone();
+        later.clock = Arc::new(move || chrono::DateTime::from_timestamp_millis(deadline).unwrap());
+        waits::reconcile_due(&later, 64).await.unwrap();
+        assert!(p.release().await.outcome_ready);
+    }
+
     let (status, body) = native_offer::poll(&p.c).await;
     assert_eq!(status, 200, "{body}");
     native_offer::assembled(&p.c).await;
+    assert_eq!(p.attempts().await, vec![p.predecessor], "pending question");
     assert!(p.holds_task(p.predecessor).await);
-    assert_eq!(p.attempts().await, vec![p.predecessor]);
     assert_eq!(p.question().await["state"], "pending");
+    if wait_deadline_reached {
+        verify_question_readiness(&p, p.decision_id).await;
+        #[cfg(feature = "supervisor_full_access")]
+        verify_supervisor_retry_refused(&mut p).await;
+    } else {
+        let now = p.clock.load(Ordering::SeqCst) as u64;
+        let assessed = replacement::assess_task(p.state(), p.task(), now)
+            .await
+            .unwrap();
+        assert!(matches!(assessed, Assessment::Blocked(_)), "{assessed:?}");
+    }
 
     // The registered answer reaches the parked wait, not task mail.
     let operation = Uuid::new_v4();
@@ -602,9 +652,8 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
             .await
             .unwrap();
     assert_eq!(receipt, json!({"kind":"wait"}));
-    // The answer alone moves nothing until the wait records its outcome.
     assert!(p.holds_task(p.predecessor).await);
-    assert!(!p.release().await.outcome_ready);
+    assert_eq!(p.release().await.outcome_ready, wait_deadline_reached);
     // The wait reconciler's next check, one check interval later. Only the
     // reconciler's clock moves: the synthetic host's 30 s observations of the
     // node stay fresh for the poll below, as a live worker keeps them.
@@ -624,6 +673,45 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
     assert!(release.task_claim_held, "claim stays until the handoff");
     assert_eq!(release.handoff_attempt_id, None);
 
+    if wait_deadline_reached {
+        // A second task asks for signoff on the parked task's recorded result.
+        // The parked task's own question has already been answered.
+        let decision = seed_checkpoint_question(&p, report.report_id).await;
+        let (status, body) = native_offer::poll(&p.c).await;
+        assert_eq!(status, 200, "{body}");
+        native_offer::assembled(&p.c).await;
+        assert_eq!(
+            p.attempts().await,
+            vec![p.predecessor],
+            "pending checkpoint question {decision}"
+        );
+        assert!(p.holds_task(p.predecessor).await);
+        verify_question_readiness(&p, decision).await;
+        let project = p.c.env.lineage.project_id;
+        let pending_fingerprint =
+            aq_machine_control::hold_memo::fingerprint(p.pool(), p.task(), project)
+                .await
+                .expect("readable hold fingerprint");
+
+        let operation = Uuid::new_v4();
+        let answer = json!({"operation_id":operation,"params":{"operation_id":operation,
+            "decision_id":decision,"expected_revision":"1","answer":"Proceed with the recorded result"}});
+        let (status, body) = command(&p.c, "question.answer", answer.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+        let (replay_status, replay) = command(&p.c, "question.answer", answer).await;
+        assert_eq!(
+            (replay_status, replay["data"].clone()),
+            (status, body["data"].clone())
+        );
+        // Keep the poll clock fixed. The answer must clear even a memoized hold.
+        let answered_fingerprint =
+            aq_machine_control::hold_memo::fingerprint(p.pool(), p.task(), project)
+                .await
+                .expect("readable hold fingerprint");
+        assert_ne!(pending_fingerprint, answered_fingerprint);
+    }
+
     // Criterion 1: the next native poll hands the claim to one successor.
     let (status, body) = offered(&p.c).await;
     assert_eq!(status, 200, "{body}");
@@ -634,7 +722,8 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
     assert!(!p.holds_task(p.predecessor).await);
     assert!(p.holds_task(next).await);
     assert_eq!(p.release().await.handoff_attempt_id, Some(next));
-    // Criterion 3: a replayed poll redelivers the same single successor.
+    // A fresh poll redelivers the same single successor.
+    p.c.request.operation_id = Uuid::new_v4();
     let (status, again) = offered(&p.c).await;
     assert_eq!(status, 200, "{again}");
     assert_eq!(
@@ -647,7 +736,28 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
 
     let (grant, _) = granted(&mut p.c, &successor).await;
     assert_eq!(grant.original.grant.binding.attempt_id, next);
-    let request = json!({"continuation_id":p.continuation(),
+    let answer = questions::show(p.state(), p.node(), next, p.decision_id)
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "Use the disposable schema");
+    let offer_digest = aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap();
+    let lookup = |binding: lc::Binding| {
+        let body = json!({"successor":binding,"fresh_offer_digest":offer_digest}).to_string();
+        worker(
+            &p.c,
+            Request::post("/v1/worker/lifecycle/continuation/lookup"),
+            body.into_bytes(),
+        )
+    };
+    let mut foreign = successor.offered.lifecycle_binding.clone();
+    foreign.task_id = Uuid::new_v4();
+    assert_eq!(lookup(foreign).await.0, 409);
+    let (status, body) = lookup(successor.offered.lifecycle_binding.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let found: aq_lifecycle_api::server::ContinuationIdentity =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(found.continuation_id, Some(p.continuation()));
+    let request = json!({"continuation_id":found.continuation_id.unwrap(),
         "successor":successor.offered.lifecycle_binding,
         "fresh_offer_digest":aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap()});
     let attach = || async {
@@ -706,6 +816,98 @@ async fn retained_parking_hands_the_claim_to_one_native_successor_after_the_answ
     assert_eq!(shown["state"], "answered");
     assert_eq!(shown["answer"], "Use the disposable schema");
     assert_eq!(preserved(p.pool(), report.report_id).await, before);
+}
+
+async fn verify_question_readiness(p: &Parked, decision: Uuid) {
+    let readiness = super::holds::work(&p.c, p.task()).await;
+    assert_eq!(readiness["state"], "held", "{readiness}");
+    let reasons = readiness["reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|reason| {
+            reason["code"] == "owner_question_pending" && reason["decision_id"] == json!(decision)
+        }),
+        "{readiness}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|reason| reason["code"] != "replacement_facts_ready"),
+        "{readiness}"
+    );
+}
+
+/// Seed a retained checkpoint question from a separate, ended asking task.
+async fn seed_checkpoint_question(p: &Parked, report: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "WITH asking AS (
+            INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state)
+            VALUES(gen_random_uuid(),$1,$2,gen_random_uuid(),gen_random_uuid(),false,'{}')
+            RETURNING attempt_id,task_id,session_id
+         ), question AS (
+            INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,
+                workspace_id,task_id,session,attempt_generation,question,question_digest,
+                subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms)
+            SELECT gen_random_uuid(),a.attempt_id,gen_random_uuid(),q.node_id,q.project_id,
+                q.workspace_id,a.task_id,q.session,q.attempt_generation,q.question,q.question_digest,
+                q.subject_revision,1,'pending',q.expires_at_ms,gen_random_uuid(),q.created_at_ms
+            FROM asking a CROSS JOIN question_decisions q WHERE q.decision_id=$3
+            RETURNING decision_id,attempt_id,node_id,project_id,workspace_id,task_id
+         ), mailbox_binding AS (
+            INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context,revoked)
+            SELECT q.attempt_id,q.node_id,jsonb_build_object('attempt_id',q.attempt_id,
+                'task_id',q.task_id,'project_id',q.project_id,'workspace_id',q.workspace_id,
+                'session_id',a.session_id,'generation',1),'{}','{}',true
+            FROM question q JOIN asking a USING(attempt_id)
+         )
+         INSERT INTO question_checkpoints(decision_id,report_id,report_revision,signoff)
+         SELECT q.decision_id,r.report_id,r.report_revision,'explicit'
+         FROM question q CROSS JOIN result_revision_pins r WHERE r.report_id=$4
+         RETURNING decision_id",
+    )
+    .bind(p.c.second_task)
+    .bind(p.node())
+    .bind(p.decision_id)
+    .bind(report)
+    .fetch_one(p.pool())
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "supervisor_full_access")]
+async fn verify_supervisor_retry_refused(p: &mut Parked) {
+    super::holds::owner_actions(&mut p.c).await;
+    let token = crate::common::supervisor::supervisor_token(p.state(), p.pool(), None).await;
+    let state = p.state().clone();
+    let app = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state),
+    );
+    for fresh in [false, true] {
+        let body = json!({"operation_id":Uuid::new_v4(),"reason":"Retry the parked task",
+            "params":{"project_id":p.c.env.lineage.project_id,"task_id":p.task(),
+                "expected_version":"1","fresh":fresh}});
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/commands/task.retry")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "owner_question_pending", "{body}");
+        assert_eq!(
+            body["message"], "Answer the pending owner question before retrying this task.",
+            "{body}"
+        );
+    }
+    assert!(p.holds_task(p.predecessor).await);
 }
 
 /// The original result, its settlement and every approval/delivery decision.

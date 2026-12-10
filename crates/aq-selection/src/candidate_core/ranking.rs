@@ -11,6 +11,7 @@ pub(super) fn rank(
     route: Option<&RouteLimits>,
     snapshot: Option<&BalancingSnapshot>,
     now: u64,
+    unavailable: &std::collections::BTreeMap<String, &'static str>,
 ) -> Result<CoreOutcome> {
     let default = BalancingPolicy::default();
     let policy = route
@@ -49,12 +50,17 @@ pub(super) fn rank(
             row.trace.state = CandidateState::PolicyDenied;
             row.trace.reason_codes = vec!["route_excludes_required_composition".into()];
         }
+        let busy = trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0);
+        let refusal = unavailable
+            .get(&row.trace.provider)
+            .copied()
+            .or(busy.then_some("swarm_concurrency_limit_reached"));
         if row.choice.is_some()
-            && (trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0))
+            && let Some(reason) = refusal
         {
             row.choice = None;
             row.trace.state = CandidateState::Unavailable;
-            row.trace.reason_codes = vec!["swarm_concurrency_limit_reached".into()];
+            row.trace.reason_codes = vec![reason.into()];
         }
         row.trace.balancing = Some(trace);
     }
@@ -94,13 +100,20 @@ pub(super) fn rank(
         };
         t.score = weighted / (f64::from(t.measurement.provider_running) + 1.0);
     }
+    let preferred = route.map_or(&[][..], |r| r.preferred_harnesses.as_slice());
+    let harness_order = |row: &EvaluatedRow| {
+        preferred
+            .iter()
+            .position(|harness| harness == &row.trace.harness)
+            .unwrap_or(preferred.len())
+    };
     rows.sort_by(|a, b| {
         let at = a.trace.balancing.as_ref().unwrap();
         let bt = b.trace.balancing.as_ref().unwrap();
-        // An active credit preference ranks its account first among eligible
-        // rows; capacity, requirements and cooldowns already removed the rest.
+        // Capacity, requirements and cooldowns already removed the refused choices.
         at.over_hard_ceiling
             .cmp(&bt.over_hard_ceiling)
+            .then_with(|| harness_order(a).cmp(&harness_order(b)))
             .then_with(|| bt.credit_preferred().cmp(&at.credit_preferred()))
             .then_with(|| bt.score.total_cmp(&at.score))
         // Stable profile/harness order breaks exact ties deterministically.

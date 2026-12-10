@@ -261,6 +261,14 @@
           "format": "int64",
           "type": "integer"
         },
+        "recent_unattached_expires_at_ms": {
+          "description": "First millisecond when all currently recent unattached charges have expired.\nLive attempt and offer-stage pins can still keep those artifacts charged.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "server": {
           "$ref": "#/$defs/AdmissionBudget"
         },
@@ -391,6 +399,17 @@
             }
           ]
         },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The open owner question behind a `question` entry. Absent for other kinds."
+        },
         "reason": {
           "type": "string"
         },
@@ -422,6 +441,7 @@
       "type": "object"
     },
     "AttentionKind": {
+      "description": "Kinds an attention entry can have. Since 2026-12-09 the list carries the\ndecisions the owner answers (`decision`, `question`) and\n`sandbox_admission_deferred`, whose threshold is an owner Setting.\n`blocked`, `failed`, `uncertain_operation`, `worker_offline` and\n`internal_work` stay valid values for older clients and filters, but no\nentry has them: those records stay on their own reads.",
       "enum": [
         "decision",
         "question",
@@ -470,6 +490,41 @@
         "has_more",
         "total",
         "sources"
+      ],
+      "type": "object"
+    },
+    "AttentionQuestion": {
+      "additionalProperties": false,
+      "description": "An open owner question as the attention list shows it. The entry's\n`project` is the question's project and `subject` its decision; answering\nit (`question.answer`) removes the entry.",
+      "properties": {
+        "choices": {
+          "description": "The answer choices, in order: a choice question's options, else the\nchoices of a supervisor's escalation of this revision. Empty for a\nfree-text question nobody offered choices for.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "recommended_choice": {
+          "description": "The choice the escalating supervisor recommends, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "description": "The task the question is about.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "text": {
+          "description": "The question, as asked.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "text",
+        "choices"
       ],
       "type": "object"
     },
@@ -2428,14 +2483,14 @@
           "description": "When the server decided the state, and until when to trust it."
         },
         "reason": {
-          "description": "Why, for the states that need saying: `no_observation_source`\n(unknown), `no_observation_within_grace` (stale) or\n`no_progress_within_evidence_window` (quiet).",
+          "description": "Why, for the states that need saying: `no_observation_source`\n(unknown), `no_observation_within_grace` (stale),\n`telemetry_ingress_refused` (degraded) or `no_progress_within_evidence_window` (quiet).",
           "type": [
             "string",
             "null"
           ]
         },
         "state": {
-          "description": "One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `ended`\n(`aq_stall_ladder::freshness::State`), decided from the attempt's\nobservation ledger with the stall ladder's own windows.",
+          "description": "One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `degraded`, `ended`\n(`aq_stall_ladder::freshness::State`), decided from the attempt's\nobservation ledger with the stall ladder's own windows.",
           "type": "string"
         }
       },
@@ -2722,6 +2777,14 @@
       ],
       "type": "string"
     },
+    "QuestionAsker": {
+      "description": "The supervisor that asked a question.",
+      "enum": [
+        "global_supervisor",
+        "project_supervisor"
+      ],
+      "type": "string"
+    },
     "QuestionCheckpoint": {
       "additionalProperties": false,
       "description": "The result revision a checkpoint question asks the owner to review.",
@@ -2764,7 +2827,7 @@
       "type": "object"
     },
     "QuestionDelivery": {
-      "description": "How a recorded answer reached the agent: the waiting attempt's H4 wait, or\ntask-addressed mail for an ended attempt, or a verified technical handoff.",
+      "description": "How a recorded answer reached the asker: the waiting attempt's H4 wait,\ntask-addressed mail for an ended attempt, a verified technical handoff, or\nthe asking supervisor's inbox for a supervisor question.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -2784,6 +2847,24 @@
           "properties": {
             "kind": {
               "const": "task_mail",
+              "type": "string"
+            },
+            "message_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "supervisor_inbox",
               "type": "string"
             },
             "message_id": {
@@ -2932,6 +3013,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "asked_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionAsker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The supervisor that asked; null for an agent's question. Its inbox\nreceives the answer."
+        },
         "checkpoint": {
           "anyOf": [
             {
@@ -2994,6 +3087,25 @@
           "minLength": 1,
           "type": "string"
         },
+        "recommendation_reason": {
+          "default": null,
+          "description": "The supervisor's short reason for its recommendation.",
+          "maxLength": 300,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommended_option_id": {
+          "default": null,
+          "description": "The `options[].option_id` the asking supervisor recommends.",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "result": {
           "anyOf": [
             {
@@ -3019,8 +3131,12 @@
           "$ref": "#/$defs/QuestionState"
         },
         "task_id": {
+          "description": "The task the question is about; null for a supervisor question that\nnames no task.",
           "format": "uuid",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "task_title": {
           "description": "Graph task title; null when the graph is unavailable to this read.",
@@ -3042,7 +3158,6 @@
         "state",
         "project_id",
         "workspace_id",
-        "task_id",
         "question",
         "asked_at_ms",
         "expires_at_ms"

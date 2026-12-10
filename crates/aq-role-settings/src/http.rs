@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const KINDS: [(&str, Kind); 3] = [
+pub(crate) const KINDS: [(&str, Kind); 3] = [
     ("roles", Kind::Role),
     ("intelligence-profiles", Kind::Intelligence),
     ("execution-profiles", Kind::Execution),
@@ -141,15 +141,7 @@ fn value<T: serde::Serialize>(data: T) -> Result<Value> {
 /// A document as Settings shows it: the text, and the fields it parses to or
 /// why it does not parse.
 fn shown(document: &Document) -> Result<Value> {
-    let parsed = match document.kind {
-        Kind::Role => roles::parse_role(&document.markdown).map(value),
-        Kind::Intelligence => roles::parse_intelligence(&document.markdown).map(value),
-        Kind::Execution => roles::parse_execution(&document.markdown).map(value),
-    };
-    let (fields, problem) = match parsed {
-        Ok(fields) => (fields?, Value::Null),
-        Err(error) => (Value::Null, Value::String(error.to_string())),
-    };
+    let (fields, problem) = parsed(document)?;
     Ok(json!({
         "kind": document.kind,
         "id": document.id,
@@ -159,6 +151,17 @@ fn shown(document: &Document) -> Result<Value> {
         "fields": fields,
         "problem": problem,
     }))
+}
+pub(crate) fn parsed(document: &Document) -> Result<(Value, Value)> {
+    let parsed = match document.kind {
+        Kind::Role => roles::parse_role(&document.markdown).map(value),
+        Kind::Intelligence => roles::parse_intelligence(&document.markdown).map(value),
+        Kind::Execution => roles::parse_execution(&document.markdown).map(value),
+    };
+    match parsed {
+        Ok(fields) => Ok((fields?, Value::Null)),
+        Err(error) => Ok((Value::Null, Value::String(error.to_string()))),
+    }
 }
 pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
     match target(path)? {

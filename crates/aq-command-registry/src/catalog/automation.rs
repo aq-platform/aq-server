@@ -3,8 +3,9 @@ use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     // Playbook sources and authoring (spec 0013 §4.4), internal work
-    // (spec 0012) and routing (spec 0011). The source and run routes
-    // take no operation ID; each summary says what repeating one does.
+    // (spec 0012) and routing (spec 0011). Of the source and run routes
+    // only the document edit takes an operation ID (optional); each other
+    // summary says what repeating one does.
     owner(
         "playbook.source.list",
         "dashboard.read",
@@ -39,7 +40,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             post_route(
                 "/api/playbooks/sources/{id}/markdown",
                 &[("id", "source_id")],
-                r#"{"type":"object","additionalProperties":false,"required":["source_id","markdown","expected_revision"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"},"markdown":{"type":"string"},"expected_revision":{"type":"integer","minimum":0,"description":"The source's revision as last read"}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["source_id","markdown","expected_revision"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"},"markdown":{"type":"string"},"expected_revision":{"type":"integer","minimum":0,"description":"The source's revision as last read"},"operation_id":{"type":"string","format":"uuid","description":"Optional: your ID for this edit; repeating it answers as the first did"}}}"#,
             ),
         ),
         "PUT",
@@ -284,7 +285,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "source.transfer.show",
         "dashboard.read",
         TargetRule::Own,
-        "Show one source transfer's Server receipt and its attempt's current task hold",
+        "Show source retention and the attempt's task hold by transfer ID or import receipt ID",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project}/source-transfers/{transfer}",
@@ -293,12 +294,34 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.transfer.reconcile",
         "attempt.control",
-        "Recover one dispatched source import from its completed central Git operation and active retention",
+        "Recover a dispatched source import by transfer ID or import receipt ID",
         Route {
             method: "POST",
             ..Route::get(
                 "/api/projects/{project}/source-transfers/{transfer}/reconcile",
                 &[("project", "project_id"), ("transfer", "transfer_id")],
+            )
+        },
+    ),
+    read(
+        "source.exports.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "Show which quota holds one project's new work and each pending source export charged to it: age, reservation, base, link, live owner and its central Git receipt",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project}/source-exports",
+        &[("project", "project_id")],
+    ))),
+    owner_write(
+        "source.export.reconcile",
+        "attempt.control",
+        "Recover one exact pending source export of a project by replaying its original Git export under the same operation ID and recording it as verified; a live, linked, uncertain or changed-binding operation is left pending, and nothing is released",
+        Route {
+            method: "POST",
+            ..Route::get(
+                "/api/projects/{project}/source-exports/{operation}/reconcile",
+                &[("project", "project_id"), ("operation", "operation_id")],
             )
         },
     ),

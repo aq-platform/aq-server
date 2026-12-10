@@ -134,6 +134,7 @@ async fn digest(c: &Case, delivered: usize) -> String {
             projects: &env.state.config.projects,
             offline_after_secs: env.state.config.workers.offline_after_secs,
         },
+        false,
         digest_in,
     )
     .await

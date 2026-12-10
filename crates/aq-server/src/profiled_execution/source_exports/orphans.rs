@@ -1,4 +1,4 @@
-//! Bounded independent cleanup of unowned pending staging reservations.
+//! Bounded independent cleanup of unowned staging reservations.
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{Json, Router, extract::State, routing::post};
 use serde::Deserialize;
@@ -24,6 +24,26 @@ pub async fn own_operation(
         .await
         .map_err(crate::error::db)?;
     Ok(tx)
+}
+
+/// [`own_operation`] for a reconciler, which never waits behind a live owner:
+/// `None` while a producer or another reconciler holds the operation.
+pub(crate) async fn try_own_operation(
+    state: &AppState,
+    operation: Uuid,
+) -> Result<Option<Transaction<'static, Postgres>>, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout=0")
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    let owned: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
+            .bind(operation.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(crate::error::db)?;
+    Ok(owned.then_some(tx))
 }
 
 /// Keep deterministic offer retries usable after a terminal release, without
@@ -57,6 +77,29 @@ pub async fn own_offer(
             .await
             .map_err(crate::error::db)?;
     }
+}
+
+/// Settle a failed assembly before letting any retry or reaper take ownership.
+pub(in crate::profiled_execution) async fn release_offer(
+    state: &AppState,
+    mut owner: Transaction<'static, Postgres>,
+    operation: Uuid,
+    project: Uuid,
+) -> Result<(), AppError> {
+    use crate::error::db;
+    use aq_history_caps::source_exports as storage;
+    storage::set_timeouts(&mut owner).await.map_err(db)?;
+    storage::lock_staging(&mut owner).await.map_err(db)?;
+    storage::orphans::release_owned(
+        &mut owner,
+        operation,
+        project,
+        (state.clock)().timestamp_millis(),
+        "offer_assembly",
+    )
+    .await
+    .map_err(db)?;
+    owner.commit().await.map_err(db)
 }
 
 /// Dry run and release use the same current eligibility predicate and locks.

@@ -119,6 +119,7 @@ fn login_registry(
             kind,
             allowed_backends: aq_selection::default_allowed_backends(),
             credential: AuthorizedCredential {
+                kind: Default::default(),
                 profile: choice.credential_profile.clone(),
                 provider: provider.to_owned(),
                 account_reference: choice.account_reference.clone(),
@@ -1035,4 +1036,68 @@ async fn stale_codex_login_is_a_missing_credential_for_selection_and_a_provider_
     );
     assert!(masked(&c, None, later).await[0].provisionable);
     assert!(provider().await.get("attention").is_none());
+}
+
+#[tokio::test]
+async fn google_import_refresh_and_shared_source_use_versioned_login() {
+    use aq_server::intelligence::login_import::{self, LoginFile};
+    let login = |expiry: &str, account: &str| {
+        serde_json::to_vec(&json!({"token": {
+            "access_token": "access", "token_type": "Bearer", "refresh_token": "refresh",
+            "expiry": expiry, "expires_in": 3599,
+        }, "auth_method": "consumer", "id_token_email": account}))
+        .unwrap()
+    };
+    let old = login("2026-12-10T04:00:00Z", "owner@example.com");
+    let c = setup_as(CredentialKind::SubscriptionLogin, Some("google"), &old).await;
+    let registry = c.f.state.config.intelligence.clone().unwrap();
+    let identity = aq_login_store::identity(&c.f.selection.choice.credential_profile);
+    let source = c._dir.path().join("owner-login");
+    let upload = |bytes: &[u8]| {
+        std::fs::write(&source, bytes).unwrap();
+        login_import::import(
+            &c.f.state.store,
+            &registry,
+            LoginFile {
+                credential: &identity,
+                revision: c.f.selection.credential_revision,
+                source: &source,
+            },
+            NOW as i64,
+        )
+    };
+    let error = upload(b"malformed-private-input").await.unwrap_err();
+    assert!(error.to_string().contains("Antigravity consumer login"));
+    assert!(!error.to_string().contains("malformed-private-input"));
+    let fresh = login("2026-12-10T05:00:00Z", "owner@example.com");
+    let (status, _) = refresh(&c, &based(&c, 0, &fresh), &fresh).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        std::fs::read(c._dir.path().join("provider")).unwrap(),
+        fresh
+    );
+    let other = login("2026-12-10T06:00:00Z", "other@example.com");
+    let (status, _) = refresh(&c, &based(&c, 1, &other), &other).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let cli = login("2026-12-10T06:00:00Z", "owner@example.com");
+    std::fs::write(c._dir.path().join("provider"), &cli).unwrap();
+    let pool = c.f.db.pool().await;
+    assert_eq!(
+        aq_login_store::rotation::sync_sources(&pool, &registry, NOW as i64).await,
+        1
+    );
+    assert_eq!(newest(&c).await, Some(Digest::of(&cli).as_str().to_owned()));
+    assert_eq!(upload(&cli).await.unwrap(), 3);
+    // Retrying an already accepted write-back acknowledges its original
+    // version, even after an operator import; it does not replace the head.
+    let (status, body) = refresh(&c, &based(&c, 0, &fresh), &fresh).await;
+    assert_eq!((status, accepted(&body)), (StatusCode::OK, ok(1, true)));
+    // A distinct refresh from the superseded lease must still be refused,
+    // even when it names the current version and advances the token expiry.
+    let late = login("2026-12-10T07:00:00Z", "owner@example.com");
+    let (status, _) = refresh(&c, &based(&c, 3, &late), &late).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rows(&c).await.len(), 3);
+    assert_eq!(newest(&c).await, Some(Digest::of(&cli).as_str().to_owned()));
+    assert_eq!(std::fs::read(c._dir.path().join("provider")).unwrap(), cli);
 }

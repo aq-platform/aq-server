@@ -2,6 +2,7 @@
 //! only `git_grant` (spec 0016 §5.2) serves the server's `/v1/git` route.
 //! Policy callers supply retained receipt IDs; this module resolves all source
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
+pub mod alternate_integration;
 pub mod artifact_files;
 pub mod commands;
 pub mod delivered_ancestry;
@@ -25,10 +26,13 @@ pub use policy::{
     CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
     ComparedCommitMetadata,
 };
+pub mod host_ci;
 mod protocol;
 pub mod publication_evidence;
+pub mod pull_request_interventions;
 mod reconcile;
 pub mod repository_onboarding;
+pub mod result_guard;
 pub mod result_patch;
 pub mod result_work;
 pub mod retained_publication;
@@ -38,9 +42,15 @@ pub mod source_checks;
 pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
+<<<<<<< HEAD
     BaseProtection, BranchDeletion, Checks, GitHubRepository, MergeMethod, MergeOutcome,
     MergeRefusal, Mergeability, PullRequest, PullRequestState, QueueAction, QueueRemoval,
     QueueWait, TaskPullRequest,
+=======
+    BaseProtection, BranchDeletion, CheckProgress, Checks, CommitPullRequest, GitHubRepository,
+    MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
+    PullRequestState, QueueEntry, QueueRemoval, QueueWait, RemovalProvenance, TaskPullRequest,
+>>>>>>> refs/remotes/central/main
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,
@@ -77,6 +87,12 @@ pub enum DeliveryError {
     Protocol,
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
+    #[error("aq-git temporarily refused the main read")]
+    GitReadBusy,
+    #[error("aq-git refused the main read")]
+    GitReadRefused,
+    #[error("retained main observation expired before use")]
+    ObservationExpired,
     #[error("delivery database error")]
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]

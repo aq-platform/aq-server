@@ -11,17 +11,17 @@ synthetic owned SQL projection responses, never evidence of a native process.
 
 Session identities are historical immutable bindings. Overview counts come from
 bounded owner observations; missing owners produce unknown counts and explicit
-partial coverage. `needs_you` counts the returned attention items (decisions,
-failed results, offline workers, workers that have deferred sandbox admission for
-longer than the Settings value `node-limits` `admission_deferral_attention_ms`
-(kind `sandbox_admission_deferred`), uncertain operations,
-and failed internal work a supervisor could not fix: its subject is the affected
-item, or `{type: "internal_run", id: <run>}` with `impact` naming the affected
-item when the dashboard cannot open that item by id); it is unknown while the
-decision owner is unavailable and estimated while any source is partial. The
-decision count alone is the `reviews` source total. In the all-projects view
-every enrolled offline worker is attention; one without recorded work in a
-listed project has `project: null`. Session activity remains unknown until its owning projection
+partial coverage. `needs_you` counts the returned attention items (owner
+decision 2026-12-09): pending review decisions, open owner questions (kind `question`, see "Needs you" below), and workers that
+have deferred sandbox admission for longer than the Settings value `node-limits`
+`admission_deferral_attention_ms` (kind `sandbox_admission_deferred`). Failed
+results, failed internal work, blocked tasks, offline workers and uncertain
+operations are not attention entries and do not count. They stay on their own
+reads: results, internal work runs, Work, `/api/workers` and operations, and the
+envelope's `pending_operations` still names uncertain operations. `needs_you` is
+unknown while the decision owner is unavailable and estimated while any source
+is partial. The decision count alone is the `reviews` source total.
+Session activity remains unknown until its owning projection
 is connected. Authorization
 revision is a decimal cache partition derived from current role and a bounded
 visibility set, not a database revision. A changed partition refuses cursor
@@ -153,6 +153,22 @@ fell in that window (`samples_15m` is 0). Samples are stored at most once per
 5 s per node. `agent_max` is the sum of the node slot
 totals, and absent when any total is unknown.
 
+Owner deployment automation reads `GET /api/v1/swarm/allocations`. Its
+all-authorized envelope contains `data.owner_availability` and
+`data.machines[]`, with each machine's `id`, `control`, and `nodes[]`.
+Each node has `node_id`, `boot_id`, `health`, `last_seen_at`,
+`worker_version`, `capability_observed_at`, `slot_availability`,
+`allocation`, and `fresh_until`. Allocation schema version 1 counts
+unreleased compute claims and every non-stopped manual session, including
+pending sessions. The journal can also contain worker-local recovery holds.
+Use evidence only while the envelope and target node are fresh and the
+journal confirms the node's current boot. A null allocation means evidence
+is unavailable for that node. HTTP 503 means the snapshot could not be read
+in full. A worker replacement must defer for missing or expired evidence,
+active claims, manual sessions, or local recovery holds.
+The server tracing target `aq_server::swarm_read=debug` records the stages
+of both reads, with elapsed milliseconds and the stage outcome.
+
 Live allocations: each node's optional `allocation` reports `schema_version: 1`,
 `compute_claims`, `manual_sessions` and `observed_at` (UTC). Missing allocation
 means unknown; an observed zero is authoritative. Compute claims count every
@@ -211,8 +227,21 @@ stop and claim state, recorded protected delivery evidence, and current hold
 references. The supervisor can advance a stopped Git-granted result through
 ancestry settlement when the existing protected delivery checks pass. Worker
 polls still decide when a new offer fits.
-`project.admission.capacity` returns this view for one project, or null when
-neither admission artifact cap holds it.
+`project.admission.capacity` always returns this numeric view for one project.
+When neither admission artifact cap holds it, both budgets have zero
+`artifacts_needed` and `bytes_needed`, and the candidate list is empty. A poll's
+previous `project_history_capacity_hold` decision can outlive that pressure;
+the next poll evaluates the current usage. That reason also covers other history
+caps; this view reports admission artifacts only.
+
+`recent_unattached` counts uploads with no launch link, for ten minutes from
+their creation (inclusive at the ten-minute boundary). When nonzero,
+`recent_unattached_expires_at_ms` gives the first millisecond when all those
+current uploads age out. Reads and task completion do not restart the window.
+Artifacts linked only to settled attempts stop counting immediately; any live
+attempt or unexpired open offer stage keeps its pins charged independently.
+These are accounting rules: bytes and retention receipts are not deleted or
+released, and preserved or owner-held artifacts retain their existing protection.
 `history_rate_limited` is unused: no server sends it since the offer and worker report
 rate limits were removed on 2026-11-13. It stays in the schema for compatibility.
 `tasks_held` (R6, `waiting.reasons` only) says a project has tasks that a server-side hold
@@ -276,6 +305,15 @@ returns only questions linked to exactly that revision; the cursor is bound to
 the filter. A choice question is answered with `question.answer` payload
 `{operation_id, expected_revision, option_id}`.
 
+Supervisor questions (migration 254) add three item fields, null for an
+agent's question (older servers omit them): `asked_by`
+(`global_supervisor` or `project_supervisor`), `recommended_option_id`, one of
+`options[].option_id`, and `recommendation_reason`. Their `task_id` is null
+when the supervisor named no task. The owner may answer a supervisor question
+with `answer` (free text) instead of `option_id`; `selected_option_id` then
+stays null. Its `delivery` is `{kind: supervisor_inbox, message_id}`: the
+answer went to the asking supervisor's inbox.
+
 Provider usage may include `reset_credits` per account. Its state is `known`,
 `unknown`, or `unavailable`; a known count of zero is distinct from a null
 count. `grants: null` means details were not supplied and `[]` means an empty
@@ -296,13 +334,25 @@ capacity facts, not proof that an unknown attempt stopped or permission to launc
 
 ## Needs you: View All and clearing
 
-The overview counts attention entries of every kind, while the decision inbox
-contains only decision records. Ten failed-result notifications can therefore
-produce a Needs you count of ten with an empty decision inbox. View All must use
-the attention read below, preserving each item's subject link and supported
-action, rather than treating the decision inbox as the complete attention list.
-The contract tests reproduce this case and cover pagination beyond 25 entries,
-filtered totals, and clearing without hiding an unresolved decision.
+The overview counts the decisions the owner answers: pending review decisions
+from the decision inbox and open owner questions from the question inbox
+(`/api/questions/decisions?state=open`, including questions a supervisor
+escalated). View All must use the attention read below, preserving each item's
+subject link and supported action, rather than treating either inbox as the
+complete attention list. The contract tests cover pagination beyond 25
+entries, filtered totals, and that no dismissal hides an unresolved decision or
+question.
+
+A `question` entry has `subject` `{type: "question", id: <decision_id>,
+revision: <decision_revision>}`, the question's `project`, the question text as
+`reason`, `since` the time it was asked, and `action` `question.answer` (see
+`questions.answer@1`). Its `question` object names `task_id`, `text`, `choices`
+(a choice question's option labels in order, else the choices of a supervisor's
+`supervisor.owner_escalate` of that revision, else empty) and
+`recommended_choice` (the escalating supervisor's recommendation, else null).
+The `questions` source reports the coverage of this read: at most 100 open
+questions of the listed projects, oldest asked first. Answering the question
+removes the entry and lowers `needs_you` by one.
 
 `GET /api/v1/attention[?scope=…&kind=…&limit=1..100&cursor=…]` returns the
 whole overview attention list, paged (`Envelope<AttentionPage>`, capability
@@ -312,16 +362,18 @@ the same owners and with the same cleared-entry filter, so the overview
 `kind` (exact, estimated or unknown with the same rule as `needs_you`; unknown,
 never zero, while the decision owner is unavailable), and `sources` carries the
 overview's per-source coverage so a partial list is not read as complete. Order
-is fixed (decisions, questions, uncertain operations, blocked, failed, internal
-work, offline workers; then id). The cursor is the last returned entry's sort
+is fixed (decisions, questions, then other kinds; then id). The `kind` filter
+still accepts the kinds that no longer have entries (`blocked`, `failed`,
+`uncertain_operation`, `worker_offline`, `internal_work`) and returns none. The cursor is the last returned entry's sort
 key, so it stays valid when entries are resolved or cleared between requests;
 a malformed cursor or unknown `kind` is a 422. A non-owner receives the same
 hidden overview coverage (`owner_visibility_required`) with an unknown total.
 
-An entry with `dismissible: true` may be cleared with
-`POST /api/v1/attention/{attention_id}/dismiss`, supplying the item's
-`subject.revision` as `expected_revision`. The capability is `attention.dismiss`
-(owner only). The [published dismissal contract](../../../docs/api/attention-dismissal.md)
+Decisions and questions are never dismissible: an answered question leaves the
+list because it is answered. Only a `sandbox_admission_deferred` entry still
+has `dismissible: true`. `POST /api/v1/attention/{attention_id}/dismiss` stays
+for older clients, with `subject.revision` as `expected_revision` and the
+capability `attention.dismiss` (owner only). The [published dismissal contract](../../../docs/api/attention-dismissal.md)
 describes revision conflicts, stable replay responses, protected review gates,
 and persistence. The former `/attention/dismissals` mutation is no longer exposed.
 
@@ -358,10 +410,15 @@ Rules, first match wins:
 2. Phase `starting` or `restarting`: `working` (heartbeat).
 3. The newest observation after the last idle heartbeat and within
    `heartbeat_stale_ms`: a native event (`thinking`, `running_tool`, `idle`,
-   else `working`), or a recorded command. `message.inbox` or `message.body`
-   within 15 s is `reading` (observed input consumption); `supervisor.post` is
-   `idle` until the next heartbeat; an unfinished `gh` call is `running_tool`;
-   any other command is `working`.
+   else `working`), a committed input read/post, or a recorded command.
+   A successful nonempty `message.inbox`, `message.body`, or explicit `read`
+   acknowledgement within 15 s is `reading`; a committed supervisor post is
+   `idle` until the next heartbeat. An unfinished `gh` call is `running_tool`;
+   any other command is `working`. Input observations and posts must be from the
+   current session. Admission audit records alone never imply consumption or
+   a successful post. Empty/failed reads and delivery-only acknowledgements
+   do not refresh the consumption observation. Migration 0238 adds one nullable
+   timestamp on the session row, written in the same transaction as input reads.
 4. Otherwise the heartbeat: `idle` when the controller observed the CLI idle
    (`observed_at_ms` is when it went idle), else `working`.
 

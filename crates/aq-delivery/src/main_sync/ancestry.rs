@@ -144,6 +144,10 @@ impl OfferAncestry {
                  JOIN profiled_auto_settlements s USING(report_id) \
                  WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
                    AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text \
+                 UNION SELECT d.task_id,d.delivered_head FROM independent_delivery_decisions d \
+                 JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                 WHERE d.task_id=ANY($1) AND d.repository_id::text=$2 AND d.binding_generation=$3 \
+                   AND s.disposition='confirmed' AND s.evidence->>'independent_delivery'=d.operation_id::text \
                  UNION SELECT a.task_id,d.original_head FROM profiled_delivery_landings d \
                  JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
                  JOIN execution_attempts a USING(attempt_id) \
@@ -261,6 +265,10 @@ async fn unreceipted(
                            JOIN profiled_auto_settlements s USING(report_id) \
                            WHERE d.task_id=a.task_id AND d.repository_id=$2 AND d.binding_generation=$4 \
                            AND s.disposition='confirmed' AND s.evidence->>'reviewed_revision'=d.operation_id::text) \
+           AND NOT EXISTS (SELECT 1 FROM independent_delivery_decisions d \
+                           JOIN profiled_auto_settlements s USING(report_id,attempt_id) \
+                           WHERE d.task_id=a.task_id AND d.repository_id=$2 AND d.binding_generation=$4 \
+                           AND s.disposition='confirmed' AND s.evidence->>'independent_delivery'=d.operation_id::text) \
          ORDER BY a.task_id,p.created_at DESC,p.report_id DESC",
     )
     .bind(blockers)
@@ -272,8 +280,9 @@ async fn unreceipted(
 }
 
 fn sync_failed(error: DeliveryError) -> Wait {
-    tracing::warn!(%error, "retaining main for an offer failed");
-    Wait::MainSyncUnavailable
+    Wait::MainSyncFailed {
+        failure: super::source_failure(&error),
+    }
 }
 
 fn completed_blockers(task: Uuid, context: &Value) -> std::result::Result<Vec<Uuid>, Wait> {

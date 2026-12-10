@@ -162,7 +162,7 @@ crate's lib lines may not be higher than on main.
 | Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
-**Pull requests run the fast gate; the merge queue runs everything** (owner, 2026-11-29). On `pull_request` the heavy jobs (test archive and shards, feature-on runs, doctests, the smoke, execution, recovery and update-lifecycle suites) are skipped, which GitHub and AQ delivery count as passed; `fmt and clippy` (with migration numbering and the build budget), agent-contract conformance, musl and postgres-only still run. The full suite runs once on the `merge_group` run, which is what guards `main`, and on pushes to `main`. A green pull request therefore proves only the fast gate: run the tests you touched before handing off.
+**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the four image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Manual CI runs always exercise the full suite. A push to main runs only what the merge queue did not run on that exact commit (`queue_left` in `scripts/ci-scope.py`), so the deploy does not wait for the same tests twice: nothing after a full queue run, the four image and lifecycle exercises after a queue run that skipped only those. After any other scoped queue run, or when the queue run cannot be read, the push runs everything. Run affected tests locally before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):
@@ -178,9 +178,7 @@ Before the split the single job took 17m51s. Measured locally on 24 cores
 (not CI): the workspace archive holds 2511 tests and is 1.0 GB, and the six
 hash shards list 405, 430, 453, 403, 419 and 401 tests (sum 2511, so the same
 set as the unsharded run). Measured in CI on 2026-11-19 (PR #192): `tests` takes 9m25s (build 5m39s plus the slowest shard, 3m46s), down from 17m51s. Wall time of `tests` is the build
-job plus the slowest shard (or the feature-on job, if it is longer). The shard
-count is `6` in two places in `ci.yml` (the matrix and `--partition hash:i/6`);
-change both together, and fill the table above from a CI run.
+job plus the slowest shard (or the feature-on job, if it is longer). The six named shard jobs share services and steps in `ci.yml`. Each starts only after the archive succeeds. A merge group restricted to integration test binaries with at most 300 archived tests uses the first two jobs and partitions the entire archive in two. Larger archives and protected main use all six. Keep the required job names, active partitions and aggregate coverage check in sync.
 
 `timeout-minutes` in `ci.yml` is a hang guard, not the budget. A job that goes
 over budget on main is a defect, not a fact of life. Open a task the same day

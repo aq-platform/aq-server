@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: read
+  # ci-scope.py reads the merge queue's run for the pushed commit.
+  actions: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -23,6 +25,8 @@ env:
 
 jobs:
   lint:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs'
     name: fmt and clippy
     runs-on: ubuntu-latest
     # Allow cold runners to finish all four clippy feature configurations.
@@ -33,6 +37,10 @@ jobs:
           persist-credentials: false
           # build-budget.py compares this tree with origin/main.
           fetch-depth: 0
+      - name: Check integrated workflow YAML for duplicate keys
+        run: |
+          /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+          /usr/bin/python3 scripts/check-workflow-keys.py
       - name: Install the pinned Rust toolchain
         run: |
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
@@ -51,7 +59,6 @@ jobs:
         run: python3 scripts/build-budget.py
       - name: Verify migration numbering and parallel additions
         run: |
-          python3 scripts/migration_catalog.py
           python3 scripts/test-migration-catalog.py
           python3 scripts/test-renumber-migrations.py
       - name: Supervisor fleet recovery and release preflight fault injection
@@ -80,17 +87,32 @@ jobs:
         run: python3 scripts/check-playbook-source.py
       - name: Verify the pinned independent lifecycle contract
         run: python3 scripts/check-lifecycle-contract.py
+      - name: Lint selected integration test binaries
+        if: needs.postgres-only.outputs.scope == 'domains'
+        env:
+          DOMAINS: ${{ needs.postgres-only.outputs.domains }}
+        run: |
+          read -ra domains <<< "$DOMAINS"
+          (( ${#domains[@]} > 0 )) || exit 1
+          targets=()
+          for domain in "${domains[@]}"; do targets+=(--test "$domain"); done
+          cargo clippy -p aq-server "${targets[@]}" --locked -- -D warnings
+          cargo clippy -p aq-server "${targets[@]}" --all-features --locked -- -D warnings
       - name: cargo clippy (default features)
+        if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo clippy (all features, including long-running supervisors)
+        if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo clippy (aq-updater with test-verifier)
+        if: needs.postgres-only.outputs.scope != 'domains'
         run: cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings
       # The feature only changes src/execution.rs, src/execution/api.rs,
       # src/store.rs and tests/it_server/execution.rs; lint the lib and the
       # it_server test binary (execution and readiness, which the test job runs
       # with the feature), not every test binary again.
       - name: cargo clippy (recovery fixture)
+        if: needs.postgres-only.outputs.scope != 'domains' || contains(format(' {0} ', needs.postgres-only.outputs.domains), ' it_server ')
         run: cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings
 
   agent-contract:
@@ -117,11 +139,13 @@ jobs:
   #   tests        the single aggregate check: fails unless every job above
   #                succeeded. This is the name to read (and to require).
   tests-build:
+    needs: postgres-only
     name: tests (build archive)
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      partitions: ${{ steps.inventory.outputs.partitions }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -142,16 +166,33 @@ jobs:
             echo "::error::AQ_SOURCE_REVISION is set; cargo test must build unstamped"
             exit 1
           fi
-      - name: cargo nextest archive --workspace
+      - name: Build selected test binaries
+        env:
+          DOMAINS: ${{ needs.postgres-only.outputs.domains }}
         run: |
-          cargo nextest archive --workspace --locked --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
+          args=(--workspace)
+          if [[ -n "$DOMAINS" ]]; then
+            args=(-p aq-server)
+            for domain in $DOMAINS; do args+=(--test "$domain"); done
+          fi
+          cargo nextest archive "${args[@]}" --locked --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst"
           install -m 0755 "$(command -v cargo-nextest)" "$RUNNER_TEMP/cargo-nextest"
       # The archive's total, to compare with the sum of the shards' counts.
       - name: Count the archived tests
+        id: inventory
+        shell: bash
+        env:
+          SCOPE: ${{ needs.postgres-only.outputs.scope }}
         run: |
           count=$(cargo nextest list --archive-file "$RUNNER_TEMP/nextest-archive.tar.zst" \
             --workspace-remap . --message-format oneline | wc -l)
-          echo "tests in the archive: $count"
+          (( count > 0 )) || { echo "::error::Empty test archive"; exit 1; }
+          partitions=6
+          if [[ "$SCOPE" == domains && "$count" -le 300 ]]; then
+            partitions=2
+          fi
+          echo "partitions=$partitions" >> "$GITHUB_OUTPUT"
+          echo "tests in the archive: $count across $partitions partitions"
           echo "Tests in the archive: $count" >> "$GITHUB_STEP_SUMMARY"
       # The archive is already zstd-compressed.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -164,20 +205,14 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  tests-shard:
-    name: tests (shard ${{ matrix.shard }}/6)
+  # Each shard has a fixed required check name. A skipped archive skips all six
+  # jobs before runner allocation. Services and test commands are shared.
+  tests-shard-1:
+    name: tests (shard 1/6)
     needs: tests-build
-    # The full suite runs once, in the merge queue (and on main). On a pull request each shard
-    # still runs (so its required check name reports) but skips every step.
-    if: always() && (github.event_name == 'pull_request' || needs.tests-build.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # The shard count and the partition denominator below must agree.
-        shard: [1, 2, 3, 4, 5, 6]
-    services:
+    services: &shard-services
       postgres:
         image: postgres:17-bookworm
         env:
@@ -191,22 +226,20 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
-    steps:
+      PARTITIONS: ${{ needs.tests-build.outputs.partitions }}
+      SHARD: "1"
+    steps: &shard-steps
       # The archive holds the compiled test binaries only; the checkout
       # supplies the sources tests read at run time, .config/nextest.toml
       # (profiles, test groups) and Cargo.lock/manifests.
-      - if: github.event_name != 'pull_request'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
-        if: github.event_name != 'pull_request'
         run: |
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal
-      - if: github.event_name != 'pull_request'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
           path: ${{ runner.temp }}/archive
@@ -215,8 +248,9 @@ jobs:
       # Extracting into the checkout puts every binary at the absolute path the
       # build job compiled into `env!("CARGO_BIN_EXE_*")` (same runner layout);
       # a temporary directory left those paths missing.
-      - name: cargo nextest run (shard ${{ matrix.shard }}/6)
-        if: github.event_name != 'pull_request'
+      - name: cargo nextest run (shard ${{ env.SHARD }}/${{ env.PARTITIONS }})
+        env:
+          DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
         run: |
           # env!("CARGO_TARGET_TMPDIR") points here; the archive does not carry it.
           mkdir -p "$GITHUB_WORKSPACE/target/tmp"
@@ -225,14 +259,73 @@ jobs:
           "$RUNNER_TEMP/archive/cargo-nextest" nextest run --archive-file "$RUNNER_TEMP/archive/nextest-archive.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
             --workspace-remap . --no-fail-fast --profile ci \
-            --partition hash:${{ matrix.shard }}/6
+            --partition "hash:$SHARD/$PARTITIONS"
+
+  tests-shard-2:
+    name: tests (shard 2/6)
+    needs: tests-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env:
+      PARTITIONS: ${{ needs.tests-build.outputs.partitions }}
+      SHARD: "2"
+    steps: *shard-steps
+
+  tests-shard-3:
+    name: tests (shard 3/6)
+    needs: tests-build
+    if: needs.tests-build.outputs.partitions == '6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env:
+      PARTITIONS: ${{ needs.tests-build.outputs.partitions }}
+      SHARD: "3"
+    steps: *shard-steps
+
+  tests-shard-4:
+    name: tests (shard 4/6)
+    needs: tests-build
+    if: needs.tests-build.outputs.partitions == '6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env:
+      PARTITIONS: ${{ needs.tests-build.outputs.partitions }}
+      SHARD: "4"
+    steps: *shard-steps
+
+  tests-shard-5:
+    name: tests (shard 5/6)
+    needs: tests-build
+    if: needs.tests-build.outputs.partitions == '6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env:
+      PARTITIONS: ${{ needs.tests-build.outputs.partitions }}
+      SHARD: "5"
+    steps: *shard-steps
+
+  tests-shard-6:
+    name: tests (shard 6/6)
+    needs: tests-build
+    if: needs.tests-build.outputs.partitions == '6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env:
+      PARTITIONS: ${{ needs.tests-build.outputs.partitions }}
+      SHARD: "6"
+    steps: *shard-steps
 
   # The feature-on runs rebuild aq-updater and aq-server with different
   # features, so they cannot use the archive. They run beside the build job.
   tests-extra:
+    needs: postgres-only
     name: tests (feature-on runs)
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -249,6 +342,8 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
+      CI_SCOPE: ${{ needs.postgres-only.outputs.scope }}
+      CI_DOMAINS: ${{ needs.postgres-only.outputs.domains }}
       DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -269,31 +364,31 @@ jobs:
             exit 1
           fi
       - name: cargo nextest run -p aq-updater --features test-verifier
-        run: cargo nextest run -p aq-updater --locked --no-fail-fast --profile ci --features test-verifier
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-updater --locked --no-fail-fast --profile ci --features test-verifier
       # One aq-server build with the sandbox environments flag (spec 0017).
       - name: Delivery document activation, result decisions, PR operations and environments
-        run: cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
       - name: Playbook calls feature integration
-        run: cargo nextest run --locked --profile ci -p aq-server --features playbook_calls --test it_playbook
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features playbook_calls --test it_playbook
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
-        run: cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
       - name: Research loops host catalog 2.11.0
-        run: cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring --lib --features research_loops
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring --lib --features research_loops
       - name: Recovery authority and reserved control capacity regressions
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
       - name: Supervisor full-access command registry, control, internal work and host
-        run: cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access,project_environments
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access,project_environments
       - name: Supervisor full-access server commands
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_server -E 'test(/^commands::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_server -E 'test(/^commands::/)'
       - name: Supervisor full-access turns
-        run: cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access,project_environments --test it_dashboard -E 'test(/^supervisor_turns::/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access,project_environments --test it_dashboard -E 'test(/^supervisor_turns::/)'
 
   # nextest does not run doctests.
   tests-doc:
+    needs: postgres-only
     name: tests (doctests)
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && contains(fromJSON('["rust","full"]'), needs.postgres-only.outputs.scope)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -327,29 +422,54 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [tests-build, tests-shard, tests-extra, tests-doc]
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, musl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every test job must have succeeded
+      - name: Check every selected suite finished
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          JOBS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
         run: |
-          echo "job results: $RESULTS"
-          for r in $RESULTS; do
-            # On a pull request the suite is skipped on purpose; the merge queue runs it.
-            if [ "$EVENT" = pull_request ] && [ "$r" = skipped ]; then continue; fi
-            if [ "$r" != success ]; then
-              echo "::error::a test job did not succeed ($RESULTS)"
-              exit 1
-            fi
-          done
+          python3 - <<'PYTHON'
+          import json, os
+          jobs = json.loads(os.environ["JOBS"])
+          scope = jobs["postgres-only"]["outputs"].get("scope")
+          if scope not in {"full", "rust", "domains", "docs"}:
+              raise SystemExit("CI selection missing or invalid")
+          shards = {f"tests-shard-{i}" for i in range(1, 7)}
+          expected = {"postgres-only"}
+          if scope in {"full", "rust"}:
+              expected.add("musl")
+          if os.environ["EVENT"] != "pull_request":
+              if scope != "docs":
+                  expected.update(["tests-build", "tests-extra"])
+                  expected.update(shards)
+              if scope in {"full", "rust"}:
+                  expected.add("tests-doc")
+              if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
+                  expected.update(["smoke", "execution-smoke", "recovery-smoke", "update-lifecycle"])
+          missing = (expected | shards) - jobs.keys()
+          if missing:
+              raise SystemExit(f"Missing CI results: {sorted(missing)}")
+          if "tests-build" in expected:
+              partitions = jobs["tests-build"]["outputs"].get("partitions")
+              if partitions == "2" and scope == "domains":
+                  expected.difference_update(f"tests-shard-{i}" for i in range(3, 7))
+              elif partitions != "6":
+                  raise SystemExit("Invalid partition count for selected scope")
+          for job, state in jobs.items():
+              wanted = "success" if job in expected else "skipped"
+              if state["result"] != wanted:
+                  raise SystemExit(f"{job}: expected {wanted}, got {state['result']}")
+          PYTHON
 
   # The static updater and v2 CLI that release.yml ships, built the same way,
   # so musl breakage shows up here rather than at tag time.
   musl:
+    needs: postgres-only
+    if: needs.postgres-only.outputs.scope != 'docs' && needs.postgres-only.outputs.scope != 'domains'
     name: aq-updater static build (musl)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -377,10 +497,27 @@ jobs:
     name: no SQLite in Cargo.lock
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+      domains: ${{ steps.select.outputs.domains }}
+      # A push to main after a merge queue run that skipped only the image and
+      # lifecycle exercises: they run, nothing else does.
+      images: ${{ steps.select.outputs.images }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - id: select
+        name: Select suites for the combined change
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/migration_catalog.py
+          python3 scripts/test-ci-scope.py
+          python3 scripts/ci-scope.py
       - name: grep Cargo.lock for SQLite crates
         run: |
           if grep -E 'name = "(libsqlite3-sys|sqlx-sqlite)"' Cargo.lock; then
@@ -389,9 +526,9 @@ jobs:
           fi
 
   smoke:
+    needs: postgres-only
     name: smoke (built images)
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -413,9 +550,9 @@ jobs:
           if-no-files-found: ignore
 
   execution-smoke:
+    needs: postgres-only
     name: real daemon and standalone synthetic worker
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -437,9 +574,9 @@ jobs:
           if-no-files-found: ignore
 
   recovery-smoke:
+    needs: postgres-only
     name: distributed recovery failure matrix
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -460,9 +597,9 @@ jobs:
           retention-days: 7
 
   update-lifecycle:
+    needs: postgres-only
     name: update lifecycle suite
-    # The full suite runs once, in the merge queue (and on main); pull requests run the fast checks.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:

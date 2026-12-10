@@ -110,6 +110,9 @@ pub async fn load_complete(
 pub const AUTO_SETTLEMENT_FORMAT: u32 = 59;
 /// First `state_format_version` carrying `stall_quarantines` (migration 81, H3).
 pub const STALL_QUARANTINE_FORMAT: u32 = 81;
+const QUESTION_FORMAT: u32 = 92;
+const QUESTION_CHECKPOINT_FORMAT: u32 = 224;
+pub const OWNER_QUESTION_PENDING: &str = "owner_question_pending";
 async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control::Error> {
     let version: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
@@ -118,6 +121,46 @@ async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control
     version
         .parse()
         .map_err(|_| aq_machine_control::Error::Invalid("format"))
+}
+
+/// An unanswered question on the task or on one of its pinned checkpoint results,
+/// including questions whose waits have ended.
+/// Admission uses the task-wide claim key. Work reads also fence the project and workspace.
+pub async fn pending_owner_question(
+    conn: &mut sqlx::PgConnection,
+    task: uuid::Uuid,
+    scope: Option<(uuid::Uuid, uuid::Uuid)>,
+) -> Result<Option<uuid::Uuid>, aq_machine_control::Error> {
+    let version = format(conn).await?;
+    if version < QUESTION_FORMAT {
+        return Ok(None);
+    }
+    let checkpoint = if version >= QUESTION_CHECKPOINT_FORMAT {
+        "UNION ALL
+         SELECT q.decision_id,q.created_at_ms,q.project_id,q.workspace_id
+         FROM question_checkpoints c JOIN result_revision_pins p USING(report_id,report_revision)
+         JOIN question_decisions q USING(decision_id)
+         WHERE p.task_id=$1 AND p.project_id=q.project_id AND q.state='pending'"
+    } else {
+        ""
+    };
+    let (project, workspace) = scope.unzip();
+    let query = format!(
+        "SELECT decision_id FROM (
+            SELECT q.decision_id,q.created_at_ms,q.project_id,q.workspace_id
+            FROM execution_attempts a JOIN question_decisions q USING(attempt_id)
+            WHERE a.task_id=$1 AND q.task_id=$1 AND q.state='pending'
+            {checkpoint}
+         ) AS pending
+         WHERE ($2::uuid IS NULL OR (project_id=$2 AND workspace_id=$3))
+         ORDER BY created_at_ms,decision_id LIMIT 1",
+    );
+    Ok(sqlx::query_scalar(&query)
+        .bind(task)
+        .bind(project)
+        .bind(workspace)
+        .fetch_optional(conn)
+        .await?)
 }
 /// Whether the H3 stall ladder quarantined this lineage. A store held at an earlier migration
 /// prefix has no quarantine table and so records no quarantine, instead of failing every poll
@@ -247,7 +290,30 @@ pub async fn predecessor_project_revision<'e>(
 /// (never granted, or left out by an owner's fresh start). `assignment_generation` is the
 /// generation of the attempt's launch binding: the value an owner or supervisor names in
 /// `result.delivery.ancestry` and `result.delivery.merged` for this attempt's result.
+/// `slot_recovery_candidate` is an inventory observation for an unreleased cancelling claim.
 pub async fn inspect(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    let Some(mut view) = inspect_replacement(conn, attempt, now).await? else {
+        return Ok(None);
+    };
+    const PHASE_PREPARE_FAILURE_FORMAT: u32 = 243;
+    if format(conn).await? >= PHASE_PREPARE_FAILURE_FORMAT
+        && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT failure FROM profiled_phase_prepare_failures WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_optional(conn)
+        .await?
+    {
+        view["last_phase_prepare_failure"] = failure;
+    }
+    Ok(Some(view))
+}
+
+async fn inspect_replacement(
     conn: &mut sqlx::PgConnection,
     attempt: uuid::Uuid,
     now: u64,
@@ -274,20 +340,95 @@ pub async fn inspect(
     } else {
         Vec::new()
     };
-    let facts = prior.as_ref().map(|p| {
+    let facts = prior.map(|mut p| {
+        if !p.holds_task && settlements.iter().any(|s| s["disposition"] == "confirmed") {
+            // The completion owner released the claim, so there is no
+            // replacement release row. This projection never authorizes B4.
+            p.released = true;
+            p.completion = Some("confirmed".into());
+        }
         serde_json::json!({"released": p.released, "accepted": p.accepted, "rejected": p.rejected,
             "needs_reconciliation": p.needs_reconciliation, "cancelled_settled": p.cancelled_settled,
             "completion": p.completion, "exempt": p.exempt, "forgiven": p.forgiven,
             "proven_nonstart": p.proven_nonstart(),
-            "blockers": crate::replacement::blockers(p, now)})
+            "blockers": crate::replacement::blockers(&p, now)})
     });
-    Ok(Some(serde_json::json!({
+    let holds_task: bool = row.get("holds_task");
+    let mut view = serde_json::json!({
         "kind": "profiled_v1", "attempt_id": attempt, "task_id": task,
-        "holds_task": row.get::<bool, _>("holds_task"), "status": hot["status"],
+        "holds_task": holds_task, "status": hot["status"],
         "assignment_generation": row.get::<Option<i64>, _>("assignment_generation"),
         "execution_deadline_ms": hot["execution_deadline_ms"], "stop": hot["stop"],
-        "retention": hot["retention"], "effects": hot["effects"], "in_history": prior.is_some(),
+        "retention": hot["retention"], "effects": hot["effects"], "in_history": facts.is_some(),
         "replacement": facts, "settlement_evaluations": evaluations, "auto_settlements": settlements,
+    });
+    if holds_task
+        && hot["status"] == "cancelling"
+        && let Some(candidate) = slot_recovery_candidate(conn, attempt, now).await?
+    {
+        view["slot_recovery_candidate"] = candidate;
+    }
+    Ok(Some(view))
+}
+
+async fn slot_recovery_candidate(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+    now: u64,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    use aq_machine_control::slot_availability::{SlotAvailabilityState, latest};
+    use sqlx::Row;
+
+    if !aq_machine_control::allocation::present(conn).await? {
+        return Ok(None);
+    }
+    let Some(row) = sqlx::query(
+        "SELECT a.node_id,a.offer_id,s.slot,l.launch_binding
+         FROM execution_attempts a JOIN execution_attempt_slots s USING(attempt_id,node_id)
+         JOIN profiled_launches l USING(attempt_id)
+         JOIN nodes n ON n.id=a.node_id
+         WHERE a.attempt_id=$1 AND n.revoked_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM execution_attempt_compute c
+                           WHERE c.attempt_id=a.attempt_id AND c.released)",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let binding: serde_json::Value = row.get("launch_binding");
+    let (Some(assignment_boot), Some(assignment_generation)) = (
+        binding["session"]["boot_id"]
+            .as_str()
+            .and_then(|id| id.parse::<uuid::Uuid>().ok()),
+        binding["assignment_generation"].as_u64(),
+    ) else {
+        return Ok(None);
+    };
+    let node: uuid::Uuid = row.get("node_id");
+    let slot = row.get::<i32, _>("slot") as u32;
+    let availability = latest(conn, node, now).await?;
+    let Some(report) = availability.report.filter(|report| {
+        availability.state == SlotAvailabilityState::Fresh
+            && report
+                .unavailable
+                .iter()
+                .all(|unavailable| unavailable.slot != slot)
+    }) else {
+        return Ok(None);
+    };
+    // A current-boot report can prompt exact-attempt diagnosis even after a reboot.
+    // Only the separate stop-evidence path can release compute or allow replacement.
+    Ok(Some(serde_json::json!({
+        "reason": "slot_not_reported_held",
+        "node_id": node,
+        "offer_id": row.get::<uuid::Uuid, _>("offer_id"),
+        "slot": slot,
+        "assignment_boot_id": assignment_boot,
+        "assignment_generation": assignment_generation,
+        "report_boot_id": report.boot_id,
+        "report_age_ms": availability.age_ms,
     })))
 }
 

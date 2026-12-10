@@ -23,8 +23,6 @@ on:
       - Dockerfile.supervisor-host
       - .github/workflows/server-image.yml
 
-  workflow_dispatch:
-
 permissions:
   contents: read
 
@@ -207,6 +205,25 @@ jobs:
           python3 -I scripts/ms1-release.py check-image server "$SERVER_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
           python3 -I scripts/ms1-release.py check-image supervisor "$SUPERVISOR_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
 
+      - name: Verify the supervisor after fleet composition
+        shell: bash
+        env:
+          SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
+        run: |
+          base="$SUPERVISOR_REPO@$SUPERVISOR_DIGEST"
+          base_id=$(docker image inspect --format '{{.Id}}' "$base")
+          context=$(mktemp -d "$RUNNER_TEMP/ms1-fleet.XXXXXX")
+          # Use a fixture for the host-owned Claude executable. Its version
+          # matches the version check in Dockerfile.supervisor-fleet.
+          printf '%s\n' '#!/bin/sh' "echo '2.1.318 (Claude Code)'" > "$context/claude"
+          checksum=$(sha256sum "$context/claude" | cut -d ' ' -f 1)
+          printf '{"/opt/claude/claude":"%s"}\n' "$checksum" > "$RUNNER_TEMP/ms1-native-fixture.json"
+          docker buildx build --load --progress=plain --network=none --provenance=false \
+            --file Dockerfile.supervisor-fleet --tag ms1-supervisor-fleet-smoke:local \
+            --build-arg "SUPERVISOR_BASE_IMAGE=$base" --build-arg "CLAUDE_NATIVE_SHA256=$checksum" "$context"
+          fleet_id=$(docker image inspect --format '{{.Id}}' ms1-supervisor-fleet-smoke:local)
+          python3 -I scripts/ms1-release.py verify-fleet "$base_id" "$fleet_id" "$RUNNER_TEMP/ms1-native-fixture.json"
+
       - name: Verify both digests and publish the SHA-specific receipt
         shell: bash
         env:
@@ -229,6 +246,11 @@ jobs:
           name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ms1-release.json
           if-no-files-found: error
+
+      - name: Expose the uploaded image digests as text
+        run: |
+          receipt=$(cat "$RUNNER_TEMP/ms1-release.json")
+          printf '::notice title=MS1 release image digests::%s\n' "$receipt"
 
       - name: Move :main if this is still main's head
         env:

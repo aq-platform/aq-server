@@ -71,6 +71,13 @@ async fn store(
     if !aq_routing::may_replace(stored.as_ref(), by) {
         return Ok(Written::Stale);
     }
+    // A required harness is never swapped for one that cannot satisfy the task (e3a91f5c).
+    let next = route.map(|r| r.compact(0)).transpose();
+    let next = next.map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if !aq_routing::keeps_required_harnesses(stored.as_ref(), by, next.as_ref()) {
+        tracing::info!(%task, "route write refused: it would drop the task's required harness");
+        return Ok(Written::Stale);
+    }
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(db)?;
     let inserted = sqlx::query_scalar::<_, i64>(
@@ -222,14 +229,19 @@ pub async fn set_enabled(pool: &PgPool, on: bool) -> Result<(), AppError> {
     let in_effect = aq_playbook_authoring::active(pool, ROUTING_SOURCE).await?;
     if on && !in_effect.is_some_and(|run| run.deployed) {
         return Err(AppError::Conflict(
-            "Routing can be turned on once a routing playbook is active".into(),
+            aq_playbook_authoring::settings_backend::ROUTING_NEEDS_PLAYBOOK.into(),
         ));
     }
-    sqlx::query("UPDATE routing_state SET enabled=$1 WHERE singleton")
-        .bind(on)
-        .execute(pool)
-        .await
-        .map_err(db)?;
+    // No fence: a change applies at the current revision and takes the next one.
+    sqlx::query(
+        "UPDATE routing_state SET enabled=$1,revision=revision+1,updated_by=NULL,
+            updated_at_ms=(extract(epoch FROM clock_timestamp())*1000)::bigint
+         WHERE singleton AND enabled<>$1",
+    )
+    .bind(on)
+    .execute(pool)
+    .await
+    .map_err(db)?;
     Ok(())
 }
 

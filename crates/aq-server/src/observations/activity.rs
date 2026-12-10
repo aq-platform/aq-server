@@ -43,13 +43,15 @@ const ATTEMPTS: &str = "SELECT e.attempt_id,e.task_id,e.session_id,e.node_id,e.h
  c.recorded_at_ms AS cancel_requested_ms,d.attempt_id IS NOT NULL AS abandoned,\
  (b.binding->>'generation')::bigint AS generation,COALESCE(NOT b.revoked,FALSE) AS mailbox,\
  t.observed_at_ms AS peer_ms,NULLIF(t.last_output_at_ms,0) AS output_ms,\
- (extract(epoch FROM n.last_seen_at)*1000)::bigint AS worker_seen_ms,n.machine_key,n.slot,\
+ (extract(epoch FROM n.last_seen_at)*1000)::bigint AS worker_seen_ms,n.machine_key,slots.slot,\
+ l.launch_binding#>>'{session,boot_id}' AS launch_boot_id,\
  se.rung,ns.count AS nudges,ns.last_ms AS nudged_ms,ns.inbox_only AS nudge_inbox_only,\
  r.attempt_id AS replacement_id,r.started_ms AS replacement_started_ms,r.holds_task AS replacement_holds \
  FROM execution_attempts e \
  JOIN profiled_launches l ON l.attempt_id=e.attempt_id \
  JOIN admission_source_observations o ON o.observation_id=l.source_observation_id \
  JOIN nodes n ON n.id=e.node_id \
+ LEFT JOIN execution_attempt_slots slots ON slots.attempt_id=e.attempt_id AND slots.node_id=e.node_id \
  LEFT JOIN profiled_authority_hot h ON h.attempt_id=e.attempt_id \
  CROSS JOIN LATERAL (SELECT COALESCE(h.state,e.state) AS s) a \
  LEFT JOIN profiled_started_receipts sr ON sr.attempt_id=e.attempt_id \
@@ -144,6 +146,7 @@ pub(super) async fn read(
     }
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
     let policy = ExecutionPolicy::v1();
+    let recently_refused = state.store.admission.telemetry_degraded(policy.grace_ms);
     let items: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -151,7 +154,7 @@ pub(super) async fn read(
             let facts = facts.get(&session).copied().unwrap_or_default();
             let attempt: Uuid = row.get("attempt_id");
             let waits = waits.remove(&attempt).unwrap_or_default();
-            item(row, (&facts, waits), (&policy, now))
+            item(row, (&facts, waits), (&policy, now, recently_refused))
         })
         .collect();
     Ok(axum::Json(json!({
@@ -167,15 +170,16 @@ pub(super) async fn read(
 /// only. Peer contact and terminal output never make a session `working`.
 fn assessment(
     facts: &window::Facts,
+    state: window::State,
     stopped: bool,
     waiting: bool,
     (policy, now): (&ExecutionPolicy, u64),
 ) -> (&'static str, &'static str) {
-    let (state, _) = window::state(facts, policy, now);
-    let telemetry = match facts.last_observation_ms {
-        None => "missing",
-        Some(at) if now.saturating_sub(at) > policy.grace_ms => "expired",
-        Some(_) => "fresh",
+    let telemetry = match (state, facts.last_observation_ms) {
+        (window::State::Degraded, _) => "degraded",
+        (_, None) => "missing",
+        (_, Some(at)) if now.saturating_sub(at) > policy.grace_ms => "expired",
+        _ => "fresh",
     };
     let assessment = if facts.ended || stopped {
         "ended"
@@ -183,6 +187,8 @@ fn assessment(
         "working"
     } else if waiting {
         "declared_wait"
+    } else if state == window::State::Degraded {
+        "telemetry_degraded"
     } else if state == window::State::Quiet {
         "quiet"
     } else {
@@ -194,7 +200,7 @@ fn assessment(
 fn item(
     row: &sqlx::postgres::PgRow,
     (facts, waits): (&window::Facts, Vec<Value>),
-    (policy, now): (&ExecutionPolicy, u64),
+    (policy, now, recently_refused): (&ExecutionPolicy, u64, bool),
 ) -> Value {
     let ms = |c: &str| {
         row.get::<Option<i64>, _>(c)
@@ -205,8 +211,8 @@ fn item(
         .iter()
         .any(|w| w["due_at_ms"].as_u64().is_some_and(|due| due > now));
     let stopped = ms("stopped_ms").is_some();
-    let (assessment, telemetry) = assessment(facts, stopped, open_wait, (policy, now));
-    let (state, reason) = window::state(facts, policy, now);
+    let (state, reason) = window::state_with_ingress(facts, policy, now, recently_refused);
+    let (assessment, telemetry) = assessment(facts, state, stopped, open_wait, (policy, now));
     let output = ms("output_ms");
     let replacement = row.get::<Option<Uuid>, _>("replacement_id").map(|id| {
         json!({"attempt_id":id,"holds_task":row.get::<Option<bool>,_>("replacement_holds"),
@@ -226,6 +232,7 @@ fn item(
         "worker": {"node_id": row.get::<Uuid, _>("node_id"),
             "machine_key": row.get::<Option<String>, _>("machine_key"),
             "slot": row.get::<Option<i32>, _>("slot"),
+            "boot_id": row.get::<Option<String>, _>("launch_boot_id"),
             "last_seen_at_ms": ms("worker_seen_ms")},
         "assessment": assessment,
         "activity": {

@@ -2019,12 +2019,18 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
+        /// Whether the task's pull request was merged outside delivery.
+        pub merged: Mutex<bool>,
+        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
+        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
+                merged: Mutex::default(),
+                released: Mutex::default(),
             }
         }
     }
@@ -2037,6 +2043,13 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
+        }
+        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
+            Ok(*self.merged.lock().unwrap())
+        }
+        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
+            self.released.lock().unwrap().push(cutoff_ms);
+            Ok(Vec::new())
         }
     }
 
@@ -3153,6 +3166,7 @@ mod delivery {
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod queue_recovery;
         mod read_recovery;
+        mod retired_pr;
 
         fn oid(c: char) -> String {
             c.to_string().repeat(40)
@@ -3163,6 +3177,9 @@ mod delivery {
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
+            owner_draft: Mutex<bool>,
+            previous_pr: Mutex<Option<PullRequest>>,
+            comparisons: Mutex<usize>,
             mergeability: Mutex<Mergeability>,
             delete_unavailable: Mutex<bool>,
             merge_sha: Mutex<String>,
@@ -3220,7 +3237,7 @@ mod delivery {
                 _: &GitTarget,
                 reference: &str,
                 expected_old: Option<&str>,
-                _expected_source: Option<&str>,
+                expected_source: Option<&str>,
             ) -> std::result::Result<RefPublication, GitFailure> {
                 let lease = expected_old.unwrap_or("absent");
                 self.log
@@ -3235,7 +3252,8 @@ mod delivery {
                         details: Value::Null,
                     });
                 }
-                Ok(RefPublication::Published { head: oid('a') })
+                let head = expected_source.map_or_else(|| oid('a'), str::to_owned);
+                Ok(RefPublication::Published { head })
             }
             async fn delete_ref(
                 &self,
@@ -3283,6 +3301,10 @@ mod delivery {
         }
         #[async_trait::async_trait]
         impl GitHubAdapter for Fake {
+            async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
+                Ok(*self.owner_draft.lock().unwrap())
+            }
+
             async fn open_or_find(
                 &self,
                 _: &GitHubRepository,
@@ -3299,16 +3321,41 @@ mod delivery {
                 self.log.lock().unwrap().push(format!("open {title}"));
                 Ok(pull(*self.pr_state.lock().unwrap()))
             }
+            async fn open_or_find_after(
+                &self,
+                repo: &GitHubRepository,
+                (head, base): (&str, &str),
+                (title, body): (&str, &str),
+                retired: &[u64],
+            ) -> GitHubResult<PullRequest> {
+                let previous = self.previous_pr.lock().unwrap().clone();
+                if let Some(previous) = previous {
+                    if !retired.contains(&previous.number) {
+                        return Ok(previous);
+                    }
+                    self.log.lock().unwrap().push(format!("open {title}"));
+                    return self.pull_request(repo, previous.number + 1).await;
+                }
+                self.open_or_find(repo, head, base, title, body).await
+            }
             async fn pull_request(
                 &self,
                 _: &GitHubRepository,
-                _: u64,
+                number: u64,
             ) -> GitHubResult<PullRequest> {
+                let mut current = pull(*self.pr_state.lock().unwrap());
+                if let Some(previous) = self.previous_pr.lock().unwrap().as_ref() {
+                    if previous.number == number {
+                        return Ok(previous.clone());
+                    }
+                    current.number = previous.number + 1;
+                    current.url = format!("https://example.test/pr/{}", current.number);
+                }
                 Ok(PullRequest {
                     mergeability: *self.mergeability.lock().unwrap(),
                     head_sha: self.pr_head.lock().unwrap().clone(),
                     base_sha: self.pr_base.lock().unwrap().clone(),
-                    ..pull(*self.pr_state.lock().unwrap())
+                    ..current
                 })
             }
             async fn checks(
@@ -3324,7 +3371,12 @@ mod delivery {
                     failed,
                     required: vec![],
                     pull_request: self.pull_request(repo, pr).await?,
+<<<<<<< HEAD
                     merge_queue: self.queue.lock().unwrap().is_some(),
+=======
+                    merge_queue: false,
+                    required_progress: None,
+>>>>>>> refs/remotes/central/main
                 })
             }
             async fn merge(
@@ -3393,6 +3445,18 @@ mod delivery {
                     CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
                     ComparedCommitMetadata,
                 };
+                *self.comparisons.lock().unwrap() += 1;
+                if self.previous_pr.lock().unwrap().is_some()
+                    && base == oid('e')
+                    && head == oid('a')
+                {
+                    return Ok(CommitComparison {
+                        ahead_by: 0,
+                        behind_by: 2,
+                        merge_base_commit: CommitOid { sha: head.into() },
+                        commits: vec![],
+                    });
+                }
                 if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
                     return Err(aq_delivery::github::GitHubApiError::Unconfigured);
                 }
@@ -3519,6 +3583,9 @@ mod delivery {
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
+                owner_draft: Mutex::default(),
+                previous_pr: Mutex::default(),
+                comparisons: Mutex::default(),
                 mergeability: Mutex::new(Mergeability::Clean),
                 delete_unavailable: Mutex::new(false),
                 merge_sha: Mutex::new(oid('d')),
@@ -3629,6 +3696,67 @@ mod delivery {
                     .bind(h.clock()).execute(&mut *tx).await.unwrap();
             }
             tx.commit().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_recorded_external_merge_recovers_a_conflicted_publication_lease() {
+            use aq_delivery::{external_merge as merge, retained_publication::Identity};
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "publish_conflict").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE playbook_host_operations SET status='conflict',output='{}' WHERE command_name='branch.publish'")
+                .execute(&pool).await.unwrap();
+            let identity = Identity {
+                project_id: h.scope.project_id,
+                repository_id: Uuid::from_u128(1),
+                binding_generation: 1,
+                task_id: task,
+                attempt_id: attempt,
+                report_id: result,
+                revision: oid('f'),
+                head: oid('a'),
+                checkpoint: None,
+            };
+            let merged = merge::Merged {
+                pull_request: 7,
+                url: "https://example.test/pr/7".into(),
+                pull_request_head: oid('e'),
+                merge_sha: oid('d'),
+                base_branch: "main".into(),
+                required_checks: vec!["lint".into()],
+                fit: merge::Fit::Updated,
+                patches: None,
+            };
+            let mut tx = pool.begin().await.unwrap();
+            merge::record(
+                &mut tx,
+                (&default_target(), &identity),
+                (Uuid::new_v4(), h.f.actor),
+                &merged,
+                h.clock(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            // The branch still differs from the result, and the old lease is
+            // still conflicted. Only the recorded merge can wake delivery.
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty());
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM playbook_host_operations WHERE command_name='branch.publish'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "conflict");
         }
 
         #[tokio::test]
@@ -4183,6 +4311,47 @@ mod delivery {
             assert!(h.service.initialize(h.f.actor).await.is_err());
         }
 
+        /// The pause lifts only the host project's `enabled` check: another
+        /// owner, generation or catalog is still refused, and the paused
+        /// project's own results get no delivery target.
+        #[tokio::test]
+        async fn paused_namespace_project_still_refuses_owner_generation_catalog_and_own_delivery()
+        {
+            let (mut h, _) = harness().await;
+            h.service.installation_routing = true;
+            let pool = h.pool().await;
+            sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=binding||'{\"enabled\":false}' WHERE project_id=$1")
+                .bind(h.scope.project_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            h.service.initialize(h.f.actor).await.unwrap();
+            assert_eq!(h.service.initialize_refusal().await.unwrap(), None);
+            assert!(h.service.initialize(Uuid::new_v4()).await.is_err());
+            for (generation, profile) in [(2, CatalogProfile::Host10), (1, CatalogProfile::Host9)] {
+                let mut namespace = h.service.namespace.clone();
+                namespace.generation = generation;
+                let keys = Arc::new(crate::playbook_fixtures::keyring());
+                let graph = h.graph.clone();
+                let other = Service::new_host2(
+                    &h.f.state, namespace, keys, profile, graph, None, None, None,
+                );
+                let mut other = other.await.unwrap();
+                other.installation_routing = true;
+                let refused = other.initialize(h.f.actor).await;
+                assert!(refused.is_err(), "generation {generation}, {profile:?}");
+            }
+            let demote = "UPDATE users SET role=$2 WHERE id=$1";
+            let role = |role: &'static str| sqlx::query(demote).bind(h.f.actor).bind(role);
+            role("viewer").execute(&pool).await.unwrap();
+            assert!(h.service.initialize(h.f.actor).await.is_err());
+            let why = h.service.initialize_refusal().await.unwrap().unwrap();
+            assert!(why.contains("is not an owner"), "{why}");
+            role("owner").execute(&pool).await.unwrap();
+            let host = aq_server::playbooks::host_adapters::ServerDelivery::new(h.f.state.clone());
+            assert!(host.target(h.scope.project_id).await.unwrap().is_none());
+        }
+
         #[tokio::test]
         async fn a_result_is_published_opened_checked_merged_and_its_branch_deleted() {
             let (h, fake) = harness().await;
@@ -4316,7 +4485,10 @@ mod delivery {
             assert_eq!(facts["pull_request"]["state"], "open");
             assert_eq!(
                 *fake.log.lock().unwrap(),
-                [format!("update-branch 7 {}", oid('a'))]
+                [
+                    format!("update-branch 7 {}", oid('a')),
+                    format!("observe {}", aq_delivery::commands::task_branch(task)),
+                ]
             );
         }
 

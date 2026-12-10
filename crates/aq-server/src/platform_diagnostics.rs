@@ -30,6 +30,7 @@ use std::{
 };
 use tracing::{Event, Level, Subscriber, field::Field};
 use tracing_subscriber::{Layer, layer::Context};
+use uuid::Uuid;
 
 /// What the ring keeps in memory (not what a read returns: that is the
 /// Setting). It is the Setting's largest value.
@@ -313,6 +314,11 @@ pub async fn collect(
         .bind(now_ms)
         .fetch_one(&mut *tx)
         .await?;
+    let github_proxy: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "SELECT caller_id, count(*)::bigint, COALESCE(sum((target->>'rest_requests')::bigint),0)::bigint \
+         FROM command_audit WHERE command='gh' AND recorded_at_ms >= $1 \
+         GROUP BY caller_id ORDER BY 3 DESC LIMIT $2"
+    ).bind(now_ms - window).bind(rows).fetch_all(&mut *tx).await?;
     tx.rollback().await?;
 
     let (lines, warnings, errors) = ring.recent(rows as usize);
@@ -320,6 +326,11 @@ pub async fn collect(
     let line = |l: LogLine| json!({"at_ms": l.at_ms, "level": l.level, "target": l.target, "text": scrub(&l.text)});
     Ok(json!({
         "generated_at_ms": now_ms,
+        "github_rest": {
+            "forge": aq_delivery::github::rest_quota::diagnostics(),
+            "gh_proxy": {"window_ms":window, "consumers":github_proxy.into_iter().map(|(id, commands, requests)|
+                json!({"supervisor_id":id,"commands":commands,"rest_requests":requests})).collect::<Vec<_>>()},
+        },
         "bounds": {"rows": rows, "query_chars": chars},
         "server_log": {
             "warnings_kept": warnings,
@@ -368,8 +379,10 @@ async fn read(
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
         .await
         .map_err(crate::role_settings::error)?;
-    let diagnostics = collect(pool, LogRing::global(), &limits, (state.clock)())
+    let mut diagnostics = collect(pool, LogRing::global(), &limits, (state.clock)())
         .await
         .map_err(crate::error::db)?;
+    diagnostics["terminal_upload_refused_total"] =
+        json!(state.store.admission.terminal_upload_refusals());
     Ok(Json(diagnostics))
 }

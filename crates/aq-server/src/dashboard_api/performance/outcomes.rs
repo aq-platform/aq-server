@@ -3,7 +3,7 @@
 //! The target-branch preference supports a single-PR milestone. Multiple
 //! evidenced candidate PRs require a declared set before reporting delivery.
 //! The continuous median and p90 use only authoritative first-ready clocks.
-mod settings;
+pub(crate) mod settings;
 
 use serde_json::Value;
 use sqlx::PgPool;

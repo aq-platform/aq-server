@@ -101,10 +101,19 @@ pub(crate) async fn execute(
         "invalid command name"
     );
     let (url, token) = machine()?;
-    let mut bearer = reqwest::header::HeaderValue::from_str(&format!(
-        "Bearer {}",
-        std::str::from_utf8(&token)?
-    ))?;
+    execute_at(&url, &token, name, argument, bytes).await
+}
+
+/// [`execute`] against `url` with the bearer `token`.
+async fn execute_at(
+    url: &reqwest::Url,
+    token: &[u8],
+    name: &str,
+    argument: Option<&str>,
+    bytes: &[u8],
+) -> Result<(Value, bool)> {
+    let mut bearer =
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", std::str::from_utf8(token)?))?;
     bearer.set_sensitive(true);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -114,12 +123,31 @@ pub(crate) async fn execute(
         request,
         bound,
         operation,
-    } = prepare(&client, &url, name, argument, bytes)?;
+        send,
+    } = prepare(&client, url, name, argument, bytes)?;
     let response = request
         .header(reqwest::header::AUTHORIZATION, bearer)
         .send()
-        .await
-        .context("supervisor tool transport failed")?;
+        .await;
+    // A send whose answer is lost may or may not be recorded: say so, with
+    // the exact request to resubmit, instead of a bare transport failure.
+    if let Some(sent) = &send {
+        let answer = match response {
+            Ok(r) if uncertain(r.status()) => None,
+            Ok(r) => {
+                let succeeded = r.status().is_success();
+                match bounded_json(r, bound).await {
+                    Ok(value) => Some((value, succeeded)),
+                    // A refusal is definite even when its text is unreadable.
+                    Err(e) if !succeeded => return Err(e),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        return Ok(answer.unwrap_or_else(|| (unknown_outcome(name, sent), false)));
+    }
+    let response = response.context("supervisor tool transport failed")?;
     let succeeded = response.status().is_success();
     let value = bounded_json(response, bound).await?;
     if succeeded && matches!(name, "task.create" | "task.graph.create") {
@@ -153,6 +181,52 @@ struct ToolRequest {
     request: reqwest::RequestBuilder,
     bound: u64,
     operation: Option<uuid::Uuid>,
+    /// For a send, the exact request as sent, kept to resubmit after an
+    /// uncertain outcome.
+    send: Option<Value>,
+}
+
+/// Commands that deliver a message. Each is idempotent under its retained
+/// operation_id: resubmitting the exact request never posts twice.
+const SENDS: [&str; 2] = ["supervisor.post", "message.send"];
+
+/// An answer that does not say whether AQ recorded the request: a gateway or
+/// server failure, or AQ's bounded handler timing out after it may have
+/// committed.
+fn uncertain(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// A supervisor.post without an operation_id gets one here, before it is
+/// sent, so the request that may need resubmitting has a stable identity.
+/// AQ would otherwise draw a fresh one per call and a retry would post twice.
+fn retain_identity(name: &str, body: &mut aq_command_registry::CommandRequest) {
+    if name == "supervisor.post"
+        && body.operation_id.is_none()
+        && !body.params.contains_key("operation_id")
+    {
+        body.operation_id = Some(uuid::Uuid::new_v4());
+    }
+}
+
+/// The visible state of a send whose outcome is unknown, with the retained
+/// request and how to reconcile it
+/// (docs/operations/supervisor-send-reconciliation.md).
+fn unknown_outcome(name: &str, sent: &Value) -> Value {
+    let operation = sent
+        .get("operation_id")
+        .or_else(|| sent["params"].get("operation_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    serde_json::json!({
+        "code": "outcome_unknown",
+        "command": name,
+        "outcome": "unknown",
+        "operation_id": operation,
+        "message_id": sent["params"].get("message_id").cloned().unwrap_or(Value::Null),
+        "request": sent,
+        "reconcile": "AQ may or may not have recorded this send. Do not send it again with a new operation_id or message_id. Resubmit this exact request: AQ returns the original receipt if the send was recorded and records it once if not. A conflict means this identity already holds other bytes; inspect that message instead of sending a new one."
+    })
 }
 
 fn prepare(
@@ -163,6 +237,7 @@ fn prepare(
     bytes: &[u8],
 ) -> Result<ToolRequest> {
     let mut operation = None;
+    let mut send = None;
     // Owner attachment contents are larger than command responses.
     let mut bound = 2097152;
     let request = if name == "commands" {
@@ -176,11 +251,15 @@ fn prepare(
         client.get(url.join(&format!("v1/supervisor/conversation/attachments/{id}/text"))?)
     } else {
         ensure!(bytes.len() <= MAX_REQUEST_BYTES, "tool request byte bound");
-        let body: aq_command_registry::CommandRequest = if bytes.is_empty() {
+        let mut body: aq_command_registry::CommandRequest = if bytes.is_empty() {
             Default::default()
         } else {
             serde_json::from_slice(bytes)?
         };
+        if SENDS.contains(&name) {
+            retain_identity(name, &mut body);
+            send = Some(serde_json::to_value(&body)?);
+        }
         operation = body.operation_id;
         client
             .post(url.join(&format!("api/v1/commands/{name}"))?)
@@ -190,6 +269,7 @@ fn prepare(
         request,
         bound,
         operation,
+        send,
     })
 }
 
@@ -245,13 +325,54 @@ fn describe(command: &Value) -> Result<Value> {
         let entry = find_command(&catalog, name).context("installed command schema")?;
         request["properties"]["params"] =
             entry["principals"]["supervisor"]["params_schema"].clone();
-        "Submit one CommandRequest JSON object on stdin. Use the params schema for this command."
-            .into()
+        let mut text = String::from(
+            "Submit one CommandRequest JSON object on stdin. Use the params schema for this command.",
+        );
+        if SENDS.contains(&name) {
+            text.push_str(" If the answer is outcome_unknown, resubmit its exact request (same operation_id and message_id); never send it again under new identities.");
+        }
+        text
     };
     let mut help =
         serde_json::json!({"command":command,"request_schema":request,"instructions":instructions});
     if name.starts_with("settings.") {
         describe_settings(&mut help, name);
+    }
+    if let Some(replacement) = spec.replaced_by {
+        let mut params = serde_json::json!({});
+        let field = if replacement.command == "settings.list" {
+            "prefix"
+        } else {
+            "key"
+        };
+        params[field] = serde_json::json!(replacement.key);
+        let mut example = serde_json::json!({"params":params});
+        if replacement.command == "settings.set" {
+            example["operation_id"] = serde_json::json!("550e8400-e29b-41d4-a716-446655440001");
+            example["params"]["expected_revision"] = serde_json::json!("1");
+            example["params"]["value"] = serde_json::json!("<new setting value>");
+        }
+        help["replaced_by"] =
+            serde_json::json!({"command":replacement.command,"key":replacement.key});
+        help["replacement_request"] = example;
+        help["instructions"] = serde_json::json!(format!(
+            "Deprecated: use {} {}. Invoke that command with replacement_request; discover concrete IDs and field keys with settings.list and read the revision with settings.get. {}",
+            replacement.command,
+            replacement.key,
+            help["instructions"].as_str().unwrap_or_default()
+        ));
+        if name == "project.set" {
+            help["instructions"] = serde_json::json!(format!(
+                "{} project.set remains available for creation at expected_revision 0.",
+                help["instructions"].as_str().unwrap_or_default()
+            ));
+        }
+        if name == "internal.settings.operation.show" {
+            help["instructions"] = serde_json::json!(format!(
+                "{} Recover a settings.set receipt by replaying its identical request and operation_id.",
+                help["instructions"].as_str().unwrap_or_default()
+            ));
+        }
     }
     Ok(help)
 }
@@ -261,6 +382,68 @@ fn describe(command: &Value) -> Result<Value> {
 /// `show` reports for the same setting.
 fn describe_settings(help: &mut Value, name: &str) {
     use serde_json::json;
+
+    match name {
+        "settings.list" => {
+            help["example_request"] = json!({"params": {"prefix": "global"}});
+            return;
+        }
+        "settings.get" => {
+            help["request_schema"]["required"] = json!(["params"]);
+            help["example_request"] =
+                json!({"params": {"key": "global.intelligence.profiles.standard-high"}});
+            return;
+        }
+        "settings.set" => {
+            let request = &mut help["request_schema"];
+            let params = &mut request["properties"]["params"];
+            params["required"] = json!(["key", "value", "expected_revision"]);
+            let properties = params["properties"]
+                .as_object_mut()
+                .expect("settings params");
+            properties.remove("operation_id");
+            properties.remove("reason");
+            request["required"] = json!(["operation_id", "params"]);
+
+            let markdown = include_str!("../../aq-profiles/defaults/intelligence/standard-high.md");
+            let example = |operation_id, key, value, expected_revision| {
+                json!({
+                    "operation_id": operation_id, "reason": "Update the model used for ordinary work",
+                    "params": {"key": key, "value": value, "expected_revision": expected_revision},
+                })
+            };
+            let replace = example(
+                "550e8400-e29b-41d4-a716-446655440001",
+                "global.intelligence.profiles.standard-high",
+                json!(markdown),
+                "412",
+            );
+            let field = example(
+                "550e8400-e29b-41d4-a716-446655440002",
+                "global.supervisor_limits.digest_interval_ms",
+                json!(600000),
+                "377",
+            );
+            let create = example(
+                "550e8400-e29b-41d4-a716-446655440003",
+                "global.intelligence.profiles.standard-pilot",
+                json!(markdown.replace("id: standard-high", "id: standard-pilot")),
+                "0",
+            );
+            help["example_request"] = replace.clone();
+            help["examples"] =
+                json!({"replace_document": replace, "set_field": field, "create_document": create});
+            help["instructions"] = json!(concat!(
+                "Call settings.list first to discover available keys. Read the key with settings.get ",
+                "and echo its revision as the string expected_revision. Use revision 0 to create a ",
+                "collection member, and use null to delete one. Set a field by its full key when the ",
+                "catalog lists it. Put operation_id and the optional reason at the top level. ",
+                "Reuse the operation ID and identical request to recover the original receipt."
+            ));
+            return;
+        }
+        _ => {}
+    }
 
     let show = name.replace(".set", ".show");
     let request = &mut help["request_schema"];
@@ -390,6 +573,161 @@ fn describe_subject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn retained(name: &str, request: Value) -> Value {
+        let client = reqwest::Client::new();
+        let url = origin("http://127.0.0.1:9/").unwrap();
+        let bytes = serde_json::to_vec(&request).unwrap();
+        prepare(&client, &url, name, None, &bytes)
+            .unwrap()
+            .send
+            .unwrap()
+    }
+    #[test]
+    fn a_post_without_an_operation_id_gets_one_that_its_resubmission_keeps() {
+        let first = retained(
+            "supervisor.post",
+            serde_json::json!({"params":{"body":"Done."}}),
+        );
+        let operation = first["operation_id"].as_str().unwrap().to_owned();
+        assert!(operation.parse::<uuid::Uuid>().is_ok());
+        assert_eq!(first["params"], serde_json::json!({"body":"Done."}));
+        // Resubmitting the retained request sends the same bytes again.
+        assert_eq!(retained("supervisor.post", first.clone()), first);
+        // An identity the caller chose is kept as it is, at either level.
+        let inner = serde_json::json!({"params":{"operation_id":operation,"body":"Done."}});
+        assert_eq!(retained("supervisor.post", inner.clone()), inner);
+        let mail = serde_json::json!({"params":{"operation_id":operation,"message_id":uuid::Uuid::new_v4(),"body":"Checked."}});
+        assert_eq!(retained("message.send", mail.clone()), mail);
+        // Other commands keep no send state.
+        let client = reqwest::Client::new();
+        let url = origin("http://127.0.0.1:9/").unwrap();
+        let other = prepare(&client, &url, "task.list", None, b"{\"params\":{}}").unwrap();
+        assert!(other.send.is_none());
+    }
+    /// A machine endpoint that reads one request, answers it with `reply`
+    /// (or drops the connection without an answer) and returns what it read.
+    async fn endpoint(
+        reply: Option<&'static str>,
+    ) -> (reqwest::Url, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = origin(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut read = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Headers, then the Content-Length body.
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                read.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&read).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if read.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            if let Some(reply) = reply {
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            // Dropping the stream without a reply loses the response.
+            String::from_utf8_lossy(&read).to_string()
+        });
+        (url, task)
+    }
+    #[tokio::test]
+    async fn a_lost_send_response_reports_an_unknown_outcome_with_the_request() {
+        let request = serde_json::json!({"params":{"body":"Done."}});
+        let bytes = serde_json::to_vec(&request).unwrap();
+        // The server reads the post (it may have committed it) and never answers.
+        let (url, server) = endpoint(None).await;
+        let (unknown, succeeded) = execute_at(&url, b"t", "supervisor.post", None, &bytes)
+            .await
+            .unwrap();
+        let read = server.await.unwrap();
+        assert!(!succeeded);
+        assert_eq!(unknown["code"], "outcome_unknown");
+        let operation = unknown["operation_id"].as_str().unwrap();
+        assert!(read.contains(operation), "the identity was sent: {read}");
+        // Resubmitting the retained request sends the same identity again, and
+        // a gateway failure is reported the same way.
+        let retained = serde_json::to_vec(&unknown["request"]).unwrap();
+        let (url, server) = endpoint(Some(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        ))
+        .await;
+        let (again, _) = execute_at(&url, b"t", "supervisor.post", None, &retained)
+            .await
+            .unwrap();
+        assert!(server.await.unwrap().contains(operation));
+        assert_eq!(again["code"], "outcome_unknown");
+        assert_eq!(again["request"], unknown["request"]);
+        // A definite answer is returned as it is.
+        let (url, server) = endpoint(Some(
+            "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"error\":\"conflict\"}",
+        ))
+        .await;
+        let (refused, succeeded) = execute_at(&url, b"t", "supervisor.post", None, &retained)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(!succeeded);
+        assert_eq!(refused, serde_json::json!({"error":"conflict"}));
+    }
+    #[test]
+    fn an_unknown_send_outcome_names_the_exact_request_to_resubmit() {
+        let mail = serde_json::json!({"operation_id":uuid::Uuid::new_v4(),"params":{"message_id":uuid::Uuid::new_v4(),"thread_id":uuid::Uuid::new_v4(),"body":"Checked."}});
+        let unknown = unknown_outcome("message.send", &mail);
+        assert_eq!(unknown["outcome"], "unknown");
+        assert_eq!(unknown["operation_id"], mail["operation_id"]);
+        assert_eq!(unknown["message_id"], mail["params"]["message_id"]);
+        assert_eq!(unknown["request"], mail);
+        assert!(
+            unknown["reconcile"]
+                .as_str()
+                .unwrap()
+                .contains("Resubmit this exact request")
+        );
+        assert_eq!(
+            Refused::of("message.send", &unknown).to_string(),
+            "AQ refused message.send: outcome_unknown"
+        );
+        // An identity given only in params is still named.
+        let inner =
+            serde_json::json!({"params":{"operation_id":mail["operation_id"],"body":"Done."}});
+        assert_eq!(
+            unknown_outcome("supervisor.post", &inner)["operation_id"],
+            mail["operation_id"]
+        );
+        for name in SENDS {
+            let help = describe(&serde_json::json!({"name":name,"kind":"mutation"})).unwrap();
+            assert!(
+                help["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outcome_unknown"),
+                "{name}"
+            );
+        }
+        // Server failures and timeouts are uncertain; refusals are not.
+        for status in [502, 503, 504, 500, 408] {
+            assert!(uncertain(reqwest::StatusCode::from_u16(status).unwrap()));
+        }
+        for status in [200, 400, 404, 409] {
+            assert!(!uncertain(reqwest::StatusCode::from_u16(status).unwrap()));
+        }
+    }
     #[test]
     fn a_refused_history_read_names_its_code_not_a_generic_failure() {
         let reply = serde_json::json!({"code":"owner_only","message":"owner route"});
@@ -531,6 +869,63 @@ mod tests {
 
     #[cfg(feature = "supervisor_full_access")]
     #[test]
+    fn legacy_describe_names_the_replacement_and_its_request() {
+        use serde_json::json;
+        for spec in aq_server::commands::registry().commands() {
+            let Some(replacement) = spec.replaced_by else {
+                continue;
+            };
+            let help = describe(&json!({"name":spec.name})).unwrap();
+            let instruction = format!("{} {}", replacement.command, replacement.key);
+            assert!(
+                help["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&instruction),
+                "{}",
+                spec.name
+            );
+            assert_eq!(
+                help["replaced_by"],
+                json!({"command":replacement.command,"key":replacement.key})
+            );
+            let field = if replacement.command == "settings.list" {
+                "prefix"
+            } else {
+                "key"
+            };
+            assert_eq!(
+                help["replacement_request"]["params"][field],
+                replacement.key
+            );
+            let current = describe(&json!({"name":replacement.command})).unwrap();
+            let schema = &current["request_schema"];
+            assert!(
+                aq_agent_api::check(schema, schema, &help["replacement_request"]),
+                "{}",
+                spec.name
+            );
+            if replacement.command == "settings.set" {
+                assert!(help["replacement_request"]["params"]["expected_revision"].is_string());
+                assert!(help["replacement_request"]["params"].get("value").is_some());
+                assert!(help["replacement_request"]["operation_id"].is_string());
+            }
+        }
+        let help = describe(&json!({"name":"settings.node_limits.show"})).unwrap();
+        assert!(
+            help["instructions"]
+                .as_str()
+                .unwrap()
+                .starts_with("Deprecated: use settings.get global.node_limits.")
+        );
+        assert_eq!(
+            help["replacement_request"],
+            json!({"params":{"key":"global.node_limits"}})
+        );
+    }
+
+    #[cfg(feature = "supervisor_full_access")]
+    #[test]
     fn every_settings_command_describes_its_request_with_an_example() {
         use serde_json::json;
 
@@ -540,13 +935,24 @@ mod tests {
             .map(|command| command.name)
             .filter(|name| name.starts_with("settings."))
             .collect();
-        assert!(names.len() >= 24, "{names:?}");
+        assert!(names.len() >= 27, "{names:?}");
         for name in names {
-            let help = describe(&json!({"name":name,"kind":"mutation"})).unwrap();
+            let help = describe(&json!({"name":name})).unwrap();
             let params = &help["request_schema"]["properties"]["params"];
             assert_eq!(params["type"], "object", "{name}");
             assert!(help["example_request"]["params"].is_object(), "{name}");
-            if name.ends_with(".set") {
+            if matches!(name, "settings.list" | "settings.get" | "settings.set") {
+                let schema = &help["request_schema"];
+                assert!(
+                    aq_agent_api::check(schema, schema, &help["example_request"]),
+                    "{name}"
+                );
+                if name == "settings.set" {
+                    for example in help["examples"].as_object().unwrap().values() {
+                        assert!(aq_agent_api::check(schema, schema, example), "{example}");
+                    }
+                }
+            } else if name.ends_with(".set") {
                 let required = params["required"].as_array().unwrap();
                 assert!(required.contains(&json!("expected_revision")), "{name}");
                 assert!(!required.contains(&json!("operation_id")), "{name}");

@@ -7,7 +7,8 @@
 use crate::{
     DeliveryError,
     commands::{
-        Completion, Delivery, DeliveryTarget, FrozenCommand, Step, TaskOperation, task_branch,
+        CheckpointCandidate, Completion, Delivery, DeliveryTarget, FrozenCommand, GitFailure, Step,
+        TaskOperation, task_branch,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,14 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub(crate) mod resume;
 type Result<T> = std::result::Result<T, DeliveryError>;
+pub const MISSING_RESULT: &str = "exact retained result not found";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedCheckpoint {
+    pub receipt_id: Uuid,
+    pub retention_handle: Uuid,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,8 +37,47 @@ pub struct Identity {
     pub report_id: Uuid,
     pub revision: String,
     pub head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<RetainedCheckpoint>,
 }
 impl Identity {
+    pub(crate) fn candidate(&self) -> Option<CheckpointCandidate<'_>> {
+        self.checkpoint.as_ref().map(|_| CheckpointCandidate {
+            id: Uuid::new_v5(&self.report_id, b"aq.retained-publication.checkpoint.v1"),
+            head: &self.head,
+        })
+    }
+
+    pub(crate) async fn prepare_source(
+        &self,
+        delivery: &Delivery,
+        target: &DeliveryTarget,
+    ) -> std::result::Result<(), GitFailure> {
+        if let Some((checkpoint, candidate)) = self.checkpoint.as_ref().zip(self.candidate()) {
+            delivery
+                .prepare_checkpoint(target, candidate, checkpoint.retention_handle)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn inspect_publisher(
+        &self,
+        delivery: &Delivery,
+        target: &DeliveryTarget,
+        operation: Uuid,
+        request: &Value,
+    ) -> Value {
+        delivery
+            .inspect_publication_from(
+                TaskOperation::new(operation, target, self.task_id),
+                request["expected_old"].as_str(),
+                &self.head,
+                self.candidate(),
+            )
+            .await
+    }
+
     pub fn matches(&self, request: &Value, subject: &str) -> bool {
         subject == self.task_id.to_string()
             && request["project"] == self.project_id.to_string()
@@ -50,36 +98,20 @@ impl Identity {
 }
 /// The admitted repository, report digest and centrally retained commit must all agree.
 pub async fn identity(
-    pool: &PgPool,
-    project: Uuid,
-    report: Uuid,
-    revision: &str,
-    repository: Uuid,
-) -> Result<Identity> {
-    identity_on(
-        &mut *pool.acquire().await?,
-        project,
-        report,
-        revision,
-        repository,
-    )
-    .await
-}
-
-async fn identity_on(
-    db: &mut PgConnection,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     report: Uuid,
     revision: &str,
     repository: Uuid,
 ) -> Result<Identity> {
     let row = sqlx::query(
-        "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,
+        "SELECT a.task_id,r.attempt_id,p.head,g.repository_id,p.source_receipt_id,s.artifact_id,
          (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
          FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id)
          JOIN delivery_git_grants g USING(attempt_id)
          JOIN delivery_pushed_results p ON p.report_id=r.report_id AND p.attempt_id=r.attempt_id
+         LEFT JOIN source_transfers s ON s.import_operation_id=p.source_receipt_id
          WHERE r.report_id=$1 AND r.report_digest=$2 AND g.repository_id=$3
          AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text
          AND l.execution_spec#>>'{lifecycle,project_id}'=$4::uuid::text
@@ -91,9 +123,13 @@ async fn identity_on(
     .bind(project)
     .fetch_optional(db)
     .await?
-    .ok_or(DeliveryError::InvalidInput(
-        "exact retained result not found",
-    ))?;
+    .ok_or(DeliveryError::InvalidInput(MISSING_RESULT))?;
+    let checkpoint = row
+        .get::<Option<Uuid>, _>("source_receipt_id")
+        .map(|receipt_id| RetainedCheckpoint {
+            receipt_id,
+            retention_handle: row.get("artifact_id"),
+        });
     Ok(Identity {
         project_id: project,
         repository_id: repository,
@@ -104,6 +140,7 @@ async fn identity_on(
         report_id: report,
         revision: revision.into(),
         head: row.get("head"),
+        checkpoint,
     })
 }
 /// Only structured, bounded diagnostics leave the publisher. No raw stderr or credentials.
@@ -444,8 +481,8 @@ async fn observe(
     original: Uuid,
     actor: Uuid,
 ) -> Result<Observation> {
-    let recorded = identity_on(
-        db,
+    let recorded = self::identity(
+        &mut *db,
         identity.project_id,
         identity.report_id,
         &identity.revision,
@@ -511,7 +548,7 @@ async fn observe(
         if row.get::<Value,_>("request") != request { return Err(DeliveryError::IdempotencyConflict); }
         row.get("publisher")
     } else {
-        let journal = delivery.inspect_publication(target,original,identity.task_id,frozen["expected_old"].as_str(),&identity.head).await;
+        let journal = identity.inspect_publisher(delivery, target, original, &frozen).await;
         let insert = sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal);
         match writer {
@@ -614,7 +651,11 @@ async fn publication_proof(
 }
 /// Whether AQ already holds proof that the exact result commit is published: a
 /// recovered receipt, a recorded outside merge or the host's own completed publication.
-async fn exact_published(db: &mut PgConnection, report: Uuid, head: &str) -> sqlx::Result<bool> {
+pub async fn exact_published(
+    db: &mut PgConnection,
+    report: Uuid,
+    head: &str,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_recoveries WHERE report_id=$1
            AND evidence#>>'{observation,state}'='published' AND evidence#>>'{identity,head}'=$2)
@@ -906,6 +947,20 @@ async fn redispatch(
     };
     let record = json!({"observation_id":evidence["operation_id"],"publisher":journal,
         "forge_head":forge,"lease":lease,"head":identity.head});
+    if !explicit_dispatch(db, identity.report_id).await?
+        && crate::result_guard::owner_draft(delivery, target, identity.task_id).await?
+    {
+        use crate::result_guard::{OWNER_DRAFT, completion, record_hold};
+        record_hold(
+            db,
+            identity.task_id,
+            identity.report_id,
+            OWNER_DRAFT,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await?;
+        return Ok(Some(completion(OWNER_DRAFT)));
+    }
     // Committed before Git is called, under the same lock as the first dispatch.
     let mut tx = pool.begin().await?;
     lock_publication(&mut tx, identity.report_id).await?;
@@ -930,10 +985,11 @@ async fn redispatch(
         return Ok(None);
     }
     let step = delivery
-        .branch_publish(
+        .branch_publish_from(
             TaskOperation::new(frozen.operation, target, identity.task_id),
             lease,
             Some(&identity.head),
+            identity.candidate(),
         )
         .await;
     Ok(Some(match step {
@@ -1038,6 +1094,21 @@ pub async fn authorize_redispatch(
     authorize_redispatch_for(pool, identity, operation, actor, None).await
 }
 
+/// An explicit request authorizes only the first publication or its named
+/// dispatch. Automated redispatch and pre-policy requests carry no override.
+pub(crate) async fn explicit_dispatch(db: &mut PgConnection, report: Uuid) -> Result<bool> {
+    let current = current_dispatch(db, report).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests r
+         WHERE r.report_id=$1 AND r.publication_operation_id IS NOT DISTINCT FROM $2
+           AND r.request->'policy_override'='true'::jsonb)",
+    )
+    .bind(report)
+    .bind(current)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Also fence the dispatch that was observed by an automated recovery action.
 pub async fn authorize_redispatch_for(
     pool: &PgPool,
@@ -1120,14 +1191,19 @@ pub async fn authorize_redispatch_for(
             "the exact result is already published",
         ));
     }
-    // Either publication hold: refusals after dispatch or before it.
+    let explicit = expected_dispatch.is_none() && !actor.is_nil();
+    // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
-        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason IN ($3,$4)",
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7)))",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
     .bind(PUBLICATION_HOLD)
     .bind(REFUSAL_HOLD)
+    .bind(explicit)
+    .bind(crate::result_guard::OWNER_DRAFT)
+    .bind(crate::result_guard::ACTORLESS_LINEAGE)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -1152,7 +1228,7 @@ pub async fn authorize_redispatch_for(
     };
     let receipt = json!({"operation_id":operation,"state":state,"identity":identity,
         "actor_id":actor,"publication_operation_id":dispatch,"target_ref":task_branch(identity.task_id),
-        "hold_cleared":cleared});
+        "hold_cleared":cleared,"policy_override":explicit});
     let inserted = sqlx::query("INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,publication_operation_id,actor_id,request) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
         .bind(operation).bind(identity.report_id).bind(dispatch).bind(actor).bind(&receipt)
         .execute(&mut *tx).await?.rows_affected() == 1;
@@ -1188,7 +1264,7 @@ pub async fn inspect_operation(
     Ok(
         json!({"publication":summary(original,row.get("status"),&request,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
         "frozen_target":request["publication_target"]["git"],"recovery_receipt":receipt,
-        "publisher":delivery.inspect_publication(target,original,identity.task_id,request["expected_old"].as_str(),&identity.head).await}),
+        "publisher":identity.inspect_publisher(delivery, target, original, &request).await}),
     )
 }
 

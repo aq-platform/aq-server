@@ -1,3 +1,8 @@
+//! Task adb92701: a small original change whose later main history is over
+//! the 4 MiB patch bound. The server proves delivery from exact tree entries
+//! (identity, mode and type) of every original path, read one literal entry at
+//! a time, so a directory whose full listing is larger than aq-git's reply
+//! bound still answers exactly. Anything incomplete or different stays held.
 use super::*;
 
 fn oid(hex: &str) -> Value {
@@ -7,24 +12,84 @@ fn name(s: &str) -> Value {
     json!({"encoding":"utf8","value":s})
 }
 
-fn history(held: &Held, revert: bool, truncate: bool) {
+/// What later main did to the original paths.
+pub(super) enum LaterPath {
+    Intact,
+    /// `exec` loses the executable bit the original gave it.
+    Reverted,
+    /// `sub/edit` is edited again.
+    Edited,
+    /// The created file `created` is deleted again.
+    Deleted,
+    /// The symlink `link` becomes a regular file with the same target text.
+    Retyped,
+}
+
+/// How aq-git answers the exact-entry reads on published main.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Complete,
+    Truncated,
+    /// Replies without an entry list.
+    Missing,
+}
+
+/// Every path component the original change touches.
+const COMPONENTS: [&str; 10] = [
+    "old", "renamed", "exec", "sub", "edit", "deleted", "created", "link", "nested", "child",
+];
+
+pub(super) fn history(held: &Held, later: LaterPath, evidence: Evidence) {
     let repo = Repo::new();
-    std::fs::create_dir(repo.0.path().join("sub")).unwrap();
+    let dir = repo.0.path();
+    std::fs::create_dir(dir.join("sub")).unwrap();
     let base = repo
         .write("old", "move\n")
         .write("exec", "x")
         .write("sub/edit", "old")
         .write("deleted", "d")
+        .write("link", "target")
+        .write("nested", "file")
         .commit();
-    std::fs::rename(repo.0.path().join("old"), repo.0.path().join("renamed")).unwrap();
-    std::fs::remove_file(repo.0.path().join("deleted")).unwrap();
-    let head = repo.write("sub/edit", "new").mode("exec", 0o755).commit();
-    if revert {
-        repo.mode("exec", 0o644);
+    // Rename (as a deletion and a creation), deletion, creation, content
+    // edit, mode change, blob-to-symlink and file-to-directory changes.
+    std::fs::rename(dir.join("old"), dir.join("renamed")).unwrap();
+    std::fs::remove_file(dir.join("deleted")).unwrap();
+    std::fs::remove_file(dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("target", dir.join("link")).unwrap();
+    std::fs::remove_file(dir.join("nested")).unwrap();
+    std::fs::create_dir(dir.join("nested")).unwrap();
+    let head = repo
+        .write("nested/child", "c")
+        .write("created", "new")
+        .write("sub/edit", "new")
+        .mode("exec", 0o755)
+        .commit();
+    match later {
+        LaterPath::Intact => {}
+        LaterPath::Reverted => {
+            repo.mode("exec", 0o644);
+        }
+        LaterPath::Edited => {
+            repo.write("sub/edit", "later edit");
+        }
+        LaterPath::Deleted => std::fs::remove_file(dir.join("created")).unwrap(),
+        LaterPath::Retyped => {
+            std::fs::remove_file(dir.join("link")).unwrap();
+            repo.write("link", "target");
+        }
+    }
+    // Unrelated later history: over 4 MiB, and a directory holding an
+    // original path whose full listing is far over a 64 KiB reply.
+    for i in 0..1500 {
+        repo.write(&format!("sub/unrelated-{i:05}-{}", "x".repeat(40)), "u");
     }
     let main = repo.write("unrelated", &"text\n".repeat(900_000)).commit();
     let patches = repo.history(&base, &head, &main);
+    assert!(patches.0.len() < 4096);
     assert!(patches.1.len() > 4_194_304);
+    let listing = repo.git(&["ls-tree", &format!("{main}:sub")]);
+    assert!(listing.len() > 64 * 1024);
     held.history(patches);
     let mut reads = held.git.path_reads.lock().unwrap();
     let diff =
@@ -37,6 +102,13 @@ fn history(held: &Held, revert: bool, truncate: bool) {
             json!({"status":status,"path":name(path)})
         })
         .collect();
+    let statuses: Vec<_> = paths
+        .iter()
+        .map(|p| p["status"].as_str().unwrap())
+        .collect();
+    for status in ["A", "D", "M", "T"] {
+        assert!(statuses.contains(&status), "{diff}");
+    }
     reads.insert(
         (
             "diff".into(),
@@ -58,16 +130,19 @@ fn history(held: &Held, revert: bool, truncate: bool) {
                 json!({"mode":fields[0],"type":fields[1],"oid":oid(fields[2]),"path":name(path)}),
             );
         }
-        for component in ["old", "renamed", "exec", "sub", "edit", "deleted"] {
+        for component in COMPONENTS {
             let exact: Vec<_> = entries
                 .iter()
                 .filter(|row| row["path"]["value"] == component)
                 .collect();
             let params = json!({"oid":oid(&wire),"limit":1,"entry":{"encoding":"hex","value":hex::encode(component)}});
-            reads.insert(
-                ("tree".into(), params.to_string()),
-                json!({"truncated":truncate && wire==MAIN,"entries":exact}),
-            );
+            let reply = match evidence {
+                Evidence::Missing if wire == MAIN => json!({"truncated":false}),
+                _ => {
+                    json!({"truncated":evidence == Evidence::Truncated && wire == MAIN,"entries":exact})
+                }
+            };
+            reads.insert(("tree".into(), params.to_string()), reply);
         }
     }
 }
@@ -75,14 +150,26 @@ fn history(held: &Held, revert: bool, truncate: bool) {
 #[tokio::test]
 async fn oversized_later_diff_checks_original_paths_and_settles_once() {
     let held = Box::pin(granted()).await;
-    history(&held, true, false);
-    held.refused(held.receipt(Uuid::new_v4(), 0), observed::UNVERIFIABLE)
+    for later in [
+        LaterPath::Reverted,
+        LaterPath::Edited,
+        LaterPath::Deleted,
+        LaterPath::Retyped,
+    ] {
+        history(&held, later, Evidence::Complete);
+        held.refused(
+            held.receipt(Uuid::new_v4(), 0),
+            "an original path changed on published main",
+        )
         .await;
-    history(&held, false, true);
-    held.refused(held.receipt(Uuid::new_v4(), 0), observed::UNVERIFIABLE)
-        .await;
+    }
+    for evidence in [Evidence::Truncated, Evidence::Missing] {
+        history(&held, LaterPath::Intact, evidence);
+        held.refused(held.receipt(Uuid::new_v4(), 0), observed::UNVERIFIABLE)
+            .await;
+    }
     assert_eq!(held.receipts().await, 0);
-    history(&held, false, false);
+    history(&held, LaterPath::Intact, Evidence::Complete);
     let body = held.receipt(Uuid::new_v4(), 0);
     let (a, b) = tokio::join!(held.observe(body.clone()), held.observe(body.clone()));
     assert!([&a, &b].iter().any(|r| r.0.is_success()), "{a:?}, {b:?}");
@@ -91,6 +178,13 @@ async fn oversized_later_diff_checks_original_paths_and_settles_once() {
     assert_eq!(held.receipts().await, 1);
     assert_eq!(held.env.writes.load(Ordering::SeqCst), 1);
     assert!(!held.env.holds_task().await);
+    // Every tree read named one literal entry; no directory was listed.
+    for request in held.git.requests.lock().unwrap().iter() {
+        if request["operation"] == "tree" {
+            assert_eq!(request["params"]["limit"], 1, "{request}");
+            assert_eq!(request["params"]["entry"]["encoding"], "hex", "{request}");
+        }
+    }
     let proof: Value = sqlx::query_scalar(
         "SELECT evidence->'patches' FROM delivery_ancestry_receipts WHERE report_id=$1",
     )
@@ -99,9 +193,21 @@ async fn oversized_later_diff_checks_original_paths_and_settles_once() {
     .await
     .unwrap();
     assert!(proof.get("later_sha256").is_none());
+    assert_eq!(proof["original_sha256"].as_str().map(str::len), Some(64));
     let path_proof = &proof["later_path_proof"];
     assert_eq!(path_proof["kind"], "original_paths_v1");
-    assert_eq!(path_proof["entries"].as_object().unwrap().len(), 5);
-    assert_eq!(path_proof["entries"]["65786563"]["mode"], "100755");
-    assert!(path_proof["entries"]["6f6c64"].is_null());
+    assert_eq!(path_proof["base"], json!(held.base));
+    assert_eq!(path_proof["original_head"], json!(held.head));
+    assert_eq!(path_proof["published_head"], MAIN);
+    let entries = path_proof["entries"].as_object().unwrap();
+    let key = |path: &str| hex::encode(path);
+    // old, renamed, exec, sub/edit, deleted, created, link, nested, nested/child
+    assert_eq!(entries.len(), 9, "{path_proof}");
+    assert_eq!(entries[&key("exec")]["mode"], "100755");
+    assert_eq!(entries[&key("link")]["mode"], "120000");
+    assert_eq!(entries[&key("nested")]["mode"], "040000");
+    assert_eq!(entries[&key("created")]["mode"], "100644");
+    assert_eq!(entries[&key("nested/child")]["mode"], "100644");
+    assert!(entries[&key("old")].is_null());
+    assert!(entries[&key("deleted")].is_null());
 }

@@ -45,6 +45,7 @@ pub async fn fence(
 mod activity;
 mod attempts;
 mod questions;
+mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
 
@@ -84,12 +85,22 @@ async fn project_body(
         .await
         .map_err(IntoResponse::into_response)?;
     let refusal = || {
-        aq_manual_sessions::Error(
+        crate::read::Refused(
             StatusCode::FORBIDDEN,
             "Project supervisor can act only on its own project",
         )
         .into_response()
     };
+    if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
+        return Err(aq_manual_sessions::Error(
+            StatusCode::FORBIDDEN,
+            "Project supervisors cannot operate hand-started sessions",
+        )
+        .into_response());
+    }
+    if sessions::authorize(pool, project, method, uri.path()).await? {
+        return Ok(body);
+    }
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
         return Ok(body);
     }
@@ -104,13 +115,16 @@ async fn project_body(
     }
     // Graph actions require an exclusive workspace. These routes bind their
     // data directly to the project.
-    if !reads_own_project(project, method, uri.path()) && !publication_recovery(method, uri.path())
+    if !reads_own_project(project, method, uri.path())
+        && !project_result_delivery(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
             .fetch_one(pool)
             .await
-            .map_err(|e| aq_manual_sessions::Error::from(e).into_response())?;
+            .map_err(|e| {
+                crate::read::Refused::from(aq_manual_sessions::Error::from(e)).into_response()
+            })?;
         if !owned {
             return Err(refusal());
         }
@@ -118,23 +132,34 @@ async fn project_body(
     Ok(body)
 }
 
-fn publication_recovery(method: &Method, path: &str) -> bool {
-    method == Method::POST
-        && matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            [
-                "",
-                "api",
-                "projects",
-                _,
-                "results",
-                _,
-                "revisions",
-                _,
-                "publication",
-                "reconcile" | "redispatch"
-            ]
-        )
+fn project_result_delivery(method: &Method, path: &str) -> bool {
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "publication",
+            "reconcile" | "redispatch",
+        ] => method == Method::POST,
+        [
+            "",
+            "api",
+            "projects",
+            _,
+            "results",
+            _,
+            "revisions",
+            _,
+            "delivery",
+            "overlap" | "independent",
+        ] => matches!(*method, Method::GET | Method::POST),
+        _ => false,
+    }
 }
 
 /// These reads are scoped by a project key in AQ storage. `attempt.activity`
@@ -182,6 +207,10 @@ pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option
     if method == Method::POST && matches!(segments[..], ["", "api", "projects", _]) {
         return false;
     }
+    // project.delete is for the owner and the global supervisor only.
+    if method == Method::POST && matches!(segments[..], ["", "api", "projects", _, "delete"]) {
+        return false;
+    }
     // An unparsable id still counts as named, so it can only refuse.
     let mut named: Vec<Option<uuid::Uuid>> = segments
         .windows(2)
@@ -221,7 +250,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         async move {
             let permit = match auth(request.headers().clone()).await {
                 Ok(p) => p,
-                Err(e) => return e.into_response(),
+                Err(e) => return crate::read::Refused::from(e).into_response(),
             };
             // Release the credential locks: the owner handler may write the same rows.
             drop(permit.guard);
@@ -288,6 +317,18 @@ mod tests {
     fn names_only_accepts_the_own_project_path() {
         let path = format!("/api/human/projects/{P}/tasks");
         assert!(names_only(P, &Method::GET, &path, None));
+    }
+
+    /// `pull_request.close` and `.dequeue` are for the owner and the global
+    /// supervisor: their path names no project, so a project supervisor is
+    /// refused even for a pull request of its own project.
+    #[test]
+    fn pull_request_interventions_refuse_every_project_supervisor() {
+        for path in ["/api/pull-requests/close", "/api/pull-requests/dequeue"] {
+            assert!(!names_only(P, &Method::POST, path, None));
+            assert!(!reads_own_project(P, &Method::POST, path));
+            assert!(!super::project_result_delivery(&Method::POST, path));
+        }
     }
 
     #[test]
@@ -357,6 +398,23 @@ mod tests {
         }
     }
 
+    /// `project.delete` is the owner's and the global supervisor's: a project
+    /// supervisor deletes no project, not even its own.
+    #[test]
+    fn project_supervisors_cannot_delete_a_project() {
+        for target in [P, Q] {
+            let path = format!("/api/projects/{target}/delete");
+            assert!(!names_only(P, &Method::POST, &path, None), "{path}");
+        }
+        // Its own project's other mutations stay as they were.
+        assert!(names_only(
+            P,
+            &Method::POST,
+            &format!("/api/projects/{P}/disable"),
+            None
+        ));
+    }
+
     /// `server.restart` and `server.deploy` name no project: only the owner and
     /// the global supervisor reach them.
     #[test]
@@ -383,6 +441,21 @@ mod tests {
         ));
         let show = format!("/api/owner-escalations/{Q}/revisions/1");
         assert!(!names_only(P, &Method::GET, &show, None));
+    }
+
+    /// `question.ask` for a supervisor names the project in its path, so a
+    /// project supervisor asks the owner about its own project only.
+    #[test]
+    fn project_supervisors_ask_the_owner_only_about_their_own_project() {
+        let path = |p| format!("/api/projects/{p}/owner-questions");
+        assert!(names_only(P, &Method::POST, &path(P), None));
+        assert!(!names_only(P, &Method::POST, &path(Q), None));
+        assert!(!names_only(
+            P,
+            &Method::POST,
+            "/api/projects/not-a-uuid/owner-questions",
+            None
+        ));
     }
 
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then

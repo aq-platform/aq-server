@@ -75,6 +75,8 @@ pub struct RenumberJob<'a> {
 /// What a renumbering came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Renumbered {
+    /// The task branch became a draft while the job prepared its commit.
+    OwnerDraft,
     /// The branch is at `head` now: `from` with `main` merged in and its
     /// migrations renumbered (pushed now, or by this operation before).
     Pushed {
@@ -112,7 +114,10 @@ pub struct RenumberError(pub String);
 type Result<T> = std::result::Result<T, RenumberError>;
 
 /// Runs `job` in a fresh directory under `job.scratch`, removed afterwards.
-pub async fn renumber(job: &RenumberJob<'_>) -> Result<Renumbered> {
+pub async fn renumber(
+    job: &RenumberJob<'_>,
+    owner_draft: impl Future<Output = Result<bool>>,
+) -> Result<Renumbered> {
     let dir = job
         .scratch
         .join(format!("aq-renumber-{}-{}", job.operation, Uuid::new_v4()));
@@ -125,7 +130,7 @@ pub async fn renumber(job: &RenumberJob<'_>) -> Result<Renumbered> {
         job,
         deadline,
     };
-    let done = scratch.run().await;
+    let done = scratch.run(owner_draft).await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     done
 }
@@ -147,7 +152,7 @@ struct Ran {
 }
 
 impl Scratch<'_> {
-    async fn run(&self) -> Result<Renumbered> {
+    async fn run(&self, owner_draft: impl Future<Output = Result<bool>>) -> Result<Renumbered> {
         let job = self.job;
         let main_ref = format!("refs/remotes/origin/{}", job.default_branch);
         let clone = self
@@ -197,7 +202,7 @@ impl Scratch<'_> {
         if !job.accepted.contains(&head.as_str()) {
             return self.replayed(&head, main).await;
         }
-        self.renumbered(&head, &main).await
+        self.renumbered(&head, &main, owner_draft).await
     }
 
     /// A forge head none of the accepted ones: this operation's own push, a
@@ -229,7 +234,12 @@ impl Scratch<'_> {
         Ok(Renumbered::Moved)
     }
 
-    async fn renumbered(&self, from: &str, main: &str) -> Result<Renumbered> {
+    async fn renumbered(
+        &self,
+        from: &str,
+        main: &str,
+        owner_draft: impl Future<Output = Result<bool>>,
+    ) -> Result<Renumbered> {
         let job = self.job;
         let checkout = self
             .git(&self.work, true, &["checkout", "--quiet", "--detach", from])
@@ -302,6 +312,9 @@ impl Scratch<'_> {
             return Ok(self.fail("catalog_failed", &catalog));
         }
         let head = self.commit(main).await?;
+        if owner_draft.await? {
+            return Ok(Renumbered::OwnerDraft);
+        }
         self.push(from, main, head).await
     }
 

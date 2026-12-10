@@ -15,7 +15,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.ancestry",
         "result.delivery.ancestry",
-        "Attest CI on the exact latest synced main SHA that contains an exact retained result's original head after an indeterminate publication or an external merge of a Git-granted result; AQ verifies ancestry and no revert, records delivery once and lets policy or the delivery playbook settle; never publishes or approves a human phase",
+        "Attest CI on the exact latest synced main SHA for a retained result. AQ verifies ancestry and usually checks that the change survived later edits. A Git-granted result held for pull_request_head_changed can settle on exact ancestry and passing CI after later edits.",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/ancestry",
             &[],
@@ -25,7 +25,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.merged",
         "result.delivery.merged",
-        "Record a Git-granted retained result whose pull request was opened and merged outside delivery: AQ finds the task branch's merged pull request into the protected base, verifies repository, base, branch and exact retained head (or, for a branch updated with main, that the retained change survived), records the merge once and lets the delivery playbook replay it; never pushes, merges, settles or approves",
+        "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. The delivery playbook can replay the recorded merge.",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
             &[],
@@ -36,7 +36,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "result.delivery.correction.show",
         op::RESULT_READ,
         TargetRule::Own,
-        "Read the exact amended and correction patches, pinned criteria and review digest, or the recorded review and native settlement status",
+        "Read the exact amended and correction patches, pinned criteria and review digest, or the recorded review and native settlement status; without a merged task-branch pull request, the exact retained commit's integration through another merged pull request (route alternate_branch: original and later-edit patches, each later edit of a changed file listed for review)",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction",
@@ -45,11 +45,51 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.correction.accept",
         "result.delivery.correction.accept",
-        "Accept the exact reviewed correction on protected main with evidence for every pinned criterion and passing CI; settle through the normal guarded Graph path",
+        "Accept the exact reviewed correction on protected main, or the exact retained commit's verified integration through another pull request's branch, with evidence for every pinned criterion (and for each later edit the review lists) and passing CI; settle through the normal guarded Graph path",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/correction",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","review_digest","acceptance","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"review_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}}}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","review_digest","acceptance","commands"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"review_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}}},"later_edits":{"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence keyed by each path the review lists under later_edits; omit when it lists none"}}}"#,
+        ),
+    ),
+    read(
+        "result.delivery.overlap.show",
+        op::RESULT_READ,
+        TargetRule::Own,
+        "Read the original retained patch, later patch, exact overlapping paths, pinned criteria and current main CI for a fast-forward review, or its recorded settlement",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap",
+        &[],
+    ))),
+    owner_write(
+        "result.delivery.overlap.accept",
+        "result.delivery.overlap.accept",
+        "Record fulfillment evidence for every pinned criterion and overlapping path on exact fast-forward main with passing behavior tests and trusted main CI",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/overlap",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","review_digest","acceptance","commands","reviewed_paths"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"review_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}}},"reviewed_paths":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048}}}}"#,
+        ),
+    ),
+    read(
+        "result.delivery.independent.show",
+        op::RESULT_READ,
+        TargetRule::Own,
+        "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled), or the recorded decision and its native settlement",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent",
+        &[],
+    ))),
+    owner_write(
+        "result.delivery.independent.accept",
+        "result.delivery.independent.accept",
+        "Decide that independently delivered work on the latest synced protected main fulfills the task a stopped attempt still holds, whatever that attempt's outcome: AQ checks the claim and generation, gates, ancestry and survival of the delivered change, reconciles the attempt's effects, then records the attempt's disposition with the task's guarded Graph completion; the original report and source are kept and no replacement starts",
+        post_route(
+            "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/independent",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","report_id","revision","repository_id","operation_id","attempt_id","assignment_generation","task_version","published_head","delivered_base","delivered_head","commands","acceptance","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"report_id":{"type":"string","format":"uuid"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},"repository_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this decision; repeat the same request to replay it"},"attempt_id":{"type":"string","format":"uuid","description":"The stopped attempt that holds the task"},"assignment_generation":{"type":"integer","minimum":1,"description":"The attempt's assignment generation, as result.delivery.independent.show and attempt.show read it"},"task_version":{"type":"integer","minimum":1,"description":"The current task version the acceptance was judged at"},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The latest synced protected main commit"},"delivered_base":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit the delivered change applies to, a strict ancestor of delivered_head"},"delivered_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"The commit that carries the delivered change, in published_head's history"},"commands":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["command","exit_code"],"properties":{"command":{"type":"string","minLength":1,"maxLength":2048},"exit_code":{"type":"integer","const":0}}},"description":"CI commands run on exactly published_head"},"acceptance":{"type":"object","minProperties":1,"maxProperties":32,"additionalProperties":{"type":"string","minLength":1,"maxLength":2048},"description":"Evidence keyed by each pinned acceptance criterion ID"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why the delivered work fulfills the task, recorded with your identity"}}}"#,
         ),
     ),
     read(
