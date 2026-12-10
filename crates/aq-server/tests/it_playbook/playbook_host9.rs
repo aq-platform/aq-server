@@ -2021,6 +2021,8 @@ mod delivery {
         pub calls: Mutex<Vec<(String, Uuid)>>,
         /// Whether the task's pull request was merged outside delivery.
         pub merged: Mutex<bool>,
+        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
+        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
@@ -2028,6 +2030,7 @@ mod delivery {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
                 merged: Mutex::default(),
+                released: Mutex::default(),
             }
         }
     }
@@ -2043,6 +2046,10 @@ mod delivery {
         }
         async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
             Ok(*self.merged.lock().unwrap())
+        }
+        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
+            self.released.lock().unwrap().push(cutoff_ms);
+            Ok(Vec::new())
         }
     }
 
