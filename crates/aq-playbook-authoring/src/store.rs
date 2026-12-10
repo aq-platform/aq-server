@@ -3,8 +3,9 @@
 use crate::{Error, Result, SourceKind, SourceRecord, now_ms};
 use aq_internal_work::Purpose;
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow, types::Json};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgRow, types::Json};
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
 #[cfg(feature = "playbook_calls")]
 const COLUMNS: &str = "id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,callees";
@@ -248,16 +249,70 @@ pub async fn list(pool: &PgPool) -> Result<Vec<SourceRecord>> {
     rows.iter().map(decode).collect()
 }
 
-/// Replaces a registered source's Markdown when its revision is still
-/// `expected`, and returns the new revision.
-pub async fn set_markdown(pool: &PgPool, id: &str, markdown: &str, expected: u64) -> Result<u64> {
-    let record = (get(pool, id).await?)
-        .ok_or_else(|| Error::NotFound(format!("There is no playbook source {id}")))?;
-    if record.kind != SourceKind::Registered {
-        return Err(Error::Conflict(format!(
-            "{id} is a built-in source: its document is edited where the server keeps it"
-        )));
-    }
+/// Receipts `playbook_source_operations` keeps.
+const EDITS_KEPT: i64 = 4096;
+
+/// The request digest and the revision an edit under `operation` saved.
+pub async fn edit_receipt(
+    conn: &mut PgConnection,
+    operation: Uuid,
+) -> Result<Option<(String, String, u64)>> {
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT source_id,request_digest,revision FROM playbook_source_operations WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|(source, digest, revision)| {
+        Ok((
+            source,
+            digest,
+            u64::try_from(revision).map_err(|_| Error::Corrupt)?,
+        ))
+    })
+    .transpose()
+}
+
+/// Records the revision an edit under `operation` saved, keeping the newest receipts.
+pub async fn record_edit(
+    conn: &mut PgConnection,
+    operation: Uuid,
+    id: &str,
+    digest: &str,
+    revision: u64,
+) -> Result<()> {
+    let revision = i64::try_from(revision).map_err(|_| Error::Corrupt)?;
+    sqlx::query(
+        "INSERT INTO playbook_source_operations(operation_id,source_id,request_digest,revision,created_at_ms)
+         VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(operation)
+    .bind(id)
+    .bind(digest)
+    .bind(revision)
+    .bind(now_ms())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM playbook_source_operations WHERE operation_id IN (
+            SELECT operation_id FROM playbook_source_operations
+            ORDER BY created_at_ms DESC, operation_id OFFSET $1)",
+    )
+    .bind(EDITS_KEPT)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Replaces the Markdown of the registered source `id` when its revision is
+/// still `expected`, and returns the new revision; `None` when the revision
+/// moved (or the source is gone or built in).
+pub async fn update_markdown(
+    conn: &mut PgConnection,
+    id: &str,
+    markdown: &str,
+    expected: u64,
+) -> Result<Option<u64>> {
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE playbook_sources SET markdown=$2,revision=revision+1,updated_at_ms=$4
          WHERE id=$1 AND kind='registered' AND deleted_at_ms IS NULL AND revision=$3
@@ -267,14 +322,63 @@ pub async fn set_markdown(pool: &PgPool, id: &str, markdown: &str, expected: u64
     .bind(markdown)
     .bind(i64::try_from(expected).map_err(|_| Error::Invalid("expected_revision".into()))?)
     .bind(now_ms())
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
-    let revision = revision.ok_or_else(|| {
-        Error::Conflict(format!(
-            "{id} was changed by someone else; read it again before saving"
-        ))
-    })?;
-    u64::try_from(revision).map_err(|_| Error::Corrupt)
+    revision
+        .map(|revision| u64::try_from(revision).map_err(|_| Error::Corrupt))
+        .transpose()
+}
+
+/// Replaces a registered source's Markdown when its revision is still
+/// `expected`, and returns the new revision. With an operation ID, a repeat
+/// of the same edit returns the revision the first one saved, and the same
+/// ID with another edit is a conflict.
+pub async fn set_markdown(
+    pool: &PgPool,
+    id: &str,
+    markdown: &str,
+    expected: u64,
+    operation: Option<Uuid>,
+) -> Result<u64> {
+    let record = (get(pool, id).await?)
+        .ok_or_else(|| Error::NotFound(format!("There is no playbook source {id}")))?;
+    if record.kind != SourceKind::Registered {
+        return Err(Error::Conflict(format!(
+            "{id} is a built-in source: its document is edited where the server keeps it"
+        )));
+    }
+    let digest = crate::source_digest(
+        &serde_json::json!({"source_id": id, "markdown": markdown, "expected_revision": expected})
+            .to_string(),
+    );
+    let mut tx = pool.begin().await?;
+    if let Some(operation) = operation {
+        // Serializes a retry with the first request.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))")
+            .bind(operation)
+            .execute(&mut *tx)
+            .await?;
+        if let Some((source, saved, revision)) = edit_receipt(&mut tx, operation).await? {
+            if source != id || saved != digest {
+                return Err(Error::Conflict(
+                    "This operation ID was already used for another edit".into(),
+                ));
+            }
+            return Ok(revision);
+        }
+    }
+    let revision = update_markdown(&mut tx, id, markdown, expected)
+        .await?
+        .ok_or_else(|| {
+            Error::Conflict(format!(
+                "{id} was changed by someone else; read it again before saving"
+            ))
+        })?;
+    if let Some(operation) = operation {
+        record_edit(&mut tx, operation, id, &digest, revision).await?;
+    }
+    tx.commit().await?;
+    Ok(revision)
 }
 
 /// Marks a registered source deleted: its runs stop, nothing of it is

@@ -3,8 +3,9 @@ use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     // Playbook sources and authoring (spec 0013 §4.4), internal work
-    // (spec 0012) and routing (spec 0011). The source and run routes
-    // take no operation ID; each summary says what repeating one does.
+    // (spec 0012) and routing (spec 0011). Of the source and run routes
+    // only the document edit takes an operation ID (optional); each other
+    // summary says what repeating one does.
     owner(
         "playbook.source.list",
         "dashboard.read",
@@ -39,7 +40,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             post_route(
                 "/api/playbooks/sources/{id}/markdown",
                 &[("id", "source_id")],
-                r#"{"type":"object","additionalProperties":false,"required":["source_id","markdown","expected_revision"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"},"markdown":{"type":"string"},"expected_revision":{"type":"integer","minimum":0,"description":"The source's revision as last read"}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["source_id","markdown","expected_revision"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"},"markdown":{"type":"string"},"expected_revision":{"type":"integer","minimum":0,"description":"The source's revision as last read"},"operation_id":{"type":"string","format":"uuid","description":"Optional: your ID for this edit; repeating it answers as the first did"}}}"#,
             ),
         ),
         "PUT",

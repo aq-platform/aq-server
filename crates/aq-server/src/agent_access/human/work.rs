@@ -255,6 +255,13 @@ pub(super) async fn work(
     };
     let open = root["task_state"] == "active" && root["retired"] != true;
     let held = task.recorded_hold(open).await?;
+    let owner_question = if open {
+        aq_human_work::owner_question_wait(&r.pool, (p, w), id)
+            .await
+            .map_err(|_| unavailable())?
+    } else {
+        None
+    };
     let role_hold = task.role_hold(&raw["node"]).await?;
     let offer_hold = task.offer_hold(open, &execution, &raw).await;
     let graph_wait = match (&hold, open) {
@@ -288,6 +295,7 @@ pub(super) async fn work(
     };
     let held = held
         .into_iter()
+        .chain(owner_question)
         .chain(workspace_wait)
         .chain(merge_wait)
         .chain(recovery)
