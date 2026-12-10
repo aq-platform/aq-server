@@ -13,8 +13,9 @@ use crate::{
     authz::RequireOwner,
     dashboard_api::{
         contract::{
-            QuestionDelivery, QuestionInboxDetail, QuestionInboxPage, QuestionInboxVersion,
-            QuestionItem, QuestionKind, QuestionOption, QuestionResultLink, QuestionState,
+            QuestionAsker, QuestionDelivery, QuestionInboxDetail, QuestionInboxPage,
+            QuestionInboxVersion, QuestionItem, QuestionKind, QuestionOption, QuestionResultLink,
+            QuestionState,
         },
         cursor::{Binding, CursorCodec, CursorError},
         errors::ApiError,
@@ -43,8 +44,11 @@ const MAX_LIMIT: u16 = 50;
 const CURSOR_TTL_MS: u64 = 300_000;
 const BRIEF_TIMEOUT: Duration = Duration::from_secs(1);
 const COLUMNS: &str = "decision_id,decision_revision,state,project_id,workspace_id,task_id,question,created_at_ms,expires_at_ms,answer,answered_at_ms,delivery,options,selected_option_id,result_id,result_revision";
+/// Supervisor question columns, read through `to_jsonb` so a store that
+/// predates them (a fixture profile below migration 254) reads them as null.
+const ASKER: &str = "to_jsonb(question_decisions)->>'asked_by' AS asked_by,to_jsonb(question_decisions)->>'recommended_option_id' AS recommended_option_id,to_jsonb(question_decisions)->>'recommendation_reason' AS recommendation_reason";
 fn columns() -> String {
-    format!("{COLUMNS},{}", super::CHECKPOINT_JSON)
+    format!("{COLUMNS},{ASKER},{}", super::CHECKPOINT_JSON)
 }
 
 struct Runtime {
@@ -172,7 +176,8 @@ impl Titles {
             down: false,
         }
     }
-    async fn get(&mut self, project: Uuid, task: Uuid) -> Option<String> {
+    async fn get(&mut self, project: Uuid, task: Option<Uuid>) -> Option<String> {
+        let task = task?;
         let runtime = self.runtime.as_ref()?;
         if let Some(hit) = self.cache.get(&task) {
             return hit.clone();
@@ -233,6 +238,12 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| ApiError::unavailable())?;
+    let asked_by = match row.get::<Option<String>, _>("asked_by").as_deref() {
+        None => None,
+        Some("global_supervisor") => Some(QuestionAsker::GlobalSupervisor),
+        Some("project_supervisor") => Some(QuestionAsker::ProjectSupervisor),
+        Some(_) => return Err(ApiError::unavailable()),
+    };
     Ok(QuestionItem {
         kind: QuestionKind::Question,
         decision_id: row.get("decision_id"),
@@ -252,6 +263,9 @@ fn item(row: &sqlx::postgres::PgRow, task_title: Option<String>) -> Result<Quest
         selected_option_id: row.get("selected_option_id"),
         result,
         checkpoint,
+        asked_by,
+        recommended_option_id: row.get("recommended_option_id"),
+        recommendation_reason: row.get("recommendation_reason"),
     })
 }
 

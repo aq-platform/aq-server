@@ -3,7 +3,9 @@
 //! against that decision's project, task and current revision, recorded once
 //! with the choices its prompt offers, and linked to the decision. The Discord
 //! publisher then sends one interactive prompt for it. Any other decision ID
-//! stays a notification only, as before.
+//! first becomes a supervisor question with the escalation's choices and
+//! recommendation ([`super::ask`]), so every owner decision is a question or
+//! a startup exception with one answer path.
 use super::*;
 use crate::notifications::{Error, policy::Policy};
 use aq_notifications::escalation::OwnerEscalation;
@@ -13,7 +15,8 @@ struct Subject {
     kind: Kind,
     options: QuestionOptions,
     project: Uuid,
-    task: Uuid,
+    /// None for a supervisor question that names no task.
+    task: Option<Uuid>,
     /// The revision an answer must name, while the decision is open.
     open: Option<i64>,
     /// The decision's own description, shown with the supervisor's text.
@@ -49,7 +52,7 @@ async fn subject(
 ) -> crate::notifications::Result<Option<Subject>> {
     let pool = &state.store.pool;
     let now = (state.clock)().timestamp_millis();
-    type OpenQuestion = (Uuid, Uuid, bool, i64, QuestionOptions);
+    type OpenQuestion = (Uuid, Option<Uuid>, bool, i64, QuestionOptions);
     let question: Option<OpenQuestion> = sqlx::query_as(
         "SELECT project_id,task_id,state='pending' AND expires_at_ms>$2,decision_revision,
                 NULLIF(to_jsonb(q)->'options','null'::jsonb)
@@ -94,7 +97,7 @@ async fn subject(
         kind: Kind::Startup,
         options: None,
         project: gate.project_id,
-        task: gate.task_id,
+        task: Some(gate.task_id),
         open: open.then_some(REVISION),
         detail: Some(gate.description()),
     }))
@@ -102,9 +105,10 @@ async fn subject(
 
 fn prompt(request: &OwnerEscalation, subject: &Subject, link: &str) -> String {
     let mut text = String::from("AQ owner decision needed\n");
-    match &request.task_title {
-        Some(title) => text.push_str(&format!("Task: {title} ({})\n", subject.task)),
-        None => text.push_str(&format!("Task: {}\n", subject.task)),
+    match (subject.task, &request.task_title) {
+        (Some(task), Some(title)) => text.push_str(&format!("Task: {title} ({task})\n")),
+        (Some(task), None) => text.push_str(&format!("Task: {task}\n")),
+        (None, _) => text.push_str("Task: none\n"),
     }
     text.push_str(&format!(
         "Decision {} revision {}: {}\n",
@@ -141,6 +145,21 @@ async fn recorded_escalation(
     .await?)
 }
 
+/// Whether this exact decision revision was already escalated as a
+/// notification only, before it could become a supervisor question.
+async fn text_only(
+    policy: &Policy,
+    request: &OwnerEscalation,
+) -> crate::notifications::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM notification_episodes WHERE kind=$1 AND subject=$2)",
+    )
+    .bind(aq_notifications::policy::Kind::OwnerEscalation.as_str())
+    .bind(request.subject())
+    .fetch_one(&policy.service().pool)
+    .await?)
+}
+
 /// Records the escalation for the decision it names, then notifies as every
 /// owner escalation does. Answers the notification state with the decision's
 /// kind and AQ link.
@@ -149,16 +168,38 @@ pub(crate) async fn escalate(
     policy: &Policy,
     request: OwnerEscalation,
 ) -> crate::notifications::Result<Value> {
+    escalate_as(state, policy, request, super::ask::Asker::acting()).await
+}
+
+/// [`escalate`] for `asker`, whose inbox gets the answer when the escalation
+/// records a new supervisor question.
+pub(super) async fn escalate_as(
+    state: &AppState,
+    policy: &Policy,
+    request: OwnerEscalation,
+    asker: super::ask::Asker,
+) -> crate::notifications::Result<Value> {
     let mut request = request.normalized(crate::platform_diagnostics::scrub)?;
     if request.resolved || !supported(state) {
         return policy.escalate_to_owner(request).await;
     }
-    let Some(subject) = subject(state, request.decision_id).await? else {
-        return policy.escalate_to_owner(request).await;
+    let subject = match subject(state, request.decision_id).await? {
+        Some(subject) => subject,
+        // A text-only escalation recorded before supervisor questions keeps
+        // replaying as one; it is never converted and lapses at its TTL.
+        None if super::ask::supported(state) && !text_only(policy, &request).await? => {
+            super::ask::create(state, &request, asker).await?;
+            subject(state, request.decision_id)
+                .await?
+                .ok_or(Error::Conflict)?
+        }
+        None => return policy.escalate_to_owner(request).await,
     };
     let revision = i64::try_from(request.revision).map_err(|_| Error::Invalid)?;
     if subject.project != request.project_id
-        || request.task_id.is_some_and(|task| task != subject.task)
+        || request
+            .task_id
+            .is_some_and(|task| Some(task) != subject.task)
     {
         // Another project's or task's decision.
         return Err(Error::Conflict);
@@ -171,7 +212,7 @@ pub(crate) async fn escalate(
     {
         return Err(Error::Conflict);
     }
-    request.task_id = Some(subject.task);
+    request.task_id = subject.task;
     let link = link(state, request.decision_id);
     let content = prompt(&request, &subject, &link);
     let choices = match subject.kind {
