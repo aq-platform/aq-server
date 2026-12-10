@@ -1767,7 +1767,10 @@ async fn policy_hold_retry(oversized: bool) {
             &crate::common::roles::execution(budget),
         )
         .await;
-        let (status, body) = poll_offered(&f.case).await;
+        // This poll must refuse the patch. `poll_offered` would wait forever
+        // for an offer; wait only for this poll's assembly to finish instead.
+        let (status, body) = poll(&f.case).await;
+        assembled(&f.case).await;
         assert_eq!(status, 200, "{body}");
         let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
         else {
