@@ -7,11 +7,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgRow, ty
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-#[cfg(feature = "playbook_calls")]
 const COLUMNS: &str = "id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,callees";
-#[cfg(not(feature = "playbook_calls"))]
-const COLUMNS: &str =
-    "id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision";
 const BINDING_KEY: &str = "playbook_sources_binding_key";
 
 fn decode(row: &PgRow) -> Result<SourceRecord> {
@@ -33,7 +29,6 @@ fn decode(row: &PgRow) -> Result<SourceRecord> {
         events: names("events")?,
         capabilities: names("capabilities")?,
         facts: row.try_get::<Json<Vec<String>>, _>("facts")?.0,
-        #[cfg(feature = "playbook_calls")]
         callees: row.try_get::<Json<Vec<String>>, _>("callees")?.0,
         revision: u64::try_from(revision).map_err(|_| Error::Corrupt)?,
     })
@@ -98,7 +93,6 @@ pub async fn register(pool: &PgPool, record: &SourceRecord, markdown: &str) -> R
 
 async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
-    #[cfg(feature = "playbook_calls")]
     validate_callees(&mut tx, record).await?;
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS},markdown,deleted_at_ms FROM playbook_sources WHERE id=$1 FOR UPDATE"
@@ -119,7 +113,6 @@ async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> 
         return Err(binding_used(&record.binding, &other));
     }
     upsert(&mut tx, record, markdown, revision).await?;
-    #[cfg(feature = "playbook_calls")]
     sqlx::query("UPDATE playbook_sources SET callees=$2 WHERE id=$1")
         .bind(&record.id)
         .bind(Json(&record.callees))
@@ -129,7 +122,6 @@ async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> 
     Ok(())
 }
 
-#[cfg(feature = "playbook_calls")]
 async fn validate_callees(tx: &mut Transaction<'_, Postgres>, record: &SourceRecord) -> Result<()> {
     if record.callees.is_empty() {
         return Ok(());
@@ -329,7 +321,7 @@ pub async fn update_markdown(
         .transpose()
 }
 
-/// Replaces a registered source's Markdown when its revision is still
+/// Replaces a registered source's Markdown and optional callees when its revision is still
 /// `expected`, and returns the new revision. With an operation ID, a repeat
 /// of the same edit returns the revision the first one saved, and the same
 /// ID with another edit is a conflict.
@@ -339,6 +331,7 @@ pub async fn set_markdown(
     markdown: &str,
     expected: u64,
     operation: Option<Uuid>,
+    callees: Option<&[String]>,
 ) -> Result<u64> {
     let record = (get(pool, id).await?)
         .ok_or_else(|| Error::NotFound(format!("There is no playbook source {id}")))?;
@@ -347,10 +340,12 @@ pub async fn set_markdown(
             "{id} is a built-in source: its document is edited where the server keeps it"
         )));
     }
-    let digest = crate::source_digest(
-        &serde_json::json!({"source_id": id, "markdown": markdown, "expected_revision": expected})
-            .to_string(),
-    );
+    let mut request =
+        serde_json::json!({"source_id": id, "markdown": markdown, "expected_revision": expected});
+    if let Some(callees) = callees {
+        request["callees"] = serde_json::json!(callees);
+    }
+    let digest = crate::source_digest(&request.to_string());
     let mut tx = pool.begin().await?;
     if let Some(operation) = operation {
         // Serializes a retry with the first request.
@@ -367,6 +362,13 @@ pub async fn set_markdown(
             return Ok(revision);
         }
     }
+    if let Some(callees) = callees {
+        let updated = SourceRecord {
+            callees: callees.to_vec(),
+            ..record
+        };
+        validate_callees(&mut tx, &updated).await?;
+    }
     let revision = update_markdown(&mut tx, id, markdown, expected)
         .await?
         .ok_or_else(|| {
@@ -374,6 +376,13 @@ pub async fn set_markdown(
                 "{id} was changed by someone else; read it again before saving"
             ))
         })?;
+    if let Some(callees) = callees {
+        sqlx::query("UPDATE playbook_sources SET callees=$2 WHERE id=$1")
+            .bind(id)
+            .bind(Json(callees))
+            .execute(&mut *tx)
+            .await?;
+    }
     if let Some(operation) = operation {
         record_edit(&mut tx, operation, id, &digest, revision).await?;
     }

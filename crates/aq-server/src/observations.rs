@@ -30,6 +30,8 @@ pub mod vm_time;
 pub enum Error {
     #[error("observation scope or evidence refused")]
     Refused,
+    #[error("observation authentication failed")]
+    Authentication(crate::error::AppError),
     #[error("observation identity conflicts")]
     Conflict,
     #[error("observation retained quota exhausted")]
@@ -130,7 +132,7 @@ impl NodeSubject<'_> {
             Self::Authenticated(context) => crate::worker_api::lock_current_node(tx, context)
                 .await
                 .map(|_| ())
-                .map_err(|_| Error::Refused),
+                .map_err(Error::Authentication),
         }
     }
 }

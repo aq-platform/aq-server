@@ -1,5 +1,6 @@
 //! Independent, bounded request budgets. Control requests also use a separate
 //! PostgreSQL pool, so held general/bulk work cannot consume their connections.
+pub(crate) mod telemetry;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -333,7 +334,7 @@ fn profiled_class(path: &str) -> Option<Class> {
     None
 }
 
-fn busy(path: &str, message: &str) -> Response {
+fn busy(path: &str, message: &'static str) -> Response {
     if path == "/v1/worker/observations/batch" {
         tracing::warn!(route = %path, status = 503, code = "overloaded", gate = "request_admission", worker = "unauthenticated", reason = message, "observation batch refused");
     }
@@ -389,6 +390,9 @@ fn busy(path: &str, message: &str) -> Response {
         )
             .into_response()
     };
+    response
+        .extensions_mut()
+        .insert(telemetry::AdmissionReason(message));
     if matches!(
         path,
         "/v1/worker/profiled/material-presence" | "/v1/worker/profiled/inventory-v2"
@@ -405,7 +409,7 @@ fn busy(path: &str, message: &str) -> Response {
     }
     response
 }
-pub async fn gate(
+async fn gate_inner(
     State(admission): State<Arc<Admission>>,
     request: Request,
     next: Next,
@@ -452,6 +456,24 @@ pub async fn gate(
             )
         }
     }
+}
+
+pub async fn gate(
+    State(admission): State<Arc<Admission>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let telemetry = matches!(classify(&path), Class::Observation | Class::TerminalOutput);
+    let identity = telemetry::Identity::default();
+    if telemetry {
+        request.extensions_mut().insert(identity.clone());
+    }
+    let response = gate_inner(State(admission), request, next).await;
+    if telemetry && (response.status().is_client_error() || response.status().is_server_error()) {
+        identity.refused(&path, &response);
+    }
+    response
 }
 
 #[cfg(test)]

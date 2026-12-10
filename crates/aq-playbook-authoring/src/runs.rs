@@ -101,7 +101,6 @@ pub struct Finished {
     pub question: Option<Value>,
     pub unable: Option<Value>,
     pub refusal: Option<String>,
-    #[cfg(feature = "playbook_calls")]
     pub refusal_code: Option<&'static str>,
     /// The document a saved run was authored from.
     pub markdown: Option<String>,
@@ -353,7 +352,6 @@ pub async fn finish(pool: &PgPool, run: i64, finished: &Finished) -> Result<bool
     .bind(finished.case_files.as_ref().map(Json))
     .execute(&mut *tx)
     .await?;
-    #[cfg(feature = "playbook_calls")]
     if let Some(code) = finished.refusal_code {
         sqlx::query("UPDATE playbook_authoring_runs SET refusal_code=$2 WHERE id=$1")
             .bind(run)
