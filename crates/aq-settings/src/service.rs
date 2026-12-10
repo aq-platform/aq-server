@@ -320,7 +320,6 @@ impl<'a> Service<'a> {
                 {
                     continue;
                 }
-<<<<<<< HEAD
                 let base = if project_pattern && scoped.is_none() {
                     "project".into()
                 } else {
@@ -332,33 +331,6 @@ impl<'a> Service<'a> {
                 for unit in backend.list(pattern, scoped).await? {
                     self.list_unit(backend, caller, prefix, depth, pattern, unit, &mut entries)
                         .await?;
-=======
-                if depth == Depth::Fields
-                    && pattern.fields
-                    && pattern.class != Class::Secret
-                    && (under(&key, prefix) || under(prefix, &key))
-                {
-                    let member = Member {
-                        pattern,
-                        id: &unit.id,
-                        key: &key,
-                        field: None,
-                    };
-                    let Some(read) = self.backend.read(member).await? else {
-                        continue;
-                    };
-                    let mut fields = Vec::new();
-                    collect_fields(&key, &read.value, &mut fields);
-                    for (field, value_type) in fields {
-                        if under(&field, prefix)
-                            && let Some(mut entry) = self.entry(caller, pattern, &field, "field")
-                        {
-                            entry["type"] = json!(value_type);
-                            entry["unit"] = json!(key);
-                            entries.push(entry);
-                        }
-                    }
->>>>>>> refs/remotes/central/main
                 }
             }
         }
@@ -394,6 +366,7 @@ impl<'a> Service<'a> {
         if collection
             || depth != Depth::Fields
             || !pattern.fields
+            || pattern.class == Class::Secret
             || !(under(key, prefix) || under(prefix, key))
         {
             return Ok(());
@@ -504,18 +477,12 @@ impl<'a> Service<'a> {
         if after.is_some() {
             return Err(Error::Request("after applies to the settings journal."));
         }
-<<<<<<< HEAD
         let (backend, member) = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
-        let read = backend
-            .read(member)
-=======
-        let member = self.member(key).ok_or_else(|| Error::Unknown(key.into()))?;
         if class == Class::Secret {
             if member.field.is_some() {
                 return Err(Error::Secret(key.into()));
             }
-            let read = self
-                .backend
+            let read = backend
                 .read_presence(member)
                 .await?
                 .ok_or_else(|| Error::Unknown(key.into()))?;
@@ -527,10 +494,8 @@ impl<'a> Service<'a> {
             field: None,
             ..member
         };
-        let read = self
-            .backend
+        let read = backend
             .read(unit)
->>>>>>> refs/remotes/central/main
             .await?
             .ok_or_else(|| Error::Unknown(key.into()))?;
         let (value, default) = match member.field {
