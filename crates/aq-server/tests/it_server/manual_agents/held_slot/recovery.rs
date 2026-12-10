@@ -88,7 +88,13 @@ pub(super) async fn exercise(
     );
     // A receiver that does not name the job is never handed it.
     assert!(compatible_poll(app, token).await["operation_id"].is_null());
-    let job = poll(app, token, FEATURES, &json!({})).await.1;
+    let empty = (StatusCode::OK, json!({"operation_id":null}));
+    assert_eq!(
+        receiver_poll(app, token, "local_diagnosis", FEATURES, json!({})).await,
+        empty
+    );
+    let (status, job) = receiver_poll(app, token, "hosted", FEATURES, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{job}");
     let mut expected = target.clone();
     expected.as_object_mut().unwrap().remove("machine_id");
     expected["operation_id"] = json!(id);

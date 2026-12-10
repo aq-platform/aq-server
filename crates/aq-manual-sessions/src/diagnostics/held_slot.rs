@@ -453,16 +453,15 @@ pub(super) async fn receiver_unavailable(
     at: i64,
     kind: &str,
 ) -> Result<Option<&'static str>> {
-<<<<<<< HEAD
     let receiver: Option<(bool, Option<Uuid>)> = sqlx::query_as(
-        "SELECT features ? $4::text AS supported, held_slot_boot_id
+        "SELECT version >= 2 AND features ? $4::text AS supported, held_slot_boot_id
          FROM worker_diagnostic_receivers WHERE node_id=$1 AND seen_at_ms>$2 AND seen_at_ms<=$3
          ORDER BY supported DESC, (held_slot_boot_id IS NOT DISTINCT FROM $5) DESC LIMIT 1",
     )
     .bind(node)
     .bind(at - WINDOW_MS)
     .bind(at)
-    .bind(KIND)
+    .bind(kind)
     .bind(boot)
     .fetch_optional(conn)
     .await?;
@@ -471,29 +470,6 @@ pub(super) async fn receiver_unavailable(
         Some((true, _)) => Some("receiver_boot_unconfirmed"),
         Some((false, _)) => Some("receiver_unsupported"),
         None => Some("receiver_unavailable"),
-=======
-    let receiver: Option<(i64, i32, Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT seen_at_ms,version,held_slot_boot_id,COALESCE(features ? $2,false)
-         FROM worker_diagnostic_receivers WHERE node_id=$1",
-    )
-    .bind(node)
-    .bind(kind)
-    .fetch_optional(conn)
-    .await?;
-    Ok(match receiver {
-        Some((seen, version, receiver_boot, named)) if (at - WINDOW_MS < seen) && (seen <= at) => {
-            // Version 2 is recorded only for a receiver naming held-slot diagnosis;
-            // other typed jobs need their own kind in the receiver's feature list.
-            if (kind == KIND && version < 2) || (kind != KIND && !named) {
-                Some("receiver_unsupported")
-            } else if receiver_boot != Some(boot) {
-                Some("receiver_boot_unconfirmed")
-            } else {
-                None
-            }
-        }
-        _ => Some("receiver_unavailable"),
->>>>>>> refs/remotes/central/main
     })
 }
 

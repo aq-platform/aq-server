@@ -244,14 +244,15 @@ receipt replay.
 | `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
 | `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
 
-Hosted receivers may advertise all four owner job kinds and
-`held_slot_diagnosis_v1`. The server accepts only `held_slot_diagnosis_v1` as a
-feature for `local_diagnosis`. Each scoped job
-requires the matching feature. An ineligible poll returns HTTP 200 with
+Hosted receivers may advertise all four owner job kinds,
+`held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
+The server accepts only `held_slot_diagnosis_v1` for `local_diagnosis`.
+Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
-polls. Dispatch binds the operation to the receiver ID. An unclaimed job
-or receipt from another node or receiver returns HTTP 404 on the owner-job
-receipt path. A changed receipt from the assigned receiver returns HTTP 409.
+polls. Owner jobs and held-slot diagnoses are assigned to the claiming
+receiver ID. On the owner-job receipt path, submitting a receipt before
+claim or from another node or receiver returns HTTP 404. A changed receipt
+from the assigned receiver returns HTTP 409.
 A malformed receiver advertisement, including a repeated receiver ID or
 version header, returns HTTP 400.
 The feed exposes the assigned `receiver_id` and preserves the submitted report,
@@ -260,8 +261,10 @@ including distinct `unsupported` and `identity_mismatch` outcomes.
 The `legacy` receiver ID in readback covers requests without a receiver ID.
 Version 1 receivers with no capability headers can still run
 `sandbox_startup_v1`. A receiver with no ID can advertise `slot_release_v1`,
-or `held_slot_diagnosis_v1` with version 2. Both accept headerless receipt
-replays for claims made with no ID.
+or the held-slot diagnosis and receipt recovery features with version 2.
+Legacy slot release and held-slot diagnosis accept headerless receipt replays
+for claims made with no ID. Receipt recovery requires a v2 advertisement
+naming `receipt_recovery_v1` on both polls and receipts.
 Legacy receivers advertise no installer or restart capability. An operator
 can bootstrap a legacy hosted node by running the hosted installer on the
 machine. The remote deployer needs a fresh hosted receiver that advertises
@@ -328,7 +331,7 @@ receipts, a project or global supervisor with the `enqueue` scope calls
 the project from the sealed launch and slot assignment, as for diagnosis. It
 then requires a current worker hold for that slot, a cancelling unreleased
 claim, or a recorded stop with released compute and a retained task claim.
-Migration 251 keeps these operations in `worker_receipt_recoveries`, apart from
+Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
 the read-only diagnosis queue. The reason stays in the server audit.
 
 The job goes out on the diagnostics poll only to a receiver that sends

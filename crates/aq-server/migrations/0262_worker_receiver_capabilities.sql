@@ -4,10 +4,14 @@ ALTER TABLE worker_diagnostic_receivers
     DROP CONSTRAINT worker_diagnostic_receivers_pkey,
     ADD PRIMARY KEY (node_id, receiver_id);
 
--- The old feature list combined multiple receivers. A v2 observation only
--- attests to held-slot diagnosis. Installer and restart require a fresh poll.
+-- Preserve the legacy v2 typed checks. Installer and restart require a fresh
+-- poll from an explicitly hosted receiver because the old list combined receivers.
 UPDATE worker_diagnostic_receivers
-    SET features=CASE WHEN version=2 THEN '["held_slot_diagnosis_v1"]'::jsonb ELSE '[]'::jsonb END;
+    SET features=CASE WHEN version=2 THEN
+        '["held_slot_diagnosis_v1"]'::jsonb
+        || CASE WHEN features ? 'receipt_recovery_v1' THEN '["receipt_recovery_v1"]'::jsonb ELSE '[]'::jsonb END
+        || CASE WHEN features ? 'receipt_recovery_cached_v1' THEN '["receipt_recovery_cached_v1"]'::jsonb ELSE '[]'::jsonb END
+        ELSE '[]'::jsonb END;
 ALTER TABLE worker_diagnostic_receivers ALTER COLUMN features SET NOT NULL;
 
 ALTER TABLE worker_diagnostic_jobs
@@ -28,4 +32,4 @@ UPDATE worker_diagnostic_jobs SET status='completed', receiver_id=NULL,
 ALTER TABLE held_slot_diagnostics ADD COLUMN receiver_id text;
 UPDATE held_slot_diagnostics SET receiver_id='legacy' WHERE dispatched_at_ms IS NOT NULL;
 
-UPDATE meta SET value='253' WHERE key='state_format_version';
+UPDATE meta SET value='262' WHERE key='state_format_version';

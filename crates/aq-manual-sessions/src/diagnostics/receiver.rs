@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct Receiver {
     pub id: &'static str,
-    pub features: Vec<String>,
+    features: Vec<String>,
     version: i32,
 }
 
@@ -45,6 +45,9 @@ impl Receiver {
                 if id == "hosted"
                     || (version == 2 && feature == held_slot::KIND)
                     || (id == "legacy" && feature == SLOT_RELEASE)
+                    || (id == "legacy"
+                        && version == 2
+                        && matches!(feature, recovery::KIND | recovery::CACHED))
                 {
                     features.push(feature.to_owned());
                 }
@@ -57,6 +60,10 @@ impl Receiver {
             features,
             version,
         })
+    }
+
+    pub(super) fn supports(&self, kind: &str) -> bool {
+        self.features.iter().any(|feature| feature == kind)
     }
 
     pub(super) fn job_kinds(&self) -> Vec<&str> {

@@ -7,17 +7,14 @@ use axum::{
 };
 use sqlx::Row;
 pub mod held_slot;
-<<<<<<< HEAD
 mod receiver;
+pub mod recovery;
 use receiver::Receiver;
 
 const SANDBOX_STARTUP: &str = "sandbox_startup_v1";
 const RECEIVER_UPDATE: &str = "receiver_update_v1";
 const SERVICE_RESTART: &str = "service_restart_v1";
 
-=======
-pub mod recovery;
->>>>>>> refs/remotes/central/main
 pub(super) fn human_routes() -> Router<Service> {
     Router::new()
         .route("/api/worker-diagnostics", get(list))
@@ -189,33 +186,10 @@ async fn poll(
     if req.version != 1 || req.operation_id.is_some() != req.report.is_some() {
         return Err(bad("Invalid worker diagnostic receipt"));
     }
-<<<<<<< HEAD
     let receiver = Receiver::from_headers(&headers)?;
-    let supports_hold = receiver.features.iter().any(|f| f == held_slot::KIND);
-=======
-    // A receiver that cannot run a job never acknowledges it, so it is handed only the kinds
-    // it names. The list is also what the worker deployer reads to find an updatable machine.
-    let features: Option<Vec<String>> = headers
-        .get("x-aq-receiver-features")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').map(|f| f.trim().to_owned()).collect());
-    // Typed jobs go only to a version 2 receiver that names them.
-    let names = |kind: &str| {
-        headers
-            .get("x-aq-receiver-version")
-            .is_some_and(|v| v == "2")
-            && features.iter().flatten().any(|feature| feature == kind)
-    };
-    let supports_hold = names(held_slot::KIND);
-    let supports_recovery = names(recovery::KIND);
-    let reads_cache = supports_recovery && names(recovery::CACHED);
-    // Receivers from before the list was complete name nothing, or only held-slot diagnosis,
-    // and run the older jobs all the same.
-    let mut kinds = features.unwrap_or_default();
-    if kinds.iter().all(|k| k == "held_slot_diagnosis_v1") {
-        kinds.extend(LEGACY_KINDS.map(String::from));
-    }
->>>>>>> refs/remotes/central/main
+    let supports_hold = receiver.supports(held_slot::KIND);
+    let supports_recovery = receiver.supports(recovery::KIND);
+    let reads_cache = supports_recovery && receiver.supports(recovery::CACHED);
     let hold_receipt = req
         .report
         .as_ref()
@@ -268,7 +242,10 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(job));
     }
-<<<<<<< HEAD
+    if supports_recovery && let Some(job) = recovery::dispatch(&mut tx, node, reads_cache).await? {
+        tx.commit().await?;
+        return Ok(Json(job));
+    }
     let job: Option<Value> = sqlx::query_scalar(
         "UPDATE worker_diagnostic_jobs SET status='running', receiver_id=$2,
             updated_at_ms=CASE WHEN status='queued' THEN $4 ELSE updated_at_ms END
@@ -284,18 +261,6 @@ async fn poll(
     .bind(now())
     .fetch_optional(&mut *tx)
     .await?;
-=======
-    if supports_recovery && let Some(job) = recovery::dispatch(&mut tx, node, reads_cache).await? {
-        tx.commit().await?;
-        return Ok(Json(job));
-    }
-    let job:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('operation_id',id,'kind',kind,'installer_sha256',installer_sha256,'slot',slot) FROM worker_diagnostic_jobs WHERE node_id=$1 AND status IN ('queued','running') AND kind=ANY($2) ORDER BY created_at_ms LIMIT 1 FOR UPDATE").bind(node).bind(&kinds).fetch_optional(&mut *tx).await?;
-    if let Some(ref job) = job {
-        let id: Uuid = serde_json::from_value(job["operation_id"].clone())
-            .map_err(|_| bad("Invalid retained worker check"))?;
-        sqlx::query("UPDATE worker_diagnostic_jobs SET status='running',updated_at_ms=$2 WHERE id=$1 AND status='queued'").bind(id).bind(now()).execute(&mut *tx).await?;
-    }
->>>>>>> refs/remotes/central/main
     tx.commit().await?;
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }
