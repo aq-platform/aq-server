@@ -193,11 +193,24 @@ impl Service {
                 tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not ended")
             }
         }
+        self.settle_recorded_merges(now).await;
         let Some(cutoff) = hold_expiry_cutoff(now, after, since) else {
             return;
         };
         for task in (self.settlement.release_stopped(owner, cutoff).await).unwrap_or_default() {
             tracing::info!(target: DISPATCH_TARGET, %task, "stopped attempt's hold expired; its task was released to run again")
+        }
+    }
+    /// Task a013e310: a result whose merge a still running playbook merge
+    /// recorded is settled from that merge, and the operation then closes.
+    async fn settle_recorded_merges(&self, now: i64) {
+        use aq_playbook_domain::delivery_decisions::{
+            RECORDED_MERGE_GRACE_MS, settle_recorded_merges,
+        };
+        let before = now.saturating_sub(RECORDED_MERGE_GRACE_MS);
+        match settle_recorded_merges(&*self.settlement, &self.pool, now, before).await {
+            Ok(tasks) => tasks.iter().for_each(|task| tracing::info!(target: DISPATCH_TARGET, %task, "a recorded merge settled its stuck result")),
+            Err(error) => tracing::warn!(target: DISPATCH_TARGET, %error, "recorded merges not settled"),
         }
     }
     async fn announce_results(

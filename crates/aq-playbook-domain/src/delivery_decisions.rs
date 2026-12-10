@@ -22,8 +22,10 @@ use std::{sync::Mutex, time::Duration};
 use uuid::Uuid;
 
 mod deliverable;
+mod recorded_merge;
 pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
+pub use recorded_merge::*;
 
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.
