@@ -84,6 +84,14 @@ fn usage(source: &OwnerSource, sequence: u64, observed_at_ms: u64) -> Observatio
     .unwrap()
 }
 
+/// A Codex turn boundary: the progress kind a usage record alone is not
+/// (`aq_stall_ladder::evidence::is_progress`).
+fn turn(source: &OwnerSource, sequence: u64, observed_at_ms: u64) -> ObservationRecord {
+    let mut body = usage(source, sequence, observed_at_ms).body;
+    body.kind = ObservationKind::TurnBoundary { in_turn: true };
+    ObservationRecord::seal(Uuid::new_v4(), body).unwrap()
+}
+
 async fn activate_transport(state: &AppState, node_id: Uuid, boot_id: Uuid) {
     let prepare = aq_observation_admission::Request {
         version: 1,
@@ -126,14 +134,22 @@ async fn codex_phase_started_enrolls_the_catalog_source_and_reports_progress() {
     };
     // The phase fixture selects its synthetic harness; the launch path does not
     // depend on the harness, so the attempt's sealed selection is relabelled as
-    // the Codex pair the worker stamps, and the owner's catalog covers it.
+    // the Codex pair the worker stamps, and the owner's catalog covers it. The
+    // selection row is sealed (`profiled_selection_guard`), so the fixture edit
+    // bypasses its trigger for this one statement.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE intelligence_attempt_selections SET selection=jsonb_set(jsonb_set(selection,'{choice,provider}','\"openai\"'),'{choice,harness}','\"codex\"') WHERE attempt_id=$1",
     )
     .bind(attempt)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     let mut state = c.f.c.env.env.state.clone();
     let mut config = (*state.config).clone();
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
@@ -160,8 +176,9 @@ async fn codex_phase_started_enrolls_the_catalog_source_and_reports_progress() {
     // Enrolled by Started itself, before any batch arrives.
     assert!(facts(pool.clone()).await.enrolled, "observation_source");
 
-    // `ingest` enrolls nothing: the record is admitted only because Started
-    // enrolled its source (otherwise it is refused as an unknown source).
+    // `ingest` enrolls nothing: the records are admitted only because Started
+    // enrolled their source (otherwise they are refused as an unknown source).
+    // Usage is telemetry only; the turn boundary is what reports progress.
     let now = (state.clock)().timestamp_millis() as u64;
     let packet = Packet::seal(
         Uuid::new_v4(),
@@ -169,8 +186,8 @@ async fn codex_phase_started_enrolls_the_catalog_source_and_reports_progress() {
             node_id,
             boot_id,
             first_sequence: 1,
-            last_sequence: 1,
-            events: vec![usage(&source, 1, now)],
+            last_sequence: 2,
+            events: vec![usage(&source, 1, now), turn(&source, 2, now)],
         }),
     )
     .unwrap();
@@ -182,7 +199,7 @@ async fn codex_phase_started_enrolls_the_catalog_source_and_reports_progress() {
         "{:?}",
         reply.refused_sources
     );
-    assert_eq!(reply.receipt.through_sequence, Some(1));
+    assert_eq!(reply.receipt.through_sequence, Some(2));
     let after = facts(pool.clone()).await;
     assert!(after.enrolled, "observation_source");
     assert!(after.last_observation_ms.is_some(), "telemetry");
