@@ -250,7 +250,7 @@ pub struct Profile {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessObservation {
-    /// One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `ended`
+    /// One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `degraded`, `ended`
     /// (`aq_stall_ladder::freshness::State`), decided from the attempt's
     /// observation ledger with the stall ladder's own windows.
     pub state: String,
@@ -258,8 +258,8 @@ pub struct ProcessObservation {
     pub observed_at: Timestamp,
     pub fresh_until: Timestamp,
     /// Why, for the states that need saying: `no_observation_source`
-    /// (unknown), `no_observation_within_grace` (stale) or
-    /// `no_progress_within_evidence_window` (quiet).
+    /// (unknown), `no_observation_within_grace` (stale),
+    /// `telemetry_ingress_refused` (degraded) or `no_progress_within_evidence_window` (quiet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the server last recorded an observation event of the attempt.

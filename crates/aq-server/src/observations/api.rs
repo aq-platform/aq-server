@@ -64,7 +64,7 @@ async fn transport_status(
     ))
 }
 pub fn admin_routes(mut state: AppState) -> Router<AppState> {
-    state.store = state.store.observation_view();
+    state.store = state.store.observation_read_view();
     Router::new()
         .route("/api/observations/sessions/{attempt}/events", get(events))
         .route("/api/observations/sessions/{attempt}/usage", get(usage))

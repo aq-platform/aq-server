@@ -190,10 +190,16 @@ struct TerminalOutput {
 mod profile;
 use profile::LaunchProfile;
 pub(super) use profile::matches_offer;
-fn observation(facts: &crate::stall::freshness::Facts, now: u64) -> Result<ProcessObservation> {
+fn observation(
+    state: &crate::AppState,
+    facts: &crate::stall::freshness::Facts,
+    now: u64,
+) -> Result<ProcessObservation> {
     // The ladder's own windows decide the state (`stall::runtime::run`).
+    let policy = crate::stall::policy::ExecutionPolicy::v1();
+    let recently_refused = state.store.admission.telemetry_degraded(policy.grace_ms);
     let (observation_state, reason) =
-        crate::stall::freshness::state(facts, &crate::stall::policy::ExecutionPolicy::v1(), now);
+        crate::stall::freshness::state_with_ingress(facts, &policy, now, recently_refused);
     Ok(ProcessObservation {
         state: observation_state.as_str().into(),
         observed_at: timestamp(now)?,
@@ -231,7 +237,7 @@ pub(in crate::dashboard_api) async fn session(
             .remove(&id),
     }
     .unwrap_or_default();
-    let summary = record.summary(&profile, &output, observation(&facts, now)?)?;
+    let summary = record.summary(&profile, &output, observation(state, &facts, now)?)?;
     let ran_with = crate::role_settings::ran_with(state, &mut tx, record.attempt).await?;
     tx.commit().await?;
     Ok(SessionDetail {
