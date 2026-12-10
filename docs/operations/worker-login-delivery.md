@@ -158,6 +158,14 @@ Google freshness means the same `id_token_email` and a later token `expiry`;
 the refresh token may change. Older versions and other accounts cannot replace
 the current login through refresh. Operator import always wins. A rejected
 login can be replaced on reload by a different login of the same account.
+Retrying bytes already accepted from the same lease acknowledges their original
+version without replacing the newest stored login or the shared source file.
+
+On 2026-12-10, agy 1.5.27 refreshed the owner's login about four minutes before
+access-token expiry and rewrote its access token and expiry in place. The refresh
+token stayed unchanged in that single observation. Copies therefore kept working
+across that refresh; the newest-wins rules still allow a future refresh to rotate
+the refresh token.
 
 Unlike Codex/Claude, no read-only Google validation endpoint is qualified by
 this task. Google reload validates the file locally, without a network probe

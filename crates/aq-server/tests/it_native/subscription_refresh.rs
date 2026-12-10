@@ -1088,6 +1088,16 @@ async fn google_import_refresh_and_shared_source_use_versioned_login() {
     );
     assert_eq!(newest(&c).await, Some(Digest::of(&cli).as_str().to_owned()));
     assert_eq!(upload(&cli).await.unwrap(), 3);
-    let (status, _) = refresh(&c, &based(&c, 3, &fresh), &fresh).await;
+    // Retrying an already accepted write-back acknowledges its original
+    // version, even after an operator import; it does not replace the head.
+    let (status, body) = refresh(&c, &based(&c, 0, &fresh), &fresh).await;
+    assert_eq!((status, accepted(&body)), (StatusCode::OK, ok(1, true)));
+    // A distinct refresh from the superseded lease must still be refused,
+    // even when it names the current version and advances the token expiry.
+    let late = login("2026-12-10T07:00:00Z", "owner@example.com");
+    let (status, _) = refresh(&c, &based(&c, 3, &late), &late).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(rows(&c).await.len(), 3);
+    assert_eq!(newest(&c).await, Some(Digest::of(&cli).as_str().to_owned()));
+    assert_eq!(std::fs::read(c._dir.path().join("provider")).unwrap(), cli);
 }
