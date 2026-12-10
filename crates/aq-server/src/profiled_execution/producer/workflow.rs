@@ -1861,7 +1861,7 @@ async fn offers(
                     diagnostics.record(Some(task.task_id), "publication_unavailable");
                     return Ok(true);
                 }
-                publication::Outcome::WorkspaceBlocked(reason) => {
+                publication::Outcome::TaskBlocked(reason) => {
                     diagnostics.record(Some(task.task_id), reason);
                     skipped.insert(task.task_id);
                     return Ok(false);
@@ -1898,67 +1898,8 @@ async fn offers(
             })
             .await?;
         }
-<<<<<<< HEAD
         if stop_poll? {
             return Ok(page);
-=======
-        // Another slot can take the last provider reservation after selection.
-        // The publication transaction rolled back. Keep polling other tasks and
-        // reconsider this task with fresh capacity on a later poll.
-        let offer = match offer {
-            Err(AppError::Conflict(reason))
-                if super::super::policy_retry::refusal_code(&reason).is_some() =>
-            {
-                diagnostics.record(
-                    Some(task.task_id),
-                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
-                );
-                skipped.insert(task.task_id);
-                continue;
-            }
-            Err(AppError::SourceObservation(reason)) => {
-                record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
-                skipped.insert(task.task_id);
-                continue;
-            }
-            Err(AppError::Conflict(reason))
-                if aq_swarm_settings::admission::is_wait_reason(&reason) =>
-            {
-                diagnostics.record(Some(task.task_id), "admission_wait");
-                skipped.insert(task.task_id);
-                continue;
-            }
-            result => result?,
-        };
-        aq_machine_control::recent::forget(auth.id()).await;
-        let offer = match offer {
-            publication::Outcome::Published(offer) => *offer,
-            publication::Outcome::Unavailable => {
-                diagnostics.record(Some(task.task_id), "publication_unavailable");
-                return Ok(page);
-            }
-            publication::Outcome::TaskBlocked(reason) => {
-                diagnostics.record(Some(task.task_id), reason);
-                skipped.insert(task.task_id);
-                continue;
-            }
-            publication::Outcome::NeedsGitAuthor => {
-                diagnostics.record(Some(task.task_id), "git_author_unsupported");
-                skipped.insert(task.task_id);
-                continue;
-            }
-        };
-        tracing::info!(
-            task_id = %task.task_id,
-            attempt_id = %offer.native.offered.lifecycle_binding.attempt_id,
-            source_commit = %token.request().base.hex,
-            %source_operation,
-            "offer assembly: offer published"
-        );
-        skip_memo::forget(task.task_id);
-        if crate::role_settings::tables(state) {
-            aq_role_settings::refusals::clear(&state.store.pool, task.task_id).await;
->>>>>>> refs/remotes/central/main
         }
     }
 }
