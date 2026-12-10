@@ -35,6 +35,50 @@ next delivery playbook with this rule:
 This installation Settings edit is outside this source assignment. Existing
 activated playbooks need reauthoring to consume the added fact.
 
+## Retained-work retry (2026-12-10)
+
+The supplied tree retained the implementation below but still named its
+migration `0255_milestone_presentations.sql`, duplicating the established
+`0255_escalation_recommended_choice.sql`. The tree also includes migrations
+0256 through 0258. The repository's renumbering helpers moved only the milestone
+migration to `0259_milestone_presentations.sql` and changed its state-format
+stamp from 255 to 259. Its SQL is otherwise unchanged.
+
+The catalog check initially failed on the duplicate. After renumbering,
+`python3 scripts/migration_catalog.py` reports 259 contiguous migrations.
+`PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py` passes
+2 tests and `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`
+passes 7 tests. `cargo fmt --all --check` passes, and
+`python3 scripts/build-budget.py` passes the ceilings (main comparison unavailable).
+
+The checkout has no Git history and `/aq/main` is absent, so the normal
+`python3 scripts/renumber-migrations.py --check` cannot compare against
+`origin/main`. The explicit rename used that script's `rewriter` and
+`apply_changes` helpers with the supplied catalog as the numbering evidence.
+No commit, push, PR or installation Settings mutation was performed.
+PostgreSQL and Docker are unavailable. The reported image/synthetic-worker
+CI failures contained only exit-code tails; those jobs must rerun in CI.
+
+Additional checks run in this retry, with `CARGO_TARGET_DIR=/tmp/aq-target`
+and `CARGO_HOME=/tmp/aq-cargo`:
+
+- `cargo test -p aq-server --test it_profiled --locked profiled_results::results_feedback::milestones:: -- --skip milestone_stages_png_mp4_attaches_and_satisfies_evidence`: 3 passed (ownership/text, file validation/Settings and conditional startup).
+- `cargo test -p aq-server --test it_server --locked commands:: -- --skip settings_commands::`: 10 passed, including both published commands and scoped routes.
+- `cargo test -p aq-server --test it_schema --locked migration_catalog:: -- --skip node_slots_135_preserves_existing_counts_at_one_and_defaults_new_nodes_to_two --skip latest_observation_event_has_an_unfiltered_ordered_index`: 5 passed, including all migration state-format stamps.
+- `cargo test -p aq-playbook-domain --lib --locked host10::`: 14 passed.
+- `cargo test -p aq-playbook-authoring --lib --locked builtin::`: 7 passed, including the milestone fact/no-server-gate contract.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`: passed.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`: passed.
+
+Database-backed milestone staging/attachment/evidence and HTTP authorization
+tests were not rerun because `DATABASE_URL` is unset. Database-backed recovery
+feature integration tests, both Docker smoke jobs and CodeScene were also not
+run in this retry. The preceding attempts' results are not evidence of a green
+CI run for this tree.
+
+The verification below belongs to the previous attempt, before this retry.
+
 ## Sandbox verification
 
 All Cargo commands used `CARGO_TARGET_DIR=/tmp/aq-target` and

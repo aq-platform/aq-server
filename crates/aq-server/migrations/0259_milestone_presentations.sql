@@ -157,4 +157,4 @@ CREATE FUNCTION milestone_handin_complete(id uuid, at_ms bigint DEFAULT (extract
  ) END FROM result_revision_pins p WHERE p.report_id=id),false)
 $$;
 
-UPDATE meta SET value='255' WHERE key='state_format_version';
+UPDATE meta SET value='259' WHERE key='state_format_version';
