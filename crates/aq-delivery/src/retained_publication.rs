@@ -947,6 +947,20 @@ async fn redispatch(
     };
     let record = json!({"observation_id":evidence["operation_id"],"publisher":journal,
         "forge_head":forge,"lease":lease,"head":identity.head});
+    if !explicit_dispatch(db, identity.report_id).await?
+        && crate::result_guard::owner_draft(delivery, target, identity.task_id).await?
+    {
+        use crate::result_guard::{OWNER_DRAFT, completion, record_hold};
+        record_hold(
+            db,
+            identity.task_id,
+            identity.report_id,
+            OWNER_DRAFT,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await?;
+        return Ok(Some(completion(OWNER_DRAFT)));
+    }
     // Committed before Git is called, under the same lock as the first dispatch.
     let mut tx = pool.begin().await?;
     lock_publication(&mut tx, identity.report_id).await?;
@@ -1080,6 +1094,21 @@ pub async fn authorize_redispatch(
     authorize_redispatch_for(pool, identity, operation, actor, None).await
 }
 
+/// An explicit request authorizes only the first publication or its named
+/// dispatch. Automated redispatch and pre-policy requests carry no override.
+pub(crate) async fn explicit_dispatch(db: &mut PgConnection, report: Uuid) -> Result<bool> {
+    let current = current_dispatch(db, report).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests r
+         WHERE r.report_id=$1 AND r.publication_operation_id IS NOT DISTINCT FROM $2
+           AND r.request->'policy_override'='true'::jsonb)",
+    )
+    .bind(report)
+    .bind(current)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Also fence the dispatch that was observed by an automated recovery action.
 pub async fn authorize_redispatch_for(
     pool: &PgPool,
@@ -1162,14 +1191,19 @@ pub async fn authorize_redispatch_for(
             "the exact result is already published",
         ));
     }
-    // Either publication hold: refusals after dispatch or before it.
+    let explicit = expected_dispatch.is_none() && !actor.is_nil();
+    // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
-        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason IN ($3,$4)",
+        "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7)))",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
     .bind(PUBLICATION_HOLD)
     .bind(REFUSAL_HOLD)
+    .bind(explicit)
+    .bind(crate::result_guard::OWNER_DRAFT)
+    .bind(crate::result_guard::ACTORLESS_LINEAGE)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -1194,7 +1228,7 @@ pub async fn authorize_redispatch_for(
     };
     let receipt = json!({"operation_id":operation,"state":state,"identity":identity,
         "actor_id":actor,"publication_operation_id":dispatch,"target_ref":task_branch(identity.task_id),
-        "hold_cleared":cleared});
+        "hold_cleared":cleared,"policy_override":explicit});
     let inserted = sqlx::query("INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,publication_operation_id,actor_id,request) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
         .bind(operation).bind(identity.report_id).bind(dispatch).bind(actor).bind(&receipt)
         .execute(&mut *tx).await?.rows_affected() == 1;

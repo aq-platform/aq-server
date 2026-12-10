@@ -176,7 +176,7 @@ impl Service {
     /// A delivery hold ends after `hold_followup_interval_ms` held while this service
     /// watched it: its merged pull request is recorded, or its task returns to an agent.
     async fn expire_hold(&self) {
-        use aq_playbook_domain::delivery_decisions::expire_hold;
+        use aq_playbook_domain::delivery_decisions::{expire_hold, hold_expiry_cutoff};
         let Ok((limits, _)) = aq_role_settings::delivery_limits(&self.pool).await else {
             return;
         };
@@ -192,6 +192,12 @@ impl Service {
             Err(error) => {
                 tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not ended")
             }
+        }
+        let Some(cutoff) = hold_expiry_cutoff(now, after, since) else {
+            return;
+        };
+        for task in (self.settlement.release_stopped(owner, cutoff).await).unwrap_or_default() {
+            tracing::info!(target: DISPATCH_TARGET, %task, "stopped attempt's hold expired; its task was released to run again")
         }
     }
     async fn announce_results(
