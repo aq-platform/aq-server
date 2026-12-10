@@ -81,6 +81,32 @@ project's server-side policy. A recorded local claim alone does not establish
 that publication occurred. For a manual session without a worker result
 outbox, follow its assignment or the authorized host Git workflow.
 
+## Present a milestone
+
+When startup instructions name capture requirements, run `aq result present`
+before your closing message or result submission. Write a short headline and a
+two or three sentence summary for a high-level executive: what is now possible
+and why it matters. Keep file names, commit IDs, test names and criterion
+numbers out of this text. The normal machine-readable closing line remains
+unchanged.
+
+Use `aq result present --help` for the sandbox CLI's local file flags. Every
+PNG or MP4 must name the `requirement_id` from startup instructions. The agent
+channel also accepts `aq run result.present --params-file FILE` with this shape
+(the CLI can prepare `data_base64` from local files):
+
+```json
+{"headline":"Customers can complete checkout","summary":"Customers can now place an order and see confirmation immediately. This removes the manual handoff previously needed to complete a purchase.","demo_url":"https://example.test/demo","files":[{"requirement_id":"capture-1","filename":"checkout.png","data_base64":"<base64 of PNG bytes>"}]}
+```
+
+Omit `demo_url` when no demo is available. Calls may be repeated before the
+closing result: the newest text replaces previous text and files accumulate.
+Use the returned artifact IDs as your receipt. The server binds the hand-in
+to your authenticated attempt and attaches it when your result is recorded.
+Settings control text lengths, file sizes and the total media count; wrong
+file types and unknown requirement IDs are refused. Do not use this command
+to submit the final result claim.
+
 ## Work from a host checkout
 
 For local implementation, use ordinary Git worktrees, branches, and commits.

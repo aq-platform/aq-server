@@ -1065,6 +1065,7 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "nix",
+ "png",
  "rand 0.8.8",
  "reqwest",
  "rsa",

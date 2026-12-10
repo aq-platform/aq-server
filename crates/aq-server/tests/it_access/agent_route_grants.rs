@@ -14,7 +14,8 @@ use uuid::Uuid;
 mod workspace_targets;
 
 const WORKSPACE_ROUTE: &str = "/v1/agent/workspace/request";
-const ROUTES: [(&str, &str, &str); 16] = [
+const ROUTES: [(&str, &str, &str); 17] = [
+    ("/v1/agent/results/present", "result.present", "task.read"),
     (
         WORKSPACE_ROUTE,
         "task.workspace.request",
@@ -405,4 +406,28 @@ async fn workspace_targets_refuses_foreign_scope_and_task_selectors() {
     )
     .await;
     assert!(status.is_client_error());
+}
+
+#[tokio::test]
+async fn milestone_present_refuses_another_attempt_through_both_channels() {
+    let e = setup_with(Some(
+        json!([{"operation":"task.read","scope":"project:self"}]),
+    ))
+    .await;
+    let params = json!({"attempt_id":Uuid::new_v4(),"headline":"Customers can order","summary":"Customers can now complete their purchase themselves. This eliminates a manual handoff."});
+    let mut direct = params.clone();
+    direct["api_version"] = json!(1);
+    assert_eq!(
+        status_only(&e, "/v1/agent/results/present", &direct).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_only(
+            &e,
+            "/api/v1/commands/result.present",
+            &json!({"params":params})
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
 }

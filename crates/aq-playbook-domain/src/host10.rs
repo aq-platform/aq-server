@@ -110,6 +110,8 @@ impl PullRequestFacts {
 /// present in the answer; `Default` is "the task has no result yet".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResultFacts {
+    /// The milestone has executive text and satisfies its capture policy.
+    pub milestone_handin_complete: bool,
     /// The outcome the agent reported, or `""`.
     pub outcome: String,
     /// The result differs from `base`.
@@ -135,6 +137,7 @@ impl ResultFacts {
             .and_then(PullRequestFacts::normalized);
         json!({
             "outcome": truncate(&self.outcome, OUTCOME_BYTES),
+            "milestone_handin_complete": self.milestone_handin_complete,
             "changed": self.changed,
             "branch": truncate(&self.branch, BRANCH_BYTES),
             "head": truncate(&self.head, OBJECT_BYTES),
@@ -151,12 +154,17 @@ impl ResultFacts {
 /// `checks_head` is 2.8.0's and `failed_checks_head` 2.9.0's, so an older
 /// catalog's answer leaves them out.
 pub fn for_catalog(mut output: Value, version: &str) -> Value {
-    if version != "2.9.0"
+    if version != "2.12.0"
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        facts.remove("milestone_handin_complete");
+    }
+    if !matches!(version, "2.9.0" | "2.12.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("failed_checks_head");
     }
-    if !matches!(version, "2.8.0" | "2.9.0")
+    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0")
         && let Some(pull_request) = output["facts"]["pull_request"].as_object_mut()
     {
         pull_request.remove("checks_head");
@@ -656,6 +664,7 @@ mod tests {
             main_head: "m".repeat(40),
             returns: 2,
             pull_request: Some(pull_request()),
+            milestone_handin_complete: true,
         };
         let some = for_catalog(read_output(task, 3, &work, &result), "2.3.0");
         observed.validate(&some).unwrap();

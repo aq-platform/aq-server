@@ -119,8 +119,13 @@ pub const CATALOG_2_10_REGISTRY: &str =
 const CATALOG_2_10_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.10.0/notes.json");
 
 pub fn catalog_2_10() -> Result<Registry> {
-    serde_json::from_str(CATALOG_2_10_REGISTRY)
-        .map_err(|_| Error::Invalid("catalog 2.10.0 does not parse".into()))
+    let mut value: serde_json::Value = serde_json::from_str(CATALOG_2_10_REGISTRY)
+        .map_err(|_| Error::Invalid("catalog 2.10.0 does not parse".into()))?;
+    value["commands"]["work.read"]["version"] = serde_json::json!("2.12.0");
+    value["commands"]["work.read"]["outcomes"]["observed"]["properties"]["facts"]["properties"]["milestone_handin_complete"] =
+        serde_json::json!({"type":"boolean"});
+    serde_json::from_value(value)
+        .map_err(|_| Error::Invalid("milestone delivery fact schema".into()))
 }
 
 /// The catalog a registration names its commands and events in, and its

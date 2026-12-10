@@ -1,6 +1,7 @@
 //! Owner-authorized read projection. Graph service credentials never leave AQ.
 mod commands;
 pub(crate) mod comments;
+pub(crate) mod milestones;
 pub(crate) use commands::action::TaskCreate;
 mod cursor;
 pub(crate) mod enqueue;
