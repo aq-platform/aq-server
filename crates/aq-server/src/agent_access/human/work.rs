@@ -299,6 +299,12 @@ pub(super) async fn work(
         }
         _ => None,
     };
+    // Supervised recovery replaces the expired retry's owner escalation in
+    // readiness, but the owner observation still reads the retry it ended.
+    let owner_retry = aq_human_work::owner_retry_wait(&r.pool, p, id).await;
+    let owner_retry_operation = owner_retry
+        .as_ref()
+        .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
     let held = held
         .into_iter()
         .chain(owner_question)
@@ -310,14 +316,9 @@ pub(super) async fn work(
         .chain(offer_hold)
         .chain(graph_wait)
         .chain(aq_human_work::launch_retry_wait(&r.pool, id, (s.clock)().timestamp_millis()).await)
-        .chain(
-            aq_human_work::owner_retry_wait(&r.pool, p, id)
-                .await
-                .filter(|reason| {
-                    !supervised_recovery_available
-                        || reason["code"] != "owner_retry_evidence_wait_expired"
-                }),
-        );
+        .chain(owner_retry.filter(|reason| {
+            !supervised_recovery_available || reason["code"] != "owner_retry_evidence_wait_expired"
+        }));
     let (hierarchy, complete) = match (open, &summary) {
         // Graph's verdict covers the hierarchy rules too.
         (true, Some(summary)) if summary.ready => (Vec::new(), true),
@@ -377,7 +378,8 @@ pub(super) async fn work(
         data["readiness"]["offer_assembly"] = json!(assembly);
     }
     if open
-        && let Some(observation) = hold_observation::read(&task, a.actor.id, &data, stamp(&s)).await
+        && let Some(observation) =
+            hold_observation::read(&task, a.actor.id, &data, owner_retry_operation, stamp(&s)).await
     {
         data["hold_observation"] = observation;
     }
