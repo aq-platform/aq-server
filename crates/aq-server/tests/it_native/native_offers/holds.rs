@@ -1242,8 +1242,8 @@ async fn a_fresh_owner_retry_starts_a_task_held_by_a_binding_change_from_the_cur
     assert_eq!(releases, 1, "only the held attempt was released");
 }
 
-/// The option is for the binding-change hold alone: a task held by anything else, or not held
-/// at all, is refused with a clear reason and nothing is admitted or recorded.
+/// Fresh retry accepts only holds requiring new source: unrelated budget and quarantine
+/// holds are refused with a clear reason and nothing is admitted or recorded.
 #[tokio::test]
 async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
@@ -1253,8 +1253,9 @@ async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["code"], "lineage_retry_budget_exhausted");
     let message = body["message"].as_str().unwrap();
-    assert!(message.starts_with("Fresh retry refused"), "{message}");
-    assert!(message.contains("project binding changed"), "{message}");
+    assert!(message.starts_with("Fresh retry needs"), "{message}");
+    assert!(message.contains("changed binding"), "{message}");
+    assert!(message.contains("oversized retry patch"), "{message}");
     // A quarantine is refused the same way.
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor)
