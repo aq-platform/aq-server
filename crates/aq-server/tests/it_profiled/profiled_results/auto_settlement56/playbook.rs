@@ -316,14 +316,16 @@ async fn a_replacement_of_an_attempt_a_recorded_retry_released_is_not_held_actor
             .bind(attempt).bind(prior).bind(before).execute(&mut *tx).await.unwrap();
     }
     sqlx::query(
-        "UPDATE intelligence_decisions d SET decision=jsonb_set(d.decision,'{inputs,replacement}',
-           jsonb_build_object('predecessor_attempt_id',$2::text))
+        "UPDATE intelligence_decisions d SET decision=d.decision||jsonb_build_object('inputs',
+           COALESCE(d.decision->'inputs','{}')||jsonb_build_object('replacement',
+             jsonb_build_object('predecessor_attempt_id',$2::text)))
          FROM profiled_launches l WHERE l.attempt_id=$1 AND d.decision_id=l.decision_id",
     )
     .bind(attempt)
     .bind(released)
     .execute(&mut *tx)
     .await
+    .map(|done| assert_eq!(done.rows_affected(), 1))
     .unwrap();
     // The retry's receipt: its intent names the released attempt.
     let operation = Uuid::new_v4();
