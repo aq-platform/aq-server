@@ -2,6 +2,7 @@ use super::catalog::{HEAD_IN_MAIN, RETAINED_PATCH};
 use super::*;
 
 mod pickup;
+mod terminal;
 
 const MIN: u64 = 60_000;
 const T0: u64 = 1_796_000_000_000;
@@ -127,6 +128,7 @@ fn incident(now: u64) -> Observation {
         supervised: [SERVER, WORKER].into(),
         grants: all,
         unsettled: BTreeSet::new(),
+        terminal: BTreeSet::new(),
     }
 }
 
@@ -547,6 +549,7 @@ fn deployment(global_may_deploy: bool) -> Observation {
         supervised: [SERVER, WORKER].into(),
         grants,
         unsettled: BTreeSet::new(),
+        terminal: BTreeSet::new(),
     }
 }
 
