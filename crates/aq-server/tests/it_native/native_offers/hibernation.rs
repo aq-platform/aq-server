@@ -626,21 +626,7 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert!(p.holds_task(p.predecessor).await);
     assert_eq!(p.question().await["state"], "pending");
     if wait_deadline_reached {
-        let readiness = super::holds::work(&p.c, p.task()).await;
-        assert_eq!(readiness["state"], "held", "{readiness}");
-        let reasons = readiness["reasons"].as_array().unwrap();
-        assert!(
-            reasons.iter().any(|reason| {
-                reason["code"] == "owner_question_pending"
-                    && reason["decision_id"] == json!(p.decision_id)
-            }),
-            "{readiness}"
-        );
-        assert!(
-            reasons
-                .iter()
-                .all(|reason| reason["code"] != "replacement_facts_ready")
-        );
+        verify_question_readiness(&p, p.decision_id).await;
         #[cfg(feature = "supervisor_full_access")]
         verify_supervisor_retry_refused(&mut p).await;
     } else {
@@ -687,6 +673,45 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert!(release.task_claim_held, "claim stays until the handoff");
     assert_eq!(release.handoff_attempt_id, None);
 
+    if wait_deadline_reached {
+        // A second task asks for signoff on the parked task's recorded result.
+        // The parked task's own question has already been answered.
+        let decision = seed_checkpoint_question(&p, report.report_id).await;
+        let (status, body) = native_offer::poll(&p.c).await;
+        assert_eq!(status, 200, "{body}");
+        native_offer::assembled(&p.c).await;
+        assert_eq!(
+            p.attempts().await,
+            vec![p.predecessor],
+            "pending checkpoint question {decision}"
+        );
+        assert!(p.holds_task(p.predecessor).await);
+        verify_question_readiness(&p, decision).await;
+        let project = p.c.env.lineage.project_id;
+        let pending_fingerprint =
+            aq_machine_control::hold_memo::fingerprint(p.pool(), p.task(), project)
+                .await
+                .expect("readable hold fingerprint");
+
+        let operation = Uuid::new_v4();
+        let answer = json!({"operation_id":operation,"params":{"operation_id":operation,
+            "decision_id":decision,"expected_revision":"1","answer":"Proceed with the recorded result"}});
+        let (status, body) = command(&p.c, "question.answer", answer.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+        let (replay_status, replay) = command(&p.c, "question.answer", answer).await;
+        assert_eq!(
+            (replay_status, replay["data"].clone()),
+            (status, body["data"].clone())
+        );
+        // Keep the poll clock fixed. The answer must clear even a memoized hold.
+        let answered_fingerprint =
+            aq_machine_control::hold_memo::fingerprint(p.pool(), p.task(), project)
+                .await
+                .expect("readable hold fingerprint");
+        assert_ne!(pending_fingerprint, answered_fingerprint);
+    }
+
     // Criterion 1: the next native poll hands the claim to one successor.
     let (status, body) = offered(&p.c).await;
     assert_eq!(status, 200, "{body}");
@@ -697,7 +722,8 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert!(!p.holds_task(p.predecessor).await);
     assert!(p.holds_task(next).await);
     assert_eq!(p.release().await.handoff_attempt_id, Some(next));
-    // Criterion 3: a replayed poll redelivers the same single successor.
+    // A fresh poll redelivers the same single successor.
+    p.c.request.operation_id = Uuid::new_v4();
     let (status, again) = offered(&p.c).await;
     assert_eq!(status, 200, "{again}");
     assert_eq!(
@@ -790,6 +816,61 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert_eq!(shown["state"], "answered");
     assert_eq!(shown["answer"], "Use the disposable schema");
     assert_eq!(preserved(p.pool(), report.report_id).await, before);
+}
+
+async fn verify_question_readiness(p: &Parked, decision: Uuid) {
+    let readiness = super::holds::work(&p.c, p.task()).await;
+    assert_eq!(readiness["state"], "held", "{readiness}");
+    let reasons = readiness["reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|reason| {
+            reason["code"] == "owner_question_pending" && reason["decision_id"] == json!(decision)
+        }),
+        "{readiness}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|reason| reason["code"] != "replacement_facts_ready"),
+        "{readiness}"
+    );
+}
+
+/// Seed a retained checkpoint question from a separate, ended asking task.
+async fn seed_checkpoint_question(p: &Parked, report: Uuid) -> Uuid {
+    sqlx::query_scalar(
+        "WITH asking AS (
+            INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state)
+            VALUES(gen_random_uuid(),$1,$2,gen_random_uuid(),gen_random_uuid(),false,'{}')
+            RETURNING attempt_id,task_id,session_id
+         ), question AS (
+            INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,
+                workspace_id,task_id,session,attempt_generation,question,question_digest,
+                subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms)
+            SELECT gen_random_uuid(),a.attempt_id,gen_random_uuid(),q.node_id,q.project_id,
+                q.workspace_id,a.task_id,q.session,q.attempt_generation,q.question,q.question_digest,
+                q.subject_revision,1,'pending',q.expires_at_ms,gen_random_uuid(),q.created_at_ms
+            FROM asking a CROSS JOIN question_decisions q WHERE q.decision_id=$3
+            RETURNING decision_id,attempt_id,node_id,project_id,workspace_id,task_id
+         ), mailbox_binding AS (
+            INSERT INTO agent_launch_bindings(attempt_id,node_id,binding,profile,context,revoked)
+            SELECT q.attempt_id,q.node_id,jsonb_build_object('attempt_id',q.attempt_id,
+                'task_id',q.task_id,'project_id',q.project_id,'workspace_id',q.workspace_id,
+                'session_id',a.session_id,'generation',1),'{}','{}',true
+            FROM question q JOIN asking a USING(attempt_id)
+         )
+         INSERT INTO question_checkpoints(decision_id,report_id,report_revision,signoff)
+         SELECT q.decision_id,r.report_id,r.report_revision,'explicit'
+         FROM question q CROSS JOIN result_revision_pins r WHERE r.report_id=$4
+         RETURNING decision_id",
+    )
+    .bind(p.c.second_task)
+    .bind(p.node())
+    .bind(p.decision_id)
+    .bind(report)
+    .fetch_one(p.pool())
+    .await
+    .unwrap()
 }
 
 #[cfg(feature = "supervisor_full_access")]

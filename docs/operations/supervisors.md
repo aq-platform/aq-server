@@ -664,10 +664,11 @@ row.
   automatic delivery can use `result.delivery.ancestry` with existing passing
   CI evidence for the exact synced main commit. A definitively unpublished
   result can use `task.retry` with `fresh=true`. An exact terminal rejection
-  of a Git-granted publication can use ordinary `task.retry`. Both forms of
-  `task.retry` refuse with `owner_question_pending` while the task has an
-  unanswered owner question. The `task.work` reason names the decision to
-  answer. When a Git-granted result was merged outside AQ,
+  of a Git-granted publication can use ordinary `task.retry`. AQ holds automatic
+  replacement while an owner question on the task or on one of its pinned
+  checkpoint results is unanswered. Both forms of `task.retry` refuse with
+  `owner_question_pending` during that hold. The `task.work` reason names the
+  decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
   A running or queued publication returns `publication_in_flight`.

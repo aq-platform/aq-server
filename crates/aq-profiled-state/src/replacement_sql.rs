@@ -111,6 +111,7 @@ pub const AUTO_SETTLEMENT_FORMAT: u32 = 59;
 /// First `state_format_version` carrying `stall_quarantines` (migration 81, H3).
 pub const STALL_QUARANTINE_FORMAT: u32 = 81;
 const QUESTION_FORMAT: u32 = 92;
+const QUESTION_CHECKPOINT_FORMAT: u32 = 224;
 pub const OWNER_QUESTION_PENDING: &str = "owner_question_pending";
 async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control::Error> {
     let version: String =
@@ -122,28 +123,44 @@ async fn format(conn: &mut sqlx::PgConnection) -> Result<u32, aq_machine_control
         .map_err(|_| aq_machine_control::Error::Invalid("format"))
 }
 
-/// An unanswered question for the task, including questions whose waits have ended.
+/// An unanswered question on the task or on one of its pinned checkpoint results,
+/// including questions whose waits have ended.
 /// Admission uses the task-wide claim key. Work reads also fence the project and workspace.
 pub async fn pending_owner_question(
     conn: &mut sqlx::PgConnection,
     task: uuid::Uuid,
     scope: Option<(uuid::Uuid, uuid::Uuid)>,
 ) -> Result<Option<uuid::Uuid>, aq_machine_control::Error> {
-    if format(conn).await? < QUESTION_FORMAT {
+    let version = format(conn).await?;
+    if version < QUESTION_FORMAT {
         return Ok(None);
     }
+    let checkpoint = if version >= QUESTION_CHECKPOINT_FORMAT {
+        "UNION ALL
+         SELECT q.decision_id,q.created_at_ms,q.project_id,q.workspace_id
+         FROM question_checkpoints c JOIN result_revision_pins p USING(report_id,report_revision)
+         JOIN question_decisions q USING(decision_id)
+         WHERE p.task_id=$1 AND p.project_id=q.project_id AND q.state='pending'"
+    } else {
+        ""
+    };
     let (project, workspace) = scope.unzip();
-    Ok(sqlx::query_scalar(
-        "SELECT q.decision_id FROM execution_attempts a JOIN question_decisions q USING(attempt_id)
-         WHERE a.task_id=$1 AND q.task_id=$1 AND q.state='pending'
-           AND ($2::uuid IS NULL OR (q.project_id=$2 AND q.workspace_id=$3))
-         ORDER BY q.created_at_ms,q.decision_id LIMIT 1",
-    )
-    .bind(task)
-    .bind(project)
-    .bind(workspace)
-    .fetch_optional(conn)
-    .await?)
+    let query = format!(
+        "SELECT decision_id FROM (
+            SELECT q.decision_id,q.created_at_ms,q.project_id,q.workspace_id
+            FROM execution_attempts a JOIN question_decisions q USING(attempt_id)
+            WHERE a.task_id=$1 AND q.task_id=$1 AND q.state='pending'
+            {checkpoint}
+         ) AS pending
+         WHERE ($2::uuid IS NULL OR (project_id=$2 AND workspace_id=$3))
+         ORDER BY created_at_ms,decision_id LIMIT 1",
+    );
+    Ok(sqlx::query_scalar(&query)
+        .bind(task)
+        .bind(project)
+        .bind(workspace)
+        .fetch_optional(conn)
+        .await?)
 }
 /// Whether the H3 stall ladder quarantined this lineage. A store held at an earlier migration
 /// prefix has no quarantine table and so records no quarantine, instead of failing every poll

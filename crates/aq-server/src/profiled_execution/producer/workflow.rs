@@ -447,7 +447,9 @@ impl<'a> PollDiagnostics<'a> {
             if let Some(&reason) = reasons.get(&task)
                 && !matches!(
                     reason,
-                    "task_assembly_contention" | "source_export_in_flight"
+                    "task_assembly_contention"
+                        | "source_export_in_flight"
+                        | replacement::OWNER_QUESTION_PENDING
                 )
             {
                 skip_memo::remember(node, task, reason, at);
