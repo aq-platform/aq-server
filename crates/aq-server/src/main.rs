@@ -84,6 +84,45 @@ enum Command {
     },
     /// Print this binary's canonical release manifest (the bytes that get signed).
     Manifest(Manifest),
+    /// Read-only release preflight for a node's queued observation records:
+    /// predicts, record by record, what delivering them now would do
+    /// (accept, refuse, quarantine and whether recovery can authenticate it)
+    /// without moving the node's cursor. Prints JSON.
+    ObservationPreflight {
+        #[arg(long, env = "AQ_VAULT_DIR")]
+        vault: PathBuf,
+        #[arg(long)]
+        node: uuid::Uuid,
+        /// JSON array of the node's queued sealed records, or `-` for stdin.
+        #[arg(long)]
+        records: PathBuf,
+    },
+    /// Read-only per-sequence reconciliation of a node's observation history
+    /// (accepted, recovered, quarantined, refused, unresolved). Prints JSON.
+    ObservationReconcile {
+        #[arg(long, env = "AQ_VAULT_DIR")]
+        vault: PathBuf,
+        #[arg(long)]
+        node: uuid::Uuid,
+        #[arg(long)]
+        from: u64,
+        #[arg(long)]
+        through: u64,
+    },
+    /// Admits up to `limit` quarantined observation records of a node whose
+    /// source durable server evidence authenticates; the rest stay
+    /// quarantined. Prints JSON.
+    ObservationRecover {
+        #[arg(long, env = "AQ_VAULT_DIR")]
+        vault: PathBuf,
+        #[arg(long)]
+        node: uuid::Uuid,
+        /// Recorded with each admission; choose a new one per run.
+        #[arg(long)]
+        operation_id: uuid::Uuid,
+        #[arg(long, default_value_t = 64)]
+        limit: u32,
+    },
 }
 
 #[derive(clap::Args)]
@@ -145,6 +184,23 @@ async fn main() {
             source,
         } => import_login(vault, &credential, revision, &source).await,
         Command::Manifest(manifest) => manifest.write(),
+        Command::ObservationPreflight {
+            vault,
+            node,
+            records,
+        } => observation(vault, Observation::Preflight(node, records)).await,
+        Command::ObservationReconcile {
+            vault,
+            node,
+            from,
+            through,
+        } => observation(vault, Observation::Reconcile(node, from, through)).await,
+        Command::ObservationRecover {
+            vault,
+            node,
+            operation_id,
+            limit,
+        } => observation(vault, Observation::Recover(node, operation_id, limit)).await,
     };
     if let Err(e) = result {
         eprintln!("aq-server: {e:#}");
@@ -228,6 +284,73 @@ async fn owner_state(
     Ok((state, owner))
 }
 
+enum Observation {
+    Preflight(uuid::Uuid, PathBuf),
+    Reconcile(uuid::Uuid, u64, u64),
+    Recover(uuid::Uuid, uuid::Uuid, u32),
+}
+
+/// The observation quarantine's operator commands (`observations::quarantine`).
+async fn observation(vault: PathBuf, command: Observation) -> anyhow::Result<()> {
+    use aq_server::observations::quarantine;
+    let records = match &command {
+        Observation::Preflight(_, path) => Some(read_records(path)?),
+        _ => None,
+    };
+    // The reads run before a release too: they never migrate or write.
+    let read_only = !matches!(command, Observation::Recover(..));
+    let (config, store) = connect_as(&vault, read_only).await?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let state = aq_server::build_state(config, store, http).await?;
+    let fail = |e: aq_server::observations::Error| anyhow::anyhow!("{e}");
+    let out = match command {
+        Observation::Preflight(node, _) => {
+            let records = records.unwrap_or_default();
+            serde_json::to_value(
+                quarantine::preflight(&state, node, &records)
+                    .await
+                    .map_err(fail)?,
+            )?
+        }
+        Observation::Reconcile(node, from, through) => serde_json::to_value(
+            quarantine::reconcile(&state, node, from, through)
+                .await
+                .map_err(fail)?,
+        )?,
+        Observation::Recover(node, operation, limit) => serde_json::to_value(
+            quarantine::recover(&state, node, operation, limit)
+                .await
+                .map_err(fail)?,
+        )?,
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Queued records are larger than a request: at most the preflight's bound of
+/// records at the protocol's event size.
+fn read_records(
+    path: &std::path::Path,
+) -> anyhow::Result<Vec<aq_accounting::wire::ObservationRecord>> {
+    use std::io::Read;
+    let bound = (aq_server::observations::quarantine::MAX_PREFLIGHT * 100 * 1024) as u64;
+    let mut body = Vec::new();
+    if path == std::path::Path::new("-") {
+        std::io::stdin().take(bound + 1).read_to_end(&mut body)?;
+    } else {
+        std::fs::File::open(path)
+            .context("cannot open the records file")?
+            .take(bound + 1)
+            .read_to_end(&mut body)?;
+    }
+    if body.len() as u64 > bound {
+        bail!("records file exceeds {bound} bytes");
+    }
+    serde_json::from_slice(&body).context("records must be a JSON array of sealed records")
+}
+
 async fn import_login(
     vault: PathBuf,
     credential: &str,
@@ -251,6 +374,14 @@ async fn import_login(
 }
 
 async fn connect(vault: &std::path::Path) -> anyhow::Result<(aq_server::config::Config, Store)> {
+    connect_as(vault, false).await
+}
+
+/// `read_only`: connect without migrating, in read-only sessions.
+async fn connect_as(
+    vault: &std::path::Path,
+    read_only: bool,
+) -> anyhow::Result<(aq_server::config::Config, Store)> {
     let config = aq_server::config::load(vault)?;
     aq_machine_control::limits::configure(config.workers.limits);
     // Checked before touching the database so a misconfigured production
@@ -268,9 +399,12 @@ async fn connect(vault: &std::path::Path) -> anyhow::Result<(aq_server::config::
         "connecting to database"
     );
     // sqlx connection errors do not include the password.
-    let store = Store::connect_with(opts)
-        .await
-        .context("cannot connect to the database")?;
+    let store = if read_only {
+        Store::connect_read_only(opts).await
+    } else {
+        Store::connect_with(opts).await
+    }
+    .context("cannot connect to the database")?;
     Ok((config, store))
 }
 

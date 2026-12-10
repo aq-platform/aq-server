@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 mod cumulative;
+mod quarantine;
 fn text(s: &str) -> Text {
     Text::new(s).unwrap()
 }
@@ -1477,7 +1478,11 @@ mod accounting {
             },
         }
     }
-    fn install(f: &mut Fixture, kind: aq_selection::CredentialKind, cards: Vec<RateCardRevision>) {
+    pub(super) fn install(
+        f: &mut Fixture,
+        kind: aq_selection::CredentialKind,
+        cards: Vec<RateCardRevision>,
+    ) {
         let choice = &f.selection.choice;
         let accounting = AccountingCatalog {
             sources: vec![SourcePolicy {
