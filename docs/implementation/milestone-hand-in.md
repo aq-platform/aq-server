@@ -105,3 +105,72 @@ Clippy on the final source:
 Reviewed the retained patch and integrated source, including migration boundaries,
 command/schema additions, media attachment, Settings and both skill changes.
 No Cargo target directory or generated Python caches remain in the worktree.
+
+## Required-check repair (2026-12-10)
+
+The retained implementation authored delivery `work.read` as version 2.12.0,
+adding `milestone_handin_complete`, but the host's exact-contract admission
+only accepted delivery reads through 2.9.0. Delivery artifacts therefore failed
+admission, including fixtures used by environment and result-fact tests.
+The repair admits the exact milestone contract on delivery namespaces while
+preserving historical catalog fingerprints and rejection of other contracts.
+The delivery integration assertions now expect the milestone contract, and
+check that all other commands and events remain unchanged.
+
+This checkout has neither Git metadata nor `/aq/main`. PostgreSQL executables,
+`DATABASE_URL`, Cargo nextest and Python `jsonschema` are unavailable. No Git
+publication, queue operation or installation Settings edit was attempted.
+The delivery-document change described above remains an installation action.
+
+Checks run for this repair (all Rust commands export
+`CARGO_TARGET_DIR=/tmp/aq-target`):
+
+- `python3 scripts/migration_catalog.py`: exit 0, format 261.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py`: exit 0,
+  2 tests passed.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`:
+  exit 0, 7 tests passed.
+- `python3 scripts/renumber-migrations.py --check`: exit 2; no Git repository
+  or `origin/main` is present.
+- `python3 scripts/build-budget.py`: exit 0; 74 integration binaries,
+  139803 aq-server library lines; ceilings only, no main comparison.
+- `python3 protocol/commands/v1/check.py`: exit 1, missing `jsonschema`.
+- `cargo nextest --version`: unavailable, nextest is not installed; focused
+  Rust tests use libtest instead.
+- Baseline `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_environments::host12_is_catalog_2_5_0_and_serves_the_delivery_record -- --exact`:
+  exit 101, 1 failed; stale assertion expected 2.9.0 but authored read is 2.12.0.
+- `cargo fmt --all --check`: exit 0.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_10_0 -- --exact`:
+  exit 0 but selected zero tests; this invocation is not validation evidence.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::host10_accepts_the_delivery_records_catalogs_2_6_0_to_2_10_0 -- --exact`:
+  exit 0, 1 passed; includes milestone-contract admission, historical contracts,
+  Host9 rejection and altered-contract rejection.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_environments::host12_is_catalog_2_5_0_and_serves_the_delivery_record -- --exact`:
+  exit 0, 1 passed; Host12 admits the milestone delivery record while retaining
+  its pinned catalog fingerprint.
+- `cargo test -p aq-server --locked --features project_environments --test it_profiled profiled_results::results_feedback::milestones::`:
+  exit 101; 3 passed (attempt/text scoping, file validation, conditional
+  executive startup); the PNG/MP4 hand-in test failed at fixture setup because
+  `DATABASE_URL` is unset. This does not verify criteria 1–2 against PostgreSQL.
+- `cargo test -p aq-server --locked --features project_environments --test it_server commands:: -- --skip settings_commands::`:
+  exit 0, 11 passed, including both milestone commands' scoped routes.
+- `cargo test -p aq-playbook-domain --lib --locked --features project_environments host10::`:
+  exit 0, 14 passed.
+- `cargo test -p aq-playbook-authoring --lib --locked --features project_environments builtin::`:
+  exit 0, 12 passed, including the milestone hand-in fact and environment
+  delivery authoring.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`:
+  exit 0, no warnings.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`:
+  exit 0, no warnings.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`:
+  exit 0, no warnings.
+
+Final review: the repair changes host contract admission, three existing
+integration-test files and this evidence note. No migration, budget, command
+surface, skill or installation Settings file was changed by this repair;
+the retained implementation already contains those task additions. All 42
+focused Rust cases that do not need a database passed. The PostgreSQL hand-in
+case failed at fixture setup; database feature suites, HTTP authorization,
+Docker/Graph integration, CodeScene and merge-group CI were not verified here.
+The external delivery-document rule still needs applying by the installation.
