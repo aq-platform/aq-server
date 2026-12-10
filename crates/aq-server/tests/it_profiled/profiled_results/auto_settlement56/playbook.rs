@@ -416,6 +416,8 @@ async fn work_return_reworks_the_result_once_and_leaves_the_claim_to_the_replace
 mod enrollment;
 #[path = "playbook/owner_retry.rs"]
 mod owner_retry;
+#[path = "playbook/recovery_lineage.rs"]
+mod recovery_lineage;
 #[path = "playbook/result_facts.rs"]
 mod result_facts;
 pub(super) use result_facts::work_reasons;
