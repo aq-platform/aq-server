@@ -3521,7 +3521,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a745bd9cddc618b94ce7db5135e15703ba43c0485b503dc52e9afbba14a445da",
+          "params_digest": "sha256:1a4f95049aed2a40b979751581b04e4727b429ebf856ed4e52fbf68cb84eb2e2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -3531,6 +3531,11 @@
                 "type": "integer"
               },
               "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Optional: your ID for this edit; repeating it answers as the first did",
+                "format": "uuid",
                 "type": "string"
               },
               "source_id": {

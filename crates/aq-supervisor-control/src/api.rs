@@ -84,7 +84,7 @@ pub async fn resolve_stored(
     }))
 }
 
-async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
+pub(crate) async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
     Ok(aq_manual_sessions::intelligence::choices(pool)
         .await?
         .into_iter()
@@ -94,7 +94,7 @@ async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
 
 /// What a control stores of a choice: the level and the candidate, and no
 /// snapshot. It is resolved against the active snapshot when read or started.
-fn stored(mut choice: Value) -> Value {
+pub(crate) fn stored(mut choice: Value) -> Value {
     if let Some(fields) = choice.as_object_mut() {
         fields.remove("snapshot_digest");
     }
@@ -186,12 +186,7 @@ async fn control(
             "Supervisor settings changed; refresh before retrying",
         ));
     }
-    // `project.delete` stopped the supervisor of a deleted project for good.
-    let deleted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_supervisor_conversations p JOIN project_execution_bindings b USING(project_id) WHERE p.conversation_id=$1 AND to_jsonb(b)->>'deleted' IS NOT NULL)")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if v.enabled && deleted {
+    if v.enabled && deleted_project(&mut tx, id).await? {
         return Err(conflict("The supervisor's project is deleted"));
     }
     let profile = resolve_control_profile(&s.pool, &v, &current).await?;
@@ -200,21 +195,78 @@ async fn control(
     }
     let at = chrono::Utc::now().timestamp_millis();
     let receipt = json!({"operation_id":v.operation_id,"conversation_id":id,"revision":v.expected_revision+1,"enabled":v.enabled,"profile":profile});
-    let approved: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE id=$1 AND role='owner' FOR SHARE")
-            .bind(actor)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if approved.is_none() {
+    if !owner_approves(&mut tx, actor).await? {
         return Err(Error(
             StatusCode::FORBIDDEN,
             "Current owner authorization is required",
         ));
     }
-    sqlx::query("UPDATE supervisor_controls SET enabled=$2,revision=$3,profile=$4,approved_by=$5,updated_at_ms=$6 WHERE conversation_id=$1").bind(id).bind(v.enabled).bind((v.expected_revision+1)as i64).bind(if profile.is_null(){None}else{Some(profile)}).bind(actor).bind(at).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms) VALUES($1,$2,$3,$4,$5)").bind(v.operation_id).bind(actor).bind(request).bind(&receipt).bind(at).execute(&mut *tx).await?;
+    let change = ControlChange {
+        id,
+        enabled: v.enabled,
+        revision: v.expected_revision as i64 + 1,
+        profile: &profile,
+        actor,
+        operation_id: v.operation_id,
+        request: &request,
+        receipt: &receipt,
+        at_ms: at,
+    };
+    store_control(&mut tx, change).await?;
     tx.commit().await?;
     Ok(Json(receipt))
+}
+
+/// `project.delete` stopped the supervisor of a deleted project for good.
+pub(crate) async fn deleted_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_supervisor_conversations p JOIN project_execution_bindings b USING(project_id) WHERE p.conversation_id=$1 AND to_jsonb(b)->>'deleted' IS NOT NULL)")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+}
+
+/// Whether `actor` is an owner now; the share lock holds that until commit.
+pub(crate) async fn owner_approves(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: Uuid,
+) -> sqlx::Result<bool> {
+    let approved: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE id=$1 AND role='owner' FOR SHARE")
+            .bind(actor)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(approved.is_some())
+}
+
+/// One applied control change and its receipt row.
+pub(crate) struct ControlChange<'a> {
+    pub id: Uuid,
+    pub enabled: bool,
+    pub revision: i64,
+    pub profile: &'a Value,
+    /// The approving owner.
+    pub actor: Uuid,
+    pub operation_id: Uuid,
+    pub request: &'a Value,
+    pub receipt: &'a Value,
+    pub at_ms: i64,
+}
+
+pub(crate) async fn store_control(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    change: ControlChange<'_>,
+) -> sqlx::Result<()> {
+    let profile = (!change.profile.is_null()).then_some(change.profile);
+    sqlx::query("UPDATE supervisor_controls SET enabled=$2,revision=$3,profile=$4,approved_by=$5,updated_at_ms=$6 WHERE conversation_id=$1")
+        .bind(change.id).bind(change.enabled).bind(change.revision).bind(profile)
+        .bind(change.actor).bind(change.at_ms).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms) VALUES($1,$2,$3,$4,$5)")
+        .bind(change.operation_id).bind(change.actor).bind(change.request).bind(change.receipt)
+        .bind(change.at_ms).execute(&mut **tx).await?;
+    Ok(())
 }
 pub(crate) async fn replay_control(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
