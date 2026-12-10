@@ -1253,7 +1253,11 @@
           }
         }
       },
-      "summary": "The intelligence profiles (levels): each document with its candidates",
+      "replaced_by": {
+        "command": "settings.list",
+        "key": "global.intelligence.profiles"
+      },
+      "summary": "Deprecated: use settings.list global.intelligence.profiles",
       "target": {
         "rule": "own"
       }
@@ -1560,7 +1564,11 @@
           }
         }
       },
-      "summary": "The recorded result of one internal.settings.set",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.internal_work"
+      },
+      "summary": "Deprecated: use settings.get global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -1631,7 +1639,11 @@
           }
         }
       },
-      "summary": "Choose the Intelligence profile internal work runs on, by default and per purpose",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.internal_work"
+      },
+      "summary": "Deprecated: use settings.set global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -1663,7 +1675,11 @@
           }
         }
       },
-      "summary": "Which Intelligence profile internal work runs on, by default and per purpose",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.internal_work"
+      },
+      "summary": "Deprecated: use settings.get global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -2707,7 +2723,11 @@
           }
         }
       },
-      "summary": "Set a delivery reporting preference (single-PR milestone for target merges), or restore inheritance with a null definition",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "project.<id>.delivery_reporting"
+      },
+      "summary": "Deprecated: use settings.set project.<id>.delivery_reporting",
       "target": {
         "rule": "own"
       }
@@ -2752,7 +2772,11 @@
           }
         }
       },
-      "summary": "Read the project default or work-class delivery reporting preference",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "project.<id>.delivery_reporting"
+      },
+      "summary": "Deprecated: use settings.get project.<id>.delivery_reporting",
       "target": {
         "param": "project_id",
         "rule": "project"
@@ -4791,7 +4815,11 @@
           }
         }
       },
-      "summary": "Create a project or replace its binding (repository, profiles, limits, publication)",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "project.<id>.binding"
+      },
+      "summary": "Deprecated: use settings.set project.<id>.binding for edits; project.set still creates at expected_revision 0",
       "target": {
         "rule": "own"
       }
@@ -7275,7 +7303,11 @@
           }
         }
       },
-      "summary": "The routing document: the text the routing playbook is authored from",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.documents.routing"
+      },
+      "summary": "Deprecated: use settings.get global.documents.routing",
       "target": {
         "rule": "own"
       }
@@ -7311,7 +7343,11 @@
           }
         }
       },
-      "summary": "Turn automatic routing on or off (on only while a routing playbook is active)",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.routing.enabled"
+      },
+      "summary": "Deprecated: use settings.set global.routing.enabled",
       "target": {
         "rule": "own"
       }
@@ -7342,7 +7378,11 @@
           }
         }
       },
-      "summary": "Whether automatic routing is on, and the routing playbook source",
+      "replaced_by": {
+        "command": "settings.get",
+        "key": "global.routing.enabled"
+      },
+      "summary": "Deprecated: use settings.get global.routing.enabled",
       "target": {
         "rule": "own"
       }
@@ -7608,7 +7648,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a06259599c9356e25377ce9959415c3cc0ce1d728ae36a8a5720952463ed3532",
+          "params_digest": "sha256:0ae1b053e0bfa04a5a2f01019858b9fb969e8c8ff6f3bb5d02887e3567f39ff2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -7630,7 +7670,7 @@
                 "type": "string"
               },
               "slots": {
-                "maximum": 8,
+                "maximum": 1024,
                 "minimum": 0,
                 "type": "integer"
               }
@@ -7650,7 +7690,11 @@
           }
         }
       },
-      "summary": "Set how many hand-started sessions a worker offers a project",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "project.<id>.manual_slots.<node_id>"
+      },
+      "summary": "Deprecated: use settings.set project.<id>.manual_slots.<node_id>",
       "target": {
         "rule": "own"
       }
@@ -8047,7 +8091,7 @@
         "command": "settings.set",
         "key": "global.authoring_limits"
       },
-      "summary": "Set Settings authoring-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.authoring_limits",
       "target": {
         "rule": "own"
       }
@@ -8098,7 +8142,7 @@
         "command": "settings.get",
         "key": "global.authoring_limits"
       },
-      "summary": "Read Settings authoring-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.authoring_limits",
       "target": {
         "rule": "own"
       }
@@ -8181,7 +8225,7 @@
         "command": "settings.set",
         "key": "global.documents.delivery"
       },
-      "summary": "Set Settings delivery-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.delivery",
       "target": {
         "rule": "own"
       }
@@ -8232,7 +8276,7 @@
         "command": "settings.get",
         "key": "global.documents.delivery"
       },
-      "summary": "Read Settings delivery-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.delivery",
       "target": {
         "rule": "own"
       }
@@ -8315,7 +8359,7 @@
         "command": "settings.set",
         "key": "global.delivery_limits"
       },
-      "summary": "Set Settings delivery-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.delivery_limits",
       "target": {
         "rule": "own"
       }
@@ -8366,7 +8410,7 @@
         "command": "settings.get",
         "key": "global.delivery_limits"
       },
-      "summary": "Read Settings delivery-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.delivery_limits",
       "target": {
         "rule": "own"
       }
@@ -8519,7 +8563,7 @@
         "command": "settings.set",
         "key": "global.documents.global_supervisor"
       },
-      "summary": "Set Settings global-supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.global_supervisor",
       "target": {
         "rule": "own"
       }
@@ -8570,7 +8614,7 @@
         "command": "settings.get",
         "key": "global.documents.global_supervisor"
       },
-      "summary": "Read Settings global-supervisor-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.global_supervisor",
       "target": {
         "rule": "own"
       }
@@ -8753,7 +8797,7 @@
         "command": "settings.set",
         "key": "global.node_limits"
       },
-      "summary": "Set Settings node-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.node_limits",
       "target": {
         "rule": "own"
       }
@@ -8804,7 +8848,7 @@
         "command": "settings.get",
         "key": "global.node_limits"
       },
-      "summary": "Read Settings node-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.node_limits",
       "target": {
         "rule": "own"
       }
@@ -8887,7 +8931,7 @@
         "command": "settings.set",
         "key": "global.observation_limits"
       },
-      "summary": "Set Settings observation-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.observation_limits",
       "target": {
         "rule": "own"
       }
@@ -8938,7 +8982,7 @@
         "command": "settings.get",
         "key": "global.observation_limits"
       },
-      "summary": "Read Settings observation-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.observation_limits",
       "target": {
         "rule": "own"
       }
@@ -9022,7 +9066,7 @@
         "command": "settings.set",
         "key": "global.store_limits"
       },
-      "summary": "Set Settings profiles/limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.store_limits",
       "target": {
         "rule": "own"
       }
@@ -9074,7 +9118,7 @@
         "command": "settings.get",
         "key": "global.store_limits"
       },
-      "summary": "Read Settings profiles/limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.store_limits",
       "target": {
         "rule": "own"
       }
@@ -9157,7 +9201,7 @@
         "command": "settings.set",
         "key": "global.documents.routing"
       },
-      "summary": "Set Settings routing-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.routing",
       "target": {
         "rule": "own"
       }
@@ -9208,7 +9252,7 @@
         "command": "settings.get",
         "key": "global.documents.routing"
       },
-      "summary": "Read Settings routing-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.routing",
       "target": {
         "rule": "own"
       }
@@ -9291,7 +9335,7 @@
         "command": "settings.set",
         "key": "global.selection_defaults"
       },
-      "summary": "Set Settings selection-defaults at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.selection_defaults",
       "target": {
         "rule": "own"
       }
@@ -9342,7 +9386,7 @@
         "command": "settings.get",
         "key": "global.selection_defaults"
       },
-      "summary": "Read Settings selection-defaults and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.selection_defaults",
       "target": {
         "rule": "own"
       }
@@ -9519,7 +9563,7 @@
         "command": "settings.set",
         "key": "global.source_retention_limits"
       },
-      "summary": "Set Settings source-retention-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.source_retention_limits",
       "target": {
         "rule": "own"
       }
@@ -9570,7 +9614,7 @@
         "command": "settings.get",
         "key": "global.source_retention_limits"
       },
-      "summary": "Read Settings source-retention-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.source_retention_limits",
       "target": {
         "rule": "own"
       }
@@ -9653,7 +9697,7 @@
         "command": "settings.set",
         "key": "global.documents.project_supervisor"
       },
-      "summary": "Set Settings supervisor-document at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.documents.project_supervisor",
       "target": {
         "rule": "own"
       }
@@ -9704,7 +9748,7 @@
         "command": "settings.get",
         "key": "global.documents.project_supervisor"
       },
-      "summary": "Read Settings supervisor-document and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.documents.project_supervisor",
       "target": {
         "rule": "own"
       }
@@ -9787,7 +9831,7 @@
         "command": "settings.set",
         "key": "global.supervisor_limits"
       },
-      "summary": "Set Settings supervisor-limits at expected_revision; retry with the same operation_id (owner or global supervisor)",
+      "summary": "Deprecated: use settings.set global.supervisor_limits",
       "target": {
         "rule": "own"
       }
@@ -9838,7 +9882,7 @@
         "command": "settings.get",
         "key": "global.supervisor_limits"
       },
-      "summary": "Read Settings supervisor-limits and its revision (owner or global supervisor)",
+      "summary": "Deprecated: use settings.get global.supervisor_limits",
       "target": {
         "rule": "own"
       }
@@ -10480,7 +10524,11 @@
           }
         }
       },
-      "summary": "Turn a supervisor on or off and choose the profile it runs on",
+      "replaced_by": {
+        "command": "settings.set",
+        "key": "global.supervisors.<id>"
+      },
+      "summary": "Deprecated: use settings.set global.supervisors.<id>",
       "target": {
         "rule": "own"
       }

@@ -1825,3 +1825,58 @@ fn every_legacy_settings_command_names_its_replacement() {
         assert!(registry.get(name).unwrap().replaced_by.is_none());
     }
 }
+
+#[test]
+fn section_nine_legacy_commands_are_deprecated() {
+    let registry = Registry::new(&actions()).unwrap();
+    let mut names: Vec<_> = registry
+        .commands()
+        .iter()
+        .filter(|c| {
+            c.name.starts_with("settings.")
+                && !matches!(c.name, "settings.list" | "settings.get" | "settings.set")
+        })
+        .map(|c| c.name)
+        .collect();
+    names.extend([
+        "intelligence.list",
+        "internal.settings.show",
+        "internal.settings.set",
+        "internal.settings.operation.show",
+        "routing.show",
+        "routing.set",
+        "routing.document.show",
+        "performance.delivery.show",
+        "performance.delivery.set",
+        "supervisor.set",
+        "session.manual.slots.set",
+        "project.set",
+    ]);
+    assert_eq!(names.len(), 36);
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    for name in names {
+        let spec = registry.get(name).unwrap();
+        let replacement = spec.replaced_by.unwrap_or_else(|| panic!("{name}"));
+        assert!(registry.get(replacement.command).is_some(), "{name}");
+        assert!(
+            spec.summary.starts_with(&format!(
+                "Deprecated: use {} {}",
+                replacement.command, replacement.key
+            )),
+            "{name}"
+        );
+        let entry = published["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        assert_eq!(
+            entry["replaced_by"],
+            json!({"command":replacement.command,"key":replacement.key}),
+            "{name}"
+        );
+        assert_eq!(entry["summary"], spec.summary, "{name}");
+    }
+}

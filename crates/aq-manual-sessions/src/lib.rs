@@ -1,5 +1,6 @@
 //! Owner-started persistent sessions. Queue tasks and their authority are separate.
 mod api;
+pub use api::settings::ManualSlots;
 mod attempt;
 mod conversation;
 mod diagnostics;

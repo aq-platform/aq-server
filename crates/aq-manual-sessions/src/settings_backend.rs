@@ -149,7 +149,11 @@ impl Backend for Workers<'_> {
         PATTERNS
     }
 
+<<<<<<< HEAD
     async fn list(&self, pattern: &Pattern) -> Result<Vec<Unit>, Error> {
+=======
+    async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
+>>>>>>> refs/remotes/central/main
         let sql = match pattern.key {
             DEFAULT_SLOTS => "SELECT '', revision FROM node_slot_default",
             MACHINES => {
@@ -162,6 +166,7 @@ impl Backend for Workers<'_> {
             }
         };
         let rows: Vec<(String, i64)> = sqlx::query_as(sql).fetch_all(self.pool).await?;
+<<<<<<< HEAD
         Ok(rows
             .into_iter()
             .map(|(id, revision)| Unit {
@@ -169,6 +174,19 @@ impl Backend for Workers<'_> {
                 revision: revision.to_string(),
             })
             .collect())
+=======
+        if pattern.shape == Shape::Unit {
+            return Ok(rows
+                .into_iter()
+                .map(|(_, revision)| Unit::new(pattern.key.into(), revision))
+                .collect());
+        }
+        let mut units = vec![Unit::collection(pattern.key.into())];
+        units.extend(rows.into_iter().map(|(id, revision)| {
+            Unit::new(format!("{}.{}", pattern.key, encode_segment(&id)), revision)
+        }));
+        Ok(units)
+>>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {
@@ -181,9 +199,13 @@ impl Backend for Workers<'_> {
             .map(|(value, revision)| Read {
                 revision: revision.to_string(),
                 value,
+<<<<<<< HEAD
                 default: None,
                 parsed: None,
                 problem: None,
+=======
+                ..Read::default()
+>>>>>>> refs/remotes/central/main
             }))
     }
 

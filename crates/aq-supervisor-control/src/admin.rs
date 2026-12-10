@@ -1,4 +1,4 @@
-//! Supervisor authority over Intelligence settings and internal runs (spec 0012
+//! Supervisor authority over playbook sources and internal runs (spec 0012
 //! §8). A bearer with the `settings` scope reaches the existing owner handlers
 //! as its approving owner, as the read nest does. The bearer is the authority,
 //! so the nest has no CSRF header; it is mounted only on the machine listener.
@@ -11,27 +11,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-/// The routing switch, the routing document, the level documents, the
-/// source-retention limits and the internal work default and overrides: each
-/// at its own path and below it.
-const DOCUMENTS: [&str; 5] = [
-    "/api/settings/routing",
-    "/api/settings/routing-document",
-    "/api/settings/intelligence-profiles",
-    "/api/settings/internal-work",
-    SOURCE_LIMITS,
-];
-/// The source-retention byte limits: a supervisor that finds the staging cap
-/// exhausted can raise it without the owner editing a file.
-const SOURCE_LIMITS: &str = "/api/settings/source-retention-limits";
-/// Settings a supervisor saves with PUT or removes with DELETE, as the owner
-/// does: the routing document, the level documents and the source-retention
-/// limits.
-const WRITTEN: [&str; 3] = [
-    "/api/settings/routing-document",
-    "/api/settings/intelligence-profiles",
-    SOURCE_LIMITS,
-];
 /// Internal runs: only below it.
 const RUNS: &str = "/api/internal-work/";
 /// Playbook sources (spec 0013 §4.4): the list and each source below it. A
@@ -44,23 +23,18 @@ fn under(path: &str, document: &str) -> bool {
 }
 
 fn forwarded(path: &str) -> bool {
-    path.starts_with(RUNS)
-        || under(path, SOURCES)
-        || DOCUMENTS.iter().any(|document| under(path, document))
+    path.starts_with(RUNS) || under(path, SOURCES)
 }
 
 /// Any other path is 404 before authentication or the inner handler.
-/// A project supervisor is not narrowed: these documents and runs are global.
+/// Playbook-source writes require a global supervisor.
 pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     if !forwarded(request.uri().path()) {
         return Error(StatusCode::NOT_FOUND, "no such route").into_response();
     }
     let allowed = match *request.method() {
         Method::GET | Method::HEAD | Method::POST => true,
-        Method::PUT | Method::DELETE => {
-            let path = request.uri().path();
-            under(path, SOURCES) || WRITTEN.iter().any(|document| under(path, document))
-        }
+        Method::PUT | Method::DELETE => under(request.uri().path(), SOURCES),
         _ => false,
     };
     if !allowed {
@@ -74,6 +48,13 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    let path = request.uri().path();
+    if permit.project.is_some()
+        && under(path, SOURCES)
+        && !matches!(*request.method(), Method::GET | Method::HEAD)
+    {
+        return Error(StatusCode::FORBIDDEN, "Global supervisor required").into_response();
+    }
     request.extensions_mut().insert(permit.owner);
     request.extensions_mut().insert(permit.supervisor);
     let response = next.run(request).await;

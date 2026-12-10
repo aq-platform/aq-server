@@ -3,6 +3,7 @@
 //! in owner-only files) and the checks the server makes of a Codex login.
 //! Routes, leases and authority stay in aq-server
 //! (`profiled_execution::login_refresh`, `manual_agents::session_login`).
+pub mod antigravity;
 pub mod codex;
 pub mod import;
 pub mod opencode_chatgpt_auth;
@@ -276,20 +277,22 @@ pub async fn lease_refusal(
     Ok(codex::stale(login, limit, now_ms))
 }
 
-/// Server-side rule for a node write-back of a Codex login, on the attempt and
-/// the session route alike: `new` must be the lineage's newest login refreshed
-/// ([`codex::refreshed`]). Other providers' logins are not inspected. The
-/// caller holds the lineage lock.
+/// Server-side rule for Codex and Google write-backs on attempt and session
+/// routes: `new` must be the same account refreshed later (last_refresh for
+/// Codex, expiry for Google). Other logins are not inspected. The caller
+/// holds the lineage lock.
 pub async fn refresh_of_head(
     registry: std::sync::Arc<LoadedRegistry>,
     index: usize,
     source: Option<HeadSource>,
     new: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
 ) -> Result<bool, Error> {
-    if registry.credentials[index].provider != codex::PROVIDER {
-        return Ok(true);
-    }
-    check_refresh_of_head(registry, index, source, new, codex::refreshed).await
+    let refreshed: fn(&[u8], &[u8]) -> bool = match registry.credentials[index].provider.as_str() {
+        codex::PROVIDER => codex::refreshed,
+        antigravity::PROVIDER => antigravity::refreshed,
+        _ => return Ok(true),
+    };
+    check_refresh_of_head(registry, index, source, new, refreshed).await
 }
 
 /// Compare a proposed write-back to the protected head while the caller holds

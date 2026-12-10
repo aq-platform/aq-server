@@ -453,6 +453,7 @@ impl Backend for Swarm<'_> {
         SWARM_PATTERNS
     }
 
+<<<<<<< HEAD
     async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
         let conn = &mut *self.pool.acquire().await?;
         let settings = store::settings(conn, false).await.map_err(internal)?;
@@ -460,6 +461,12 @@ impl Backend for Swarm<'_> {
             id: String::new(),
             revision: settings.revision,
         }])
+=======
+    async fn list(&self, pattern: &Pattern, _: Option<uuid::Uuid>) -> Result<Vec<Unit>, Error> {
+        let conn = &mut *self.pool.acquire().await?;
+        let settings = store::settings(conn, false).await.map_err(internal)?;
+        Ok(vec![Unit::new(pattern.key.into(), settings.revision)])
+>>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, _: Member<'_>) -> Result<Option<Read>, Error> {
@@ -468,9 +475,13 @@ impl Backend for Swarm<'_> {
         Ok(Some(Read {
             value: swarm_value(&settings),
             revision: settings.revision,
+<<<<<<< HEAD
             default: None,
             parsed: None,
             problem: None,
+=======
+            ..Read::default()
+>>>>>>> refs/remotes/central/main
         }))
     }
 
@@ -627,6 +638,7 @@ impl Backend for Providers<'_> {
         PROVIDER_PATTERNS
     }
 
+<<<<<<< HEAD
     async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
         let snapshot = providers::read(self.pool, &self.available)
             .await
@@ -635,6 +647,16 @@ impl Backend for Providers<'_> {
             id: String::new(),
             revision: provider_unit(&snapshot).1,
         }])
+=======
+    async fn list(&self, pattern: &Pattern, _: Option<uuid::Uuid>) -> Result<Vec<Unit>, Error> {
+        let snapshot = providers::read(self.pool, &self.available)
+            .await
+            .map_err(internal)?;
+        Ok(vec![Unit::new(
+            pattern.key.into(),
+            provider_unit(&snapshot).1,
+        )])
+>>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, _: Member<'_>) -> Result<Option<Read>, Error> {
@@ -645,9 +667,14 @@ impl Backend for Providers<'_> {
         Ok(Some(Read {
             revision,
             value,
+<<<<<<< HEAD
             default: None,
             parsed: Some(json!({"available": snapshot["available"]})),
             problem: None,
+=======
+            parsed: Some(json!({"available": snapshot["available"]})),
+            ..Read::default()
+>>>>>>> refs/remotes/central/main
         }))
     }
 

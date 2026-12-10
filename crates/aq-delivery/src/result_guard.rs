@@ -24,6 +24,7 @@ pub(crate) async fn owner_draft(
         })
 }
 
+<<<<<<< HEAD
 /// A wait handoff continues the same run. Every other successor needs an
 /// actual owner retry or fresh start of its predecessor. Read launch and
 /// action history so results retained by older servers get the same check.
@@ -37,6 +38,61 @@ pub(crate) async fn owner_draft(
 /// (task 0890c907-cb15-4970-91bc-20261210e032).
 async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
+=======
+/// How one run of a task started, as [`run_start`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunStart {
+    /// No launch record, or the scheduler admitted the task's first attempt.
+    Unattended,
+    /// An owner or supervisor action (retry, fresh start, limit override or
+    /// stopped disposition) released the predecessor before this launch.
+    Authorized,
+    /// Delivery or settlement returned the predecessor's result for rework
+    /// and the replacement started without an action of its own: the run
+    /// carries whatever authorized the predecessor.
+    Recovered(Uuid),
+    /// The predecessor ended with neither an action nor a rework.
+    Actorless,
+}
+
+/// A wait handoff continues the same run. Every other successor needs an
+/// actual owner retry or fresh start of its predecessor, or must be the
+/// automatic recovery of a predecessor whose own lineage had one: delivery's
+/// `work.return` (for example after `checks_failed`) and settlement rework
+/// replace the attempt without an action, and the lineage stays authorized
+/// by the action that started it (task 0890c907-cb15-4970-91bc-20261210e151).
+/// A chain with no owner or supervisor action anywhere is held, including
+/// a recovery of the scheduler's first attempt. Read launch and action
+/// history so results retained by older servers get the same check.
+async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
+    let mut seen = std::collections::HashSet::new();
+    let mut current = attempt;
+    loop {
+        if !seen.insert(current) {
+            // A cycle in the records shows no action that started the chain.
+            return Ok(true);
+        }
+        match run_start(db, task, current).await? {
+            RunStart::Authorized => return Ok(false),
+            // The attempt itself is a first attempt, or has no launch record.
+            RunStart::Unattended => return Ok(current != attempt),
+            RunStart::Actorless => return Ok(true),
+            RunStart::Recovered(predecessor) => current = predecessor,
+        }
+    }
+}
+
+/// How the run containing `attempt` started. Its first attempt is found
+/// through wait handoffs. Its predecessor is the attempt the launch's own
+/// selection decision replaced (`inputs.replacement.predecessor_attempt_id`),
+/// as the owner or supervisor `task.retry` intent names it. Without that
+/// record it is the task's previous launch that was not a never-granted
+/// offer: an offer that expired unclaimed between the retry's release and the
+/// replacement is not what the retry released, and the B4 history skips it
+/// too (task 0890c907-cb15-4970-91bc-20261210e032).
+async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<RunStart> {
+    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
+>>>>>>> refs/remotes/central/main
         "WITH RECURSIVE lineage(attempt_id) AS (
            SELECT $2::uuid
            UNION
@@ -44,8 +100,12 @@ async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            JOIN hibernation_suspensions h ON h.handoff_attempt_id=lineage.attempt_id
            JOIN execution_attempts a ON a.attempt_id=h.predecessor_attempt_id AND a.task_id=$1
          )
+<<<<<<< HEAD
          SELECT NOT COALESCE((
            SELECT pr.attempt_id IS NULL OR EXISTS(
+=======
+         SELECT pr.attempt_id, pr.attempt_id IS NOT NULL AND (EXISTS(
+>>>>>>> refs/remotes/central/main
              SELECT 1 FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
              WHERE i.task_id=$1 AND i.predecessor=pr.attempt_id AND d.kind='task.retry'
                AND i.released_at IS NOT NULL
@@ -60,6 +120,13 @@ async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            ) OR EXISTS(
              SELECT 1 FROM profiled_stopped_dispositions s WHERE s.task_id=$1 AND s.attempt_id=pr.attempt_id
                AND (s.receipt->>'recorded_at_ms')::bigint < l.offer_expires_at_ms
+<<<<<<< HEAD
+=======
+           )), EXISTS(
+             SELECT 1 FROM profiled_auto_settlements s
+             WHERE s.attempt_id=pr.attempt_id AND s.disposition='rework_required'
+               AND s.updated_at_ms < l.offer_expires_at_ms
+>>>>>>> refs/remotes/central/main
            )
            FROM lineage JOIN profiled_launches l USING(attempt_id)
            JOIN execution_attempts a USING(attempt_id)
@@ -77,6 +144,7 @@ async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            ) pr ON TRUE
            WHERE a.task_id=$1 AND NOT EXISTS(
              SELECT 1 FROM hibernation_suspensions h WHERE h.handoff_attempt_id=a.attempt_id
+<<<<<<< HEAD
            )
          ),false)",
     )
@@ -84,6 +152,20 @@ async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
     .bind(attempt)
     .fetch_one(db)
     .await
+=======
+           )",
+    )
+    .bind(task)
+    .bind(attempt)
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        None | Some((None, _, _)) => RunStart::Unattended,
+        Some((Some(_), true, _)) => RunStart::Authorized,
+        Some((Some(predecessor), false, true)) => RunStart::Recovered(predecessor),
+        Some((Some(_), false, false)) => RunStart::Actorless,
+    })
+>>>>>>> refs/remotes/central/main
 }
 
 /// Record a protected hold under the caller's result fence. It remains

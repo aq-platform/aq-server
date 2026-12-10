@@ -6,6 +6,8 @@ publish.workspace = true
 [features]
 research_loops = []
 [dependencies]
+aq-settings = { path = "../aq-settings" }
+async-trait.workspace = true
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
 base64.workspace = true
 aq-swarm-settings = { path = "../aq-swarm-settings" }
@@ -13,8 +15,11 @@ aq-machine-control = { path = "../aq-machine-control" }
 axum = { workspace = true, features = ["ws"] }
 futures-util = "0.3"
 aq-role-settings = { path = "../aq-role-settings" }
+<<<<<<< HEAD
 aq-settings = { path = "../aq-settings" }
 async-trait.workspace = true
+=======
+>>>>>>> refs/remotes/central/main
 tracing.workspace = true
 aq-profiles = { path = "../aq-profiles" }
 aq-project-policy = { path = "../aq-project-policy" }

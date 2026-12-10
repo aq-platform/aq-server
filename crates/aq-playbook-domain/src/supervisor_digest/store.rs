@@ -440,6 +440,7 @@ pub async fn gather(
         worker_slots,
         default_branch_checks,
         active,
+        telemetry_degraded: false,
         failures,
         running,
         holds,
@@ -515,6 +516,7 @@ pub async fn tick<E: Debug>(
     pool: &PgPool,
     now: i64,
     worker_scope: WorkerScope<'_>,
+    telemetry_degraded: bool,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -537,7 +539,8 @@ pub async fn tick<E: Debug>(
             limits: limits.clone(),
             longest_merge_queue_wait_ms: delivery.longest_merge_queue_wait_ms,
         };
-        let sources = gather(pool, now, &limits, worker_scope).await?;
+        let mut sources = gather(pool, now, &limits, worker_scope).await?;
+        sources.telemetry_degraded = telemetry_degraded;
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =

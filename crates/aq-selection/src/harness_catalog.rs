@@ -105,11 +105,13 @@ pub fn validate_antigravity(h: &InstalledHarness) -> Result<(), AntigravityError
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AntigravityRoute {
+    Subscription,
     GeminiApiProxy,
 }
 impl AntigravityRoute {
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, AntigravityError> {
         match (provider, kind) {
+            ("google", CredentialKind::SubscriptionLogin) => Ok(Self::Subscription),
             ("google", CredentialKind::ApiKey) => Ok(Self::GeminiApiProxy),
             _ => Err(AntigravityError::Route),
         }

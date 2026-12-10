@@ -11,6 +11,10 @@ use aq_settings::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
+<<<<<<< HEAD
+=======
+use uuid::Uuid;
+>>>>>>> refs/remotes/central/main
 
 pub const ROUTING_KEY: &str = "global.routing";
 pub const SOURCES_KEY: &str = "global.playbooks.sources";
@@ -113,12 +117,18 @@ impl Backend for Routing<'_> {
         ROUTING
     }
 
+<<<<<<< HEAD
     async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
         let (_, revision) = routing_state(&mut *self.pool.acquire().await?, "").await?;
         Ok(vec![Unit {
             id: String::new(),
             revision: revision.to_string(),
         }])
+=======
+    async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
+        let (_, revision) = routing_state(&mut *self.pool.acquire().await?, "").await?;
+        Ok(vec![Unit::new(pattern.key.into(), revision)])
+>>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, _: Member<'_>) -> Result<Option<Read>, Error> {
@@ -133,6 +143,10 @@ impl Backend for Routing<'_> {
             default: Some(json!({"enabled": false})),
             parsed: Some(json!({"playbook_in_effect": in_effect, "source": builtin::ROUTING})),
             problem: None,
+<<<<<<< HEAD
+=======
+            ..Read::default()
+>>>>>>> refs/remotes/central/main
         }))
     }
 
@@ -294,6 +308,7 @@ impl<S: Server> Backend for Sources<'_, S> {
         SOURCES
     }
 
+<<<<<<< HEAD
     async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
         let records = store::list(self.pool())
             .await
@@ -305,6 +320,20 @@ impl<S: Server> Backend for Sources<'_, S> {
                 revision: record.revision.to_string(),
             })
             .collect())
+=======
+    async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
+        let records = store::list(self.pool())
+            .await
+            .map_err(|e| store_error(SOURCES_KEY, e))?;
+        let mut units = vec![Unit::collection(pattern.key.into())];
+        units.extend(records.into_iter().map(|record| {
+            Unit::new(
+                format!("{}.{}", pattern.key, encode_segment(&record.id)),
+                record.revision,
+            )
+        }));
+        Ok(units)
+>>>>>>> refs/remotes/central/main
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {
@@ -337,6 +366,10 @@ impl<S: Server> Backend for Sources<'_, S> {
             default: None,
             parsed: Some(json!({"active": view["active"], "latest": view["latest"]})),
             problem,
+<<<<<<< HEAD
+=======
+            ..Read::default()
+>>>>>>> refs/remotes/central/main
         }))
     }
 
