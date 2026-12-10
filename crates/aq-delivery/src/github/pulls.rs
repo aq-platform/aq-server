@@ -56,6 +56,8 @@ struct WirePull {
     html_url: String,
     state: String,
     #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
     merged: Option<bool>,
     #[serde(default)]
     merged_at: Option<String>,
@@ -105,7 +107,7 @@ impl WirePull {
         })
     }
     fn mergeability(&self, state: PullRequestState) -> Mergeability {
-        if state != PullRequestState::Open {
+        if state != PullRequestState::Open || self.draft == Some(true) {
             return Mergeability::Blocked;
         }
         match (self.mergeable, self.mergeable_state.as_deref()) {
@@ -241,6 +243,57 @@ impl<'a> Session<'a> {
 
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
+    async fn branch_has_draft(
+        &self,
+        repo: &GitHubRepository,
+        head_branch: &str,
+    ) -> GitHubResult<bool> {
+        let head = short_branch(head_branch)?;
+        let head_filter = format!("{}:{head}", repo.owner);
+        let repository = format!("{}/{}", repo.owner, repo.name);
+        let s = Session::new(self, repo).await?;
+        let per_page = GITHUB_MAX_PER_PAGE.to_string();
+        for page in 1.. {
+            let page = page.to_string();
+            let pulls: Vec<WirePull> = s
+                .call(ApiRequest::new(Method::GET, "/pulls").query(&[
+                    ("state", "open"),
+                    ("head", &head_filter),
+                    ("per_page", &per_page),
+                    ("page", &page),
+                ]))
+                .await?;
+            for pull in &pulls {
+                if pull.head.name != head || pull.state != "open" {
+                    return Err(GitHubApiError::Protocol(
+                        "unexpected task branch pull request".into(),
+                    ));
+                }
+                if pull
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|head| !head.full_name.eq_ignore_ascii_case(&repository))
+                {
+                    continue;
+                }
+                match pull.draft {
+                    Some(true) => return Ok(true),
+                    Some(false) => {}
+                    None => {
+                        return Err(GitHubApiError::Protocol(
+                            "pull request without draft state".into(),
+                        ));
+                    }
+                }
+            }
+            if pulls.len() < GITHUB_MAX_PER_PAGE {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     async fn default_branch_checks(
         &self,
         repo: &GitHubRepository,

@@ -76,7 +76,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request)
+    abandon_inner(state, actor, attempt, request, i64::MIN)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -90,11 +90,64 @@ pub async fn abandon(
         })
 }
 
+/// The reason hold expiry records on the attempts it abandons.
+pub const HOLD_EXPIRED: &str = "hold_expired";
+
+/// No stopped attempt keeps its task for good (owner decision 2026-12-09). An attempt that
+/// stopped at or before `cutoff_ms` and still holds its task with no result, or with a
+/// settlement held since then, is abandoned as the owner would abandon it: its task runs
+/// again on the project's current source. A result a delivery playbook holds is not ended
+/// here (`aq_playbook_domain::delivery_decisions::expire_hold` returns it to an agent).
+/// Returns the tasks released.
+pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>, AppError> {
+    let stopped: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT a.attempt_id FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) \
+         JOIN profiled_stopped_receipts s USING(attempt_id) \
+         WHERE a.holds_task AND h.state->>'status'='finished' AND h.state#>>'{stop,kind}'='stopped' \
+         AND (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint<=$1 \
+         AND (NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=a.attempt_id) \
+           OR EXISTS(SELECT 1 FROM profiled_auto_settlements x WHERE x.attempt_id=a.attempt_id \
+             AND x.disposition='held' AND x.updated_at_ms<=$1)) \
+         ORDER BY a.attempt_id LIMIT 16",
+    )
+    .bind(cutoff_ms)
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(db)?;
+    if stopped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner = state
+        .store
+        .find_user(owner)
+        .await
+        .map_err(|_| AppError::Internal)?
+        .ok_or(AppError::Internal)?;
+    let mut released = Vec::new();
+    for attempt in stopped {
+        let request = Request {
+            operation_id: Uuid::new_v5(&attempt, b"aq.hold-expired.abandon"),
+            reason: HOLD_EXPIRED.into(),
+        };
+        // An attempt abandonment refuses (its result is being settled) stays for the next pass.
+        match abandon_inner(state, &owner, attempt, &request, cutoff_ms).await {
+            Ok(receipt) => released.push(receipt.task_id),
+            Err(error) => {
+                tracing::debug!(%attempt, ?error, "expired stopped attempt not abandoned")
+            }
+        }
+    }
+    Ok(released)
+}
+
 async fn abandon_inner(
     state: &AppState,
     actor: &User,
     attempt: Uuid,
     request: &Request,
+    // A publication whose outcome was still unknown at this time is over: nothing of it can
+    // land any more. `i64::MIN` keeps every unknown publication a refusal.
+    publication_over_ms: i64,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -151,8 +204,8 @@ async fn abandon_inner(
         return Ok(receipt);
     }
     let hot: Value = row.get("state");
-    let unsettled: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM profiled_settlement_evaluations WHERE attempt_id=$1 AND disposition='accepted') AND NOT EXISTS(SELECT 1 FROM profiled_task_completions WHERE attempt_id=$1) AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE attempt_id=$1 AND disposition IN ('prepared','possible','confirmed')) AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$1 AND state='indeterminate')")
-        .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
+    let unsettled: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM profiled_settlement_evaluations WHERE attempt_id=$1 AND disposition='accepted') AND NOT EXISTS(SELECT 1 FROM profiled_task_completions WHERE attempt_id=$1) AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE attempt_id=$1 AND disposition IN ('prepared','possible','confirmed')) AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$1 AND state='indeterminate' AND recorded_at_ms>$2)")
+        .bind(attempt).bind(publication_over_ms).fetch_one(&mut *tx).await.map_err(db)?;
     // A published delivery no longer blocks: a result delivered while its settlement was
     // still held is never settled again, and the owner had no way to release its claim.
     let stop: Option<String> = sqlx::query_scalar("SELECT encode(sha256(receipt_bytes),'hex') FROM profiled_stopped_receipts WHERE attempt_id=$1")
