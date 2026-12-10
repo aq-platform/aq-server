@@ -3163,6 +3163,7 @@ mod delivery {
             github::GitHubResult,
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
+        mod enqueue_guard;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod read_recovery;
         mod retired_pr;
@@ -3197,6 +3198,7 @@ mod delivery {
             publication_transport_lost: Mutex<bool>,
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
+            dependencies_unmet: Mutex<bool>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3509,6 +3511,18 @@ mod delivery {
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
             }
+            async fn merge_readiness(
+                &self,
+                _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                _: &aq_playbook_domain::host10::ResultReady,
+            ) -> Result<aq_playbook_domain::delivery_runs::MergeReadiness> {
+                use aq_playbook_domain::delivery_runs::MergeReadiness;
+                Ok(if *self.0.dependencies_unmet.lock().unwrap() {
+                    MergeReadiness::Held("task_dependencies_unmet")
+                } else {
+                    MergeReadiness::Proceed
+                })
+            }
             async fn replay_publication(
                 &self,
                 _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -3564,6 +3578,7 @@ mod delivery {
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
+                dependencies_unmet: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
