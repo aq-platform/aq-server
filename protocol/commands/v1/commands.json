@@ -13264,6 +13264,130 @@
     {
       "cli": [
         "worker",
+        "receipt-recovery",
+        "request"
+      ],
+      "grant": "enqueue",
+      "kind": "mutation",
+      "name": "worker.receipt_recovery.request",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:938abe9cd1e2ee3d4a2277bc5a321470c6b20d4cf97f5b98f1f34c6a526ab6ff",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "target": {
+                "additionalProperties": false,
+                "properties": {
+                  "boot_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_attempt_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "expected_generation": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "machine_id": {
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "slot": {
+                    "maximum": 1024,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "machine_id",
+                  "node_id",
+                  "boot_id",
+                  "slot",
+                  "expected_attempt_id",
+                  "expected_generation"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "operation_id",
+              "reason",
+              "target"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/receipt-recoveries"
+          }
+        }
+      },
+      "summary": "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "receipt-recovery",
+        "show"
+      ],
+      "grant": "graph.read",
+      "kind": "read",
+      "name": "worker.receipt_recovery.show",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "operation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/receipt-recoveries/{operation_id}"
+          }
+        }
+      },
+      "summary": "Read the verified outcome or blocker for a supervised receipt recovery",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "worker",
         "revoke"
       ],
       "grant": "worker.control",

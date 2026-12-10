@@ -62,6 +62,11 @@ pub trait DeliverySettlement: Send + Sync {
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
     }
+    /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
+    /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
+    async fn release_stopped(&self, _owner: Uuid, _cutoff_ms: i64) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Rotate through admitted decisions, including final receipts for which the
