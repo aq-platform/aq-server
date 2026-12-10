@@ -32,7 +32,9 @@ impl Service {
                 get(operation),
             );
 
-        let routes = routes.merge(crate::global_tools::routes());
+        let routes = routes
+            .merge(crate::global_tools::routes())
+            .merge(crate::panes::routes());
         routes
             .layer(DefaultBodyLimit::max(16384))
             .with_state(self.clone())

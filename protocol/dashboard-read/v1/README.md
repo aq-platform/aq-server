@@ -136,6 +136,11 @@ unexpired node credential bindings for the account's profiles: `unknown` with
 `no_fresh_node_report` when no live node reports one. Nothing here grants placement.
 `/api/workers` rows carry the latest storage report flattened (`disk_*_bytes`,
 `preserved_*`, `storage_used_bps`, `storage_observed_at`), absent when unreported.
+Rows of nodes with an observation ledger carry `observation_quota`: `events` and
+`retained_bytes` (`used`: what admission counts, ended attempts excluded;
+`retained`; `limit` from Settings `observation-limits`), `sources` (`used`, `limit`)
+and `next_release` (`attempt_id`, `events`, `bytes`, `when: "attempt_end"`: the live
+attempt whose end releases the most), `null` when no live attempt holds any.
 
 `swarm.read@1` advertises owner-only GET `/api/v1/swarm` (`swarm.json`); `limit`
 and `cursor` are refused. The read groups worker nodes into machines. Nodes that
