@@ -554,9 +554,9 @@ async fn refused_successor(
             diagnostics.harness_unavailable(task);
         } else {
             let reason = match route_refusal {
+                _ if waiting => "admission_wait",
                 Some(aq_selection::RouteRefusal::ProviderPinned) => "route_provider_pinned",
                 Some(aq_selection::RouteRefusal::AllExcluded) => "route_all_excluded",
-                None if waiting => "admission_wait",
                 None => "route_unserved",
             };
             diagnostics.record(Some(task), reason);
