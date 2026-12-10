@@ -3521,7 +3521,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:a745bd9cddc618b94ce7db5135e15703ba43c0485b503dc52e9afbba14a445da",
+          "params_digest": "sha256:1a4f95049aed2a40b979751581b04e4727b429ebf856ed4e52fbf68cb84eb2e2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -3531,6 +3531,11 @@
                 "type": "integer"
               },
               "markdown": {
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Optional: your ID for this edit; repeating it answers as the first did",
+                "format": "uuid",
                 "type": "string"
               },
               "source_id": {
@@ -5199,7 +5204,7 @@
       "principals": {
         "agent": {
           "body": "params_with_api_version",
-          "params_digest": "sha256:fcb25d3ab446e5c7193294091e74b689b7c5cfe325db3c3fd560268a81ae2e07",
+          "params_digest": "sha256:b4744e2a907490f63cf3406110bec141eada3850e94e46e58c085e0a688cc1f2",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -5234,7 +5239,7 @@
                 "type": "string"
               },
               "options": {
-                "description": "Choices the owner picks from, in display order; omit for a free-text question. IDs are unique; labels are unique ignoring case and surrounding space",
+                "description": "Choices in display order. Omit for default checkpoint actions or an ordinary free-text question. Custom checkpoint choices must declare approve. IDs are unique, and labels are unique ignoring case and surrounding space.",
                 "items": {
                   "additionalProperties": false,
                   "properties": {
@@ -5301,9 +5306,153 @@
             "method": "POST",
             "path": "/v1/agent/questions"
           }
+        },
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "description": "2-10 choices in display order; the owner may also answer in free text",
+                "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "operation_id": {
+                "description": "Retry with the same ID to ask once",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project the decision is about (a project supervisor's own)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "question": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "rationale": {
+                "description": "Why you recommend it, briefly",
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "question",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/owner-questions"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:e382283fe62fd5e14a3093ec41d55eaec883e35b90fa26d4fc825925fd78027f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "choices": {
+                "description": "2-10 choices in display order; the owner may also answer in free text",
+                "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "operation_id": {
+                "description": "Retry with the same ID to ask once",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project the decision is about (a project supervisor's own)",
+                "format": "uuid",
+                "type": "string"
+              },
+              "question": {
+                "description": "The exact decision needed",
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              "rationale": {
+                "description": "Why you recommend it, briefly",
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recommended_choice": {
+                "description": "One of choices",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "description": "The task the decision is about, if any",
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_title": {
+                "description": "Only with task_id",
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "question",
+              "choices",
+              "recommended_choice"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/owner-questions"
+          }
         }
       },
-      "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show",
+      "summary": "Ask the owner a question, free text or one of 2-10 choices, optionally linked to one result revision; wait on it with question.show. A supervisor asks for a project (its own, for a project supervisor) with 2-10 choices and the one it recommends; the answer, a choice or the owner's free text, reaches its inbox",
       "target": {
         "rule": "own"
       }
@@ -6174,7 +6323,7 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:682e4d4e3c1872379cb4756dfa5be5ee2226e5021f7d92837183302ce7aba96d",
+          "params_digest": "sha256:70c03b976b4849134bf3f7542e24b27a57fda9ff6c6df81b56010c67b9ab252c",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -6197,6 +6346,11 @@
                 ]
               },
               "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "description": "Only this task's results, held or unsettled ones included",
                 "format": "uuid",
                 "type": "string"
               }
@@ -6211,7 +6365,7 @@
         },
         "supervisor": {
           "body": "query",
-          "params_digest": "sha256:682e4d4e3c1872379cb4756dfa5be5ee2226e5021f7d92837183302ce7aba96d",
+          "params_digest": "sha256:70c03b976b4849134bf3f7542e24b27a57fda9ff6c6df81b56010c67b9ab252c",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -6234,6 +6388,11 @@
                 ]
               },
               "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "description": "Only this task's results, held or unsettled ones included",
                 "format": "uuid",
                 "type": "string"
               }
@@ -9875,7 +10034,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
+          "params_digest": "sha256:e71c2de4bd868d946e5bcdc36b9d00aed13d146ec3201e3b83093cf707b6ac0b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9897,7 +10056,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision. For a new decision, your stable ID: AQ records it as a question with your choices. Either way the owner answers from Discord buttons, a reply or AQ",
                 "format": "uuid",
                 "type": "string"
               },
@@ -9955,7 +10114,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:d4dd8b278375636aa22bb10719e3473d8a5da9f0ce3aa7b565cfa74f8e6507f3",
+          "params_digest": "sha256:e71c2de4bd868d946e5bcdc36b9d00aed13d146ec3201e3b83093cf707b6ac0b",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9977,7 +10136,7 @@
                 "type": "string"
               },
               "decision_id": {
-                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision: the owner then answers it directly from Discord buttons or a reply. For any other decision, your stable ID; the owner's answer names it",
+                "description": "The decision ID of an open AQ owner question or startup exception, with its current revision. For a new decision, your stable ID: AQ records it as a question with your choices. Either way the owner answers from Discord buttons, a reply or AQ",
                 "format": "uuid",
                 "type": "string"
               },
@@ -10034,7 +10193,7 @@
           }
         }
       },
-      "summary": "Ask the owner for a decision that is theirs: one durable AQ notification, also sent to the project's Discord route, naming the project, the task, the exact decision and revision, your choices and your recommendation. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
+      "summary": "Ask the owner for a decision that is theirs, naming the project, the task, the exact decision and revision, your choices and your recommendation. A decision_id that is no open AQ decision records a question (as question.ask) whose answer reaches your inbox; the owner gets one AQ notification and a Discord prompt with the choices as buttons. A retry with the same decision_id and revision sends nothing new; changed content needs a new revision. The answer reports a missing route; delivery is never approval (global supervisor and owner)",
       "target": {
         "rule": "own"
       }

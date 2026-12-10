@@ -393,6 +393,13 @@ impl DeliveryRuns<'_> {
             else {
                 return Ok(Some(stale_completion(command)));
             };
+            // Task a013e310: a merge whose recorded merge already settled its
+            // result has nothing left to do, whatever its cleanup still waits on.
+            if command == "pull_request.merge"
+                && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+            {
+                return Ok(Some(Completion::new("merged", json!({}))));
+            }
             // The workspace port loads retained owner facts under the common
             // node→attempt lock order. Fence below before exposing any answer.
             let replay = if matches!(

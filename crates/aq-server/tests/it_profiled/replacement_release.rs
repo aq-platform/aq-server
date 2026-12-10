@@ -325,3 +325,102 @@ async fn accepted_predecessor_is_never_released() {
     assert!(holds_task(&pool, attempt).await);
     assert_eq!(releases(&pool, attempt).await, 0);
 }
+
+/// A pending question asked by `attempt` about `task`, in the fixture's project and workspace.
+async fn ask(f: &Fixture, pool: &PgPool, attempt: Uuid, task: Uuid) -> Uuid {
+    let lineage = &f.selection.lineage;
+    sqlx::query_scalar(
+        "INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,
+            workspace_id,task_id,session,attempt_generation,question,question_digest,
+            subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms)
+         VALUES(gen_random_uuid(),$1,gen_random_uuid(),$2,$3,$4,$5,'{}',1,
+            'Keep the recorded checkpoint result?',$6,'1',1,'pending',$7,gen_random_uuid(),$8)
+         RETURNING decision_id",
+    )
+    .bind(attempt)
+    .bind(f.node.node_id)
+    .bind(lineage.project_id)
+    .bind(lineage.workspace_id)
+    .bind(task)
+    .bind("b".repeat(64))
+    .bind((NOW + 3_600_000) as i64)
+    .bind(NOW as i64)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Task 5f607182: a pending owner question on the task blocks the automatic
+/// replacement of its stopped attempt, even with retained source and quiescent
+/// effects, and a release assessed before the question is refused under the
+/// locks. The answer unblocks exactly one release. A pending question of
+/// another task never blocks this one (unchanged replacement behaviour).
+#[tokio::test]
+async fn pending_owner_question_holds_replacement_until_answered() {
+    let f = fixture().await;
+    let task = f.selection.lineage.task_id;
+    let (attempt, pool, mut hot) = granted(&f).await;
+    fail(&pool, attempt, &mut hot).await;
+
+    // Regression: another task's pending question leaves this replacement ready.
+    let other_task = Uuid::new_v4();
+    let other_attempt: Uuid = sqlx::query_scalar(
+        "INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state)
+         VALUES(gen_random_uuid(),$1,$2,gen_random_uuid(),gen_random_uuid(),false,'{}')
+         RETURNING attempt_id",
+    )
+    .bind(other_task)
+    .bind(f.node.node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    ask(&f, &pool, other_attempt, other_task).await;
+    let assessed = replacement_of(replacement::assess_task(&f.state, task, NOW).await.unwrap());
+    assert_eq!(assessed.predecessor, attempt);
+    assert!(assessed.needs_release);
+
+    // The task's own attempt asks the owner after the scheduler assessed it.
+    let decision = ask(&f, &pool, attempt, task).await;
+    assert_eq!(
+        replacement::assess_task(&f.state, task, NOW).await.unwrap(),
+        Assessment::Blocked(replacement::OWNER_QUESTION_PENDING)
+    );
+    for _ in 0..2 {
+        match replacement::release(&f.state, task, &assessed).await {
+            Err(AppError::Conflict(code)) => {
+                assert_eq!(code, replacement::OWNER_QUESTION_PENDING);
+            }
+            other => panic!("expected owner_question_pending, got {other:?}"),
+        }
+    }
+    assert!(holds_task(&pool, attempt).await);
+    assert_eq!(releases(&pool, attempt).await, 0);
+
+    // The owner answers: the next assessment releases the claim once.
+    sqlx::query(
+        "UPDATE question_decisions SET state='answered',answer='Keep it',answered_by=$2,
+            answer_operation_id=gen_random_uuid(),receipt_digest=$3,answered_at_ms=$4,
+            delivery='{\"kind\":\"wait\"}'
+         WHERE decision_id=$1",
+    )
+    .bind(decision)
+    .bind(f.actor)
+    .bind("c".repeat(64))
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let answered = replacement_of(replacement::assess_task(&f.state, task, NOW).await.unwrap());
+    assert_eq!(answered.predecessor, attempt);
+    common::roles::pin_active(&pool, attempt).await;
+    // Repeated wakes replay the same release; it is recorded once.
+    for _ in 0..2 {
+        replacement::release(&f.state, task, &answered)
+            .await
+            .unwrap();
+    }
+    assert!(!holds_task(&pool, attempt).await);
+    assert_eq!(releases(&pool, attempt).await, 1);
+    let after = replacement_of(replacement::assess_task(&f.state, task, NOW).await.unwrap());
+    assert!(!after.needs_release);
+}

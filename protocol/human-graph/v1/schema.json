@@ -1563,6 +1563,9 @@
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
                     },
                     {
+                      "$ref": "#/components/schemas/HumanOwnerQuestionWait"
+                    },
+                    {
                       "$ref": "#/components/schemas/HumanAttemptRecoveryWait"
                     },
                     {
@@ -2432,6 +2435,19 @@
           "role",
           "message"
         ],
+        "additionalProperties": false
+      },
+      "HumanOwnerQuestionWait": {
+        "type": "object",
+        "description": "An unanswered owner question that blocks replacement of the task's attempt.",
+        "properties": {
+          "code": { "const": "owner_question_pending" },
+          "decision_id": { "type": "string", "format": "uuid" },
+          "blocker_owner": { "const": "project_owner" },
+          "wake_condition": { "const": "owner_question_answered" },
+          "message": { "type": "string", "maxLength": 512 }
+        },
+        "required": ["code", "decision_id", "blocker_owner", "wake_condition", "message"],
         "additionalProperties": false
       },
       "HumanOwnerRetryWait": {
