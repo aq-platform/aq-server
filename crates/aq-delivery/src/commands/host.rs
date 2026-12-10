@@ -4,6 +4,7 @@
 //! `delivery_main_heads`) and where a project's work is delivered. The server
 //! keeps only its own operation bookkeeping (the effect row, the operation row
 //! and the completion event). Nothing here decides anything about a result.
+use super::requeue::{QueueRecovery, Recovery};
 use super::{
     Completion, Delivery, DeliveryTarget, FrozenCommand, GitTarget, MergeGuard, MergeObservation,
     PullRequestObserved, Refreshed, Run, SocketGit, Step, TaskOperation, bounded_text,
@@ -441,14 +442,13 @@ async fn with_refresh(
 /// Keeps what a wait did to its refresh: its place in the queue, a new
 /// request (this task's slot) or GitHub's merge commit of it, checked
 /// against its parents.
-async fn record_refresh(
+pub(super) async fn record_refresh(
     db: &mut PgConnection,
-    frozen: FrozenCommand<'_>,
+    result: &str,
     (project, task, target): (Uuid, Uuid, &DeliveryTarget),
     refreshed: &Refreshed,
     now_ms: i64,
 ) -> Result<(), DeliveryError> {
-    let result = frozen.request["result_head"].as_str();
     let repository = target.git.repository_id;
     match refreshed {
         Refreshed::Queued(head) => sqlx::query("INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,refreshes,queued_at_ms,seen_at_ms) VALUES($1,$2,$3,$4,$5,0,$6,$6) \
@@ -611,10 +611,9 @@ pub async fn run_step(
             let with = match task.filter(|_| refreshing) {
                 Some(task) => {
                     // Waits of one repository decide and record their refreshes one at a time.
-                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-                        .bind(format!("aq.delivery.refresh/{}", target.git.repository_id))
-                        .execute(&mut *db)
-                        .await?;
+                    if !lock_refresh(db, target).await? {
+                        return Ok(None);
+                    }
                     Some(with_refresh(db, request, target, task, now_ms).await?)
                 }
                 None => None,
@@ -697,7 +696,10 @@ pub async fn run_step(
                     .await?;
             }
             if let (Some(task), Some(refreshed)) = (task, &run.refreshed) {
-                record_refresh(db, frozen, (project, task, target), refreshed, now_ms).await?;
+                let result = request["result_head"]
+                    .as_str()
+                    .ok_or(DeliveryError::InvalidInput("result_head"))?;
+                record_refresh(db, result, (project, task, target), refreshed, now_ms).await?;
             }
             if let (Some(task), Some(seen)) = (task, &run.observed) {
                 // A wait polls its frozen PR number. If a newer PR replaced it,
@@ -807,11 +809,20 @@ async fn project_paused(pool: &PgPool, project: Uuid) -> Result<bool, DeliveryEr
     .await?)
 }
 
-struct MergeStep<'a> {
-    frozen: FrozenCommand<'a>,
-    project: Uuid,
-    task: Uuid,
-    now_ms: i64,
+async fn lock_refresh(db: &mut PgConnection, target: &DeliveryTarget) -> Result<bool, sqlx::Error> {
+    // Yield to the lock holder so it can still get the connection that
+    // commits its dispatch reservation independently of this step.
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("aq.delivery.refresh/{}", target.git.repository_id))
+        .fetch_one(db)
+        .await
+}
+
+pub(super) struct MergeStep<'a> {
+    pub(super) frozen: FrozenCommand<'a>,
+    pub(super) project: Uuid,
+    pub(super) task: Uuid,
+    pub(super) now_ms: i64,
 }
 struct MergeEvidence<'a> {
     current: &'a Value,
@@ -844,13 +855,19 @@ impl MergeStep<'_> {
         let Some(pr) = request["pull_request"].as_u64() else {
             return Ok(Some(Step::Done(Completion::refused("no_pull_request"))));
         };
+        let number = i64::try_from(pr).map_err(|_| DeliveryError::InvalidInput("number"))?;
+        let current = serde_json::to_value(runtime.target)?;
+        if let Some(target) = runtime.target
+            && !lock_refresh(db, target).await?
+        {
+            return Ok(None);
+        }
         let retained: Option<(Value, String)> = sqlx::query_as(
             "SELECT target,merge_sha FROM delivery_merge_evidence WHERE operation_id=$1",
         )
         .bind(operation)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *db)
         .await?;
-        let current = serde_json::to_value(runtime.target)?;
         let (delivery, target) = match self.runtime(runtime, retained.as_ref(), &current) {
             std::ops::ControlFlow::Continue(pair) => pair,
             std::ops::ControlFlow::Break(step) => return Ok(step),
@@ -862,12 +879,83 @@ impl MergeStep<'_> {
         if retained.is_none() && project_paused(pool, self.project).await? {
             return Ok(Some(Step::Retry("project paused".into())));
         }
-        if retained.is_none()
-            && let std::ops::ControlFlow::Break(step) = self
-                .confirm(pool, db, (delivery, target), (pr, &current))
-                .await?
-        {
-            return Ok(step);
+        let (result, frozen_pin) = self.heads()?;
+        let mut recovery = QueueRecovery {
+            merge: self,
+            delivery,
+            target,
+            number: pr,
+            identity: &current,
+            result,
+            observation: MergeObservation::default(),
+        };
+        let recorded = recovery.load(db).await?;
+        let pin = match &recorded {
+            Some((
+                _,
+                sqlx::types::Json(
+                    Recovery::Refreshed { head, .. } | Recovery::Requeued { head, .. },
+                ),
+            )) => head.as_str(),
+            Some((
+                _,
+                sqlx::types::Json(
+                    Recovery::RetryReady { from, .. }
+                    | Recovery::Retrying { from, .. }
+                    | Recovery::Refreshing { from, .. },
+                ),
+            )) => from.as_str(),
+            _ => frozen_pin,
+        };
+
+        if retained.is_none() {
+            let method = request["method"]
+                .as_str()
+                .ok_or(DeliveryError::InvalidInput("method"))?;
+            let guard = MergeGuard {
+                method: merge_method(method),
+                expected_head: pin,
+                result_head: Some(result),
+                queue: self.frozen.queue_wait(self.now_ms, pin),
+                check_log_bytes: request["check_log_bytes"].as_u64().unwrap_or(0),
+            };
+            let outcome = recovery.advance(pool, guard, recorded.as_ref()).await?;
+            super::work_observation::merge(
+                db,
+                self.frozen,
+                (TaskOperation::new(operation, target, self.task), pin),
+                delivery,
+                &recovery.observation,
+                &outcome,
+                self.now_ms,
+            )
+            .await;
+            let sha = match outcome {
+                super::MergeAttempt::Confirmed(sha) => sha,
+                super::MergeAttempt::Unconfirmed(Step::Done(completion))
+                    if completion.output["reason"] == "head_changed" =>
+                {
+                    return Ok(Some(Step::Done(super::checks::moved_head(
+                        "not_mergeable",
+                        "The PR head changed after the merge was pinned.",
+                    ))));
+                }
+                super::MergeAttempt::Unconfirmed(step) => return Ok(Some(step)),
+                super::MergeAttempt::Enqueued(enqueued_at_ms) => {
+                    self.record_enqueue(pool, (pr, pin), enqueued_at_ms).await?;
+                    return Ok(Some(Step::Retry("enqueued in the merge queue".into())));
+                }
+                _ => return Err(DeliveryError::Protocol),
+            };
+            let evidence = MergeEvidence {
+                number,
+                current: &current,
+                head: result,
+                sha,
+            };
+            if !self.record(pool, target, evidence).await? {
+                return Ok(None);
+            }
         }
 
         if let Err(error) = delivery
@@ -881,7 +969,7 @@ impl MergeStep<'_> {
                 .finish_merge(
                     TaskOperation::new(operation, target, self.task),
                     pr,
-                    self.heads()?,
+                    (result, pin),
                 )
                 .await,
         ))
@@ -921,80 +1009,6 @@ impl MergeStep<'_> {
             });
         };
         Continue((delivery, target))
-    }
-    // A failed confirmation either produces a final/retry step or waits for a concurrent evidence insert.
-    async fn confirm(
-        &self,
-        pool: &PgPool,
-        db: &mut PgConnection,
-        (delivery, target): (&Delivery, &DeliveryTarget),
-        (pr, current): (u64, &Value),
-    ) -> Result<std::ops::ControlFlow<Option<Step>>, DeliveryError> {
-        let request = self.frozen.request;
-        let method = request["method"]
-            .as_str()
-            .ok_or(DeliveryError::InvalidInput("method"))?;
-        let (head, pin) = self.heads()?;
-        let mut observation = MergeObservation::default();
-        let outcome = delivery
-            .merge_on_github(
-                target,
-                (self.frozen.operation, pr),
-                MergeGuard {
-                    method: merge_method(method),
-                    expected_head: pin,
-                    result_head: Some(head),
-                    queue: self.frozen.queue_wait(self.now_ms),
-                    check_log_bytes: request["check_log_bytes"].as_u64().unwrap_or(0),
-                },
-                &mut observation,
-            )
-            .await;
-        super::work_observation::merge(
-            db,
-            self.frozen,
-            TaskOperation::new(self.frozen.operation, target, self.task),
-            delivery,
-            &observation,
-            &outcome,
-            self.now_ms,
-        )
-        .await;
-        let sha = match outcome {
-            super::MergeAttempt::Confirmed(sha) => sha,
-            super::MergeAttempt::Unconfirmed(Step::Done(completion))
-                if completion.output["reason"] == "head_changed" =>
-            {
-                return Ok(std::ops::ControlFlow::Break(Some(Step::Done(
-                    super::checks::moved_head(
-                        "not_mergeable",
-                        "The PR head changed after the merge was pinned.",
-                    ),
-                ))));
-            }
-            super::MergeAttempt::Unconfirmed(step) => {
-                return Ok(std::ops::ControlFlow::Break(Some(step)));
-            }
-            super::MergeAttempt::Enqueued(enqueued_at_ms) => {
-                self.record_enqueue(pool, (pr, pin), enqueued_at_ms).await?;
-                return Ok(std::ops::ControlFlow::Break(Some(Step::Retry(
-                    "enqueued in the merge queue".into(),
-                ))));
-            }
-        };
-        let number = i64::try_from(pr).map_err(|_| DeliveryError::InvalidInput("number"))?;
-        let evidence = MergeEvidence {
-            number,
-            current,
-            head,
-            sha,
-        };
-        let inserted = self.record(pool, target, evidence).await?;
-        Ok(if inserted {
-            std::ops::ControlFlow::Continue(())
-        } else {
-            std::ops::ControlFlow::Break(None)
-        })
     }
     /// Keeps this operation's own enqueue with the operation, so that it
     /// survives a restart: GitHub's enqueue time for the entry at exactly the
