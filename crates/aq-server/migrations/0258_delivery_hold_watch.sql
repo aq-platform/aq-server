@@ -9,4 +9,4 @@ CREATE TABLE delivery_hold_watch (
     last_seen_ms bigint NOT NULL CHECK (last_seen_ms >= watching_since_ms)
 );
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='257' WHERE key='state_format_version';
+UPDATE meta SET value='258' WHERE key='state_format_version';
