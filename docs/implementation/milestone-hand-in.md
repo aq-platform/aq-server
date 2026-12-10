@@ -35,7 +35,78 @@ next delivery playbook with this rule:
 This installation Settings edit is outside this source assignment. Existing
 activated playbooks need reauthoring to consume the added fact.
 
-## Retained-work retry (2026-12-10)
+## Startup attestation retry (2026-12-10)
+
+The retained migration was already numbered 0259 in this checkout. Its media
+guard replacement and removal of the human-only uploader foreign key were not
+reflected in `store/media36.rs`. As a result, startup rejected the migrated
+database as guard-body drift; correcting only that comparison would still
+leave the schema validator requiring the removed foreign key. Both checks now
+follow the 0259 boundary. Older prefixes still require their original guard
+and foreign key; current schemas reject a restored uploader foreign key.
+
+The existing `it_schema` binary now covers upgrade from 258, restart at 259,
+and refusal of the former guard or human-only foreign key. The existing unit
+test checks the expected function bodies across every migration boundary.
+No migration SQL, build budget, command contract or historical result changed
+in this retry.
+
+Disposable SQL verification used PostgreSQL in WebAssembly (`@electric-sql/pglite`,
+installed under `/tmp/aq-pg`, with npm cache under `/tmp/aq-npm-cache`):
+`node /tmp/aq-pg/check-media-upgrade.mjs` passed. It applied all 259 migrations,
+confirmed both validators accept schema 258, reproduced the old validator's
+refusal at 259, verified the new schema/accounting queries and exact installed
+guard body, and checked refusal of a restored uploader FK or former guard.
+This exercises the SQL but does not replace native PostgreSQL integration or
+the Docker smoke jobs.
+
+This checkout has no `.git` or `/aq/main`. The public Git tree API for the
+supplied main commit `881f537d6a984c512377a0d2eff79f91edc6b14e` returned a complete
+inventory ending at 0258. Git blob SHA-1 checks confirmed that all 258 historical
+migration files match that commit exactly; 0259 is the only added migration.
+GitHub's public job metadata confirms
+the reported failures occurred in `scripts/smoke` and `scripts/execution-smoke`;
+the job-log download API returned HTTP 403 (repository admin rights required).
+The startup mismatch above was reproduced locally; the full CI logs and green
+smoke runs remain unverified. No commit, push or PR mutation was performed.
+
+Checks in this retry use `CARGO_TARGET_DIR=/tmp/aq-target` and
+`CARGO_HOME=/tmp/aq-cargo`:
+
+- `cargo build -p aq-server --bin aq-server --locked`: passed (standalone
+  production-feature build, without the test-support feature).
+- `cargo test -p aq-server --lib --locked store::media36::tests::function_bodies_follow_frozen_migration_boundaries -- --exact`:
+  passed, 1 test across every migration boundary, including 259.
+- `cargo test -p aq-server --test it_profiled --locked profiled_results::results_feedback::milestones:: -- --skip milestone_stages_png_mp4_attaches_and_satisfies_evidence`:
+  passed, 3 tests (attempt ownership/text, media validation/Settings, conditional
+  executive startup instructions).
+- `cargo test -p aq-server --test it_server --locked commands:: -- --skip settings_commands::`:
+  passed, 10 tests, including publication and scoped routes for both commands.
+- `cargo test -p aq-server --test it_schema --locked schema36_media::milestone_upgrade_attests_attempt_uploaders_and_refuses_media_guard_drift -- --exact`:
+  compiled, then exit 101 at fixture setup: `DATABASE_URL` is unset. Native
+  upgrade/restart behavior is not claimed as verified by this test.
+- `cargo test -p aq-playbook-authoring --lib --locked builtin::`: passed, 7
+  tests, including the milestone completeness fact contract.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`:
+  passed.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`:
+  passed.
+- `cargo fmt --all --check`: passed after formatting the new test.
+- `python3 scripts/migration_catalog.py`: passed, 259 contiguous migrations.
+- `python3 scripts/test-migration-catalog.py`: passed, 2 tests.
+- `python3 scripts/test-renumber-migrations.py`: passed, 7 tests.
+- `python3 scripts/build-budget.py`: ceilings passed (74 integration binaries;
+  aq-server 138815 lib lines); main ratchet comparison unavailable.
+- `python3 scripts/renumber-migrations.py --check`: exit 2 because the checkout
+  has no Git history; the supplied `/aq/main` copy is also absent.
+
+The database-backed PNG/MP4 attachment/evidence and HTTP attempt-authorization
+tests were not rerun in this retry. Both Docker smoke jobs and CodeScene were
+not run. The external installation delivery-document edit described above
+remains outside this source assignment.
+
+## Earlier retained-work retry (2026-12-10)
 
 The supplied tree retained the implementation below but still named its
 migration `0255_milestone_presentations.sql`, duplicating the established
