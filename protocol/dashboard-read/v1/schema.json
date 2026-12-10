@@ -512,9 +512,12 @@
           ]
         },
         "task_id": {
-          "description": "The task the question is about.",
+          "description": "The task the question is about. Absent for a question about no task,\nsuch as one a supervisor asks about a worker.",
           "format": "uuid",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "text": {
           "description": "The question, as asked.",
@@ -522,7 +525,6 @@
         }
       },
       "required": [
-        "task_id",
         "text",
         "choices"
       ],

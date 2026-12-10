@@ -1,7 +1,7 @@
 use super::{Result, StoreError};
 use sqlx::{Postgres, Transaction};
 
-const PRESENTATION_FORMAT: u32 = 262;
+const PRESENTATION_FORMAT: u32 = 264;
 
 pub(super) async fn media36_storage_guard(
     tx: &mut Transaction<'_, Postgres>,
@@ -16,7 +16,7 @@ fn function_body(name: &str, version: u32) -> Result<&'static str> {
     let migration = include_str!("../../migrations/0036_result_media_owner.sql");
     let clips = include_str!("../../migrations/0075_result_media_clips.sql");
     let rebind = include_str!("../../migrations/0193_result_media_root_fingerprint_v2.sql");
-    let presentations = include_str!("../../migrations/0262_milestone_presentations.sql");
+    let presentations = include_str!("../../migrations/0264_milestone_presentations.sql");
     let replaced = format!("CREATE OR REPLACE FUNCTION {name}()");
     // 0075 replaces the intent guard to admit video clips; 0193 the storage
     // guard to admit a root fingerprint rebind. Presentations admit attempt uploaders.
