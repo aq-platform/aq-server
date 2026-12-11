@@ -353,7 +353,7 @@ fn check_set(
         let checked = (|| {
             save::verify(&child.artifact, &ws.catalog, &child_inputs)?;
             calls.verify_pending_interfaces(&child_inputs.record, &child.artifact)?;
-            save::check_cases(child.artifact, &claim.cases, &child_inputs, config)
+            save::check_cases(child.artifact, &[], &claim.cases, &child_inputs, config)
         })()
         .map_err(|mut refused| {
             refused.owner = format!("Child playbook {}: {}", child.name, refused.owner);
@@ -370,7 +370,10 @@ fn check_set(
     }
     save::verify(&sealed.artifact, &ws.catalog, inputs)?;
     calls.verify_interfaces(&inputs.record, &sealed.artifact)?;
-    let parent = save::check_cases(sealed.artifact, &claim.cases, inputs, config)?;
+    let family: Vec<Artifact> = (children.iter())
+        .map(|c| c.checked.artifact.clone())
+        .collect();
+    let parent = save::check_cases(sealed.artifact, &family, &claim.cases, inputs, config)?;
     Ok(Checked { parent, children })
 }
 
@@ -429,6 +432,9 @@ impl SavedRun {
         })
     }
 }
+
+#[cfg(test)]
+mod split;
 
 #[cfg(test)]
 mod tests {

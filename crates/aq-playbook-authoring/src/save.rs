@@ -9,6 +9,8 @@ use aq_playbooks_simulation::cases::{Case, CaseReport, MAX_CASES, MIN_CASES, run
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod family;
+
 /// Why a save was refused: `owner` is a sentence for the owner, without
 /// identifiers; `detail` is for the log and for whoever debugs the agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,12 +222,29 @@ fn regressed(failed: &[&CaseReport]) -> Refusal {
 /// the new `artifact`, within the total transition budget of each batch.
 /// A batch is padded to the engine's least number of cases with cases of the
 /// run itself, which already passed.
+///
+/// A case that gives no `calls` results and does not pass on the parent alone
+/// is run again on the whole family when the parent has `children`: the
+/// children run for real, and the family must make the host calls the case
+/// lists and end as it says, which is what the case proved. This is what lets
+/// a playbook be split into a parent and children for the first time.
 fn run_dropped(
     artifact: &Artifact,
+    children: &[Artifact],
     dropped: &[Case],
     written: &[Case],
     config: &Config,
 ) -> Result<Vec<CaseReport>, Refusal> {
+    let not_run = |detail: String| {
+        Refusal::new(
+            "The example situations of the previous playbook could not be run again.",
+            detail,
+        )
+    };
+    let family = family::Family {
+        parent: artifact,
+        children,
+    };
     let mut reports = vec![];
     for batch in dropped.chunks(MAX_CASES) {
         let mut cases = batch.to_vec();
@@ -235,13 +254,19 @@ fn run_dropped(
                 .take(MIN_CASES.saturating_sub(batch.len()))
                 .cloned(),
         );
-        let ran = run_cases(artifact, &cases, config.case_transitions).map_err(|e| {
-            Refusal::new(
-                "The example situations of the previous playbook could not be run again.",
-                format!("{e:#}"),
-            )
-        })?;
-        reports.extend(ran.into_iter().take(batch.len()));
+        let ran = run_cases(artifact, &cases, config.case_transitions)
+            .map_err(|e| not_run(format!("{e:#}")))?;
+        let mut left = config.case_transitions;
+        for (case, report) in batch.iter().zip(ran) {
+            if report.passed || children.is_empty() || !case.calls.is_empty() {
+                reports.push(report);
+                continue;
+            }
+            let limit = left.min(aq_playbooks_simulation::cases::MAX_CASE_TRANSITIONS);
+            let (replayed, used) = family::replay(family, case, limit).map_err(not_run)?;
+            left = left.saturating_sub(used);
+            reports.push(replayed);
+        }
     }
     Ok(reports)
 }
@@ -278,11 +303,15 @@ pub(crate) fn check_saved_inner(
         draft::seal(&ws).map_err(|faults| Refusal::new(DOES_NOT_CHECK, first(&faults)))?;
     verify(&artifact, &ws.catalog, inputs)?;
     calls.verify_interfaces(&inputs.record, &artifact)?;
-    check_cases(artifact, cases, inputs, config)
+    check_cases(artifact, &[], cases, inputs, config)
 }
 
+/// Checks `cases` on `artifact`, and the previous artifact's cases the run
+/// did not write again; `children` are the sealed children `artifact` calls
+/// when it is saved as the parent of a family, none otherwise.
 pub(crate) fn check_cases(
     artifact: Artifact,
+    children: &[Artifact],
     cases: &[Case],
     inputs: &Inputs,
     config: &Config,
@@ -324,7 +353,7 @@ pub(crate) fn check_cases(
             ),
         ));
     }
-    let carried = run_dropped(&artifact, &changes.dropped, cases, config)?;
+    let carried = run_dropped(&artifact, children, &changes.dropped, cases, config)?;
     let carried_failed: Vec<&CaseReport> = carried.iter().filter(|r| !r.passed).collect();
     let mut regressed_cases: Vec<&CaseReport> = regressions;
     regressed_cases.extend(carried_failed);
@@ -445,14 +474,14 @@ pub(crate) mod tests {
         found.unwrap().1
     }
 
-    fn cases() -> Vec<Case> {
+    pub(crate) fn cases() -> Vec<Case> {
         (docs::example_files().into_iter())
             .filter(|(path, _)| path.starts_with("notify-when-ready/cases/"))
             .map(|(_, text)| serde_json::from_str(text).unwrap())
             .collect()
     }
 
-    fn inputs() -> Inputs {
+    pub(crate) fn inputs() -> Inputs {
         let record: draft::SourceRecord = serde_json::from_str(example("record.json")).unwrap();
         let capabilities = record.capabilities.clone();
         Inputs {
@@ -480,7 +509,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn draft() -> Value {
+    pub(crate) fn draft() -> Value {
         serde_json::from_str(example("draft.json")).unwrap()
     }
 
