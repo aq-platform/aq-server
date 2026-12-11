@@ -1826,6 +1826,11 @@ async fn offers(
                 let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
                     .await
                     .map_err(export_error)?;
+                // Publish only while the owner lock still fences orphan cleanup:
+                // PostgreSQL ends an owner idle past `OWNER_IDLE`.
+                if let Some((owner, ..)) = export_owner.as_mut() {
+                    source_exports::orphans::confirm_owner(owner).await?;
+                }
                 // A definitive database rollback permits retry with the same artifacts and expiry.
                 claim.stage("offer publication");
                 let publish =

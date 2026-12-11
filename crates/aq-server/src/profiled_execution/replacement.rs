@@ -63,6 +63,15 @@ pub(crate) async fn assess_checkpoint_continuation(
     now: u64,
 ) -> Result<Assessment, AppError> {
     let assessment = assess_on(conn, task, now, assess, false).await?;
+    // Fence scheduling admission while internal fresh/release assessments establish
+    // the explicit owner command that ends a gate.
+    if !matches!(assessment, Assessment::Blocked(_))
+        && let Some(code) = aq_machine_control::holds::owner_gate(conn, task)
+            .await
+            .map_err(internal)?
+    {
+        return Ok(Assessment::Blocked(code));
+    }
     if matches!(
         assessment,
         Assessment::Replace(_) | Assessment::Blocked(aq_machine_control::fresh::UNPUBLISHED_HOLD)
