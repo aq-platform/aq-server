@@ -158,15 +158,13 @@ pub async fn compile(
         let repo = (repository, binding.repository_binding_generation);
         aq_playbook_domain::retry_check::read(&state.store.pool, scope, repo, predecessor).await
     };
-    let integration = {
+    let (integration, policy_retry) = {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        super::super::local_integration::active(&mut conn, context.revision.task_id).await?
-    };
-    let policy_retry = if let Some(predecessor) = predecessor {
-        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?
-    } else {
-        None
+        let integration =
+            super::super::local_integration::active(&mut conn, context.revision.task_id).await?;
+        // No predecessor means no retry policy, even with retained blocker results.
+        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
+        (integration, retry)
     };
     if let Some((input, _)) = &policy_retry {
         input.check_scope(binding, record.revision, context)?;

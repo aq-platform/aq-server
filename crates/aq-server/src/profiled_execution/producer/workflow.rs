@@ -1140,6 +1140,13 @@ async fn offers(
                                 .await?
                                 .is_some()
                             {
+                                let reason = super::super::policy_retry::missing_reason(
+                                    "retained_local_integrations.plan",
+                                );
+                                super::super::policy_retry::record_refusal(
+                                    state, project, task, &reason,
+                                )
+                                .await;
                                 return Ok(Assessment::Blocked(
                                     super::super::policy_retry::NEEDS_RETRY,
                                 ));
@@ -1337,6 +1344,13 @@ async fn offers(
             Err(AppError::Conflict(reason))
                 if super::super::policy_retry::refusal_code(&reason).is_some() =>
             {
+                super::super::policy_retry::record_refusal(
+                    state,
+                    policy.project_id,
+                    task.task_id,
+                    &reason,
+                )
+                .await;
                 diagnostics.record(
                     Some(task.task_id),
                     super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
@@ -1672,6 +1686,13 @@ async fn offers(
                 Err(AppError::Conflict(reason))
                     if super::super::policy_retry::refusal_code(&reason).is_some() =>
                 {
+                    super::super::policy_retry::record_refusal(
+                        state,
+                        policy.project_id,
+                        task.task_id,
+                        &reason,
+                    )
+                    .await;
                     diagnostics.record(
                         Some(task.task_id),
                         super::super::policy_retry::refusal_code(&reason)
@@ -1832,6 +1853,13 @@ async fn offers(
                 Err(AppError::Conflict(reason))
                     if super::super::policy_retry::refusal_code(&reason).is_some() =>
                 {
+                    super::super::policy_retry::record_refusal(
+                        state,
+                        policy.project_id,
+                        task.task_id,
+                        &reason,
+                    )
+                    .await;
                     diagnostics.record(
                         Some(task.task_id),
                         super::super::policy_retry::refusal_code(&reason)

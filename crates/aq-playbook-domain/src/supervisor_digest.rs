@@ -212,6 +212,8 @@ pub struct Sources {
     pub waiting: Vec<(String, i64, Vec<Uuid>)>,
     /// Last truncated Context refusals: project, task, observed time.
     pub context_truncated: Vec<(Uuid, Uuid, i64)>,
+    /// Missing retry inputs, retaining the same typed reason task.work shows.
+    pub retry_inputs: Vec<(Uuid, Uuid, i64, aq_role_settings::refusals::OfferRefusal)>,
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
@@ -355,6 +357,7 @@ fn finding(
 /// only. The global digest holds the fleet's, those of projects
 /// without a supervisor of their own, supervisor liveness, repeated
 /// overrides, and a count line for each supervised project with findings.
+/// Missing retry inputs remain visible in both project and global digests.
 pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -> Vec<Finding> {
     let supervised: BTreeSet<Uuid> = sources
         .supervisors
@@ -368,11 +371,26 @@ pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -
     let mut out = Vec::new();
     project_findings(&mut out, now, settings, sources, &mine);
     if scope == Scope::Global {
+        // Keep the missing input visible globally even for a supervised project.
+        retry_input_findings(&mut out, sources, &|project| supervised.contains(&project));
         fleet_findings(&mut out, now, settings, sources);
         supervisor_findings(&mut out, now, &settings.limits, sources);
         project_counts(&mut out, now, settings, sources);
     }
     out
+}
+
+fn retry_input_findings(out: &mut Vec<Finding>, sources: &Sources, mine: &impl Fn(Uuid) -> bool) {
+    for (project, task, since, refusal) in sources.retry_inputs.iter().filter(|r| mine(r.0)) {
+        out.push(finding(
+            Signal::NoProgress,
+            refusal.code(),
+            Some(*project),
+            task.to_string(),
+            (1, *since),
+            format!("task {task}: {}", refusal.message()),
+        ));
+    }
 }
 
 fn project_findings(
@@ -398,6 +416,7 @@ fn project_findings(
             format!("task {task}: context_truncated; readiness unknown because the last Graph Context omitted relationships (observed {since})"),
         ));
     }
+    retry_input_findings(out, sources, mine);
     let limits = &settings.limits;
     for f in sources.failures.iter().filter(|f| mine(f.project)) {
         if f.count >= limits.digest_repeat_failures {
