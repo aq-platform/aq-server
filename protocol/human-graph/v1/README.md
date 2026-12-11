@@ -93,6 +93,12 @@ These additions serve the dashboard Work view. Counts are decimal strings.
 
 ## Work hold observation
 
+Work data also reports `milestone` (boolean) and `capture_policy` (null for an
+ordinary task, otherwise the existing results-feedback `CapturePolicy` with
+its revision and capture requirements). An empty requirements list identifies
+a summary-only milestone. Clearing a milestone returns `false` and `null`.
+These fields are optional in the contract for compatibility with older reads.
+
 The owner Work response can include `data.hold_observation`, an optional
 `HumanHoldObservation` in `HumanWork`. Treat absence as unavailable and
 continue to use the existing readiness state, reasons and blockers. The

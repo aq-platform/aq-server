@@ -159,6 +159,8 @@ async fn record_only(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    crate::milestones::fence(&mut tx, binding.attempt_id).await?;
+    crate::result_media::presentation::lock_budgets(&mut tx, binding.attempt_id).await?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let view =
         authority::load_locked(state, &mut tx, &binding.session, Policy::IdentityOnly).await?;
@@ -274,6 +276,8 @@ async fn record_only(
             .bind(&origin_pin.stopped_ack_bytes);
     }
     insert.execute(&mut *tx).await.map_err(db)?;
+    crate::result_media::presentation::attach(state, &mut tx, report.report_id, binding.attempt_id)
+        .await?;
     sqlx::query("SELECT pin_result_feedback_revision($1)")
         .bind(report.report_id)
         .execute(&mut *tx)

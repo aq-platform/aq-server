@@ -153,6 +153,7 @@ static CATALOG: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         aq_manual_sessions::settings_backend::PATTERNS,
         crate::notifications::settings_backend::PATTERNS,
         aq_login_store::settings_backend::PATTERNS,
+        crate::milestones::settings::PATTERNS,
     ])
 });
 
@@ -161,6 +162,7 @@ fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
     Backends::new(
         &CATALOG,
         vec![
+            Box::new(crate::milestones::settings::Store(pool.clone())),
             Box::new(aq_role_settings::settings_backend::RoleStore::new(
                 pool,
                 crate::project_bindings::role_references,

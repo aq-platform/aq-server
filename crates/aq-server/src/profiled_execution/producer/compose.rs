@@ -253,6 +253,15 @@ pub async fn compile(
         .map_err(crate::role_settings::error)?
         .limits
         .startup;
+    let capture_policy =
+        crate::milestones::policy(&state.store.pool, project, context.revision.task_id).await?;
+    let milestone = crate::milestones::startup(capture_policy.as_ref());
+    let project_notes = binding.role_notes.get(&role).cloned();
+    let project_notes = if milestone.is_empty() {
+        project_notes
+    } else {
+        Some(format!("{}{milestone}", project_notes.unwrap_or_default()))
+    };
     let thread = crate::agent_access::task_thread::startup_input(
         state,
         project,
@@ -305,7 +314,7 @@ pub async fn compile(
             &StartupInput {
                 platform,
                 role: launch.role,
-                project_notes: binding.role_notes.get(&role).map(String::as_str),
+                project_notes: project_notes.as_deref(),
                 // The platform text directs agents to the repository's notes.
                 repository_notes: None,
                 task: &task,
