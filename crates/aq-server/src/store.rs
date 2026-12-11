@@ -623,10 +623,14 @@ impl Store {
         let terminal_pool = timed(&pool, 4, terminal(), Some("aq-terminal"));
         // Human tail/info/output reads use separate connections from upload ingress.
         let terminal_data_pool = timed(&pool, 4, terminal(), Some("aq-terminal-data"));
+        // Upload transactions row-lock the attempt, which an observation batch of
+        // the node also holds while it waits for `observation_nodes` (up to its 2 s
+        // lock timeout). A 100 ms wait refused ordinary uploads with 503 at fleet
+        // load (task e7a3c915), so uploads wait within their 3.75 s budget instead.
         let terminal_upload_pool = timed(
             &pool,
             crate::admission::TERMINAL_UPLOAD_LIMIT,
-            terminal(),
+            Waits::of(ms(1000), "2500ms", "1500ms", "2s"),
             Some("aq-terminal-upload"),
         );
         Ok(Store {
