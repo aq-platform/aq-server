@@ -44,9 +44,10 @@ pub(crate) async fn result_retry_hold(
            ) OR x.receipt->>'reason'<>'hold_expired' THEN NULL
            WHEN d.decision='held' THEN 'held'
            WHEN x.attempt_id IS NOT NULL THEN 'retry'
+           -- Delivery can project an earlier return after redispatch. Only the
+           -- settlement establishes when policy authorized the retry.
            WHEN q.created_at IS NOT NULL AND
-             GREATEST(s.updated_at_ms,CASE WHEN d.decision='returned' THEN d.decided_at_ms END,0)
-               <=(extract(epoch FROM q.created_at)*1000)::bigint
+             COALESCE(s.updated_at_ms,0)<=(extract(epoch FROM q.created_at)*1000)::bigint
              THEN 'redispatch'
            -- A retained wait handoff continues the stopped attempt's run.
            -- Publication binds the one successor to this ready wait atomically.

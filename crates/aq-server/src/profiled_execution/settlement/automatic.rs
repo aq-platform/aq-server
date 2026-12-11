@@ -1461,9 +1461,17 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .await
         .map_err(db)?
         .flatten();
-<<<<<<< HEAD
+        // A permanent publication refusal needs an operator redispatch. A moved
+        // PR head can still be returned when its hold expires.
+        if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
+            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
+        {
+            return Ok(Settled::Stale);
+        }
+        // Recheck the expiry sweep's exclusions under the result and attempt locks.
         if expired
-            && (held_as.as_deref() == Some("not_mergeable")
+            && (aq_playbook_domain::delivery_decisions::owner_gated(held_as.as_deref())
+                || held_as.as_deref() == Some("not_mergeable")
                 || sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE report_id=$1)",
                 )
@@ -1472,17 +1480,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
                 .await
                 .map_err(db)?)
         {
-            return Ok(Settled::Stale);
-        }
-        // A playbook return cannot replace a result while its PR head is uncertain.
-        if !expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD) {
-=======
-        // A permanent publication refusal requires operator redispatch.
-        // A moved PR head can still be returned when its hold expires.
-        if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
-            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
-        {
->>>>>>> refs/remotes/central/main
             return Ok(Settled::Stale);
         }
         let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});

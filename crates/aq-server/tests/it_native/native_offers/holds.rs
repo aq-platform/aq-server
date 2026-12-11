@@ -1820,6 +1820,26 @@ async fn delivery_retry_case(
     (c, git, attempt, report)
 }
 
+async fn record_delivery_return_settlement(pool: &sqlx::PgPool, predecessor: Uuid, report: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO profiled_auto_settlements
+         (report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms)
+         VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','checks_failed',
+                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)",
+    )
+    .bind(report)
+    .bind(predecessor)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
 #[tokio::test]
 async fn explicit_redispatch_keeps_the_stopped_results_claim_until_retry() {
     use aq_delivery::retained_publication;
@@ -1857,6 +1877,7 @@ async fn explicit_redispatch_keeps_the_stopped_results_claim_until_retry() {
     .execute(&pool)
     .await
     .unwrap();
+    record_delivery_return_settlement(&pool, predecessor, report).await;
     let redispatch =
         retained_publication::authorize_redispatch(&pool, &identity, Uuid::new_v4(), c.env.actor)
             .await
@@ -1867,6 +1888,27 @@ async fn explicit_redispatch_keeps_the_stopped_results_claim_until_retry() {
     let at = (state.clock)().timestamp_millis() as u64;
     let assessment = replacement::assess_task(state, task, at).await.unwrap();
     let candidate = assessment.replacement().expect("B4 proofs are present");
+    assert!(matches!(
+        replacement::release(state, task, candidate).await,
+        Err(aq_server::error::AppError::Conflict(reason))
+            if reason == aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
+    ));
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 1);
+    assert!(holds_claim(&c, predecessor).await);
+
+    // Delivery projects the old return after redispatch. This projection does
+    // not stand for a new policy decision on the redispatched result.
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
+         SELECT $1,$2,'returned','checks_failed',(extract(epoch FROM created_at)*1000)::bigint+1,false
+         FROM retained_publication_redispatch_requests WHERE report_id=$1",
+    )
+    .bind(report)
+    .bind(task)
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(matches!(
         replacement::release(state, task, candidate).await,
         Err(aq_server::error::AppError::Conflict(reason))
@@ -1923,30 +1965,14 @@ async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
     let pool = &c.env.env.pool;
     // A completed delivery return has both the exact settlement and its
     // projected decision. Stop, source and effect proofs were already present.
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO profiled_auto_settlements
-         (report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms)
-         VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','checks_failed',
-                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)",
-    )
-    .bind(report)
-    .bind(predecessor)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
+    record_delivery_return_settlement(pool, predecessor, report).await;
     sqlx::query(
         "UPDATE delivery_decisions SET decision='returned',update_from_main=false WHERE result_id=$1",
     )
-        .bind(report)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    .bind(report)
+    .execute(pool)
+    .await
+    .unwrap();
     let offer = super::node_slots::offered(&c, 2).await;
     let successor = offer.offered.lifecycle_binding.attempt_id;
     let starts = aq_human_work::history::starts(pool, &[successor])
