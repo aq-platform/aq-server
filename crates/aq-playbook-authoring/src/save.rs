@@ -17,7 +17,7 @@ mod family;
 pub struct Refusal {
     pub owner: String,
     pub detail: String,
-    pub code: Option<&'static str>,
+    pub code: Option<String>,
     /// Set when a case the previous artifact proved no longer passes: the
     /// run is not refused but ends as a question to the owner, whose `owner`
     /// text names the cases.
@@ -37,7 +37,7 @@ impl Refusal {
         Self {
             owner: message.clone(),
             detail: message,
-            code: Some(code),
+            code: Some(code.into()),
             regressed: vec![],
         }
     }
@@ -511,6 +511,94 @@ pub(crate) mod tests {
 
     pub(crate) fn draft() -> Value {
         serde_json::from_str(example("draft.json")).unwrap()
+    }
+
+    #[test]
+    fn owner_cases_are_immutable_required_and_run_on_the_addressed_artifact() {
+        use crate::owner_tests::{OwnerTest, check};
+        let config = Config::default();
+        let saved = check_saved(&draft(), &cases(), &inputs(), &config).unwrap();
+        let exact = saved
+            .case_files
+            .iter()
+            .find(|c| c.name == "task-gone")
+            .unwrap()
+            .clone();
+        let test = OwnerTest {
+            id: uuid::Uuid::new_v4(),
+            playbook: saved.artifact.content.playbook.id.clone(),
+            name: exact.name.clone(),
+            situation: exact.situation.clone(),
+            case: Some(serde_json::to_value(&exact).unwrap()),
+            last_result: None,
+        };
+        let mut results = vec![];
+        check(
+            std::slice::from_ref(&test),
+            &[(&saved.artifact, &saved.case_files)],
+            &config,
+            &mut results,
+        )
+        .unwrap();
+        assert_eq!(results[0].1["passed"], true);
+        let mut changed = saved.case_files.clone();
+        changed
+            .iter_mut()
+            .find(|c| c.name == exact.name)
+            .unwrap()
+            .expect
+            .outcome = "failed".into();
+        let refused = check(
+            std::slice::from_ref(&test),
+            &[(&saved.artifact, &changed)],
+            &config,
+            &mut results,
+        )
+        .unwrap_err();
+        assert!(refused.detail.contains("changed exact case"));
+        assert!(refused.code.unwrap().contains("task-gone"));
+        assert!(refused.regressed.is_empty());
+        changed.retain(|c| c.name != exact.name);
+        assert!(
+            check(
+                std::slice::from_ref(&test),
+                &[(&saved.artifact, &changed)],
+                &config,
+                &mut results
+            )
+            .unwrap_err()
+            .detail
+            .contains("missing")
+        );
+        // An omitted child must not accidentally run its requirement on the parent.
+        let child = OwnerTest {
+            playbook: format!("{}.child", test.playbook),
+            ..test.clone()
+        };
+        assert!(
+            check(
+                &[child],
+                &[(&saved.artifact, &saved.case_files)],
+                &config,
+                &mut results
+            )
+            .unwrap_err()
+            .detail
+            .contains("missing playbook")
+        );
+        let mut failing_draft = draft();
+        failing_draft["steps"]["unreadable"]["op"]["outcome"] = json!("failed");
+        let ws = workspace(&failing_draft, &inputs(), &crate::calls::Context::default()).unwrap();
+        let failing_artifact = aq_playbooks_compiler::draft::seal(&ws).unwrap();
+        let refused = check(
+            &[test],
+            &[(&failing_artifact, &saved.case_files)],
+            &config,
+            &mut results,
+        )
+        .unwrap_err();
+        assert!(refused.code.unwrap().contains("task-gone"));
+        assert_eq!(results.last().unwrap().1["passed"], false);
     }
 
     #[test]

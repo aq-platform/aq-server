@@ -247,13 +247,32 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     let routing = authoring::builtin::routing();
     authoring::ensure_builtin(pool, &routing).await.unwrap();
 
-    let run = authored(&state, actor, FIRST).await;
+    authored(&state, actor, FIRST).await;
+    // This exact case has no parent call stub: it can only pass on primary.
+    let exact = cases("primary", None).remove(0);
+    let (status, required) = command(
+        &app,
+        "playbook.source.test.add",
+        json!({
+            "source_id":ROUTING, "playbook":"primary", "name":exact["name"],
+            "situation":exact["situation"], "case":exact
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{required}");
+    let current = show(&app).await;
+    let run = Uuid::parse_str(current["latest"]["internal_task_id"].as_str().unwrap()).unwrap();
     authoring::completed(&state, run, &answered(outcome(true, false)))
         .await
         .unwrap();
     let initial = show(&app).await;
     assert_eq!(initial["latest"]["status"], "saved", "{initial}");
     assert_eq!(initial["children"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        initial["owner_tests"][0]["playbook"],
+        format!("{ROUTING_BINDING}.primary")
+    );
+    assert_eq!(initial["owner_tests"][0]["last_result"]["passed"], true);
     assert_bindings(&driver, &initial).await;
     let (_, list) = request(&app, "GET", "/api/playbooks/sources", None).await;
     assert_eq!(list["items"][0]["children"], initial["children"]);
@@ -277,6 +296,7 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     // large for the detailed step projection.
     let limits = authoring::Config {
         inspection_artifact_bytes: 1,
+        owner_tests: 1,
         ..Default::default()
     };
     sqlx::query("UPDATE role_settings SET authoring_limits=$1 WHERE singleton")
@@ -284,6 +304,16 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
         .execute(pool)
         .await
         .unwrap();
+    let (status, over_limit) = command(
+        &app,
+        "playbook.source.test.add",
+        json!({
+            "source_id":ROUTING, "name":"another requirement", "situation":"Do more"
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{over_limit}");
+    assert!(over_limit.to_string().contains("owner_tests"));
     let parent_graph = inspect(&app, &initial["active"]["artifact"]).await;
     assert_eq!(parent_graph["description_markdown"], FIRST);
     assert_eq!(
@@ -340,6 +370,23 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     );
     assert_eq!(saved_count().await, 3);
     assert_bindings(&driver, &initial).await;
+
+    assert!(
+        refused["latest"]["refusal_code"]
+            .as_str()
+            .unwrap()
+            .contains("primary:example 1")
+    );
+    // The owner releases the primary requirement before dropping that child.
+    let (status, removed) = command(
+        &app,
+        "playbook.source.test.remove",
+        json!({
+            "source_id":ROUTING, "test_id":required["id"]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{removed}");
 
     // Admit the root before changing its family, and keep the driver paused
     // until the old child is tombstoned. The engine then follows the old pin.

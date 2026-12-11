@@ -46,6 +46,14 @@ where
             "/api/playbooks/sources/{id}/rollback",
             post(rollback::<S, O, E>),
         )
+        .route(
+            "/api/playbooks/sources/{id}/tests",
+            get(tests_list::<S, O, E>).post(tests_add::<S, O, E>),
+        )
+        .route(
+            "/api/playbooks/sources/{id}/tests/{test_id}",
+            get(tests_show::<S, O, E>).delete(tests_remove::<S, O, E>),
+        )
         .layer(DefaultBodyLimit::max(BODY_BYTES))
         .route(
             "/api/playbooks/sources/routing/recompile",
@@ -215,4 +223,41 @@ async fn remove<S: Server, O, E: From<Error>>(
 ) -> Result<Json<Value>, E> {
     complete::remove(&s, &id).await?;
     Ok(Json(json!({"deleted": true})))
+}
+
+async fn tests_list<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, E> {
+    one(&s, &id).await?;
+    Ok(Json(
+        json!({"items": crate::owner_tests::list(s.as_ref(), &id).await?}),
+    ))
+}
+async fn tests_show<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path((id, test)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, E> {
+    one(&s, &id).await?;
+    Ok(Json(json!(
+        crate::owner_tests::show(s.as_ref(), &id, test).await?
+    )))
+}
+async fn tests_add<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path(id): Path<String>,
+    Json(body): Json<crate::owner_tests::Add>,
+) -> Result<Json<Value>, E> {
+    Ok(Json(json!(crate::owner_tests::add(&s, &id, body).await?)))
+}
+async fn tests_remove<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path((id, test)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, E> {
+    crate::owner_tests::remove(&s, &id, test).await?;
+    Ok(Json(json!({"deleted":true})))
 }

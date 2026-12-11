@@ -13,7 +13,7 @@ pub const INSTRUCTIONS: &str = "\
 You turn a document its owner wrote in plain language into a playbook that does what the document says.
 
 Your workspace holds everything you need:
-- source.md is the owner's document. It is the only statement of what the playbook must do.
+- source.md is the owner's document; required/ holds the owner's mandatory tests.
 - GUIDE.md says how to work, step by step. Read it first and follow it exactly.
 - LANGUAGE.md describes every part of a draft; CATALOG.md describes every command and event you may use.
 - record.json, catalog.json and facts.json are the host's; never change them.

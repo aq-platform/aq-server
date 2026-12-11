@@ -5,8 +5,8 @@
 //! restart: [`tick`] finds what is unfinished.
 use crate::{
     Ended, Error, Finished, Result, Run, Server, SourceKind, SourceRecord, facts_digest, finish,
-    in_flight, now_ms, record_digest, request, requested, running, running_for_task, runs,
-    source_digest, store, stranded, task_for,
+    in_flight, now_ms, request, requested, running, running_for_task, runs, source_digest, store,
+    stranded, task_for,
 };
 mod family;
 mod saving;
@@ -59,6 +59,8 @@ struct Now {
     record: SourceRecord,
     markdown: String,
     facts: std::collections::BTreeMap<String, Value>,
+    owner_tests: Vec<crate::owner_tests::OwnerTest>,
+    owner_tests_revision: i64,
 }
 
 impl Now {
@@ -71,12 +73,18 @@ impl Now {
             record,
             markdown,
             facts,
+            owner_tests: crate::owner_tests::list(pool, source).await?,
+            owner_tests_revision: crate::owner_tests::revision(pool, source).await?,
         })
     }
 
     fn document_is(&self, run: &Run) -> bool {
         source_digest(&self.markdown) == run.source_digest
-            && record_digest(&self.record) == run.record_digest
+            && crate::owner_tests::record_digest(
+                &self.record,
+                &self.owner_tests,
+                self.owner_tests_revision,
+            ) == run.record_digest
     }
 
     fn facts_are(&self, run: &Run) -> bool {
@@ -169,6 +177,7 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
             request::write_previous(&mut files, &path, &format!("{path}/artifact.json"), &child)?;
         }
     }
+    crate::owner_tests::write_workspace(&mut files, &now.owner_tests)?;
     let Some(task) = task_for(pool, run.id).await? else {
         return Ok(());
     };
@@ -597,7 +606,12 @@ pub async fn author_missed<S: Server>(s: &S, source: &str) -> Result<Option<i64>
     let same = newest.is_some_and(|(document, facts, record)| {
         document == source_digest(&now.markdown)
             && facts == facts_digest(&now.facts)
-            && record == record_digest(&now.record)
+            && record
+                == crate::owner_tests::record_digest(
+                    &now.record,
+                    &now.owner_tests,
+                    now.owner_tests_revision,
+                )
     });
     match same {
         true => Ok(None),

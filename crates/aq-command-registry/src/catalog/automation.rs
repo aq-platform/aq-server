@@ -46,6 +46,49 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "PUT",
     ),
     owner_write(
+        "playbook.source.test.add",
+        "playbook.author",
+        "Add an owner test and start authoring; duplicate names on the same playbook are refused",
+        post_route(
+            "/api/playbooks/sources/{id}/tests",
+            &[("id", "source_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["source_id","name","situation"],"properties":{"source_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"situation":{"type":"string","minLength":1},"playbook":{"type":"string","minLength":1,"description":"Parent binding or child name/binding; omitted means parent"},"case":{"type":"object","description":"Optional exact aq_playbooks_simulation Case JSON, with the same name and situation"}}}"#,
+        ),
+    ),
+    read(
+        "playbook.source.test.list",
+        "dashboard.read",
+        TargetRule::Own,
+        "List owner tests and their last results",
+    )
+    .with_owner(Some(Route::get(
+        "/api/playbooks/sources/{id}/tests",
+        &[("id", "source_id")],
+    ))),
+    read(
+        "playbook.source.test.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "Show one owner test and its last result",
+    )
+    .with_owner(Some(Route::get(
+        "/api/playbooks/sources/{id}/tests/{test_id}",
+        &[("id", "source_id"), ("test_id", "test_id")],
+    ))),
+    with_method(
+        owner_write(
+            "playbook.source.test.remove",
+            "playbook.author",
+            "Remove an owner test and start authoring; a missing test is refused",
+            post_route(
+                "/api/playbooks/sources/{id}/tests/{test_id}",
+                &[("id", "source_id"), ("test_id", "test_id")],
+                r#"{"type":"object","additionalProperties":false,"required":["source_id","test_id"],"properties":{"source_id":{"type":"string","minLength":1},"test_id":{"type":"string","format":"uuid"}}}"#,
+            ),
+        ),
+        "DELETE",
+    ),
+    owner_write(
         "playbook.source.author",
         "playbook.author",
         "Author a source again from its saved document (does nothing if nothing the agent sees has changed)",

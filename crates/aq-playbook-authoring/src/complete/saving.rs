@@ -50,6 +50,7 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         Some(active) if !claim.children.is_empty() => family::previous(pool, active.id).await?,
         _ => vec![],
     };
+    let owner_tests = now.owner_tests.clone();
     let inputs = inputs_for(
         s,
         run,
@@ -63,9 +64,26 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     let claimed = claim.artifact.clone();
     let deadline = Duration::from_millis(config.check_deadline_ms);
     let checked = bounded(deadline, move || {
-        check_set(&config, claim, &inputs, &calls, previous_children)
+        let mut results = vec![];
+        let checked = check_set(
+            &config,
+            claim,
+            &inputs,
+            &calls,
+            previous_children,
+            &owner_tests,
+            &mut results,
+        );
+        Ok((checked, results))
     })
     .await;
+    let checked = match checked {
+        Ok((checked, results)) => {
+            crate::owner_tests::record_results(pool, run.id, results).await?;
+            checked
+        }
+        Err(refused) => Err(refused),
+    };
     let checked = match checked {
         Ok(checked) => checked,
         Err(refused) if !refused.regressed.is_empty() => {
@@ -276,9 +294,17 @@ fn check_set(
     inputs: &save::Inputs,
     calls: &crate::calls::Context,
     previous: Vec<family::PreviousChild>,
+    owner_tests: &[crate::owner_tests::OwnerTest],
+    results: &mut crate::owner_tests::Results,
 ) -> std::result::Result<Checked, save::Refusal> {
     if claim.children.is_empty() {
-        let parent = save::check_saved_inner(&claim.draft, &claim.cases, inputs, config, calls)?;
+        let ws = save::workspace(&claim.draft, inputs, calls)?;
+        let artifact = draft::seal(&ws)
+            .map_err(|faults| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+        crate::owner_tests::check(owner_tests, &[(&artifact, &claim.cases)], config, results)?;
+        save::verify(&artifact, &ws.catalog, inputs)?;
+        calls.verify_interfaces(&inputs.record, &artifact)?;
+        let parent = save::check_cases(artifact, &claim.cases, inputs, config)?;
         return Ok(Checked {
             parent,
             children: vec![],
@@ -295,6 +321,14 @@ fn check_set(
         .collect();
     let sealed = draft::seal_family(&ws, &drafts)
         .map_err(|(_, faults)| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+    let mut required_artifacts: Vec<_> = sealed
+        .children
+        .iter()
+        .zip(&claim.children)
+        .map(|(artifact, child)| (&artifact.artifact, child.cases.as_slice()))
+        .collect();
+    required_artifacts.push((&sealed.artifact, &claim.cases));
+    crate::owner_tests::check(owner_tests, &required_artifacts, config, results)?;
     let mut children = Vec::with_capacity(drafts.len());
     for (child, claim) in sealed.children.into_iter().zip(claim.children) {
         let record = crate::SourceRecord {

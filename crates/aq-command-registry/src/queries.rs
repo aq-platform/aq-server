@@ -519,6 +519,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // ::operation, ::run; routing/http.rs::policy, ::routes
         "/api/playbooks/sources"
         | "/api/playbooks/sources/{id}"
+        | "/api/playbooks/sources/{id}/tests"
+        | "/api/playbooks/sources/{id}/tests/{test_id}"
         | "/api/settings/internal-work"
         | "/api/settings/internal-work/operations/{id}"
         | "/api/internal-work/runs/{id}"
