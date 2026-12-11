@@ -71,7 +71,7 @@ struct TaskWork<'a> {
     id: Uuid,
 }
 impl TaskWork<'_> {
-    async fn recorded_hold(&self, open: bool) -> Result<Option<Value>> {
+    async fn recorded_hold(&self, open: bool, execution: &Value) -> Result<Option<Value>> {
         // R6: the task's recorded hold; observing the task closed or retired clears it.
         if !open {
             aq_machine_control::holds::clear_closed(self.pool, self.id, (self.state.clock)()).await;
@@ -84,7 +84,16 @@ impl TaskWork<'_> {
         {
             self.refresh_budget_reason(hold).await?;
         }
-        Ok(aq_human_work::recorded_hold(self.pool, self.project, self.id, held.as_ref()).await)
+        Ok(
+            aq_human_work::recorded_hold(
+                self.pool,
+                self.project,
+                self.id,
+                held.as_ref(),
+                execution,
+            )
+            .await,
+        )
     }
     async fn refresh_budget_reason(
         &self,
@@ -254,7 +263,7 @@ pub(super) async fn work(
         record: &a.record,
     };
     let open = root["task_state"] == "active" && root["retired"] != true;
-    let held = task.recorded_hold(open).await?;
+    let held = task.recorded_hold(open, &execution).await?;
     let owner_question = if open {
         aq_human_work::owner_question_wait(&r.pool, (p, w), id)
             .await

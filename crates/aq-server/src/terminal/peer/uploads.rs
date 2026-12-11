@@ -175,7 +175,7 @@ impl Upload<'_> {
             let mut tx = super::persistence::begin(state).await?;
             authority::load_locked(state, &mut tx, &t.session, Policy::TerminalHistorical).await?;
             peer_rows(&mut tx, node, &r.peer, Rows::Snapshot).await?;
-            sqlx::query("UPDATE terminal_sessions SET last_output_at_ms=$2,last_output_sequence=greatest(last_output_sequence,$3) WHERE terminal_id=$1").bind(t.terminal_id).bind(dbtime(now(state))?).bind(dbtime(last)?).execute(&mut *tx).await.map_err(|_|AppError::Internal)?;
+            sqlx::query("UPDATE terminal_sessions SET last_output_at_ms=$2,last_output_sequence=$3 WHERE terminal_id=$1 AND last_output_sequence<$3").bind(t.terminal_id).bind(dbtime(now(state))?).bind(dbtime(last)?).execute(&mut *tx).await.map_err(|_|AppError::Internal)?;
             tx.commit().await.map_err(|_| AppError::Internal)?;
         }
         Ok(())
