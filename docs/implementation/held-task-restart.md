@@ -70,7 +70,7 @@ lineage could therefore be treated as new work. `hold_observation`'s
 `recovery_running` is the replacement attempt's session, not a separate recovery
 owner; preventing that new attempt prevents that recovery session too.
 
-Migration 0265 preserves owner gates on ordinary claim release and refuses new
+Migration 0266 preserves owner gates on ordinary claim release and refuses new
 attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
 owner-gated delivery decisions after claim release, before a scheduling hold has
 been projected. Historical `hold_expired` abandonments do not count as explicit
@@ -341,3 +341,51 @@ passed; and `cargo clippy -p aq-server --locked --features project_environments
 --test it_playbook -- -D warnings` passed. `build-budget.py` returned OK.
 The research-loops migration test failed during setup because `DATABASE_URL` is
 unset. Docker is absent, so `scripts/execution-smoke` could not run here.
+
+## Checkpoint-recovery integration retry (2026-12-11)
+
+The supplied tree contains both this task's `0265_authoritative_owner_holds.sql`
+and main's `0265_checkpoint_recovery.sql`. Before editing,
+`python3 scripts/migration_catalog.py` exited 1 on the duplicate 0265. This
+prevents server compilation, independently of the previous feature-on job's
+failure: that job's supplied URL requires sign-in to read logs, so its original
+failure cannot be attributed to an assertion here.
+
+Using the existing renumbering script's `rewriter`, `rewrite_lines` and
+`apply_changes` functions moved only the unpublished hold migration to
+`0266_authoritative_owner_holds.sql`. Its state-format update and
+`OWNER_HOLDS_FORMAT` are now 266. The checkpoint-recovery migration stays at 265;
+no hold semantics changed. The Git-dependent renumbering CLI cannot run because
+this sandbox has no Git metadata; the advertised `/aq/main` copy is also absent.
+
+Current checks supersede earlier retries' migration numbers and local results:
+
+- `python3 scripts/migration_catalog.py`: passed, 266 contiguous migrations.
+- `cargo fmt --all --check`: passed.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py`:
+  passed, 7 tests.
+- `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py`:
+  passed, 2 tests.
+- `python3 scripts/build-budget.py`: passed ceiling checks (74 integration
+  binaries, 140784 aq-server library lines); no origin/main comparison available.
+- `python3 scripts/renumber-migrations.py --check`: exit 2, no Git metadata.
+- `cargo test -p aq-machine-control --locked --lib holds::`: passed, 6 tests.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook an_owner_gated_hold_survives_restarts_and_never_returns_its_task`:
+  compiled; exit 101 at missing `DATABASE_URL`, before assertions.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release`:
+  compiled; exit 101 at missing `DATABASE_URL`, before assertions.
+- `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::`:
+  passed, 11 tests, including `no_held_task_is_returned_to_an_agent_across_a_restart`.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`:
+  passed.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`:
+  passed.
+- `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::`:
+  compiled; 2 passed, 85 failed at missing `DATABASE_URL`, 1 ignored.
+
+All Rust build artifacts and check logs are under `/tmp`. No database-backed
+restart assertion or real worker process was exercised, and full CI remains
+unverified. No commit, push, queue operation or result-client submission was made.
+The final diff was reviewed: only the hold migration's filename/format, its Rust
+format gate and comments, and this investigation note changed in this retry.
