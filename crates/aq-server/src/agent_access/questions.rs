@@ -30,7 +30,7 @@ pub mod inbox;
 
 mod answer;
 mod ask;
-pub use answer::{Recorded, answer, answer_choice, answer_in};
+pub use answer::{Recorded, answer, answer_choice, answer_choice_in, answer_in};
 pub(crate) use answer::{record_handoff_in, record_in};
 pub use ask::{ask, ask_checkpoint, ask_with};
 

@@ -4,6 +4,7 @@ mod first_ready;
 pub(super) mod parse;
 mod readiness;
 use super::{Runtime, contract};
+use crate::{AppState, project_bindings::domain::ProjectRecord};
 use aq_admission::TaskRevision;
 pub use aq_profiled_state::native_offer::{GraphReadStamp, ReadyPage, ReadyTask, TaskContext};
 use aq_profiled_state::native_offer::{bounded_cursor, graph_ready_page, graph_task_revision};
@@ -170,19 +171,18 @@ impl Runtime {
 
     pub(crate) async fn scheduling_ready_for_project(
         &self,
-        binding: &crate::project_bindings::domain::ProjectBinding,
+        record: &ProjectRecord,
         limit: u16,
         cursor: Option<&str>,
-        clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
-        pool: &sqlx::PgPool,
+        state: &AppState,
     ) -> Result<ReadyPage> {
-        let observed_now = || observed_now(clock);
+        let observed_now = || observed_now(state.clock.as_ref());
         self.scheduling_ready_clock(
-            binding.graph_workspace_id,
+            record.binding.graph_workspace_id,
             limit,
             cursor,
             &observed_now,
-            Some((pool, binding.project_id)),
+            Some((state, record)),
         )
         .await
     }
@@ -225,7 +225,7 @@ impl Runtime {
         limit: u16,
         cursor: Option<&str>,
         clock: &(dyn Fn() -> Result<u64> + Sync),
-        project: Option<(&sqlx::PgPool, Uuid)>,
+        project: Option<(&AppState, &ProjectRecord)>,
     ) -> Result<ReadyPage> {
         if workspace.is_nil()
             || !(1..=64).contains(&limit)
@@ -246,11 +246,13 @@ impl Runtime {
                 project.is_some(),
             )
             .await?;
+        let received_at_ms = stamp.received_at_ms;
         let evidence = project
-            .map(|_| first_ready::take(&mut value, stamp.received_at_ms))
+            .map(|_| first_ready::take(&mut value, received_at_ms))
             .unwrap_or_default();
         let mut page = ready_page(workspace, limit, cursor, value, stamp)?;
-        if let Some((pool, project_id)) = project {
+        if let Some((state, record)) = project {
+            let (pool, project_id) = (&state.store.pool, record.binding.project_id);
             first_ready::enqueue(pool, project_id, workspace, evidence);
             if !page.items.is_empty() {
                 let tasks: Vec<_> = page
@@ -261,6 +263,22 @@ impl Runtime {
                 let waiting = aq_profiled_state::replacement_sql::delivery_waits(pool, &tasks)
                     .await
                     .map_err(|_| SchedulingReadError::Unavailable)?;
+                // These tasks bypass the replacement assessment that tracks
+                // recovery for other holds.
+                use super::human::task_execution::recovery_notice;
+                if !waiting.is_empty()
+                    && recovery_notice::available(state)
+                    && let Err(error) = recovery_notice::track(
+                        pool,
+                        (project_id, record.revision),
+                        &waiting,
+                        "replacement_effects_unreconciled",
+                        received_at_ms as i64,
+                    )
+                    .await
+                {
+                    tracing::warn!(%project_id, ?error, "delivery wait recovery tracking deferred");
+                }
                 exclude_delivery_waits(&mut page, &waiting);
             }
         }
