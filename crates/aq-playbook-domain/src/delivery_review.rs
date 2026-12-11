@@ -78,7 +78,10 @@ pub(crate) async fn outcome(
     let Some((report, revision)) = node["body"].as_str().and_then(target) else {
         return Ok(incomplete);
     };
-    if latest.outcome != "success" || latest.changed || latest.head.is_empty() {
+    // The review itself need not produce a commit. The verdict parser requires
+    // a successful runner summary with no copied changes. The query below still
+    // verifies the retained head of the exact result under review.
+    if latest.outcome != "success" || latest.changed {
         return Ok(incomplete);
     }
     let evidence: Option<(String, String)> = sqlx::query_as(

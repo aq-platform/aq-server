@@ -83,7 +83,7 @@ async fn case() -> Case {
         .bind(json!({"task_id":l.task_id,"project_id":l.project_id,"workspace_id":l.workspace_id,"attempt_id":attempt,"session_id":session,"generation":1}))
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO terminal_sessions(terminal_id,attempt_id,node_id,boot_id,session_id,assignment_generation,terminal_epoch,identity,authority_revision,execution_spec_digest,launch_manifest_digest,input_mode,ledger_revision,runtime_id,protection_version,key_id,nonce,ciphertext,controller_generation,pending_bytes,operation_count,observed_at_ms) VALUES($1,$2,$3,$4,$5,1,1,'{}',1,$6,$6,'finite_v1',0,$7,1,'k',$8,$9,0,0,0,$10)")
-        .bind(Uuid::new_v4()).bind(attempt).bind(f.node.node_id).bind(Uuid::new_v4()).bind(session).bind("0".repeat(64)).bind(Uuid::new_v4())
+        .bind(Uuid::new_v4()).bind(attempt).bind(f.node.node_id).bind(f.node.boot_id).bind(session).bind("0".repeat(64)).bind(Uuid::new_v4())
         .bind(vec![0u8; 12]).bind(vec![0u8; 16]).bind(NOW as i64).execute(&pool).await.unwrap();
     sqlx::query(
         "UPDATE nodes SET last_seen_at=to_timestamp($2::double precision/1000) WHERE id=$1",
@@ -112,6 +112,252 @@ async fn case() -> Case {
         start,
         f,
     }
+}
+
+async fn heartbeat(c: &Case, now: u64) {
+    c.f.time
+        .store(now as i64, std::sync::atomic::Ordering::SeqCst);
+    c.f.state
+        .store
+        .record_heartbeat(c.f.node.node_id, "fixture-worker", 2, (c.f.state.clock)())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_claim() {
+    use aq_server::{
+        profiled_execution::replacement::{self, Assessment},
+        stall::{policy::ExecutionPolicy, runtime::Sweep},
+    };
+
+    let c = case().await;
+    let bound = 2 * MIN;
+    let policy = ExecutionPolicy {
+        silence_bound_ms: bound,
+        ..ExecutionPolicy::v1()
+    };
+    let status = || common::native_started::state(&c.f, &c.start);
+    let tick = async |now| {
+        Sweep::default()
+            .tick(&c.f.state, &policy, now)
+            .await
+            .unwrap();
+    };
+
+    tick(NOW + bound).await;
+    assert_eq!(status().await["status"], "granted", "worker offline");
+
+    // Real worker contact and terminal output, with no configured transcript source.
+    let output = NOW + bound;
+    heartbeat(&c, output).await;
+    c.terminal(output, output).await;
+    heartbeat(&c, output + bound - 1).await;
+    tick(output + bound - 1).await;
+    assert_eq!(
+        status().await["status"],
+        "granted",
+        "output just inside the bound"
+    );
+
+    let now = output + bound;
+    heartbeat(&c, now).await;
+    tick(now).await;
+    tick(now).await;
+    let work =
+        || aq_human_work::holding_executions(&c.pool, c.project, std::slice::from_ref(&c.task));
+    let work_before_stop = work().await.unwrap().remove(0);
+    assert_eq!(work_before_stop["status"], "cancelling");
+    assert!(work_before_stop["last_event_at_ms"].is_null());
+    let stall = &work_before_stop["stall"];
+    assert_eq!(stall["reason"], "harness_silence");
+    assert_eq!(stall["silence_bound_ms"], bound);
+    assert_eq!(stall["observation"]["source"], "terminal_output");
+    assert_eq!(stall["observation"]["last_output_at_ms"], output);
+    assert_eq!(stall["observation"]["heartbeat_at_ms"], now);
+    assert_eq!(
+        stall["workspace_id"],
+        json!(c.f.selection.lineage.workspace_id)
+    );
+    assert_eq!(stall["stop"]["kind"], "running");
+    assert_ne!(stall["retention"]["kind"], "retained");
+    let hold = aq_machine_control::holds::current(&c.pool, c.project, c.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (hold.attempt_id, hold.reason.as_str()),
+        (c.attempt, "stall_quarantined")
+    );
+    let reason =
+        aq_human_work::recorded_hold(&c.pool, c.project, c.task, Some(&hold), &work_before_stop)
+            .await;
+    let holding = aq_human_work::attempt_hold(&c.pool, &json!(c.attempt))
+        .await
+        .unwrap();
+    assert_eq!(
+        aq_human_work::readiness(
+            Some("active"),
+            holding.as_ref(),
+            reason,
+            aq_human_work::TaskDependencies::new(vec![], true),
+        )["state"],
+        "held"
+    );
+    let rung: String = sqlx::query_scalar("SELECT rung FROM stall_episodes WHERE attempt_id=$1")
+        .bind(c.attempt)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(rung, "quarantined");
+
+    // A real Stopped receipt records proof and keeps the workspace and task claim
+    // under the original attempt while its final source still needs retention.
+    let auth = context(&c.f).await;
+    let stop = stopped::record(&c.f.state, &auth, &stop_request(&c.start))
+        .await
+        .unwrap();
+    tick(now).await;
+    let settled = work().await.unwrap().remove(0);
+    assert_eq!(
+        settled["stall"]["stop"]["receipt"],
+        json!(stop.artifact().unwrap())
+    );
+    assert_eq!(settled["stall"]["task_claim"], json!(c.attempt));
+    assert!(settled["stall"]["retained_commit"].is_null());
+
+    // Simulate the source owner's retained receipt after stopped-work recovery.
+    let report = Uuid::new_v4();
+    let head = aq_admission::Digest::of(b"retained contents").as_str()[..40].to_owned();
+    let receipt = common::profiled::artifact(&format!("aq.git-task-ref/{report}"), b"receipt");
+    sqlx::query("INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head) VALUES($1,$2,$3,$4)")
+        .bind(report).bind(c.attempt).bind(format!("refs/heads/aq/{}", c.task)).bind(&head)
+        .execute(&c.pool).await.unwrap();
+    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{retention}',$2) WHERE attempt_id=$1")
+        .bind(c.attempt).bind(json!({"kind":"retained","receipt":receipt})).execute(&c.pool).await.unwrap();
+    let retained = work().await.unwrap().remove(0);
+    assert_eq!(retained["stall"]["retained_commit"], head);
+    assert_eq!(retained["stall"]["retention"]["receipt"], json!(receipt));
+    assert_eq!(
+        replacement::assess_task(&c.f.state, c.task, now)
+            .await
+            .unwrap(),
+        Assessment::Blocked("stall_quarantined")
+    );
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM stall_actions ORDER BY ordinal")
+            .fetch_all(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(actions, ["monitoring_incident", "stop"]);
+}
+
+#[tokio::test]
+async fn pending_silence_stop_rechecks_output_before_cancelling() {
+    use aq_server::stall::{
+        engine::{self, Ports, Target, Tick},
+        ladder::{self, Intent},
+        policy::ExecutionPolicy,
+        ports::DbPorts,
+        store,
+    };
+    let c = case().await;
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let ep = store::open(&c.pool, &target, &policy, now).await.unwrap();
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    let (next, intent) = ladder::step(&ep, &evidence, &policy, now);
+    let intent = intent.unwrap();
+    assert_eq!(intent, Intent::SilenceStop { ordinal: 2 });
+    let action = engine::Action::new(Uuid::new_v4(), &intent);
+    assert!(
+        store::commit(&c.pool, (&next, ep.revision), Some(action), now)
+            .await
+            .unwrap()
+    );
+
+    c.terminal(now, now).await;
+    engine::tick(&c.pool, &ports, &target, Tick::new(&policy, now))
+        .await
+        .unwrap();
+    let receipt: Value = sqlx::query_scalar("SELECT receipt FROM stall_actions WHERE action_id=$1")
+        .bind(action.id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(receipt["kind"], "silence_cleared");
+    assert_eq!(
+        common::native_started::state(&c.f, &c.start).await["status"],
+        "granted"
+    );
+    assert!(
+        aq_machine_control::holds::current(&c.pool, c.project, c.task)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source() {
+    use aq_playbook_domain::supervisor_digest::{
+        self as digest, Scope, Settings, Signal, WorkerScope,
+    };
+
+    let c = case().await;
+    // The Started fixture's synthetic spec omits the lifecycle section used by
+    // the digest. Install that projection after recording the real start.
+    let mut tx = common::sealed::replica(&c.pool).await;
+    sqlx::query("UPDATE profiled_launches SET execution_spec=execution_spec || jsonb_build_object('lifecycle',jsonb_build_object('project_id',$2::uuid)) WHERE attempt_id=$1")
+        .bind(c.attempt).bind(c.project).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let limits = aq_role_settings::supervisor::SupervisorLimits::default();
+    let now = NOW + limits.digest_no_progress_ms;
+    let settings = Settings {
+        limits,
+        longest_merge_queue_wait_ms: 0,
+    };
+    let gather = || {
+        digest::store::gather(
+            &c.pool,
+            now as i64,
+            &settings.limits,
+            WorkerScope {
+                projects: &c.f.state.config.projects,
+                offline_after_secs: c.f.state.config.workers.offline_after_secs,
+            },
+        )
+    };
+    let offline = gather().await.unwrap();
+    assert!(
+        digest::compose(Scope::Project(c.project), now as i64, &settings, &offline)
+            .iter()
+            .any(|f| f.cause == "no_observation_source")
+    );
+
+    heartbeat(&c, now).await;
+    let live = gather().await.unwrap();
+    let findings = digest::compose(Scope::Project(c.project), now as i64, &settings, &live);
+    assert!(findings.iter().all(|f| f.signal != Signal::ObservationGap));
+    assert!(findings.iter().any(|f| f.signal == Signal::NoProgress
+        && f.cause == "no harness activity observed on a heartbeating worker"));
+
+    c.terminal(now, now - 1).await;
+    let active = gather().await.unwrap();
+    let findings = digest::compose(Scope::Project(c.project), now as i64, &settings, &active);
+    assert!(findings.iter().all(|f| f.signal != Signal::NoProgress));
 }
 
 /// Another attempt copied from `from` with fresh identities, holding `task`,

@@ -131,7 +131,14 @@ pub async fn record_pushed(
     report: &ResultReport,
     headers: &axum::http::HeaderMap,
 ) -> Result<Receipt, AppError> {
-    super::git_grant::confirm(state, node.id(), report, headers).await?;
+    super::git_grant::confirm(
+        state,
+        node.id(),
+        report,
+        headers,
+        retained_source::reports_no_changes(report),
+    )
+    .await?;
     record(state, node, report).await
 }
 async fn record_only(
