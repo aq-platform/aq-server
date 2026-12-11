@@ -287,8 +287,6 @@ pub async fn held_report<'e>(
         .bind(crate::result_guard::OWNER_DRAFT)
         .bind(crate::result_guard::ACTORLESS_LINEAGE)
         .fetch_optional(db).await
-<<<<<<< HEAD
-=======
 }
 
 /// [`held_gate`]'s wait while the claiming attempt's undecided result has a first publication
@@ -341,7 +339,6 @@ async fn publication_wait(
     } else {
         None
     })
->>>>>>> refs/remotes/central/main
 }
 
 /// Why the delivery hold of `task`'s current result still keeps it from being replaced: a

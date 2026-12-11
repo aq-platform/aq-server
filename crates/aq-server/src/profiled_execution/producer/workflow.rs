@@ -1250,38 +1250,8 @@ async fn offers(
             }),
             None => None,
         };
-<<<<<<< HEAD
-        if let Some(replacement) = &replacement {
-            // The failed predecessor's claim is released under its locks before
-            // the successor's generation; a later refusal retries idempotently.
-            match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
-                Err(AppError::Conflict(reason)) => {
-                    use crate::checkpoint_feedback::recovery::BLOCKED;
-                    let code = match reason.as_str() {
-                        replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
-                        BLOCKED => BLOCKED,
-                        _ => return Err(AppError::Conflict(reason)),
-                    };
-                    diagnostics.record(Some(task.task_id), code);
-                    skipped.insert(task.task_id);
-                    continue;
-                }
-                result => result?,
-            }
-            tracing::info!(
-                task_id = %task.task_id,
-                predecessor = %replacement.predecessor,
-                attempts_started = replacement.attempts_started,
-                lineage_elapsed_ms = replacement.elapsed_ms,
-                "replacement attempt admitted within the retry budget"
-            );
-        }
-        let generation =
-            on_heap(|| super::super::no_grant::next_generation(&state.store.pool, task.task_id))
-=======
         let workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
->>>>>>> refs/remotes/central/main
                 .await?;
         if let Some(reason) = workspace.blocker(supports_workspace) {
             diagnostics.record(Some(task.task_id), reason);

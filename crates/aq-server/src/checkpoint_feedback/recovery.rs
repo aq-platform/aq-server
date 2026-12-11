@@ -552,14 +552,6 @@ async fn follow_dependents(state: &AppState, e: &Evaluation) -> Result<(), AppEr
 }
 
 #[derive(Default)]
-<<<<<<< HEAD
-pub(crate) struct Sweep {
-    after: Option<Uuid>,
-}
-
-impl Sweep {
-    pub(crate) async fn tick(&mut self, state: &AppState) -> Result<(), AppError> {
-=======
 pub struct Sweep {
     after: Option<Uuid>,
     projects: Vec<Uuid>,
@@ -567,7 +559,6 @@ pub struct Sweep {
 
 impl Sweep {
     pub async fn tick(&mut self, state: &AppState) -> Result<(), AppError> {
->>>>>>> refs/remotes/central/main
         let pool = &state.store.pool;
         if state.agent_access.is_none()
             || !available(&mut *pool.acquire().await.map_err(db)?)
@@ -576,8 +567,6 @@ impl Sweep {
         {
             return Ok(());
         }
-<<<<<<< HEAD
-=======
         let mut projects = state.config.checkpoint_recovery_projects.clone();
         projects.sort_unstable();
         projects.dedup();
@@ -587,22 +576,16 @@ impl Sweep {
             self.after = None;
             self.projects = projects;
         }
->>>>>>> refs/remotes/central/main
         let batch: Vec<(Uuid,i64,Uuid,Uuid)> = sqlx::query_as(
             "SELECT e.decision_id,e.answer_revision,e.task_id,d.attempt_id FROM checkpoint_evaluations e
              JOIN question_decisions d USING(decision_id)
              JOIN execution_attempts a ON a.attempt_id=d.attempt_id AND a.kind='profiled_v1'
              WHERE e.state IN ('pending','dependents') AND ($1::uuid IS NULL OR e.decision_id>$1)
-<<<<<<< HEAD
-             ORDER BY e.decision_id LIMIT 16",
-        ).bind(self.after).fetch_all(pool).await.map_err(db)?;
-=======
                AND (cardinality($2::uuid[])=0 OR EXISTS(
                    SELECT FROM profiled_launches l WHERE l.attempt_id=a.attempt_id
                    AND (l.execution_spec#>>'{lifecycle,project_id}')::uuid=ANY($2)))
              ORDER BY e.decision_id LIMIT 16",
         ).bind(self.after).bind(&self.projects).fetch_all(pool).await.map_err(db)?;
->>>>>>> refs/remotes/central/main
         self.after = batch.last().map(|r| r.0);
         let mut result = Ok(());
         for (decision, revision, task, attempt) in batch {

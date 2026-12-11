@@ -1958,8 +1958,6 @@ fn playbook_source_register_and_edit_publish_optional_callees_and_forward_them()
         assert_eq!(forwarded.body.unwrap()["callees"], params["callees"]);
     }
 }
-<<<<<<< HEAD
-=======
 
 #[test]
 fn workspace_withdraw_routes_identify_one_request_and_preserve_task_scope() {
@@ -2024,4 +2022,3 @@ fn published_workspace_withdraw_matches_registry() {
     };
     assert_eq!(entry(&generated), entry(&published));
 }
->>>>>>> refs/remotes/central/main
