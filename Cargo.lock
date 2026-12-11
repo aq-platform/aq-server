@@ -662,6 +662,7 @@ dependencies = [
  "aq-internal-work",
  "aq-playbooks-compiler",
  "aq-playbooks-model",
+ "aq-playbooks-runner",
  "aq-playbooks-simulation",
  "aq-role-settings",
  "aq-settings",
