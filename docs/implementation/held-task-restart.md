@@ -463,3 +463,68 @@ Python bytecode cache was removed from the worktree. No commit, push, queue
 operation or result-client submission was made. The final source diff was
 reviewed; the six changed files are the domain hold guards, stopped-disposition
 guards, migration 0266, the migration and restart regressions, and this note.
+
+## Foundation smoke attestation retry (2026-12-11)
+
+The latest failed required check is now attributable to this task's migration.
+The public Actions API for job `149786927403` (run `48726984224`) identifies
+`scripts/smoke` as the failed step. Its retained `foundation-compatibility`
+artifact (`16493936655`, downloaded through nightly.link) contains
+`start-server.log`, `stack-logs.log` and `evidence.json`. The server repeatedly
+refuses startup with `settlement39 schema, bounds or retained owner joins
+inconsistent`; the fixture exits at `start-server`, before worker reconnect or
+hold assertions. The evidence and downloads stayed under `/tmp`.
+
+`settlement39_catalog.sql` includes functions called by triggers on
+`execution_attempts`. `aq_history_caps::catalog_matches` adds the expected
+`task_holds_clear` definition, but its helper always read migration 0106.
+Migration 0266 replaces that function to preserve the owner gates described
+above for S8 and fb0874d5, so the composed schema attestation rejected the new
+hold guard even on a fresh database. This explains the supplied smoke failure;
+it is distinct from the earlier guardian EAGAIN failure.
+
+The helper now accepts the supported format and reads migration 0266 from that
+format onward, keeping migration 0106 for older readers. Trigger metadata and
+exact function-body comparison remain enforced. A database-free regression
+checks formats 106, 265, 266 and 267, accepts the matching catalog, and rejects
+both the other migration's body and altered body/security metadata. Existing
+restart and worker reconnect regressions and hold admission semantics remain
+unchanged.
+
+Checks for this retry use `CARGO_TARGET_DIR=/tmp/aq-target` and
+`CARGO_HOME=/tmp/aq-cargo-home`. These results supersede the earlier local tables:
+
+| Exact command | Outcome |
+| --- | --- |
+| `cargo test -p aq-history-caps --locked --lib` | Passed, 6 tests, including the new attestation boundary/drift regression. |
+| `cargo test -p aq-machine-control --locked --lib holds::` | Passed, 6 tests. |
+| `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::` | Passed, 11 tests. |
+| `cargo fmt --all --check` | Passed. |
+| `python3 scripts/migration_catalog.py` | Passed, 266 contiguous migrations. |
+| `python3 scripts/build-budget.py` | Passed ceiling checks: 74 integration binaries, aq-server 140832 library lines. No main comparison. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py` | Passed, 2 tests. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py` | Passed, 7 tests. |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2: no Git repository / origin/main history. |
+| `AQ_SMOKE_EVIDENCE_DIR=/tmp/aq-smoke-local scripts/smoke` | Exit 1: fixture snapshot fails at `git rev-parse HEAD`; no container or case started. Docker is also absent. |
+| `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release` | Compiled; exit 101, one test failed during setup at `test_support.rs:233`: `DATABASE_URL` is unset. No hold assertion ran. |
+| `cargo test -p aq-server --locked --test it_schema task_holds_migration::` | Compiled; exit 101, both tests failed during setup because `DATABASE_URL` is unset. No migration assertion ran. |
+| `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::` | Compiled; exit 101: 2 pure tests passed, 85 tests failed at missing `DATABASE_URL`, 1 existing measurement ignored. All 85 panics match missing-database setup errors. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed on final Rust source. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed on final Rust source. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+
+The 88 database-test panics across the native, schema and delivery commands all
+match missing-`DATABASE_URL` setup errors. No database-backed hold assertion or
+real worker process ran. Two pure delivery integration tests passed; one
+existing measurement was ignored. Full CI, container smoke and runtime restart
+behavior remain unverified here. Git fetch/merge and migration renumbering
+against main remain unavailable: neither Git metadata nor `/aq/main` exists.
+The downloaded CI artifact identifies the startup attestation mismatch; local
+unit coverage verifies the version boundary and continued drift rejection,
+without claiming a container-level reproduction.
+
+Only `crates/aq-history-caps/src/lib.rs` and this investigation note changed in
+this retry. The source diff was reviewed. No migration, hold-release policy,
+worker archive, build budget, commit, push or external delivery state changed.
+Build output, registry downloads and check logs remain under `/tmp`; no result
+client was invoked.
