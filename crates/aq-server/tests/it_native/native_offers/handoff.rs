@@ -76,7 +76,10 @@ async fn run_and_hand_off(
     let Assessment::Replace(r) = assessed else {
         panic!("the handed-off attempt is replaceable: {assessed:?}");
     };
-    assert_eq!(r.exempt_attempts, 1, "an owner stop is not charged");
+    assert_eq!(
+        r.exempt_attempts, r.attempts_started,
+        "handoffs are not charged"
+    );
     replacement::release(state, task, &r).await.unwrap();
 }
 
@@ -152,6 +155,7 @@ pub(super) async fn record_stopped_result(
             .execute(&c.env.env.pool).await.unwrap();
     }
     let mut stop = native_started::stop_request(&start);
+    stop.evidence.stop_operation_id = Uuid::new_v4();
     if !handoff {
         stop.evidence.reason = aq_admission::transport::StopReason::Completed;
     }
@@ -566,6 +570,30 @@ async fn workspace_poll(c: &Case) -> Value {
 }
 
 #[cfg(feature = "project_environments")]
+async fn workspace_successor(c: &mut Case) -> aq_profiled_state::git_author::OfferDelivery {
+    c.request.operation_id = Uuid::new_v4();
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
+    for _ in 0..5 {
+        let body = workspace_poll(c).await;
+        let decoded = aq_profiled_state::git_author::decode_poll_reply(
+            &serde_json::to_vec(&body).unwrap(),
+            &c.request,
+        )
+        .unwrap();
+        if let [offer] = decoded.offers.as_slice() {
+            return offer.clone();
+        }
+        assert!(decoded.offers.is_empty(), "{body}");
+        native_offer::assembled(c).await;
+    }
+    let work = super::holds::full_work(c, c.env.lineage.task_id).await;
+    panic!(
+        "no workspace successor: {work}; poll reasons: {:?}",
+        reasons()
+    );
+}
+
+#[cfg(feature = "project_environments")]
 #[tokio::test]
 async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role() {
     use super::environments::{TEMPLATE, definition_of, on_web, ready, republish};
@@ -604,12 +632,9 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
     let first_grant = granted(&mut c, &first).await;
     // An earlier agent requested postgres; the provider is now absent.
     run_and_hand_off(&c, &first_grant, &"5".repeat(40), true).await;
-    let mut reply = workspace_poll(&c).await;
-    native_offer::assembled(&c).await;
-    if reply["body"]["offers"] == json!([]) {
-        reply = workspace_poll(&c).await;
-    }
-    let fallback = sole_offer(&reply);
+    let fallback = workspace_successor(&mut c).await;
+    assert!(!fallback.workspace_required);
+    let fallback = &fallback.native;
     assert_eq!(
         fallback
             .offered
@@ -621,7 +646,7 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
             .as_str(),
         roles::ENVIRONMENT
     );
-    let fallback_grant = granted(&mut c, &fallback).await;
+    let fallback_grant = granted(&mut c, fallback).await;
     let work = super::holds::full_work(&c, c.env.lineage.task_id).await;
     assert_eq!(
         work["workspace_services"]["unavailable"],
@@ -648,29 +673,13 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
     assert_eq!(checkout["services"], json!([]));
     // Finish the fallback attempt, then advertise the provider. The stored
     // request must be applied again without a new agent request.
-    record_stopped_result(&c, &fallback_grant, &"5".repeat(40), Completion::Handoff).await;
+    run_and_hand_off(&c, &fallback_grant, &"5".repeat(40), false).await;
     ready(&c, json!([TEMPLATE])).await;
     republish(&c).await;
 
-    c.request.operation_id = Uuid::new_v4();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    let successor = loop {
-        let body = workspace_poll(&c).await;
-        let decoded = aq_profiled_state::git_author::decode_poll_reply(
-            &serde_json::to_vec(&body).unwrap(),
-            &c.request,
-        )
-        .unwrap();
-        if let [offer] = decoded.offers.as_slice() {
-            assert!(offer.workspace_required);
-            break offer.native.clone();
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let readiness = super::holds::work(&c, c.env.lineage.task_id).await;
-            panic!("no workspace successor: poll={body}, readiness={readiness}");
-        }
-        native_offer::assembled(&c).await;
-    };
+    let successor = workspace_successor(&mut c).await;
+    assert!(successor.workspace_required);
+    let successor = successor.native;
     assert_eq!(
         successor.offered.offer.manifest.harness.environment,
         definition_of(&c).await

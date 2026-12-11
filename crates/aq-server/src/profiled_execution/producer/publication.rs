@@ -255,7 +255,7 @@ pub(super) async fn publish(
     let delivery = OfferDelivery {
         native,
         git_author,
-        workspace_required: scope.requires_workspace(),
+        workspace_required: built.workspace.requires_workspace(),
     };
     let original = StoredOffer {
         schema_version: 1,

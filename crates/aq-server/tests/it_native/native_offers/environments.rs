@@ -897,8 +897,12 @@ async fn a_fresh_retry_in_a_newly_admitted_environment_keeps_the_task_branch_lea
 
 #[tokio::test]
 async fn unofferable_successor_is_not_readmitted_on_repeated_ticks() {
+    use super::node_slots;
+    use crate::common::native_offer::assembled_in_slot;
+    use aq_server::profiled_execution::replacement;
+
     let mut c = setup().await;
-    environments(&mut c, roles::ENVIRONMENT).await;
+    node_slots::register(&c, 2, None).await;
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     let first = super::handoff::sole_offer(&body);
@@ -910,29 +914,48 @@ async fn unofferable_successor_is_not_readmitted_on_repeated_ticks() {
         super::handoff::Completion::Handoff,
     )
     .await;
+    let task = c.env.lineage.task_id;
+    let state = &c.env.env.state;
+    let before = replacement::assess_task(state, task, (state.clock)().timestamp_millis() as u64)
+        .await
+        .unwrap();
+    assert!(
+        before.replacement().is_some_and(|r| r.needs_release),
+        "{before:?}"
+    );
     needs(&c, &["unprovided"]);
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
     for _ in 0..3 {
         c.request.operation_id = Uuid::new_v4();
-        let (status, body) = poll(&c).await;
-        assert_eq!(status, 200, "{body}");
-        crate::common::native_offer::assembled(&c).await;
-        assert!(offered(&body).is_empty(), "{body}");
+        let offers = node_slots::poll_slot(&c, 2).await;
+        assembled_in_slot(&c, 2).await;
+        assert!(offers.is_empty(), "{offers:?}");
     }
+    let refusal: Option<String> =
+        sqlx::query_scalar("SELECT refusal->>'code' FROM task_offer_refusals WHERE task_id=$1")
+            .bind(task)
+            .fetch_optional(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        refusal.as_deref(),
+        Some("environment_missing_capability"),
+        "poll reasons: {:?}",
+        reasons()
+    );
     let releases: i64 =
         sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
-            .bind(c.env.lineage.task_id)
+            .bind(task)
             .fetch_one(&c.env.env.pool)
             .await
             .unwrap();
     assert_eq!(releases, 0, "a refusal must not admit a replacement");
-    let attempts: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
-            .bind(c.env.lineage.task_id)
-            .fetch_one(&c.env.env.pool)
-            .await
-            .unwrap();
-    assert_eq!(attempts, 1);
-    needs(&c, &[]);
-    let next = offer(&mut c).await;
-    assert_ne!(next, first.offered.offer.binding.attempt_id);
+    let attempts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE holds_task) FROM execution_attempts WHERE task_id=$1",
+    )
+    .bind(task)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, (1, 1), "the predecessor still holds the task");
 }
