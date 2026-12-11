@@ -50,6 +50,21 @@ pub async fn get(pool: &PgPool, id: &str) -> Result<Option<SourceRecord>> {
     row.as_ref().map(decode).transpose()
 }
 
+pub(crate) async fn require_parent(db: impl sqlx::PgExecutor<'_>, id: &str) -> Result<()> {
+    let parent: Option<String> =
+        sqlx::query_scalar("SELECT parent_source_id FROM playbook_sources WHERE id=$1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    if let Some(parent) = parent {
+        return Err(Error::Conflict(format!(
+            "Manage child playbook {id} through its source {parent}"
+        )));
+    }
+    Ok(())
+}
+
 /// A registered source's stored Markdown and its record revision. `None` for
 /// an unknown source and for the built-in one, whose Markdown the host keeps.
 pub async fn stored_markdown(pool: &PgPool, id: &str) -> Result<Option<(String, u64)>> {
@@ -93,14 +108,33 @@ pub async fn register(pool: &PgPool, record: &SourceRecord, markdown: &str) -> R
 
 async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
+<<<<<<< HEAD
     validate_callees(&mut tx, record).await?;
+=======
+>>>>>>> refs/remotes/central/main
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS},markdown,deleted_at_ms FROM playbook_sources WHERE id=$1 FOR UPDATE"
+        "SELECT {COLUMNS},markdown,deleted_at_ms,parent_source_id FROM playbook_sources WHERE id=$1 FOR UPDATE"
     ))
     .bind(&record.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(revision) = next_revision(row.as_ref(), record, markdown)? else {
+    let mut record = record.clone();
+    if let Some(row) = &row {
+        if row
+            .try_get::<Option<String>, _>("parent_source_id")?
+            .is_some()
+        {
+            return Err(Error::Conflict(format!(
+                "{} belongs to a parent source",
+                record.id
+            )));
+        }
+        if record.kind == SourceKind::Builtin {
+            record.callees = row.try_get::<Json<Vec<String>>, _>("callees")?.0;
+        }
+    }
+    validate_callees(&mut tx, &record).await?;
+    let Some(revision) = next_revision(row.as_ref(), &record, markdown)? else {
         return Ok(());
     };
     let used: Option<String> =
@@ -112,12 +146,16 @@ async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> 
     if let Some(other) = used {
         return Err(binding_used(&record.binding, &other));
     }
+<<<<<<< HEAD
     upsert(&mut tx, record, markdown, revision).await?;
     sqlx::query("UPDATE playbook_sources SET callees=$2 WHERE id=$1")
         .bind(&record.id)
         .bind(Json(&record.callees))
         .execute(&mut *tx)
         .await?;
+=======
+    upsert(&mut tx, &record, markdown, revision, None).await?;
+>>>>>>> refs/remotes/central/main
     tx.commit().await?;
     Ok(())
 }
@@ -128,7 +166,8 @@ async fn validate_callees(tx: &mut Transaction<'_, Postgres>, record: &SourceRec
     }
     let known: Vec<String> = sqlx::query_scalar(
         "SELECT binding FROM playbook_sources
-         WHERE binding=ANY($1) AND id<>$2 AND binding<>$3 AND deleted_at_ms IS NULL",
+         WHERE binding=ANY($1) AND id<>$2 AND binding<>$3
+           AND deleted_at_ms IS NULL AND parent_source_id IS NULL",
     )
     .bind(&record.callees)
     .bind(&record.id)
@@ -180,17 +219,20 @@ async fn upsert(
     record: &SourceRecord,
     markdown: Option<&str>,
     revision: u64,
+    child: Option<(&str, &str)>,
 ) -> Result<()> {
     let written = sqlx::query(
         "INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,
-            events,capabilities,facts,markdown,revision,updated_at_ms)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            events,capabilities,facts,markdown,revision,updated_at_ms,callees,parent_source_id,child_name)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          ON CONFLICT(id) DO UPDATE SET binding=EXCLUDED.binding,scope=EXCLUDED.scope,
             purpose=EXCLUDED.purpose,judgment_purpose=EXCLUDED.judgment_purpose,
             commands=EXCLUDED.commands,events=EXCLUDED.events,
             capabilities=EXCLUDED.capabilities,facts=EXCLUDED.facts,markdown=EXCLUDED.markdown,
-            revision=EXCLUDED.revision,updated_at_ms=EXCLUDED.updated_at_ms,deleted_at_ms=NULL
-         WHERE playbook_sources.kind=EXCLUDED.kind",
+            revision=EXCLUDED.revision,updated_at_ms=EXCLUDED.updated_at_ms,deleted_at_ms=NULL,
+            callees=EXCLUDED.callees
+         WHERE playbook_sources.kind=EXCLUDED.kind
+           AND playbook_sources.parent_source_id IS NOT DISTINCT FROM EXCLUDED.parent_source_id",
     )
     .bind(&record.id)
     .bind(record.kind.as_str())
@@ -205,6 +247,9 @@ async fn upsert(
     .bind(markdown)
     .bind(i64::try_from(revision).map_err(|_| Error::Corrupt)?)
     .bind(now_ms())
+    .bind(Json(&record.callees))
+    .bind(child.map(|(parent, _)| parent))
+    .bind(child.map(|(_, name)| name))
     .execute(&mut **tx)
     .await;
     match written {
@@ -217,6 +262,24 @@ async fn upsert(
         Ok(done) if done.rows_affected() == 0 => Err(kind_taken(record)),
         Ok(_) => Ok(()),
     }
+}
+
+pub(crate) async fn write_child(
+    tx: &mut Transaction<'_, Postgres>,
+    record: &SourceRecord,
+    parent: &str,
+    name: &str,
+) -> Result<u64> {
+    let old: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM playbook_sources WHERE id=$1 AND parent_source_id=$2",
+    )
+    .bind(&record.id)
+    .bind(parent)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let revision = u64::try_from(old.unwrap_or_default()).map_err(|_| Error::Corrupt)? + 1;
+    upsert(tx, record, None, revision, Some((parent, name))).await?;
+    Ok(revision)
 }
 
 fn kind_taken(record: &SourceRecord) -> Error {
@@ -234,7 +297,8 @@ fn binding_used(binding: &str, by: &str) -> Error {
 /// Every source, by id.
 pub async fn list(pool: &PgPool) -> Result<Vec<SourceRecord>> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM playbook_sources WHERE deleted_at_ms IS NULL ORDER BY id"
+        "SELECT {COLUMNS} FROM playbook_sources
+         WHERE deleted_at_ms IS NULL AND parent_source_id IS NULL ORDER BY id"
     ))
     .fetch_all(pool)
     .await?;
@@ -307,7 +371,8 @@ pub async fn update_markdown(
 ) -> Result<Option<u64>> {
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE playbook_sources SET markdown=$2,revision=revision+1,updated_at_ms=$4
-         WHERE id=$1 AND kind='registered' AND deleted_at_ms IS NULL AND revision=$3
+         WHERE id=$1 AND kind='registered' AND deleted_at_ms IS NULL
+           AND parent_source_id IS NULL AND revision=$3
          RETURNING revision",
     )
     .bind(id)
@@ -333,6 +398,7 @@ pub async fn set_markdown(
     operation: Option<Uuid>,
     callees: Option<&[String]>,
 ) -> Result<u64> {
+    require_parent(pool, id).await?;
     let record = (get(pool, id).await?)
         .ok_or_else(|| Error::NotFound(format!("There is no playbook source {id}")))?;
     if record.kind != SourceKind::Registered {
@@ -392,20 +458,12 @@ pub async fn set_markdown(
 
 /// Marks a registered source deleted: its runs stop, nothing of it is
 /// active, and its run history stays. The built-in source is refused.
-pub async fn remove(pool: &PgPool, id: &str) -> Result<()> {
-    let record = (get(pool, id).await?)
-        .ok_or_else(|| Error::NotFound(format!("There is no playbook source {id}")))?;
-    if record.kind != SourceKind::Registered {
-        return Err(Error::Conflict(format!(
-            "{id} is a built-in source and cannot be deleted"
-        )));
-    }
+pub(crate) async fn remove(tx: &mut Transaction<'_, Postgres>, id: &str) -> Result<()> {
     let now = now_ms();
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE playbook_sources SET deleted_at_ms=$2 WHERE id=$1")
+    sqlx::query("UPDATE playbook_sources SET deleted_at_ms=$2 WHERE id=$1 OR parent_source_id=$1")
         .bind(id)
         .bind(now)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
         "UPDATE playbook_authoring_runs SET status='superseded',finished_at_ms=$2
@@ -413,12 +471,14 @@ pub async fn remove(pool: &PgPool, id: &str) -> Result<()> {
     )
     .bind(id)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    sqlx::query("UPDATE playbook_authoring_runs SET active=FALSE WHERE source_id=$1 AND active")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    sqlx::query(
+        "UPDATE playbook_authoring_runs SET active=FALSE WHERE active AND
+        (source_id=$1 OR source_id IN (SELECT id FROM playbook_sources WHERE parent_source_id=$1))",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }

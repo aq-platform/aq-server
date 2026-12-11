@@ -305,6 +305,14 @@ pub(super) async fn work(
     let owner_retry_operation = owner_retry
         .as_ref()
         .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
+<<<<<<< HEAD
+=======
+    let retry_custody = if open && hold.is_none() {
+        crate::profiled_execution::policy_retry::work_reason(&r.pool, &a.record, id, &raw).await?
+    } else {
+        None
+    };
+>>>>>>> refs/remotes/central/main
     let held = held
         .into_iter()
         .chain(owner_question)
@@ -315,6 +323,7 @@ pub(super) async fn work(
         .chain(role_hold)
         .chain(offer_hold)
         .chain(graph_wait)
+        .chain(retry_custody)
         .chain(aq_human_work::launch_retry_wait(&r.pool, id, (s.clock)().timestamp_millis()).await)
         .chain(owner_retry.filter(|reason| {
             !supervised_recovery_available || reason["code"] != "owner_retry_evidence_wait_expired"
@@ -364,6 +373,10 @@ pub(super) async fn work(
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});
+    let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
+    data["milestone"] = json!(capture_policy.is_some());
+    data["capture_policy"] = json!(capture_policy);
+    data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;
     // Delivery history: owner and global supervisor closes and dequeues of

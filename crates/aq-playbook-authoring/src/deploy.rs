@@ -36,6 +36,14 @@ pub trait Deployer: Send + Sync {
         binding: &str,
         digest: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Publish a family with the parent's grant, in one engine update.
+    fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[Artifact],
+        removed: &[String],
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Everything the runs need, on one value: the server's state.

@@ -5,6 +5,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+/// Disposable cursor for project-filtered checkpoint recovery pages.
+#[cfg(feature = "test-support")]
+pub use crate::checkpoint_feedback::recovery::Sweep as CheckpointRecoverySweep;
+
 const PAGE: i64 = 8;
 #[derive(Default)]
 pub struct Sweep {
@@ -175,6 +179,16 @@ pub async fn check_attempt_recovery(state: &AppState) -> Result<(), AppError> {
     crate::agent_access::human::task_execution::recovery_notice::deliver(state).await
 }
 
+<<<<<<< HEAD
+=======
+/// Run one restart-safe page of checkpoint evaluations.
+pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError> {
+    crate::checkpoint_feedback::recovery::Sweep::default()
+        .tick(state)
+        .await
+}
+
+>>>>>>> refs/remotes/central/main
 /// Central-only housekeeping. No new scheduler, external service, or worker
 /// connection is required. Shutdown can cancel an uncertain close; its atomic
 /// owner receipt, not this cursor, remains authoritative on the next startup.
@@ -193,7 +207,20 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
             }
         }
     };
+    let checkpoint_state = state.clone();
+    let evaluate_checkpoints = async {
+        let mut sweep = crate::checkpoint_feedback::recovery::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(3));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = sweep.tick(&checkpoint_state).await {
+                tracing::debug!(?error, "checkpoint recovery sweep deferred");
+            }
+        }
+    };
     tokio::select! {
+        _ = evaluate_checkpoints => {},
         _ = refresh_offer_waits => {},
         _ = run_housekeeping(state, stop) => {},
     }

@@ -98,6 +98,12 @@ pub(super) async fn publish(
     {
         return Err(refused("runtime qualification changed"));
     }
+    if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, built.spec.task.task_id)
+        .await
+        .map_err(crate::machine_api::mapped)?
+    {
+        return Ok(Outcome::TaskBlocked(code));
+    }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
     let task_held: bool = sqlx::query_scalar(
@@ -180,6 +186,13 @@ pub(super) async fn publish(
             return Err(refused("replacement source pin mismatch"));
         }
     }
+    if crate::checkpoint_feedback::recovery::blocks_replacement(&mut tx, built.spec.task.task_id)
+        .await?
+    {
+        return Ok(Outcome::TaskBlocked(
+            crate::checkpoint_feedback::recovery::BLOCKED,
+        ));
+    }
     let expected_generation=sqlx::query_scalar::<_,Option<i64>>("SELECT max(COALESCE((state#>>'{offer,binding,assignment_generation}')::BIGINT,(state#>>'{offer,attempt,generation}')::BIGINT)) FROM execution_attempts WHERE task_id=$1").bind(built.spec.task.task_id).fetch_one(&mut *tx).await.map_err(db)?.unwrap_or(0).checked_add(1).ok_or_else(|| refused("assignment generation overflow"))?;
     let binding = &built.state.offer.binding;
     if expected_generation as u64 != binding.assignment_generation {
@@ -256,7 +269,7 @@ pub(super) async fn publish(
     let delivery = OfferDelivery {
         native,
         git_author,
-        workspace_required: scope.requires_workspace(),
+        workspace_required: built.workspace.requires_workspace(),
     };
     let original = StoredOffer {
         schema_version: 1,
@@ -271,7 +284,8 @@ pub(super) async fn publish(
     };
     sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,kind,state) VALUES($1,$2,$3,$4,$5,'profiled_v1',$6)").bind(binding.attempt_id).bind(built.spec.task.task_id).bind(node).bind(binding.offer_id).bind(session_id).bind(serde_json::to_value(&built.state).map_err(|_|AppError::Internal)?).execute(&mut *tx).await.map_err(db)?;
     super::super::local_integration::bind(&mut tx, task, binding.attempt_id).await?;
-    crate::task_workspace_resume::freeze(&mut tx, binding.attempt_id, scope).await?;
+    crate::task_workspace_resume::freeze(&mut tx, binding.attempt_id, built.workspace.clone())
+        .await?;
     if let Some(git) = &built.git {
         let record = aq_delivery::git_grant::record_locked(&mut tx, binding.attempt_id, git);
         record.await.map_err(|_| refused("Git grant recording"))?;

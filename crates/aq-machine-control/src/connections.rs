@@ -15,6 +15,11 @@ use std::time::Duration;
 /// Idle sessions of a secondary pool are closed after this long, so a pool
 /// that is used in bursts does not hold its maximum between them.
 pub const SECONDARY_IDLE: Duration = Duration::from_secs(20);
+/// Shared by the legacy inventory, storage sampler, first-ready capture and supervisor reports.
+pub const REPORT_POOL: u32 = 2;
+/// The loopback readiness probe (`/readyz`, `/dependency-readyz`), apart
+/// from every request pool so load never reads as an unavailable database.
+pub const READINESS_POOL: u32 = 2;
 /// Connections one supervisor host may hold: its service pool, the lease
 /// connection of `run` and the dedicated advisory-lock connection.
 pub const SUPERVISOR_SERVICE_POOL: u32 = 4;
@@ -64,8 +69,10 @@ pub fn server_consumers(limits: &crate::limits::LaunchLimits) -> Vec<Consumer> {
             limits.presence_connections as u32,
         ),
         c("server notification", 4),
-        c("server observation", 4),
-        c("server terminal", 8),
+        c("server observation (ingress and read)", 8),
+        c("server terminal (control, read and upload)", 12),
+        c("server background reports", REPORT_POOL),
+        c("server readiness probe", READINESS_POOL),
         c("server dashboard", 5),
         c("server graph read, messaging, conversation", 8),
         c("server playbook bridge", 2),

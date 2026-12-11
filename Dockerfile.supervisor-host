@@ -34,7 +34,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     python3 -I /usr/local/libexec/aq-content-mtimes target/.aq-content-mtimes.json \
         Cargo.toml Cargo.lock rust-toolchain.toml crates vendor protocol \
     && cargo build --locked --profile "$CARGO_PROFILE" -p aq-supervisor-host --bins ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-    && cargo build --locked --profile "$CARGO_PROFILE" --manifest-path vendor/aq-playbooks-5788331/Cargo.toml \
+    && cargo build --locked --profile "$CARGO_PROFILE" --manifest-path vendor/aq-playbooks-c21c35fe/Cargo.toml \
         --config 'profile.ci-image.inherits="release"' --config profile.ci-image.lto=false \
         --config profile.ci-image.opt-level=0 --config profile.ci-image.codegen-units=16 \
         --config 'profile.ci-image.package."*".opt-level=1' \

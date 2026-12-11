@@ -50,24 +50,97 @@ async fn retry(h: &D, task: Uuid, enqueue: bool, disposition: &str, at: i64) {
 }
 
 async fn blocked(h: &D, task: Uuid) -> bool {
+<<<<<<< HEAD
     let pool = h.pool().await;
     let mut tx = pool.begin().await.unwrap();
     interventions::enqueue_blocked(&mut tx, h.scope.project_id, 7, task)
+=======
+    blocked_head(h, task, &oid('a')).await
+}
+
+async fn blocked_head(h: &D, task: Uuid, head: &str) -> bool {
+    let pool = h.pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    interventions::enqueue_blocked(&mut tx, h.scope.project_id, 7, task, Some(head))
+>>>>>>> refs/remotes/central/main
         .await
         .unwrap()
 }
 
 async fn merge(h: &D, task: Uuid) {
+<<<<<<< HEAD
     h.accepted(
         "pull_request.merge",
         json!({
             "task":task,"method":"merge","expected_head_sha":oid('a')
+=======
+    merge_head(h, task, &oid('a')).await;
+}
+
+async fn merge_head(h: &D, task: Uuid, head: &str) {
+    h.accepted(
+        "pull_request.merge",
+        json!({
+            "task":task,"method":"merge","expected_head_sha":head
+>>>>>>> refs/remotes/central/main
         }),
     )
     .await;
     assert_eq!(h.pass().await, 1);
 }
 
+<<<<<<< HEAD
+=======
+/// The merge of `head` that a supervisor dequeue ended, as
+/// [`interventions::complete_wait`] leaves it.
+async fn dequeued_merge(h: &D, task: Uuid, head: &str, at: i64) {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO playbook_host_operations
+         (operation_id,namespace_id,generation,intent_id,command_name,subject_id,
+          subject_revision,request,status,output,created_at_ms,completed_at_ms)
+         VALUES($1,$2,1,$3,'pull_request.merge',$4,0,$5,'not_mergeable','{}'::jsonb,$6,$6)",
+    )
+    .bind(id)
+    .bind(h.service.namespace.namespace_id)
+    .bind(id.to_string())
+    .bind(task.to_string())
+    .bind(
+        json!({"task":task,"project":h.scope.project_id,"pull_request":7,
+        "expected_head_sha":head,"pull_request_intervention":"dequeue"}),
+    )
+    .bind(at)
+    .execute(&h.pool().await)
+    .await
+    .unwrap();
+}
+
+/// A retried attempt reports a new current result with `head`.
+fn new_result(h: &D, task: Uuid, head: &str) -> Uuid {
+    let result = Uuid::new_v4();
+    let mut latest = h.port.latest.lock().unwrap();
+    let latest = latest.get_mut(&task).unwrap();
+    latest.result_id = result;
+    latest.head = head.to_owned();
+    let mut pending = h.port.pending.lock().unwrap();
+    pending
+        .iter_mut()
+        .find(|p| p.task_id == task)
+        .unwrap()
+        .result_id = result;
+    h.port.known.lock().unwrap().insert((task, result));
+    result
+}
+
+async fn decision(h: &D, task: Uuid) -> Option<(Uuid, String, Option<String>)> {
+    sqlx::query_as("SELECT result_id,decision,reason FROM delivery_decisions WHERE task_id=$1")
+        .bind(task)
+        .fetch_optional(&h.pool().await)
+        .await
+        .unwrap()
+}
+
+>>>>>>> refs/remotes/central/main
 fn merges(fake: &Fake) -> usize {
     fake.log
         .lock()
@@ -166,3 +239,78 @@ async fn unmet_dependencies_hold_before_any_forge_merge_even_after_enqueue_appro
     merge(&h, task).await;
     assert_eq!(merges(&fake), 1);
 }
+<<<<<<< HEAD
+=======
+
+/// Task e720 (e318, PR #667): a supervisor dequeued head `a`, a global
+/// `task.retry` without enqueue intent ran, and the new attempt's result has
+/// a new green, mergeable head `c`. Delivery queues it: the dequeue fenced
+/// only the head it removed.
+#[tokio::test]
+async fn a_retried_result_with_a_new_green_head_is_enqueued_after_supervisor_dequeue() {
+    let (h, fake) = harness().await;
+    let (task, old) = h.stopped(h.scope.project_id, "success");
+    h.pull_request(task, "passed", json!([])).await;
+    dequeued_merge(&h, task, &oid('a'), h.clock()).await;
+    h.later(1);
+    dequeue(&h, task, h.clock()).await;
+    h.later(1);
+    retry(&h, task, false, "confirmed", h.clock()).await;
+    h.later(1);
+    let head = oid('c');
+    let result = new_result(&h, task, &head);
+    *fake.pr_head.lock().unwrap() = head.clone();
+    assert!(blocked_head(&h, task, &oid('a')).await, "the dequeued head");
+    assert!(!blocked_head(&h, task, &head).await, "a new head");
+    merge_head(&h, task, &head).await;
+    assert_eq!(merges(&fake), 1);
+    assert!(
+        fake.log
+            .lock()
+            .unwrap()
+            .contains(&format!("merge merge {head}"))
+    );
+    assert_ne!(result, old.result_id);
+    let held = decision(&h, task).await;
+    assert!(
+        held.as_ref()
+            .is_none_or(|(_, d, r)| d != "held" && r.as_deref() != Some("supervisor_dequeued")),
+        "{held:?}"
+    );
+    assert_ne!(h.completions().await[0].1["outcome"], "not_mergeable");
+}
+
+/// The same scenario, but the new result carries the head the supervisor
+/// dequeued: it is not queued again, and the hold names the dequeue.
+#[tokio::test]
+async fn a_supervisor_dequeue_still_holds_a_new_result_on_the_dequeued_head() {
+    let (h, fake) = harness().await;
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    h.pull_request(task, "passed", json!([])).await;
+    dequeued_merge(&h, task, &oid('a'), h.clock()).await;
+    h.later(1);
+    dequeue(&h, task, h.clock()).await;
+    h.later(1);
+    retry(&h, task, false, "confirmed", h.clock()).await;
+    h.later(1);
+    let result = new_result(&h, task, &oid('a'));
+    merge(&h, task).await;
+    assert_eq!(merges(&fake), 0);
+    assert_eq!(
+        decision(&h, task).await,
+        Some((result, "held".into(), Some("supervisor_dequeued".into())))
+    );
+    assert_eq!(h.completions().await[0].1["outcome"], "not_mergeable");
+    let note: Option<String> = sqlx::query_scalar(
+        "SELECT request->>'answer_note' FROM playbook_host_operations
+         WHERE command_name='pull_request.merge' AND status='not_mergeable'
+         AND NOT request ? 'pull_request_intervention'",
+    )
+    .fetch_one(&h.pool().await)
+    .await
+    .unwrap();
+    let note = note.unwrap();
+    assert!(note.starts_with("supervisor_dequeued: "), "{note}");
+    assert!(note.contains(&oid('a')), "{note}");
+}
+>>>>>>> refs/remotes/central/main

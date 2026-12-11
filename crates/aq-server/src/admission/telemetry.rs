@@ -168,9 +168,15 @@ mod tests {
                     .unwrap()
             };
             // Exhaust the configured lane, regardless of its default size.
+<<<<<<< HEAD
             let held = admission
                 .observation
                 .acquire_many(admission.observation.available_permits() as u32)
+=======
+            let slots = &admission.observation.slots;
+            let held = slots
+                .acquire_many(slots.available_permits() as u32)
+>>>>>>> refs/remotes/central/main
                 .await
                 .unwrap();
             assert_eq!(

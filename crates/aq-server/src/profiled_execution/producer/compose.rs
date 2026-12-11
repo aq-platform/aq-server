@@ -102,16 +102,24 @@ pub async fn compile(
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
         let routed = route.and_then(|r| r.e.as_deref());
-        let services: Vec<_> = workspace.service_needs().map(str::to_owned).collect();
+        let services = workspace.service_needs();
+        let mut metadata = if metadata.is_object() {
+            metadata.clone()
+        } else {
+            serde_json::json!({})
+        };
+        let mut needs = aq_project_policy::environments::needs(&metadata);
+        needs.extend(services.iter().cloned());
+        metadata[aq_project_policy::environments::NEEDS_KEY] = serde_json::json!(needs);
         let placed = aq_environments::place(
             pool,
             &catalog,
             binding,
             pinned,
             routed,
-            metadata,
+            &metadata,
             predecessor,
-            &services,
+            services,
             (state.clock)().timestamp_millis(),
         );
         match placed.await {
@@ -164,13 +172,19 @@ pub async fn compile(
     };
     let policy_retry = if let Some(predecessor) = predecessor {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?
+        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
+        if let Some(retry) = &retry {
+            retry.check_scope(
+                binding,
+                record.revision,
+                &context.revision,
+                &context.context,
+            )?;
+        }
+        retry.map(|retry| (retry.input, retry.pin))
     } else {
         None
     };
-    if let Some((input, _)) = &policy_retry {
-        input.check_scope(binding, record.revision, context)?;
-    }
     if let Some(plan) = &integration {
         let raw = &context.context;
         let content = aq_profiled_state::task_content::of(
@@ -245,6 +259,15 @@ pub async fn compile(
         .map_err(crate::role_settings::error)?
         .limits
         .startup;
+    let capture_policy =
+        crate::milestones::policy(&state.store.pool, project, context.revision.task_id).await?;
+    let milestone = crate::milestones::startup(capture_policy.as_ref());
+    let project_notes = binding.role_notes.get(&role).cloned();
+    let project_notes = if milestone.is_empty() {
+        project_notes
+    } else {
+        Some(format!("{}{milestone}", project_notes.unwrap_or_default()))
+    };
     let thread = crate::agent_access::task_thread::startup_input(
         state,
         project,
@@ -297,7 +320,7 @@ pub async fn compile(
             &StartupInput {
                 platform,
                 role: launch.role,
-                project_notes: binding.role_notes.get(&role).map(String::as_str),
+                project_notes: project_notes.as_deref(),
                 // The platform text directs agents to the repository's notes.
                 repository_notes: None,
                 task: &task,

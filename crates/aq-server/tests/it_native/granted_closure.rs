@@ -83,6 +83,13 @@ async fn post(
     p: Arc<InstalledPolicy>,
     r: &Request,
 ) -> (axum::http::StatusCode, Vec<u8>) {
+    post_document(c, p, serde_json::to_value(r).unwrap()).await
+}
+async fn post_document(
+    c: &Prepared,
+    p: Arc<InstalledPolicy>,
+    document: serde_json::Value,
+) -> (axum::http::StatusCode, Vec<u8>) {
     let response =
         aq_server::build_worker_router_with_closure_policy(c.case.env.env.state.clone(), p)
             .oneshot(
@@ -92,7 +99,9 @@ async fn post(
                         format!("Bearer {}", c.case.env.env.credential),
                     )
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from(serde_json::to_vec(r).unwrap()))
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&document).unwrap(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -1081,3 +1090,42 @@ mod never_started {
     }
 }
 mod attested;
+
+/// Closure evidence shares the additive envelope and first-report replay rules.
+#[tokio::test]
+async fn closure_service_provisioning_is_recorded_and_shown_for_the_attempt() {
+    use serde_json::json;
+    let c = closure::setup().await;
+    let r = request(&c).await;
+    let p = policy(&c, &r, 1).await;
+    let evidence = json!({
+        "workspace_required": true,
+        "backend": "docker_local",
+        "services": [{"service":"postgres","status":"unavailable",
+            "reason":"Future-Reason.v2","detail":"service start failed"}]
+    });
+    let mut document = json!(r);
+    document["service_provisioning"] = evidence.clone();
+    document["service_provisioning"]["future"] = json!({"key":true});
+    document["service_provisioning"]["services"][0]["future"] = json!([1, 2]);
+    let (status, bytes) = post_document(&c, p.clone(), document.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    aq_admission::granted_closure::decode_receipt(&bytes, &r).unwrap();
+    document["service_provisioning"] =
+        json!({"workspace_required":false,"backend":"host","services":[]});
+    let (status, replay) = post_document(&c, p, document).await;
+    assert_eq!(status, 200);
+    assert_eq!(replay, bytes);
+    let reports = aq_human_work::service_provisioning::by_attempt(
+        &c.case.env.env.pool,
+        &[r.binding.attempt_id],
+    )
+    .await
+    .unwrap();
+    let shown = &reports[&r.binding.attempt_id][0];
+    assert_eq!(shown["report"], "launch_closure");
+    for key in ["workspace_required", "backend", "services"] {
+        assert_eq!(shown[key], evidence[key]);
+    }
+    assert!(shown["recorded_at_ms"].as_i64().unwrap() > 0);
+}

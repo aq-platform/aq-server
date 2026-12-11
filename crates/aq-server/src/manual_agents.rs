@@ -73,7 +73,9 @@ pub(super) fn service(state: &AppState) -> Service {
 }
 
 pub(super) fn supervisor_controls(state: &AppState) -> axum::Router<AppState> {
-    aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner).routes()
+    aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner)
+        .with_list_pool(state.store.report_pool.clone())
+        .routes()
 }
 
 pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Router<AppState>) {

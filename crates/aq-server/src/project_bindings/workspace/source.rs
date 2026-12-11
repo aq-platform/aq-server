@@ -4,13 +4,22 @@ use aq_delivery::{
     source_checks::{Repository, commit_matches, resolve_ref, retention_holds},
 };
 
+/// Why a source is selected. A request pins and retains a current head.
+/// Discovery only checks that a source is available: it never syncs main or
+/// retains a base, so listing stays fast while Git is slow (task d71e4a92).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Request,
+    Discovery,
+}
+
 pub(super) async fn select(
     s: &AppState,
     home: Uuid,
     task: Uuid,
     target: &ProjectRecord,
     access: Access,
-    retain: bool,
+    purpose: Purpose,
 ) -> Result<SourcePin> {
     let target_id = target.binding.project_id;
     let revision = target.revision;
@@ -18,7 +27,7 @@ pub(super) async fn select(
         .bind(home).bind(task).bind(target_id).bind(revision as i64).fetch_optional(&s.store.pool).await.map_err(db)?;
     let commit = match previous {
         Some(oid) => oid,
-        None => configured_head(s, target, task, retain).await?,
+        None => configured_head(s, target, task, purpose).await?,
     };
     let pin = SourcePin {
         project_id: target_id,
@@ -39,7 +48,7 @@ async fn configured_head(
     s: &AppState,
     target: &ProjectRecord,
     task: Uuid,
-    retain: bool,
+    purpose: Purpose,
 ) -> Result<String> {
     let project = target.binding.project_id;
     let policy = crate::profiled_execution::config::effective::record(s, &s.store.pool, project)
@@ -63,20 +72,12 @@ async fn configured_head(
             (object.hex, policy.retention_handle)
         }
         aq_admission::SourceSelection::NamedRef { reference } => {
-            named_head(
-                s,
-                socket,
-                repo,
-                project,
-                task,
-                reference.as_str(),
-                policy.retention_handle,
-            )
-            .await?
+            let handle = policy.retention_handle;
+            named_head(s, socket, target, task, reference.as_str(), handle, purpose).await?
         }
     };
     verify(socket, repo, &oid, handle).await?;
-    if retain {
+    if purpose == Purpose::Request {
         sqlx::query(
         "INSERT INTO task_workspace_retained_bases(repository_id,binding_generation,commit_oid,source_handle)
          VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
@@ -95,20 +96,32 @@ async fn configured_head(
 async fn named_head(
     s: &AppState,
     socket: &std::path::Path,
-    repo: Repository,
-    project: Uuid,
+    target: &ProjectRecord,
     _task: Uuid,
     reference: &str,
     configured_handle: Uuid,
+    purpose: Purpose,
 ) -> Result<(String, Uuid)> {
+    let project = target.binding.project_id;
+    let repo = Repository {
+        id: target.binding.repository_id,
+        generation: target.binding.repository_binding_generation,
+    };
     let now = || (s.clock)().timestamp_millis().max(0) as u64;
     if crate::profiled_execution::delivery_enrolled(s, project, _task) {
         use aq_delivery::main_sync::{MainFollower, Scope};
         let scope = Scope::new(project, repo.id, repo.generation, reference);
-        let current = MainFollower::new(&s.store.pool, socket, now)
-            .current(&scope)
-            .await
-            .map_err(|_| unavailable())?;
+        // The main sync loop keeps this record; a request refreshes a stale one.
+        let current = match purpose {
+            Purpose::Discovery => aq_delivery::main_sync::latest(&s.store.pool, &scope)
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?,
+            Purpose::Request => MainFollower::new(&s.store.pool, socket, now)
+                .current(&scope)
+                .await
+                .map_err(|_| unavailable())?,
+        };
         return Ok((current.head, current.retention_handle));
     }
     if let Some(published) = crate::profiled_execution::settlement::publication::current_head(

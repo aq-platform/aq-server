@@ -15,10 +15,19 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Service {
     pub(crate) pool: PgPool,
     pub(crate) owner: Auth,
+    list_pool: PgPool,
 }
 impl Service {
     pub fn new(pool: PgPool, owner: Auth) -> Self {
-        Self { pool, owner }
+        Self {
+            list_pool: pool.clone(),
+            pool,
+            owner,
+        }
+    }
+    pub fn with_list_pool(mut self, pool: PgPool) -> Self {
+        self.list_pool = pool;
+        self
     }
     pub fn routes<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
         let routes = Router::new()
@@ -77,13 +86,15 @@ pub async fn resolve_stored(
     profile: &Value,
 ) -> Result<std::result::Result<String, String>> {
     let resolved = aq_manual_sessions::intelligence::resolve_stored(pool, profile).await?;
-    Ok(resolved.and_then(|digest| {
-        if supports_profile(profile) {
-            Ok(digest)
-        } else {
-            Err("its candidate is unsupported by the supervisor; choose a level".into())
-        }
-    }))
+    Ok(resolved.and_then(|digest| supported_digest(profile, digest)))
+}
+
+fn supported_digest(profile: &Value, digest: String) -> std::result::Result<String, String> {
+    if supports_profile(profile) {
+        Ok(digest)
+    } else {
+        Err("its candidate is unsupported by the supervisor; choose a level".into())
+    }
 }
 
 pub(crate) async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
@@ -105,28 +116,49 @@ pub(crate) fn stored(mut choice: Value) -> Value {
 async fn list(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Value>> {
     (s.owner)(headers).await?;
 
-    let rows: Vec<Value> = {
-        let (limits, _) = aq_role_settings::supervisor_limits(&s.pool)
-            .await
-            .map_err(|_| {
-                Error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Supervisor Settings unavailable",
-                )
-            })?;
-        sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'actor_id',c.actor_id,'project_id',i.project_id,'label',COALESCE(p.label,'Global supervisor'),'enabled',c.enabled,'revision',c.revision,'profile',c.profile,'phase',CASE WHEN NOT c.enabled AND (r.phase IS NULL OR r.phase='stopped') THEN 'stopped' WHEN r.heartbeat_at_ms IS NULL OR r.heartbeat_at_ms<$1 THEN 'unavailable' WHEN r.last_error IS NOT NULL THEN 'degraded' ELSE r.phase END,'stage',COALESCE(r.last_restart_reason,r.phase,'Supervisor service is unavailable'),'observed_at_ms',r.heartbeat_at_ms,'generation',NULL,'session_id',c.session_id,'last_error',r.last_error,'running_since_ms',CASE WHEN r.phase='running' THEN r.started_at_ms END,'restarts',COALESCE(r.restarts,0),'unread_count',(SELECT count(*) FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts receipt USING(message_id) WHERE m.thread_id=i.inbox_id AND receipt.disposition IS DISTINCT FROM 'read'),'open_findings',COALESCE((SELECT jsonb_array_length(d.findings) FROM supervisor_digests d WHERE d.conversation_id=c.conversation_id ORDER BY composed_at_ms DESC LIMIT 1),0),'last_command',(SELECT to_jsonb(a) FROM supervisor_actions a WHERE a.conversation_id=c.conversation_id ORDER BY recorded_at_ms DESC,audit_id DESC LIMIT 1)) FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) LEFT JOIN supervisor_sessions r USING(conversation_id) ORDER BY i.project_id IS NOT NULL,p.label,c.conversation_id")
-            .bind(chrono::Utc::now().timestamp_millis().saturating_sub(limits.heartbeat_stale_ms as i64)).fetch_all(&s.pool).await?
-    };
-    let profiles = choices(&s.pool).await?;
-    // A stored choice is resolved against the active snapshot on every read:
-    // a supervisor whose level is gone, or no longer lists its candidate,
-    // keeps its control and says why it is not running.
-    let mut rows = rows;
+    let pool = &s.list_pool;
+    let (limits, _) = aq_role_settings::supervisor_limits(pool)
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Supervisor Settings unavailable",
+            )
+        })?;
+    let stale = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(limits.heartbeat_stale_ms as i64);
+    let started = std::time::Instant::now();
+    let result = sqlx::query_scalar(include_str!("list.sql"))
+        .bind(stale)
+        .fetch_all(pool)
+        .await;
+    if result.is_err() || started.elapsed().as_millis() >= 250 {
+        tracing::warn!(
+            job = "supervisor_list",
+            statement = "supervisor.list",
+            elapsed_ms = started.elapsed().as_millis(),
+            failed = result.is_err(),
+            "supervisor list query slow or deferred"
+        );
+    }
+    let mut rows: Vec<Value> = result?;
+    use aq_manual_sessions::intelligence::{active_snapshot, snapshot_choices, stored_choice};
+    let active = active_snapshot(pool).await?;
+    let snapshot = active.as_ref().map(|a| &a.snapshot);
+    let profiles: Vec<_> = snapshot
+        .map(snapshot_choices)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(supports_profile)
+        .collect();
     for row in &mut rows {
-        if row["profile"].is_null() {
+        let profile = &row["profile"];
+        if profile.is_null() {
             continue;
         }
-        let resolved = resolve_stored(&s.pool, &row["profile"]).await?;
+        let resolved =
+            stored_choice(snapshot, profile).and_then(|digest| supported_digest(profile, digest));
         if let Err(reason) = resolved {
             row["unavailable_reason"] = json!(reason);
         }

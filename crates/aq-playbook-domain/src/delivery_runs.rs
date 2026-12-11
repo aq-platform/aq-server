@@ -7,6 +7,7 @@ use crate::{
     host10::ResultReady,
 };
 use aq_delivery::commands::{self as delivery, Accepting, Completion, Delivery, DeliveryTarget};
+use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use aq_playbook_host::{model::EventEnvelope, runner::Intent};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -150,6 +151,76 @@ impl Prepared {
 }
 
 impl DeliveryRuns<'_> {
+    /// Bind the refusal to the sealed result-ready event. The event records
+    /// that this run already caused a hold, even after an operator lifts it.
+    pub async fn hold_refused_publication(
+        &self,
+        db: &mut Transaction<'_, Postgres>,
+        intent: &Intent,
+        cause: &crate::host_rejection::Rejection,
+        now: i64,
+    ) -> Result<()> {
+        let Some(event) = origin(db, self.namespace, &intent.run).await? else {
+            return Ok(());
+        };
+        if (event.project_id != self.namespace.project_id && !self.installation_routing)
+            || !self.results.lock_current(db, &event).await?
+        {
+            return Ok(());
+        }
+        let recorded = sqlx::query(
+            "UPDATE playbook_outbox
+             SET engine_receipt=jsonb_set(engine_receipt,'{publication_refusal}',$4)
+             WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1'
+             AND (engine_receipt->'runs') ? $3 AND NOT engine_receipt ? 'publication_refusal'",
+        )
+        .bind(self.namespace.namespace_id)
+        .bind(self.namespace.generation)
+        .bind(&intent.run)
+        .bind(cause.receipt())
+        .execute(&mut **db)
+        .await?;
+        if recorded.rows_affected() == 0 {
+            return Ok(());
+        }
+        delivery_decisions::record(
+            db,
+            &delivery_decisions::Decision {
+                task: event.task_id,
+                result: event.result_id,
+                decision: "held",
+                reason: Some(HOST_REFUSAL_HOLD),
+                detail: None,
+                update_from_main: None,
+            },
+            now,
+        )
+        .await?;
+        // Keep the reannouncement blocker with the decision after outbox pruning.
+        // Upgrade holds that could otherwise re-enter delivery automatically.
+        sqlx::query(
+            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4
+             WHERE result_id=$1 AND decision='held'
+             AND ((reason=$2 AND reannounced_refusal IS NULL)
+               OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5))",
+        )
+        .bind(event.result_id)
+        .bind(HOST_REFUSAL_HOLD)
+        .bind(cause.code)
+        .bind(now)
+        .bind(delivery::PR_HEAD_HOLD)
+        .execute(&mut **db)
+        .await?;
+        crate::host_rejection::notify_supervisor(
+            db,
+            now,
+            (intent, Some(event.task_id), event.project_id),
+            cause,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Resolve the subject, fence it to the initiating event and freeze the operation request.
     /// A catalog refusal needs no operation row.
     pub async fn prepare(
@@ -178,6 +249,18 @@ impl DeliveryRuns<'_> {
                     || !self.results.lock_current(db, &event).await?
                 {
                     return Err(Error::Conflict);
+                }
+                if name == "branch.publish"
+                    && sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM delivery_decisions
+                         WHERE result_id=$1 AND decision='held' AND reason=$2)",
+                    )
+                    .bind(event.result_id)
+                    .bind(HOST_REFUSAL_HOLD)
+                    .fetch_one(&mut *db)
+                    .await?
+                {
+                    return Err(Error::PublicationHeld);
                 }
                 Some(event)
             }
@@ -420,6 +503,10 @@ impl DeliveryRuns<'_> {
                         project,
                         number,
                         origin.task_id,
+<<<<<<< HEAD
+=======
+                        request["expected_head_sha"].as_str(),
+>>>>>>> refs/remotes/central/main
                     )
                     .await?
                 {
@@ -453,8 +540,23 @@ impl DeliveryRuns<'_> {
                         now,
                     )
                     .await?;
+<<<<<<< HEAD
                     return Ok(Some(Completion {
                         diagnostic: Some(reason),
+=======
+                    // The catalog's merge outcomes have no hold of their
+                    // own; the diagnostic and detail name the real reason.
+                    let detail = (reason == "supervisor_dequeued").then(|| {
+                        format!(
+                            "{}; head {} stays out of the merge queue until a confirmed task.retry requests enqueue",
+                            aq_delivery::pull_request_interventions::DEQUEUE_DETAIL,
+                            request["expected_head_sha"].as_str().unwrap_or("unknown"),
+                        )
+                    });
+                    return Ok(Some(Completion {
+                        diagnostic: Some(reason),
+                        detail,
+>>>>>>> refs/remotes/central/main
                         ..Completion::new("not_mergeable", json!({}))
                     }));
                 }

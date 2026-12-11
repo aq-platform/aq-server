@@ -82,7 +82,7 @@ pub(super) async fn bound_dispatch(
     let inconclusive = pre_dispatch_intent(selected_journal)
         || matches!(
             selected_journal["state"].as_str(),
-            Some("absent" | "unavailable")
+            Some("absent" | "unavailable" | "not_dispatched")
         );
     if !inconclusive {
         return Ok(None);

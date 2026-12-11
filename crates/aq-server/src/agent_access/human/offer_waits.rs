@@ -228,3 +228,58 @@ impl Sweep {
         Ok(())
     }
 }
+
+/// Recheck every outgoing dependency as soon as Graph confirms completion.
+pub(crate) async fn after_completion(state: &AppState, workspace: Uuid, task: Uuid) -> Result<()> {
+    let graph = runtime(state)?;
+    let dependents = graph
+        .block_relationships(workspace, task, true, state.clock.as_ref())
+        .await
+        .map_err(|_| unavailable())?;
+    let mut result = Ok(());
+    for dependent in dependents {
+        if let Err(error) = recheck_dependent(state, graph, workspace, dependent).await {
+            tracing::debug!(%dependent, ?error, "dependent readiness check deferred");
+            result = Err(error);
+        }
+    }
+    result
+}
+
+async fn recheck_dependent(
+    state: &AppState,
+    graph: &Runtime,
+    workspace: Uuid,
+    task: Uuid,
+) -> Result<()> {
+    let Some(node) = crate::agent_access::settlement_node(graph, workspace, task).await? else {
+        return Ok(());
+    };
+    if node["task_state"] != "active" || node["retired"] != false || node["deleted"] != false {
+        return Ok(());
+    }
+    let revision = aq_profiled_state::native_offer::graph_task_revision(&node, workspace)
+        .map_err(|_| unavailable())?;
+    let ready = graph
+        .scheduling_task_ready_current(&revision, state.clock.as_ref())
+        .await
+        .map_err(|_| unavailable())?;
+    if ready.items.iter().all(|item| item.revision != revision) {
+        return Ok(());
+    }
+    let pool = &state.store.pool;
+    // Refresh any remembered prerequisite wait through the same owner the
+    // offer path uses, scoped by the refusal's recorded project.
+    let project: Option<Uuid> = sqlx::query_scalar(
+        "SELECT project_id FROM task_offer_refusals WHERE task_id=$1 AND refusal->>'code'='delivery_ancestry_wait'",
+    ).bind(task).fetch_optional(pool).await.map_err(crate::error::db)?;
+    if let Some(project) = project {
+        let record = crate::project_bindings::current(state, project).await?;
+        if record.binding.graph_workspace_id == workspace {
+            let raw = context(state, workspace, task).await?;
+            refresh(state, &record.binding, task, &raw).await?;
+        }
+    }
+    aq_machine_control::hold_memo::forget(task);
+    Ok(())
+}

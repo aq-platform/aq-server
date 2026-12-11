@@ -2,6 +2,10 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    agent(mutation("result.present", op::TASK_READ, TargetRule::AttemptTask,
+        "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt"),
+        Route::post("/v1/agent/results/present", Body::Versioned,
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}}}}"#))),
     owner_write(
         "result.integration.check",
         "result.integration.check",
@@ -96,7 +100,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "result.publication.show",
         op::RESULT_READ,
         TargetRule::Own,
-        "Bounded publication requests and outcomes for an exact retained result; never pushes",
+        "Publication operations, host refusals and waiting delivery events for an exact retained result",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication",
