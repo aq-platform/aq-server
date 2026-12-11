@@ -586,3 +586,28 @@ Git fetch/merge could not be repeated without `.git`; the runner supplied the
 merged tree. No commit or push was attempted.
 Feature-variant Clippy and database integration suites were not run: this
 attempt changed only the investigation document and touched no feature path.
+
+## Recheck 2026-12-11 after the owner's retry override
+
+Attempt of 2026-12-11, started after the owner overrode the hold
+`lineage_retry_budget_exhausted`. The checkout is retained task commit
+`4bf2f57f`. Main was not merged this time, and `/aq/main` was not supplied.
+
+- `aq commands` still lists no `session.events`, `session.usage`,
+  `platform.diagnostics`, supervisor-inspection or deployment-status read.
+- `aq message inbox` returned zero messages (`has_more: false`). The only new
+  task comment is the owner's retry override.
+- Prerequisite `d4f7a2c9` (project-supervisor session reads) is now
+  `completed`. A supervisor should therefore be able to produce the
+  correlated export that this worker cannot. One request was sent to the
+  global supervisor: message `74edd389-adc6-40c4-9075-3919848a425c`,
+  operation `858a2bc8-63ad-455f-a60a-a32512f71baf`, disposition `queued`. It
+  asks for the per-sample session.events/usage rows, the deployed
+  server/fleet revisions and restart/digest wake evidence. There was no reply
+  before this attempt ended.
+- `python3 docs/investigations/supervisor-latency-summary.py` gave exit 0
+  with the same 81 messages, 72 pairs and p50/p95 as above.
+
+The criterion is unchanged and remains not met for component attribution,
+cache/context metrics and production wake verification. No production code
+changed.
