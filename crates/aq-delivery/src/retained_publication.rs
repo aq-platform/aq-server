@@ -7,7 +7,7 @@
 use crate::{
     DeliveryError,
     commands::{
-        CheckpointCandidate, Completion, Delivery, DeliveryTarget, FrozenCommand, GitFailure, Step,
+        CheckpointCandidate, Completion, Delivery, DeliveryTarget, FrozenCommand, Step,
         TaskOperation, task_branch,
     },
 };
@@ -52,11 +52,18 @@ impl Identity {
         &self,
         delivery: &Delivery,
         target: &DeliveryTarget,
-    ) -> std::result::Result<(), GitFailure> {
+    ) -> std::result::Result<(), Step> {
         if let Some((checkpoint, candidate)) = self.checkpoint.as_ref().zip(self.candidate()) {
             delivery
                 .prepare_checkpoint(target, candidate, checkpoint.retention_handle)
-                .await?;
+                .await
+                .map_err(|failure| match failure.code.as_str() {
+                    "object_unavailable" => Step::Done(pre_dispatch_refusal("object_unavailable")),
+                    "retention_not_found" => {
+                        Step::Done(pre_dispatch_refusal("retention_not_found"))
+                    }
+                    _ => Step::Retry("prepare the retained checkpoint".into()),
+                })?;
         }
         Ok(())
     }
@@ -143,6 +150,45 @@ pub async fn identity(
         checkpoint,
     })
 }
+/// Retains the pre-dispatch marker alongside a specific cause without changing
+/// the playbook catalog's closed set of refusal reasons.
+pub(crate) fn pre_dispatch_refusal(cause: &'static str) -> Completion {
+    Completion {
+        diagnostic: Some("publication_not_dispatched"),
+        detail: Some(cause.into()),
+        ..Completion::refused("unreachable")
+    }
+}
+
+/// Only allowlisted host diagnostics become evidence and recovery instructions.
+pub fn pre_dispatch_issue(note: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let reupload = "Recover the exact checkpoint from the worker that has it and re-upload it to central AQ Git under the reporting attempt. Submit a corrected result with the new source receipt.";
+    let review = "Ask the owner or authorized project supervisor to decide whether to request publication with result.publication.redispatch.";
+    Some(match note.strip_prefix("publication_not_dispatched: ")? {
+        "object_unavailable" => (
+            "object_unavailable",
+            "Central AQ Git is missing Git objects for the retained commit",
+            reupload,
+        ),
+        "retention_not_found" => (
+            "retention_not_found",
+            "Central AQ Git is missing the retention handle for the retained commit",
+            reupload,
+        ),
+        crate::result_guard::OWNER_DRAFT => (
+            crate::result_guard::OWNER_DRAFT,
+            "The task branch has an owner-controlled draft hold",
+            review,
+        ),
+        crate::result_guard::ACTORLESS_LINEAGE => (
+            crate::result_guard::ACTORLESS_LINEAGE,
+            "The result's attempt lineage lacks a recorded owner or supervisor action",
+            review,
+        ),
+        _ => return None,
+    })
+}
+
 /// Only structured, bounded diagnostics leave the publisher. No raw stderr or credentials.
 fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
     fn oid(value: &Value) -> Option<&str> {
@@ -152,26 +198,49 @@ fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
     }
     let status =
         matches!(status, "running" | "published" | "conflict" | "refused").then_some(status);
-    let diagnostic = request["answer_note"].as_str().filter(|s| {
-        matches!(
-            *s,
-            "remote_rejected"
-                | "rejected"
-                | "git_transport"
-                | "git_protocol"
-                | "git_error"
-                | "reconciliation_required"
-                | "publication_not_dispatched"
-                | "publication_indeterminate"
-                | crate::external_merge::PUBLICATION_REPLAY
-        )
-    });
+    let note = request["answer_note"].as_str();
+    let pre_dispatch = note
+        .and_then(pre_dispatch_issue)
+        .filter(|_| status == Some("refused"));
+    let diagnostic = note
+        .map(|note| {
+            if pre_dispatch.is_some() {
+                "publication_not_dispatched"
+            } else {
+                note
+            }
+        })
+        .filter(|s| {
+            matches!(
+                *s,
+                "remote_rejected"
+                    | "rejected"
+                    | "git_transport"
+                    | "git_protocol"
+                    | "git_error"
+                    | "reconciliation_required"
+                    | "publication_not_dispatched"
+                    | "publication_indeterminate"
+                    | crate::external_merge::PUBLICATION_REPLAY
+            )
+        });
     let reason = output["reason"]
         .as_str()
         .filter(|s| matches!(*s, "no_branch" | "no_access" | "unreachable"));
-    json!({"operation_id":id,"status":status,"expected_old":oid(&request["expected_old"]),
+    let mut summary = json!({"operation_id":id,"status":status,"expected_old":oid(&request["expected_old"]),
         "head":oid(&request["result_head"]),"diagnostic":diagnostic,
-        "reason":reason,"rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."})
+        "reason":reason,"rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."});
+    if let Some((code, cause, action)) = pre_dispatch {
+        summary["blocking_reason"] = json!(code);
+        summary["cause"] = json!(cause);
+        summary["required_action"] = json!(action);
+    }
+    summary
+}
+
+fn pre_dispatch_publisher(publication: &Value) -> Option<Value> {
+    publication["blocking_reason"].as_str()?;
+    Some(json!({"state":"not_dispatched","operation_id":publication["operation_id"]}))
 }
 /// Immutable evidence that the queued first publication was superseded. A
 /// possible outgoing push, including one made before dispatch journaling,
@@ -250,7 +319,7 @@ pub async fn queued_first(
                       AND p.request#>>'{result_ready,result_id}'=q.report_id::text
                       AND p.created_at_ms>=(extract(epoch FROM q.created_at)*1000)::bigint
                     ORDER BY p.created_at_ms DESC,p.operation_id DESC LIMIT 1) o
-              WHERE o.status='refused' AND o.request->>'answer_note'='publication_not_dispatched')
+              WHERE o.status='refused' AND split_part(o.request->>'answer_note', ':', 1)='publication_not_dispatched')
          FROM retained_publication_redispatch_requests q
          WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
            AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)
@@ -476,7 +545,7 @@ pub async fn dispatched(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_dispatches WHERE report_id=$2)
         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
         AND operation_id<>$1 AND request#>>'{result_ready,result_id}'=$2::uuid::text
-        AND NOT ((status='refused' AND request->>'answer_note' IS NOT DISTINCT FROM 'publication_not_dispatched')
+        AND NOT ((status='refused' AND split_part(request->>'answer_note', ':', 1) IS NOT DISTINCT FROM 'publication_not_dispatched')
               OR (status='published' AND request->>'answer_note' IS NOT DISTINCT FROM $3)))",
     )
     .bind(operation)
@@ -630,6 +699,12 @@ async fn observe(
             "publication identity or repository binding differs",
         ));
     }
+    let publication = summary(
+        original,
+        row.get("status"),
+        &frozen,
+        &row.get::<Option<Value>, _>("output").unwrap_or(Value::Null),
+    );
     // The outer operation lock serializes callers. Persist this request in its
     // own transaction before the journal-changing reconciliation, even if this
     // transaction later loses its receipt or the process stops.
@@ -638,7 +713,10 @@ async fn observe(
         if row.get::<Value,_>("request") != request { return Err(DeliveryError::IdempotencyConflict); }
         row.get("publisher")
     } else {
-        let journal = identity.inspect_publisher(delivery, target, original, &frozen).await;
+        let journal = match pre_dispatch_publisher(&publication) {
+            Some(evidence) => evidence,
+            None => identity.inspect_publisher(delivery, target, original, &frozen).await,
+        };
         let insert = sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal);
         match writer {
@@ -666,6 +744,12 @@ async fn observe(
                 .reconcile_publication(target, operation, fence, &identity.head, &bound["journal"])
                 .await
         }
+        None if journal["state"] == "not_dispatched"
+            && !dispatched(&mut *db, original, identity.report_id).await? =>
+        {
+            json!({"state":"held","reason":publication["blocking_reason"],
+                "required_action":publication["required_action"]})
+        }
         None => {
             delivery
                 .reconcile_publication(target, operation, original, &identity.head, &journal)
@@ -677,7 +761,7 @@ async fn observe(
     let hold_cleared = observation["state"] == "published"
         && observation["head"] == json!(identity.head)
         && clear_publication_hold(db, identity).await?;
-    let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
+    let evidence = json!({"operation_id":operation,"publication":publication,
         "identity":identity,"target_ref":task_branch(identity.task_id),
         "publisher":journal,"dispatch":dispatch,"hold_cleared":hold_cleared,
         "observation":observation});
@@ -1351,10 +1435,23 @@ pub async fn inspect_operation(
     }
     let receipt: Option<Value> = sqlx::query_scalar("SELECT evidence FROM retained_publication_recoveries WHERE report_id=$1 AND publication_operation_id=$2 ORDER BY recorded_at DESC,operation_id LIMIT 1")
         .bind(identity.report_id).bind(original).fetch_optional(pool).await?;
+    let publication = summary(
+        original,
+        row.get("status"),
+        &request,
+        &row.get::<Option<Value>, _>("output").unwrap_or(Value::Null),
+    );
+    let publisher = match pre_dispatch_publisher(&publication) {
+        Some(evidence) => evidence,
+        None => {
+            identity
+                .inspect_publisher(delivery, target, original, &request)
+                .await
+        }
+    };
     Ok(
-        json!({"publication":summary(original,row.get("status"),&request,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
-        "frozen_target":request["publication_target"]["git"],"recovery_receipt":receipt,
-        "publisher":identity.inspect_publisher(delivery, target, original, &request).await}),
+        json!({"publication":publication,"frozen_target":request["publication_target"]["git"],
+        "recovery_receipt":receipt,"publisher":publisher}),
     )
 }
 
@@ -1394,5 +1491,36 @@ mod tests {
             summary(Uuid::new_v4(), "refused", &held, &Value::Null)["diagnostic"],
             "publication_indeterminate"
         );
+    }
+
+    #[test]
+    fn retained_publication_summary_names_the_pre_dispatch_blocker() {
+        let operation = Uuid::new_v4();
+        let output = json!({"reason":"unreachable"});
+        for (detail, action) in [
+            ("object_unavailable", "re-upload"),
+            ("retention_not_found", "re-upload"),
+            (
+                crate::result_guard::OWNER_DRAFT,
+                "result.publication.redispatch",
+            ),
+        ] {
+            let request = json!({"answer_note":format!("publication_not_dispatched: {detail}")});
+            let evidence = summary(operation, "refused", &request, &output);
+            assert_eq!(evidence["blocking_reason"], detail);
+            assert!(
+                evidence["required_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains(action)
+            );
+            assert_eq!(
+                pre_dispatch_publisher(&evidence),
+                Some(json!({"state":"not_dispatched","operation_id":operation}))
+            );
+            assert!(
+                pre_dispatch_publisher(&summary(operation, "running", &request, &output)).is_none()
+            );
+        }
     }
 }
