@@ -96,9 +96,7 @@ pub const HOLD_EXPIRED: &str = "hold_expired";
 const EXPIRY_READY: &str = "(h.state#>>'{retention,kind}' IN ('retained','not_required')
     AND h.state#>>'{effects,kind}'='quiescent'
     AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence p WHERE p.attempt_id=a.attempt_id
-        AND p.state='indeterminate')
-    AND NOT EXISTS(SELECT 1 FROM profiled_result_heads r JOIN delivery_decisions d ON d.result_id=r.report_id
-        WHERE r.attempt_id=a.attempt_id AND d.decision='held' AND d.reason=$2)) IS TRUE";
+        AND p.state='indeterminate')) IS TRUE";
 
 /// Task holds that only an owner's explicit command ends (task 0890c907): the limit holds
 /// an owner retry overrides ([`aq_machine_control::holds::is_budget_hold`]), a stall
@@ -151,7 +149,6 @@ pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec
          ORDER BY ready DESC,a.attempt_id LIMIT 16",
     ))
     .bind(cutoff_ms)
-    .bind(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
     .fetch_all(&state.store.pool)
     .await
     .map_err(db)?;
@@ -261,7 +258,6 @@ async fn abandon_inner(
             owner_gated_sql()
         ))
         .bind(attempt)
-        .bind(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;

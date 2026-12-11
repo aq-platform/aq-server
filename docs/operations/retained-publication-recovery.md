@@ -339,15 +339,16 @@ Use `result.publication.show` for the exact report and revision. The
 `host_refusal` field gives the host's class and code, for example
 `permanent` and `identity_conflict`. When delivery can retry the result,
 a permanent refusal records `delivery_decision.reason = publication_host_refused`
-and stops result-ready announcements. The
+and stops result-ready announcements. The decision also gates new attempts
+after a claim release until an explicit operator disposition. The
 `waiting_events` field lists any current result-ready outbox event that is
 queued or that the engine has accepted but still needs to fan out. Use its
 `event_id` with the existing playbook event controls where authorized.
 
 For `identity_conflict`, check the active delivery artifact's
-`branch.publish` contract against the namespace catalog. Catalog 2.3.0
-(`8ec04dff…`) and the builtin delivery source's 2.10.0 pin have the same
-contract. The playbook runner derives the intent key from the run, step,
+`branch.publish` contract against the namespace catalog. The checked-in
+catalogs 2.3.0 (`8ec04dff…`), 2.10.0 and 2.11.0 have the same contract.
+The playbook runner derives the intent key from the run, step,
 visit, loop positions and retry attempt. The server's request digest also
 binds the command contract, input digest, authority and absolute deadline.
 The runner's clock rebase can cap an existing intent's deadline while

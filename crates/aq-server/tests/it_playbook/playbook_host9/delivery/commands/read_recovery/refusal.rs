@@ -83,6 +83,15 @@ async fn permanent_publication_identity_conflict_holds_until_supervisor_redispat
     assert_eq!(shown["delivery_decision"]["reason"], HOST_REFUSAL_HOLD);
     assert_eq!(shown["host_refusal"]["class"], "permanent");
     assert_eq!(shown["host_refusal"]["code"], "identity_conflict");
+    let owner_gate = || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT task_owner_hold_reason($1)")
+            .bind(task)
+            .fetch_one(&pool)
+    };
+    assert_eq!(
+        owner_gate().await.unwrap().as_deref(),
+        Some("delivery_policy_held")
+    );
 
     let mut another = intent.clone();
     another.id = "another-publication".into();
@@ -110,6 +119,7 @@ async fn permanent_publication_identity_conflict_holds_until_supervisor_redispat
         .unwrap();
     assert_eq!(request["state"], "queued");
     assert_eq!(request["hold_cleared"], true);
+    assert_eq!(owner_gate().await.unwrap(), None);
     assert_eq!(h.try_run(&intent).await.unwrap_err(), Error::Conflict);
     let shown = publication::inspect(&pool, &id, None).await.unwrap();
     assert!(shown["delivery_decision"].is_null(), "{shown}");

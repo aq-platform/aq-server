@@ -269,23 +269,18 @@ pub async fn record_hold_watch(
     Ok(())
 }
 
-<<<<<<< HEAD
-/// The oldest expiring hold that has lasted `after_ms` while this server
-/// watched it ([`hold_expiry_cutoff`]) ends. If the task's
-=======
 /// Delivery hold reasons that no timer ends (task 0890c907): the playbook's `policy` and
 /// `returns_exhausted` holds hand the result to the supervisor and owner, and an owner draft or
 /// an actorless lineage waits for its owner. A supervisor dequeue also waits for a command.
-/// Only an explicit command ends such a hold: the playbook's `work.return` or `work.complete`,
-/// or an owner's `task.retry`. A restart never turns one into a new attempt, however long it
-/// has been held.
-pub const OWNER_GATED_HOLDS: [&str; 6] = [
+/// A permanent publication host refusal waits for an authorized redispatch.
+pub const OWNER_GATED_HOLDS: [&str; 7] = [
     "policy",
     "supervisor_dequeued",
     NOT_DELIVERABLE,
     "returns_exhausted",
     OWNER_DRAFT,
     ACTORLESS_LINEAGE,
+    HOST_REFUSAL_HOLD,
 ];
 
 /// Older dequeue completions used `not_mergeable`. Preserve the supervisor's
@@ -306,7 +301,6 @@ pub fn owner_gated(reason: Option<&str>) -> bool {
 /// No other hold is kept for good. The oldest hold that has lasted `after_ms` while this server
 /// watched it ([`hold_expiry_cutoff`]) ends, unless it is [`owner_gated`] or records a
 /// supervisor dequeue ([`SUPERVISOR_DEQUEUE_HOLD_SQL`]). If the task's
->>>>>>> refs/remotes/central/main
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
 /// main merged in, told to test again. One per call. A result that can go neither way now
@@ -324,27 +318,16 @@ pub async fn expire_hold(
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(&format!(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-<<<<<<< HEAD
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND d.reason IS DISTINCT FROM $2
-           AND d.reason IS DISTINCT FROM $3 AND d.reason IS DISTINCT FROM $4 AND NOT EXISTS(\
-=======
          WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE AND NOT {SUPERVISOR_DEQUEUE_HOLD_SQL}
            AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
            AND NOT EXISTS(\
->>>>>>> refs/remotes/central/main
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
     ))
     .bind(cutoff)
-<<<<<<< HEAD
-    .bind(OWNER_DRAFT)
-    .bind(ACTORLESS_LINEAGE)
-    .bind(HOST_REFUSAL_HOLD)
-=======
     .bind(&OWNER_GATED_HOLDS[..])
     .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
->>>>>>> refs/remotes/central/main
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -370,17 +353,6 @@ pub async fn expire_hold(
     if matches!(&ended, Ok(answer) if answer.outcome == "returned") {
         return Ok(Some(task));
     }
-<<<<<<< HEAD
-    sqlx::query(
-        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4 AND reason IS DISTINCT FROM $5",
-    )
-    .bind(result)
-    .bind(now_ms)
-    .bind(OWNER_DRAFT)
-    .bind(ACTORLESS_LINEAGE)
-    .bind(HOST_REFUSAL_HOLD)
-=======
     sqlx::query(&format!(
         "UPDATE delivery_decisions d SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
          AND (reason=ANY($3)) IS NOT TRUE AND NOT {SUPERVISOR_DEQUEUE_HOLD_SQL}
@@ -390,7 +362,6 @@ pub async fn expire_hold(
     .bind(now_ms)
     .bind(&OWNER_GATED_HOLDS[..])
     .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
->>>>>>> refs/remotes/central/main
     .execute(pool)
     .await?;
     ended.map(|_| None)
@@ -805,6 +776,7 @@ mod tests {
             "returns_exhausted",
             OWNER_DRAFT,
             ACTORLESS_LINEAGE,
+            HOST_REFUSAL_HOLD,
         ] {
             assert!(owner_gated(Some(reason)), "{reason}");
         }
