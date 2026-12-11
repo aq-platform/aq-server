@@ -350,6 +350,15 @@ only real overload, with the retryable 503/429 each route already used:
 
 Playbook inspection no longer also takes the playbook work budget (2).
 
+## Checkpoint recovery
+
+The checkpoint recovery sweep accepts a top-level vault `config.toml` key,
+`checkpoint_recovery_projects = ["<project UUID>"]`. It filters candidates by
+the attempt's pinned project before pagination. Omitting the key or setting
+`checkpoint_recovery_projects = []` keeps the global sweep enabled. Restart the
+server after changing the vault configuration. This only scopes the recovery
+sweep; checkpoint evaluation and its existing action guards are unchanged.
+
 ## Tests
 
 ```sh

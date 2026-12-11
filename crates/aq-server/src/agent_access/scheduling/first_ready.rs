@@ -64,13 +64,20 @@ pub(super) fn enqueue(pool: &PgPool, project: Uuid, workspace: Uuid, evidence: V
         return;
     };
     let pool = pool.clone();
+    let queued_at = std::time::Instant::now();
     tokio::spawn(async move {
         let _pending = pending;
         let Ok(_writer) = WRITER.acquire().await else {
             return;
         };
-        if let Err(error) = record(&pool, project, workspace, evidence).await {
-            tracing::warn!(%project, %error, "unable to record Graph first-ready evidence");
+        let started = std::time::Instant::now();
+        let rows = evidence.len();
+        let result = record(&pool, project, workspace, evidence).await;
+        if result.is_err() || queued_at.elapsed().as_millis() >= 250 {
+            tracing::warn!(%project, rows, job = "graph_first_ready", statement = "performance_task_first_ready.insert",
+                queued_ms = started.duration_since(queued_at).as_millis(),
+                elapsed_ms = started.elapsed().as_millis(), failed = result.is_err(),
+                "Graph first-ready evidence write slow or deferred");
         }
     });
 }
@@ -84,27 +91,14 @@ async fn record(
     let tasks: Vec<_> = evidence.iter().map(|row| row.task).collect();
     let times: Vec<_> = evidence.iter().map(|row| row.at_ms).collect();
     let classes: Vec<_> = evidence.into_iter().map(|row| row.class).collect();
-    sqlx::query(
-        "INSERT INTO performance_task_first_ready(project_id, task_id, ready_at_ms, work_class)
-         SELECT $1, evidence.task_id, evidence.ready_at_ms, evidence.work_class
-         FROM unnest($3::uuid[], $4::bigint[], $5::text[]) AS evidence(task_id, ready_at_ms, work_class)
-         CROSS JOIN LATERAL (
-             SELECT record->'binding'->>'graph_workspace_id' AS graph_workspace
-             FROM project_execution_binding_history
-             WHERE project_id=$1 AND created_at_ms <= evidence.ready_at_ms
-             ORDER BY created_at_ms DESC, revision DESC
-             LIMIT 1
-         ) intake_binding
-         WHERE intake_binding.graph_workspace = $2
-         ON CONFLICT (project_id, task_id) DO NOTHING",
-    )
-    .bind(project)
-    .bind(workspace.to_string())
-    .bind(tasks)
-    .bind(times)
-    .bind(classes)
-    .execute(pool)
-    .await?;
+    sqlx::query(include_str!("first_ready.sql"))
+        .bind(project)
+        .bind(workspace.to_string())
+        .bind(tasks)
+        .bind(times)
+        .bind(classes)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -112,6 +106,63 @@ async fn record(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn records_only_novel_tasks_in_the_workspace_at_their_first_ready_clock() {
+        let db = crate::test_support::TestDb::create().await;
+        let store = db.store().await;
+        let pool = &store.report_pool;
+        let project = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let other_workspace = Uuid::new_v4();
+        let actor = Uuid::new_v4();
+        sqlx::query("INSERT INTO users(id,email,role,created_at) VALUES($1,'ready@localhost','owner',now())")
+            .bind(actor).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,3,'{}',30,'{}')")
+            .bind(project).execute(pool).await.unwrap();
+        // At time 20 the greater revision wins. At time 30 the workspace changes back.
+        for (revision, at, id) in [
+            (1_i64, 20_i64, other_workspace),
+            (2, 20, workspace),
+            (3, 30, other_workspace),
+        ] {
+            sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms) VALUES($1,$2,$3,$4,$5)")
+                .bind(project).bind(revision).bind(json!({"binding":{"graph_workspace_id":id}}))
+                .bind(actor).bind(at).execute(pool).await.unwrap();
+        }
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let row = |task, at_ms| Evidence {
+            task,
+            at_ms,
+            class: Some("intake".into()),
+        };
+        record(
+            pool,
+            project,
+            workspace,
+            vec![
+                row(first, 20),
+                row(second, 20),
+                row(Uuid::new_v4(), 19),
+                row(Uuid::new_v4(), 30),
+            ],
+        )
+        .await
+        .unwrap();
+        record(pool, project, workspace, vec![row(first, 21)])
+            .await
+            .unwrap();
+        let records: Vec<(Uuid, i64, Option<String>)> = sqlx::query_as(
+            "SELECT task_id,ready_at_ms,work_class FROM performance_task_first_ready WHERE project_id=$1 ORDER BY task_id",
+        ).bind(project).fetch_all(pool).await.unwrap();
+        let mut expected = vec![
+            (first, 20, Some("intake".into())),
+            (second, 20, Some("intake".into())),
+        ];
+        expected.sort();
+        assert_eq!(records, expected);
+    }
 
     #[tokio::test]
     async fn enqueue_stays_bounded_while_the_database_writer_is_busy() {

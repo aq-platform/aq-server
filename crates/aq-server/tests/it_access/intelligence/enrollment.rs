@@ -62,7 +62,7 @@ impl Node {
         json!({"operation_id":Uuid::new_v4(),"boot_id":self.identity.boot_id,"sequence":1,"ttl_ms":1000,"qualifications":[],"credentials":[{"profile":c.profile,"credential_revision":1,"available":true}]})
     }
 
-    async fn submit(&self, worker: &Router, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn submit(&self, worker: &Router, body: Value) -> (StatusCode, Value) {
         machine(
             worker,
             "/v1/worker/intelligence/inventory",

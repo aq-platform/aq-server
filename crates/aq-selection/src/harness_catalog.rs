@@ -61,7 +61,7 @@ impl OpenCodeRoute {
 }
 
 pub const ANTIGRAVITY_VERSION: &str = "1.5.25";
-pub const ANTIGRAVITY_ADAPTER: &str = "aq.antigravity-result-local-adapter";
+pub const ANTIGRAVITY_ADAPTER: &str = "aq.antigravity-docker-result-local-adapter";
 pub const ANTIGRAVITY_ARCHIVE_URL: &str = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz";
 pub const ANTIGRAVITY_ARCHIVE_SHA256: &str =
     "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210";

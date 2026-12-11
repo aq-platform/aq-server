@@ -73,13 +73,14 @@ pub struct Saved {
     pub case_files: Vec<Case>,
 }
 
-const DOES_NOT_CHECK: &str = "The playbook the agent saved does not pass the server's check of it.";
+pub(crate) const DOES_NOT_CHECK: &str =
+    "The playbook the agent saved does not pass the server's check of it.";
 
-fn seal(
+pub(crate) fn workspace(
     draft: &Value,
     inputs: &Inputs,
     calls: &crate::calls::Context,
-) -> Result<Artifact, Refusal> {
+) -> Result<draft::Workspace, Refusal> {
     let record = &inputs.record;
     let catalog = request::catalog_for(record, &inputs.catalog).map_err(|e| {
         Refusal::new(
@@ -91,21 +92,24 @@ fn seal(
         calls.verify_callees(record)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
-    let ws = draft::Workspace {
+    Ok(draft::Workspace {
         markdown: inputs.markdown.clone(),
         record: engine_record,
-        catalog: catalog.clone(),
+        catalog,
         facts: inputs.facts.clone(),
         draft: draft.clone(),
-    };
-    let artifact =
-        draft::seal(&ws).map_err(|faults| Refusal::new(DOES_NOT_CHECK, first(&faults)))?;
+    })
+}
+
+pub(crate) fn verify(
+    artifact: &Artifact,
+    catalog: &Registry,
+    inputs: &Inputs,
+) -> Result<(), Refusal> {
     artifact
         .verify()
         .map_err(|e| Refusal::new(DOES_NOT_CHECK, e.to_string()))?;
-    verify_contract(&artifact, &catalog, inputs)?;
-    calls.verify_interfaces(record, &artifact)?;
-    Ok(artifact)
+    verify_contract(artifact, catalog, inputs)
 }
 
 fn verify_contract(
@@ -151,7 +155,7 @@ fn verify_capabilities(artifact: &Artifact, inputs: &Inputs) -> Result<(), Refus
     Ok(())
 }
 
-fn first(faults: &[Diagnostic]) -> String {
+pub(crate) fn first(faults: &[Diagnostic]) -> String {
     let texts: Vec<String> = (faults.iter().take(5))
         .map(|d| format!("{} at {}: {}", d.code, d.path, d.message))
         .collect();
@@ -269,7 +273,20 @@ pub(crate) fn check_saved_inner(
     config: &Config,
     calls: &crate::calls::Context,
 ) -> Result<Saved, Refusal> {
-    let artifact = seal(draft, inputs, calls)?;
+    let ws = workspace(draft, inputs, calls)?;
+    let artifact =
+        draft::seal(&ws).map_err(|faults| Refusal::new(DOES_NOT_CHECK, first(&faults)))?;
+    verify(&artifact, &ws.catalog, inputs)?;
+    calls.verify_interfaces(&inputs.record, &artifact)?;
+    check_cases(artifact, cases, inputs, config)
+}
+
+pub(crate) fn check_cases(
+    artifact: Artifact,
+    cases: &[Case],
+    inputs: &Inputs,
+    config: &Config,
+) -> Result<Saved, Refusal> {
     let previous_cases: &[Case] = match &inputs.previous {
         Some(_) => &inputs.previous_cases,
         None => &[],
