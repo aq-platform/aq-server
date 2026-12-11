@@ -33,6 +33,15 @@ and its Claude cache fields, the `Stage::Warn`/`Wait`/`Due` renewal running
 before `deliver` in `session/mod.rs`, and the `aq-role-settings` defaults of
 150,000 renew tokens and 65,536 notes bytes) all still match the merged tree.
 
+Re-checked on 2026-12-11 after the owner's retry following a host restart,
+with main `9d4b2e43` merged in: `aq commands` still lists no session
+telemetry or profile read, `DATABASE_URL` is unset, and
+`aq task workspace targets` returned HTTP 503. The renewal still restarts
+before `self.deliver(...)` in `session/mod.rs`, and the 150,000 / 65,536
+defaults are unchanged. The benchmark remains unrun; owner decision
+`8a3f5d21` (rescope to an offline analysis, or grant a non-production
+supervisor environment) is still the open path.
+
 So no latency, tool count, cache-usage or quality number is reported here, and
 **no profile change is recommended**: the quality gate below has not been
 passed. The rest of this document is the executable protocol, plus the notes
