@@ -62,7 +62,7 @@ async fn milestone_stages_png_mp4_attaches_and_satisfies_evidence() {
 }
 async fn presentation_flow() {
     use std::os::unix::fs::PermissionsExt;
-    let (mut f, _, report) = prepare(true, true).await;
+    let (mut f, start, report) = prepare(true, false).await;
     let root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -80,12 +80,13 @@ async fn presentation_flow() {
     let attempt = report.binding.attempt_id;
     let requirements:Vec<_> = [("capture-1","image"),("capture-2","video")].into_iter().map(|(id,kind)| json!({"id":id,"policy_revision":"1","kind":kind,"scenario":id,"steps":[],"viewport":{"width_css":1280,"height_css":720,"dpr_milli":1000},"environment":"milestone","count":1,"required":true,"applicability":"always","gate_binding":"delivery_playbook"})).collect();
     sqlx::query("INSERT INTO result_task_policies(project_id,task_id,revision,requirements) VALUES($1,$2,1,$3)").bind(project).bind(task).bind(json!(requirements)).execute(&pool).await.unwrap();
-    assert!(
-        aq_server::milestones::policy(&pool, project, task)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let policy = aq_server::milestones::policy(&pool, project, task)
+        .await
+        .unwrap()
+        .unwrap();
+    let startup = aq_server::milestones::startup(Some(&policy));
+    assert!(startup.contains("- capture-1: 1 image — capture-1"));
+    assert!(startup.contains("- capture-2: 1 video — capture-2"));
     let mut q = hand_in();
     q.files = vec![File {
         requirement_id: "capture-1".into(),
@@ -121,6 +122,8 @@ async fn presentation_flow() {
     );
     let mut q = hand_in();
     q.headline = "Customers can finish checkout immediately".into();
+    q.summary =
+        "Customers can now order without waiting for staff. This makes checkout faster.".into();
     q.files = vec![File {
         requirement_id: "capture-2".into(),
         filename: "demo.mp4".into(),
@@ -128,9 +131,11 @@ async fn presentation_flow() {
     }];
     let staged = store(&f.state, project, attempt, q).await.unwrap();
     assert_eq!(staged["media_count"], 2);
-    let receipt = results::record(&f.state, &context(&f).await, &report)
+    let auth = context(&f).await;
+    stopped::record(&f.state, &auth, &native_started::stop_request(&start))
         .await
         .unwrap();
+    let receipt = results::record(&f.state, &auth, &report).await.unwrap();
     let app = aq_server::build_admin_router(f.state.clone());
     let path = format!(
         "/api/v1/results/{}/revisions/{}",
@@ -139,14 +144,24 @@ async fn presentation_flow() {
     );
     let (status, detail) = send(&app, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
+    let presentation = &detail["data"]["presentation"];
     assert_eq!(
-        detail["data"]["presentation"]["headline"],
+        presentation["headline"],
         "Customers can finish checkout immediately"
     );
     assert_eq!(
-        detail["data"]["presentation"]["demo_url"],
-        "https://example.test/demo"
+        presentation["summary"],
+        "Customers can now order without waiting for staff. This makes checkout faster."
     );
+    assert_eq!(presentation["demo_url"], "https://example.test/demo");
+    let mut media_types: Vec<_> = presentation["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|receipt| receipt["variants"]["render"]["mime"].as_str().unwrap())
+        .collect();
+    media_types.sort_unstable();
+    assert_eq!(media_types, ["image/png", "video/mp4"]);
     assert_eq!(
         detail["data"]["assessment"]["artifacts"]
             .as_array()
