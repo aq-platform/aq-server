@@ -133,11 +133,19 @@ async fn a_queued_redispatch_refused_again_or_released_settles_refused_with_a_ty
     assert!(c.env.holds_task().await);
 
     // A request whose attempt no longer holds the task can never be carried.
-    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
-        .bind(c.id.attempt_id)
-        .execute(&c.pool)
+    // The release guard requires an owner-verified release record, so the
+    // fixture bypasses it as the other released-attempt fixtures do.
+    let mut tx = c.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(c.id.attempt_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let row = c.shown(operation).await;
     assert_eq!(row["state"], "refused", "{row}");
     assert_eq!(row["refusal_reason"], "attempt_released", "{row}");
