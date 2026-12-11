@@ -234,6 +234,12 @@ impl Service {
         self.delivery = port;
         self
     }
+    /// This service as a freshly started server: its hold watch is read again from
+    /// the persisted record when it next looks for expired holds (tests).
+    pub fn restarted(mut self) -> Self {
+        self.holds_watched_since = Arc::default();
+        self
+    }
     /// Replaces the settlement port of a freshly built host service (tests).
     pub fn with_settlement(mut self, port: Arc<dyn host::DeliverySettlement>) -> Self {
         self.settlement = port;

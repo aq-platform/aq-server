@@ -124,6 +124,50 @@ async fn a_retained_checkpoint_publishes_its_exact_candidate_under_the_forge_lea
     );
     assert!(mock.seen().is_empty());
 }
+
+#[tokio::test]
+async fn missing_retained_checkpoint_objects_or_handle_request_reupload_before_dispatch() {
+    use crate::retained_publication::{RetainedCheckpoint, pre_dispatch_issue};
+
+    for code in ["object_unavailable", "retention_not_found", "transport"] {
+        let mut id = identity();
+        let handle = Uuid::new_v4();
+        id.checkpoint = Some(RetainedCheckpoint {
+            receipt_id: Uuid::new_v4(),
+            retention_handle: handle,
+        });
+        let head = id.head.clone();
+        let git = FakeGit::start(move |request| {
+            assert_eq!(request["operation"], "candidate.create");
+            assert_eq!(
+                request["params"]["sources"],
+                json!([
+                    {"oid":{"algorithm":"sha1","hex":head},"retention_handle":handle}
+                ])
+            );
+            json!({"error":{"code":code,"message":"private Git detail"}})
+        });
+        let (delivery, _) = delivery(&git).await;
+        let step = id.prepare_source(&delivery, &target()).await.unwrap_err();
+        if code == "transport" {
+            assert!(matches!(step, Step::Retry(_)));
+        } else {
+            let completion = done(step);
+            assert_eq!(completion.outcome, "refused");
+            let note = format!(
+                "{}: {}",
+                completion.diagnostic.unwrap(),
+                completion.detail.unwrap()
+            );
+            let (reason, _, action) = pre_dispatch_issue(&note).unwrap();
+            assert_eq!(reason, code);
+            assert!(action.contains("re-upload"));
+            assert!(!note.contains("private Git detail"));
+        }
+        assert_eq!(git.operations(), ["candidate.create"]);
+    }
+}
+
 #[test]
 fn exact_identity_and_repository_binding_cannot_be_substituted() {
     let id = identity();

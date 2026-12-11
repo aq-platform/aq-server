@@ -22,4 +22,5 @@ mod manual_agents;
 mod pull_request_interventions;
 mod readiness;
 mod settings_commands;
+mod settings_deprecation;
 mod updates;

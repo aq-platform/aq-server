@@ -150,7 +150,11 @@ impl Backend for RoleStore<'_> {
         catalog()
     }
 
-    async fn list(&self, pattern: &Pattern) -> Result<Vec<Unit>, aq_settings::Error> {
+    async fn list(
+        &self,
+        pattern: &Pattern,
+        _project: Option<Uuid>,
+    ) -> Result<Vec<Unit>, aq_settings::Error> {
         if let Target::Value(group) = target(pattern) {
             let conn = &mut *self.pool.acquire().await?;
             let state = read_settings(conn, Lock::None)
@@ -159,23 +163,19 @@ impl Backend for RoleStore<'_> {
             let (_, revision) = values::read_group(conn, &state, group)
                 .await
                 .map_err(|e| store_error(pattern.key, e))?;
-            return Ok(vec![Unit {
-                id: String::new(),
-                revision: revision.to_string(),
-            }]);
+            return Ok(vec![Unit::new(pattern.key.into(), revision)]);
         }
         let rows: Vec<(String, i64)> =
             sqlx::query_as("SELECT id,revision FROM role_documents WHERE kind=$1 ORDER BY id")
                 .bind(kind_name(kind(pattern)))
                 .fetch_all(self.pool)
                 .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, revision)| Unit {
-                id,
-                revision: revision.to_string(),
-            })
-            .collect())
+        let mut units = vec![Unit::collection(pattern.key.into())];
+        units.extend(
+            rows.into_iter()
+                .map(|(id, revision)| Unit::new(format!("{}.{id}", pattern.key), revision)),
+        );
+        Ok(units)
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, aq_settings::Error> {
@@ -192,8 +192,7 @@ impl Backend for RoleStore<'_> {
                 revision: revision.to_string(),
                 value,
                 default: values::default_value(group).map_err(|e| store_error(key, e))?,
-                parsed: None,
-                problem: None,
+                ..Read::default()
             }));
         }
         get(self.pool, kind(member.pattern), member.id)
@@ -205,9 +204,9 @@ impl Backend for RoleStore<'_> {
                 Ok(Read {
                     revision: document.revision.to_string(),
                     value: Value::String(document.markdown),
-                    default: None,
                     parsed: (!parsed.is_null()).then_some(parsed),
                     problem: problem.as_str().map(str::to_owned),
+                    ..Read::default()
                 })
             })
             .transpose()
@@ -223,6 +222,7 @@ impl Backend for RoleStore<'_> {
         let key = request.member.key;
         let request_digest = journal::request_digest(&request);
         let mut tx = self.pool.begin().await?;
+        journal::lock_operation(&mut tx, request.set.operation_id).await?;
         let state = read_settings(&mut tx, Lock::Update)
             .await
             .map_err(|e| store_error(key, e))?;
@@ -299,6 +299,7 @@ impl RoleStore<'_> {
         let key = request.set.key.as_str();
         let request_digest = journal::request_digest(&request);
         let mut tx = self.pool.begin().await?;
+        journal::lock_operation(&mut tx, request.set.operation_id).await?;
         let state = read_settings(&mut tx, Lock::Update)
             .await
             .map_err(|e| store_error(unit, e))?;

@@ -8,24 +8,6 @@
     "attention": [
       {
         "action": null,
-        "id": "worker:c46754c8-0870-4638-bb23-f15b8f93854d:00000000-0000-0000-0000-000000000001",
-        "impact": "Review the owning record for current context",
-        "kind": "worker_offline",
-        "project": {
-          "id": "00000000-0000-0000-0000-000000000001",
-          "label": "Synthetic authority fixture"
-        },
-        "reason": "No heartbeat has been observed",
-        "since": null,
-        "subject": {
-          "id": "c46754c8-0870-4638-bb23-f15b8f93854d",
-          "revision": "41997",
-          "type": "worker"
-        },
-        "title": "Worker offline"
-      },
-      {
-        "action": null,
         "id": "decision:abd7887d-48f1-4db2-bb87-fc6f39dbd8ed:00000000-0000-0000-0000-000000000001",
         "impact": "Review the owning record for current context",
         "kind": "decision",
@@ -43,29 +25,45 @@
         "title": "Waiting decision"
       },
       {
-        "action": null,
-        "dismissible": true,
-        "id": "result:ae2dde95-086d-4a5b-ad60-f877e404a807:00000000-0000-0000-0000-000000000001",
-        "impact": "Review the owning record for current context",
-        "kind": "failed",
+        "action": {
+          "kind": "question.answer",
+          "label": "Answer",
+          "subject": {
+            "id": "5b0f3c4e-8a61-4d2f-9e37-2c1d7a9b6e10",
+            "revision": "1",
+            "type": "question"
+          }
+        },
+        "id": "question:5b0f3c4e-8a61-4d2f-9e37-2c1d7a9b6e10:00000000-0000-0000-0000-000000000001",
+        "impact": "The task waits for your answer",
+        "kind": "question",
         "project": {
           "id": "00000000-0000-0000-0000-000000000001",
           "label": "Synthetic authority fixture"
         },
-        "reason": "The current retained result reports process failure; task settlement is separate",
+        "question": {
+          "choices": [
+            "Postgres",
+            "SQLite"
+          ],
+          "recommended_choice": "SQLite",
+          "task_id": "9d2e6a71-3c4b-4f58-8a19-0b7c5e2d4f63",
+          "text": "Which database should the migration target?"
+        },
+        "reason": "Which database should the migration target?",
         "since": "1970-01-01T00:16:40.000Z",
         "subject": {
-          "id": "ae2dde95-086d-4a5b-ad60-f877e404a807",
-          "revision": "sha256:cfb9d52c2ba0a0a9b34957d5e6b5163bc218bbd34bf1028255b1c3e7cb80b0fc",
-          "type": "result"
+          "id": "5b0f3c4e-8a61-4d2f-9e37-2c1d7a9b6e10",
+          "revision": "1",
+          "type": "question"
         },
-        "title": "Failed process result"
+        "title": "Question waiting for your answer"
       }
     ],
     "counts": {
       "needs_you": {
         "accuracy": "estimated",
-        "value": 1
+        "value": 2
       },
       "ready": {
         "accuracy": "unknown",
@@ -113,32 +111,6 @@
     "sources": [
       {
         "coverage": {
-          "reason": "question_owner_not_mounted",
-          "state": "unknown"
-        },
-        "observation": null,
-        "project": null,
-        "source": "questions",
-        "total": {
-          "accuracy": "unknown",
-          "value": null
-        }
-      },
-      {
-        "coverage": {
-          "reason": "blocked_task_owner_not_mounted",
-          "state": "unknown"
-        },
-        "observation": null,
-        "project": null,
-        "source": "blocked_tasks",
-        "total": {
-          "accuracy": "unknown",
-          "value": null
-        }
-      },
-      {
-        "coverage": {
           "state": "complete"
         },
         "observation": {
@@ -157,11 +129,10 @@
       },
       {
         "coverage": {
-          "reason": "association_from_retained_attempts",
-          "state": "partial"
+          "state": "complete"
         },
         "observation": {
-          "coverage": "partial",
+          "coverage": "complete",
           "fresh_until": "1970-01-01T00:16:45.000Z",
           "observed_at": "1970-01-01T00:16:40.000Z",
           "quality": "reported",
@@ -171,7 +142,7 @@
         "source": "workers",
         "total": {
           "accuracy": "exact",
-          "value": 1
+          "value": 0
         }
       },
       {
@@ -206,6 +177,24 @@
         "source": "reviews",
         "total": {
           "accuracy": "estimated",
+          "value": 1
+        }
+      },
+      {
+        "coverage": {
+          "state": "complete"
+        },
+        "observation": {
+          "coverage": "complete",
+          "fresh_until": "1970-01-01T00:16:45.000Z",
+          "observed_at": "1970-01-01T00:16:40.000Z",
+          "quality": "reported",
+          "source": "questions"
+        },
+        "project": null,
+        "source": "questions",
+        "total": {
+          "accuracy": "exact",
           "value": 1
         }
       },

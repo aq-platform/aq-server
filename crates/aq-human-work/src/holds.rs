@@ -181,7 +181,10 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
 
 /// A delivery hold has a result and reason even after the playbook has ended.
 pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&str>) -> Value {
+    use aq_playbook_domain::delivery_decisions::{ACTORLESS_LINEAGE, OWNER_DRAFT};
     let why = match reason {
+        OWNER_DRAFT => "the task branch has an owner draft pull request",
+        ACTORLESS_LINEAGE => "the attempt is a retry without an owner or supervisor action",
         "returns_exhausted" => "the delivery playbook reached its repair-return limit",
         "publish_conflict" => "the forge branch could not be published under the recorded lease",
         "publication_stuck" => "the host stopped retrying a publication it could not prove or send",
@@ -197,7 +200,13 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         &format!("{why} for result {result}"),
     );
     shown["result_id"] = json!(result);
-    if reason == "returns_exhausted" {
+    if matches!(reason, OWNER_DRAFT | ACTORLESS_LINEAGE) {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("owner_retry_authorized");
+        shown["message"] = json!(format!(
+            "Delivery is holding result {result} because {why}. The project owner or a supervisor can authorize a retry or request publication of this result."
+        ));
+    } else if reason == "returns_exhausted" {
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_retry_authorized");
         shown["message"] = json!(format!(

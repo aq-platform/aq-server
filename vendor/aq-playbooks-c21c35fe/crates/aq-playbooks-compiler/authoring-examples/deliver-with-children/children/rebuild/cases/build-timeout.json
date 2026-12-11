@@ -1,0 +1,43 @@
+{
+  "name": "build-timeout",
+  "situation": "The rebuild does not answer in time, and the supervisor is told",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {
+    "environment.build": [
+      {
+        "pending": true
+      }
+    ],
+    "supervisor.notify": [
+      {
+        "outcome": "sent",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "reported",
+    "calls": [
+      {
+        "command": "environment.build",
+        "input": {
+          "project": "project-1"
+        }
+      },
+      {
+        "command": "supervisor.notify",
+        "input": {
+          "project": "project-1",
+          "identity": "project-1",
+          "text": "A project's environments could not be rebuilt on the new base, so the project keeps the environments it has."
+        }
+      }
+    ]
+  }
+}

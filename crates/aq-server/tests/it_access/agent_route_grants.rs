@@ -14,7 +14,13 @@ use uuid::Uuid;
 mod workspace_targets;
 
 const WORKSPACE_ROUTE: &str = "/v1/agent/workspace/request";
-const ROUTES: [(&str, &str, &str); 16] = [
+const WORKSPACE_WITHDRAW_ROUTE: &str = "/v1/agent/workspace/withdraw";
+const ROUTES: [(&str, &str, &str); 17] = [
+    (
+        WORKSPACE_WITHDRAW_ROUTE,
+        "task.workspace.withdraw",
+        "task.workspace.request",
+    ),
     (
         WORKSPACE_ROUTE,
         "task.workspace.request",
@@ -118,6 +124,8 @@ async fn agent_routes_refuse_without_their_grant_and_name_it() {
     for (path, command, grant) in ROUTES {
         let request = if path == WORKSPACE_ROUTE {
             json!({"target_project_id": Uuid::new_v4(), "access": "read"})
+        } else if path == WORKSPACE_WITHDRAW_ROUTE {
+            json!({"service": "postgres"})
         } else if path == "/v1/agent/workspace/targets" {
             json!({})
         } else {
@@ -235,7 +243,11 @@ fn route_contracts_publish_the_grant_each_route_checks() {
         "../../../../protocol/commands/v1/commands.json"
     ))
     .unwrap();
-    for name in ["task.workspace.request", "task.workspace.targets"] {
+    for name in [
+        "task.workspace.request",
+        "task.workspace.targets",
+        "task.workspace.withdraw",
+    ] {
         let command = commands["commands"]
             .as_array()
             .unwrap()

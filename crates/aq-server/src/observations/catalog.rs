@@ -6,6 +6,25 @@ use crate::intelligence::config::LoadedRegistry;
 use aq_accounting::pricing::RateCardBook;
 use aq_admission::observation_source;
 
+/// The owner's selected source carried in a new offer.
+pub fn offer_module(
+    state: &AppState,
+    choice: &aq_selection::ConcreteChoice,
+) -> aq_admission::Result<Option<(ArtifactRef, Vec<u8>)>> {
+    state
+        .config
+        .intelligence
+        .as_ref()
+        .and_then(|registry| {
+            registry
+                .config
+                .accounting
+                .source(&choice.provider, &choice.harness)
+        })
+        .map(|entry| observation_source::module(&entry.reference))
+        .transpose()
+}
+
 /// The configured rate-card book; empty when no registry is configured.
 pub fn rate_book(state: &AppState) -> RateCardBook {
     state

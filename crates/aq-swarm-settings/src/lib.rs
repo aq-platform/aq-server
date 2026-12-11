@@ -3,6 +3,7 @@ pub mod admission;
 pub mod http;
 pub mod placement;
 pub mod providers;
+pub mod settings_backend;
 mod store;
 use serde::{Deserialize, Serialize};
 pub use store::{levels, limits, lock, operation, read, save, set_limits, set_mode};
@@ -42,7 +43,7 @@ pub struct ProviderLimit {
     pub provider: String,
     pub limit: Option<u32>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndividualCellLimit {
     pub provider: String,

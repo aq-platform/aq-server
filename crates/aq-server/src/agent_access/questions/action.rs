@@ -79,14 +79,16 @@ fn decision(request: &ActionRequest, p: &QuestionAnswer) -> Result<(Uuid, u64), 
     Ok((id, revision))
 }
 /// The reply must fit the question: text for a free-text question, one of its
-/// options for a choice question. Options never change after the question is
-/// asked, so this check before admission holds at execution too.
-fn fits(p: &QuestionAnswer, options: Option<&Value>) -> bool {
+/// options for a choice question. A supervisor's question also takes free
+/// text instead of a listed choice. Options never change after the question
+/// is asked, so this check before admission holds at execution too.
+fn fits(p: &QuestionAnswer, options: Option<&Value>, supervisor: bool) -> bool {
     let options = options
         .cloned()
         .map(serde_json::from_value::<Vec<super::ChoiceOption>>);
     match (p.reply(), options) {
         (Some(Reply::Text(_)), None) => true,
+        (Some(Reply::Text(_)), Some(_)) => supervisor,
         (Some(Reply::Choice(id)), Some(Ok(options))) => options.iter().any(|o| o.option_id == id),
         _ => false,
     }
@@ -123,15 +125,16 @@ impl ActionKind for AnswerQuestion {
     ) -> Result<Scope, ApiError> {
         let (id, _) = decision(request, p)?;
         existing::owner(state, user).await?;
-        let (project, options): (Uuid, Option<Value>) = sqlx::query_as(
-            "SELECT project_id,options FROM question_decisions WHERE decision_id=$1",
+        let (project, options, supervisor): (Uuid, Option<Value>, bool) = sqlx::query_as(
+            "SELECT project_id,options,to_jsonb(q)->>'asked_by' IS NOT NULL
+             FROM question_decisions q WHERE decision_id=$1",
         )
         .bind(id)
         .fetch_optional(&state.store.pool)
         .await
         .map_err(|_| ApiError::unavailable())?
         .ok_or_else(|| ApiError::for_status(StatusCode::NOT_FOUND))?;
-        if !fits(p, options.as_ref()) {
+        if !fits(p, options.as_ref(), supervisor) {
             return Err(ApiError::invalid());
         }
         Ok(Scope::Project {

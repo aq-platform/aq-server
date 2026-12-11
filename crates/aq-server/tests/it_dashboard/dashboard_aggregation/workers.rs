@@ -1,7 +1,9 @@
 use super::*;
 
+/// Owner decision 2026-12-09: an offline worker is no attention entry, with or
+/// without recorded work; the workers read still reports it offline.
 #[tokio::test]
-async fn overview_workers_use_configured_threshold_and_project_association() {
+async fn offline_workers_are_not_attention_and_stay_on_the_workers_read() {
     use serde_json::json;
     use std::sync::Arc;
     let mut f = common::profiled::fixture().await;
@@ -15,65 +17,52 @@ async fn overview_workers_use_configured_threshold_and_project_association() {
     .execute(&pool)
     .await
     .unwrap();
+    // An offline worker with no recorded work, too.
+    let idle = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,last_seen_at) VALUES($1,'idle',$2,'1',1,to_timestamp(0),to_timestamp(0))")
+        .bind(idle)
+        .bind(idle.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut config = (*f.state.config).clone();
-    config.workers.offline_after_secs = 120;
-    f.state.config = Arc::new(config.clone());
-    let app = aq_server::build_admin_router(f.state.clone());
-    let (_, body) = read(&app, "/api/v1/overview").await;
-    assert!(
-        !body["data"]["attention"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["kind"] == "worker_offline")
-    );
     config.workers.offline_after_secs = 60;
     f.state.config = Arc::new(config);
     let app = aq_server::build_admin_router(f.state.clone());
-    let (_, body) = read(&app, "/api/v1/overview").await;
-    let worker = body["data"]["attention"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["kind"] == "worker_offline")
-        .expect("scoped stale worker");
-    let revision: String = sqlx::query_scalar("SELECT xmin::text FROM nodes WHERE id=$1")
-        .bind(f.node.node_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(worker["subject"]["id"], json!(f.node.node_id));
-    // A node the owner removed in worker settings is not listed, though stale.
-    let removed = |removed: bool| {
-        sqlx::query("WITH absent AS (INSERT INTO worker_settings(kind,id,revision) SELECT 'node',$1,1 WHERE NOT EXISTS(SELECT 1 FROM worker_settings WHERE kind='node' AND id=$1)) UPDATE worker_settings SET removed=$2 WHERE kind='node' AND id=$1")
-            .bind(f.node.node_id.to_string())
-            .bind(removed)
-            .execute(&pool)
-    };
-    removed(true).await.unwrap();
-    removed(true).await.unwrap();
-    let (_, hidden) = read(&app, "/api/v1/overview").await;
-    let attention = hidden["data"]["attention"].as_array().unwrap();
-    assert!(!attention.iter().any(|v| v["kind"] == "worker_offline"));
-    removed(false).await.unwrap();
-    assert_eq!(worker["subject"]["revision"], revision);
-    assert_eq!(
-        worker["project"]["id"],
-        json!(f.selection.lineage.project_id)
+    for path in [
+        "/api/v1/overview".to_owned(),
+        format!(
+            "/api/v1/overview?scope=project:{}",
+            f.selection.lineage.project_id
+        ),
+    ] {
+        let (status, body) = read(&app, &path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let attention = body["data"]["attention"].as_array().unwrap();
+        assert!(attention.is_empty(), "{path}: {body}");
+        // No review owner is mounted here, so the count stays unknown, never zero.
+        assert!(body["data"]["counts"]["needs_you"]["value"].is_null());
+    }
+    let (status, list) = read(&app, "/api/v1/attention?kind=worker_offline").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list["data"]["items"].as_array().unwrap().is_empty(),
+        "{list}"
     );
-    assert_eq!(worker["since"], "1970-01-01T00:16:39.000Z");
-    assert!(worker["action"].is_null());
-    let (_, excluded) = read(
-        &app,
-        &format!("/api/v1/overview?scope=project:{}", uuid::Uuid::new_v4()),
-    )
-    .await;
-    assert!(!excluded.to_string().contains(&f.node.node_id.to_string()));
-    assert_unassociated_worker(&f, &pool, &app).await;
+    let (status, workers) = read(&app, "/api/workers").await;
+    assert_eq!(status, StatusCode::OK, "{workers}");
+    for id in [f.node.node_id, idle] {
+        let row = (workers.as_array().unwrap().iter())
+            .find(|w| w["id"] == json!(id))
+            .unwrap_or_else(|| panic!("{id}: {workers}"));
+        assert_eq!(row["status"], "offline", "{row}");
+    }
 }
 
+/// Owner decision 2026-12-09: an uncertain operation is no attention entry;
+/// the envelope still names it as pending, for this principal and scope only.
 #[tokio::test]
-async fn overview_uncertain_operations_are_principal_and_scope_bound() {
+async fn overview_uncertain_operations_are_pending_not_attention() {
     use serde_json::json;
     use uuid::Uuid;
     let f = common::profiled::fixture().await;
@@ -93,14 +82,14 @@ async fn overview_uncertain_operations_are_principal_and_scope_bound() {
     }
     let app = aq_server::build_admin_router(f.state.clone());
     let (_, body) = read(&app, "/api/v1/overview").await;
-    let operation = body["data"]["attention"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["kind"] == "uncertain_operation")
-        .unwrap();
-    assert_eq!(operation["subject"]["id"], json!(own));
-    assert_eq!(operation["subject"]["revision"], digest);
+    assert!(
+        !body["data"]["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "uncertain_operation" || v["subject"]["id"] == json!(own)),
+        "{body}"
+    );
     assert_eq!(body["pending_operations"], json!([own]));
     assert!(!body.to_string().contains(&foreign.to_string()));
     let (_, excluded) = read(
@@ -109,50 +98,6 @@ async fn overview_uncertain_operations_are_principal_and_scope_bound() {
     )
     .await;
     assert!(!excluded.to_string().contains(&own.to_string()));
-}
-
-async fn assert_unassociated_worker(
-    f: &common::profiled::Fixture,
-    pool: &sqlx::PgPool,
-    app: &Router,
-) {
-    use serde_json::json;
-    // QA SO-06: an offline worker with no recorded work is installation-wide
-    // attention in the all-projects view only.
-    let idle = uuid::Uuid::new_v4();
-    sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,last_seen_at) VALUES($1,'idle',$2,'1',1,to_timestamp(0),to_timestamp(0))")
-        .bind(idle)
-        .bind(idle.to_string())
-        .execute(pool)
-        .await
-        .unwrap();
-    let (_, body) = read(app, "/api/v1/overview").await;
-    let attention = body["data"]["attention"].as_array().unwrap();
-    let item = attention
-        .iter()
-        .find(|v| v["subject"]["id"] == json!(idle))
-        .expect("unassociated offline worker");
-    assert_eq!(item["kind"], "worker_offline");
-    assert!(item["project"].is_null());
-    assert_eq!(
-        attention
-            .iter()
-            .filter(|v| v["subject"]["id"] == json!(f.node.node_id))
-            .count(),
-        1,
-        "an associated worker is listed once, with its project"
-    );
-    // No review owner is mounted here, so the count stays unknown, never zero.
-    assert!(body["data"]["counts"]["needs_you"]["value"].is_null());
-    let (_, scoped) = read(
-        app,
-        &format!(
-            "/api/v1/overview?scope=project:{}",
-            f.selection.lineage.project_id
-        ),
-    )
-    .await;
-    assert!(!scoped.to_string().contains(&idle.to_string()));
 }
 
 /// A worker whose machine defers sandbox admission is ineligible with no idle slots at once,

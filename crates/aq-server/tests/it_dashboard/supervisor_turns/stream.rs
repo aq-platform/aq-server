@@ -69,7 +69,10 @@ async fn frame_reaches_owner_and_other_supervisors_are_refused() {
         .unwrap();
     let admin = aq_server::build_admin_router(f.state.clone());
     f.app = admin.clone();
+    #[cfg(feature = "supervisor_full_access")]
     let machine = aq_server::build_worker_router_with_owner_app(f.state.clone(), admin.clone());
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let machine = aq_server::build_worker_router(f.state.clone());
     let (owner_url, _owner) = serve(admin).await;
     let (producer_url, _producer) = serve(machine.clone()).await;
     let path = format!("/v1/supervisor/{}/terminal-stream", f.conversation);
@@ -162,19 +165,22 @@ async fn frame_reaches_owner_and_other_supervisors_are_refused() {
         serde_json::from_str::<Value>(&detach).unwrap()["kind"],
         "detach"
     );
-    // The global owner bridge must not confer a terminal viewer identity.
-    f.app = machine;
-    let (status, _) = f
-        .post(
-            &format!(
-                "/v1/supervisor/owner/api/supervisors/{}/terminal/connect",
-                f.conversation
-            ),
-            Some(&token),
-            json!({"client_id":Uuid::new_v4()}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        // The global owner bridge must not confer a terminal viewer identity.
+        f.app = machine;
+        let (status, _) = f
+            .post(
+                &format!(
+                    "/v1/supervisor/owner/api/supervisors/{}/terminal/connect",
+                    f.conversation
+                ),
+                Some(&token),
+                json!({"client_id":Uuid::new_v4()}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
 }
 
 #[tokio::test]
@@ -189,9 +195,9 @@ async fn list_matches_the_dashboard_contract() {
     .execute(&f.pool)
     .await
     .unwrap();
-    inbox_mail(&f, f.conversation, "unread", 100).await;
+    let received = inbox_mail(&f, f.conversation, "unread", 100).await;
     let read = inbox_mail(&f, f.conversation, "read", 101).await;
-    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,'read',102)").bind(read).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,'read',102),($2,'received',102)").bind(read).bind(received).execute(&f.pool).await.unwrap();
     sqlx::query("INSERT INTO supervisor_digests(conversation_id,composed_at_ms,findings_digest,findings) VALUES($1,100,$2,'[{},{}]'),($1,101,$2,'[{}]')")
         .bind(f.conversation).bind(format!("sha256:{}","a".repeat(64))).execute(&f.pool).await.unwrap();
     let actor: Uuid =
@@ -230,6 +236,10 @@ async fn list_matches_the_dashboard_contract() {
     for key in ["command", "decision", "recorded_at_ms"] {
         assert_eq!(row["last_command"][key], expected["last_command"][key]);
     }
+    assert_eq!(
+        row["last_command"]["conversation_id"],
+        f.conversation.to_string()
+    );
     assert!(!row["session_id"].is_null());
     // Supervisors without a session expose stable empty values.
     let empty = project(&f, "Archive").await;

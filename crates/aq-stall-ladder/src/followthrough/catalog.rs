@@ -134,6 +134,9 @@ pub fn paths(stage: Stage) -> &'static [Path] {
     match stage {
         Stage::Attempt => &ATTEMPT,
         Stage::Publication => &PUBLICATION,
+        // A queued merge belongs to delivery/CI. Once its own deadline expires,
+        // inspect that operation; publication reconciliation cannot recover it.
+        Stage::Merge => &[],
         Stage::Ci => &CI,
         Stage::Deployment => &DEPLOYMENT,
     }

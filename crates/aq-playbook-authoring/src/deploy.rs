@@ -11,7 +11,6 @@ use uuid::Uuid;
 /// The engine and the grants of the namespace playbooks run in.
 pub trait Deployer: Send + Sync {
     /// The immutable artifact currently selected by each requested engine binding.
-    #[cfg(feature = "playbook_calls")]
     fn active_artifacts(
         &self,
         bindings: &[String],
@@ -36,6 +35,14 @@ pub trait Deployer: Send + Sync {
         source: &str,
         binding: &str,
         digest: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Publish a family with the parent's grant, in one engine update.
+    fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[Artifact],
+        removed: &[String],
     ) -> impl Future<Output = Result<()>> + Send;
 }
 

@@ -1,3 +1,4 @@
+pub(crate) mod settings;
 use super::*;
 use axum::{
     Router,
@@ -260,37 +261,69 @@ async fn slots(
         return Err(bad("Slots must be between zero and 1024"));
     }
     binding(&s, project).await?;
-    let request = json!({"node":node,"project":project,"body":v});
     let mut tx = s.pool.begin().await?;
-    aq_machine_control::allocation::lock(&mut tx, node)
+    let (receipt, _) = set_slots(&mut tx, actor, node, project, &v, None)
+        .await
+        .map_err(SlotWriteError::legacy)?;
+    tx.commit().await?;
+    Ok(Json(receipt))
+}
+
+async fn set_slots(
+    conn: &mut sqlx::PgConnection,
+    actor: Uuid,
+    node: Uuid,
+    project: Uuid,
+    v: &Slots,
+    settings_digest: Option<&str>,
+) -> std::result::Result<(Value, bool), SlotWriteError> {
+    let mut request = json!({"node":node,"project":project,"body":v});
+    if let Some(digest) = settings_digest {
+        request["settings_request_digest"] = json!(digest);
+        let binding: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT (binding->>'enabled')::boolean,deleted IS NULL FROM project_execution_bindings
+             WHERE project_id=$1 FOR SHARE",
+        )
+        .bind(project)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(Error::from)?;
+        match binding {
+            Some((true, true)) => {}
+            Some((false, true)) => {
+                return Err(conflict("Start this project before launching an agent").into());
+            }
+            _ => return Err(SlotWriteError::Unknown),
+        }
+    }
+    aq_machine_control::allocation::lock(conn, node)
         .await
         .map_err(management::storage)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,107))")
         .bind(node.to_string())
-        .execute(&mut *tx)
-        .await?;
-    if let Some(receipt) = v.prior(&mut tx, actor, &request).await? {
-        return Ok(Json(receipt));
+        .execute(&mut *conn)
+        .await
+        .map_err(Error::from)?;
+    if let Some(receipt) = v.prior(conn, actor, &request).await? {
+        return Ok((receipt, true));
     }
-    let max:Option<i32>=sqlx::query_scalar("SELECT max_slots FROM manual_worker_reports r JOIN nodes n ON n.id=r.node_id WHERE r.node_id=$1 AND n.revoked_at IS NULL AND r.observed_at_ms>$2").bind(node).bind(now()-15000).fetch_optional(&mut *tx).await?;
-    let limits = aq_machine_control::management::capacity(&mut tx, node)
+    let max:Option<i32>=sqlx::query_scalar("SELECT max_slots FROM manual_worker_reports r JOIN nodes n ON n.id=r.node_id WHERE r.node_id=$1 AND n.revoked_at IS NULL AND r.observed_at_ms>$2").bind(node).bind(now()-15000).fetch_optional(&mut *conn).await.map_err(Error::from)?;
+    let limits = aq_machine_control::management::capacity(conn, node)
         .await
         .map_err(management::storage)?;
     if limits.removed || max.is_none_or(|max| v.slots > limits.maximum(max as u32)) {
-        return Err(conflict("The worker cannot provide that many slots"));
+        return Err(conflict("The worker cannot provide that many slots").into());
     }
-    let current:Option<(i32,i64)>=sqlx::query_as("SELECT slots,revision FROM manual_project_slots WHERE node_id=$1 AND project_id=$2 FOR UPDATE").bind(node).bind(project).fetch_optional(&mut *tx).await?;
-    if current.map_or(0, |c| c.1) != v.expected_revision as i64 {
-        return Err(conflict(
-            "Slot configuration changed; refresh before retrying",
-        ));
+    let current:Option<(i32,i64)>=sqlx::query_as("SELECT slots,revision FROM manual_project_slots WHERE node_id=$1 AND project_id=$2 FOR UPDATE").bind(node).bind(project).fetch_optional(&mut *conn).await.map_err(Error::from)?;
+    let current_revision = current.map_or(0, |c| c.1);
+    if current_revision != v.expected_revision as i64 {
+        return Err(SlotWriteError::Stale(current_revision));
     }
     let revision = v.expected_revision + 1;
-    sqlx::query("INSERT INTO manual_project_slots(node_id,project_id,slots,revision) VALUES($1,$2,$3,$4) ON CONFLICT(node_id,project_id) DO UPDATE SET slots=EXCLUDED.slots,revision=EXCLUDED.revision").bind(node).bind(project).bind(v.slots as i32).bind(revision as i64).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO manual_project_slots(node_id,project_id,slots,revision) VALUES($1,$2,$3,$4) ON CONFLICT(node_id,project_id) DO UPDATE SET slots=EXCLUDED.slots,revision=EXCLUDED.revision").bind(node).bind(project).bind(v.slots as i32).bind(revision as i64).execute(&mut *conn).await.map_err(Error::from)?;
     let receipt = json!({"operation_id":v.operation_id,"node_id":node,"project_id":project,"slots":v.slots,"revision":revision});
-    sqlx::query("INSERT INTO manual_agent_operations(operation_id,actor_id,request,receipt) VALUES($1,$2,$3,$4)").bind(v.operation_id).bind(actor).bind(request).bind(&receipt).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Json(receipt))
+    sqlx::query("INSERT INTO manual_agent_operations(operation_id,actor_id,request,receipt) VALUES($1,$2,$3,$4)").bind(v.operation_id).bind(actor).bind(request).bind(&receipt).execute(&mut *conn).await.map_err(Error::from)?;
+    Ok((receipt, false))
 }
 
 impl Slots {
@@ -299,20 +332,45 @@ impl Slots {
         conn: &mut sqlx::PgConnection,
         actor: Uuid,
         request: &Value,
-    ) -> Result<Option<Value>> {
+    ) -> std::result::Result<Option<Value>, SlotWriteError> {
         if let Some(row) = sqlx::query(
             "SELECT actor_id,request,receipt FROM manual_agent_operations WHERE operation_id=$1",
         )
         .bind(self.operation_id)
         .fetch_optional(&mut *conn)
-        .await?
+        .await
+        .map_err(Error::from)?
         {
             if row.get::<Uuid, _>("actor_id") != actor || row.get::<Value, _>("request") != *request
             {
-                return Err(conflict("Slot operation identity is already used"));
+                return Err(SlotWriteError::OperationConflict);
             }
             return Ok(Some(row.get("receipt")));
         }
         Ok(None)
+    }
+}
+
+enum SlotWriteError {
+    Unknown,
+    Stale(i64),
+    OperationConflict,
+    Store(Error),
+}
+
+impl From<Error> for SlotWriteError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl SlotWriteError {
+    fn legacy(self) -> Error {
+        match self {
+            Self::Unknown => missing(),
+            Self::Stale(_) => conflict("Slot configuration changed; refresh before retrying"),
+            Self::OperationConflict => conflict("Slot operation identity is already used"),
+            Self::Store(error) => error,
+        }
     }
 }

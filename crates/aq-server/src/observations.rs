@@ -23,7 +23,11 @@ pub mod api;
 pub mod budget;
 pub mod catalog;
 pub mod inspection;
+<<<<<<< HEAD
 pub mod quarantine;
+=======
+pub(crate) mod quota;
+>>>>>>> refs/remotes/central/main
 pub mod transport;
 pub mod vm_time;
 
@@ -31,6 +35,8 @@ pub mod vm_time;
 pub enum Error {
     #[error("observation scope or evidence refused")]
     Refused,
+    #[error("observation authentication failed")]
+    Authentication(crate::error::AppError),
     #[error("observation identity conflicts")]
     Conflict,
     #[error("observation retained quota exhausted")]
@@ -131,7 +137,7 @@ impl NodeSubject<'_> {
             Self::Authenticated(context) => crate::worker_api::lock_current_node(tx, context)
                 .await
                 .map(|_| ())
-                .map_err(|_| Error::Refused),
+                .map_err(Error::Authentication),
         }
     }
 }
@@ -319,35 +325,54 @@ async fn unbound_attempts(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     batch: &ObservationBatch,
+<<<<<<< HEAD
     retention_enabled: bool,
     rows: authority::Rows,
+=======
+>>>>>>> refs/remotes/central/main
 ) -> Result<BTreeSet<Uuid>> {
-    // Stable ordering across all attempts, calls and aggregate rows in a batch.
-    let sessions: BTreeMap<_, _> = batch
-        .events
-        .iter()
-        .map(|e| (e.body.binding.attempt_id, &e.body.binding))
-        .collect();
     let mut unbound = BTreeSet::new();
-    for binding in sessions.values() {
-        let closed = retention_enabled
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM retention_closed_attempts WHERE attempt_id=$1)",
-            )
-            .bind(binding.attempt_id)
-            .fetch_one(&mut **tx)
-            .await?;
+    for binding in batch_bindings(batch).values() {
         let policy = AuthorityPolicy::TerminalHistorical;
         let view = match authority::load(state, tx, &binding.session, policy, rows).await {
             Err(authority::AuthorityError::Database(error)) => return Err(error.into()),
             view => view.ok(),
         };
         // Its sources are refused, below.
-        if closed || view.is_none_or(|v| verify_binding(&v, binding).is_err()) {
+        if view.is_none_or(|v| verify_binding(&v, binding).is_err()) {
             unbound.insert(binding.attempt_id);
         }
     }
     Ok(unbound)
+}
+/// Stable ordering across all attempts, calls and aggregate rows in a batch.
+fn batch_bindings(batch: &ObservationBatch) -> BTreeMap<Uuid, &Binding> {
+    batch
+        .events
+        .iter()
+        .map(|e| (e.body.binding.attempt_id, &e.body.binding))
+        .collect()
+}
+/// Retention fences an attempt before it takes this node's `observation_nodes`
+/// lock to delete history, so fences are read only under that lock: a batch
+/// either commits before the delete or sees the fence (row retention).
+async fn fenced_attempts(
+    tx: &mut Transaction<'_, Postgres>,
+    batch: &ObservationBatch,
+    unbound: &mut BTreeSet<Uuid>,
+) -> Result<()> {
+    for attempt in batch_bindings(batch).into_keys() {
+        let closed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM retention_closed_attempts WHERE attempt_id=$1)",
+        )
+        .bind(attempt)
+        .fetch_one(&mut **tx)
+        .await?;
+        if closed {
+            unbound.insert(attempt);
+        }
+    }
+    Ok(())
 }
 
 /// The batch's enrolled sources, its refusals, and the sources whose records
@@ -413,7 +438,7 @@ async fn batch_sources(
         let (source, _) = &sources[&source_key];
         let listed = (source.policy.parsers.iter()).any(|x| x.parser == p.parser);
         let bound = !unbound.contains(&event.body.binding.attempt_id);
-        refused.check(
+        let reason = refused.check(
             event,
             bound.then_some(aq_observation_admission::EnrolledSource {
                 binding: &source.binding,
@@ -421,6 +446,17 @@ async fn batch_sources(
                 parser_listed: listed,
             }),
         );
+        if reason == Some(RefusalReason::Parser) {
+            tracing::warn!(
+                attempt_id = %source.binding.attempt_id,
+                provider = source.policy.provider.as_str(),
+                catalog = source.policy.reference.id.as_str(),
+                parser = p.parser.id.as_str(),
+                parser_version = p.parser.version.as_str(),
+                parser_digest = p.parser.digest.as_str(),
+                "observations refused: parser reference missing from the observation catalog"
+            );
+        }
     }
     Ok((sources, refused, held))
 }
@@ -478,9 +514,16 @@ async fn ingest_subject(
             true
         }
     };
+<<<<<<< HEAD
     let rows = authority::Rows::Lock;
     let unbound = unbound_attempts(state, &mut tx, batch, retention_enabled, rows).await?;
+=======
+    let mut unbound = unbound_attempts(state, &mut tx, batch).await?;
+>>>>>>> refs/remotes/central/main
     let row=sqlx::query("SELECT through_sequence,retained_bytes,event_count FROM observation_nodes WHERE node_id=$1 FOR UPDATE").bind(authenticated_node).fetch_optional(&mut *tx).await?.ok_or(Error::Refused)?;
+    if retention_enabled {
+        fenced_attempts(&mut tx, batch, &mut unbound).await?;
+    }
     transport::require_active_locked(&mut tx, authenticated_node, None).await?;
     if let Some((receipt, refused)) = recorded_receipt(&mut tx, authenticated_node, packet).await? {
         tx.commit().await?;
@@ -596,14 +639,18 @@ impl BatchCommit<'_> {
                     + 4096 * projections.projection_count() as i64,
             )
             .ok_or(Error::Capacity)?;
-        let limits = aq_role_settings::observation_limits(tx).await?.0;
-        use aq_role_settings::observation::Increase;
-        limits
-            .admit_events(
-                Increase::new(row.get("event_count"), events.len() as i64),
-                Increase::new(row.get("retained_bytes"), retained),
-            )
-            .map_err(Error::Limit)?;
+        let used = quota::Held {
+            events: row.get("event_count"),
+            bytes: row.get("retained_bytes"),
+        };
+        quota::admit(
+            tx,
+            authenticated_node,
+            used,
+            (events.len(), retained),
+            recorded_at,
+        )
+        .await?;
         projections.persist(tx, recorded_at, events).await?;
         sqlx::query("INSERT INTO observation_packets(node_id,message_id,body_digest,receipt,refused) VALUES($1,$2,$3,$4,$5)").bind(authenticated_node).bind(packet.body.message_id).bind(packet.body_digest.as_str()).bind(value(&receipt)?).bind(refused_value).execute(&mut **tx).await?;
         if retention_enabled {
@@ -611,6 +658,15 @@ impl BatchCommit<'_> {
         .bind(authenticated_node).bind(packet.body.message_id).bind(integer(batch.first_sequence)?).bind(integer(batch.last_sequence)?)
         .bind(projections.current_attempts().collect::<Vec<_>>()).bind(recorded_at).bind(retained).execute(&mut **tx).await?;
         }
+        let attempts: Vec<Uuid> = projections.current_attempts().collect();
+        let charged = (retention_enabled && attempts.len() == 1).then_some(retained);
+        quota::charge(
+            tx,
+            authenticated_node,
+            events,
+            attempts.first().zip(charged),
+        )
+        .await?;
         sqlx::query("UPDATE observation_nodes SET through_sequence=$2,retained_bytes=retained_bytes+$3,event_count=event_count+$4 WHERE node_id=$1").bind(authenticated_node).bind(integer(batch.last_sequence)?).bind(retained).bind(events.len() as i64).execute(&mut **tx).await?;
         Ok(BatchReply::new(receipt, refused_sources))
     }

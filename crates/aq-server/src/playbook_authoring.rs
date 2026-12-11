@@ -94,7 +94,6 @@ impl authoring::Host for AppState {
 }
 
 impl authoring::Deployer for AppState {
-    #[cfg(feature = "playbook_calls")]
     async fn active_artifacts(
         &self,
         bindings: &[String],
@@ -181,6 +180,22 @@ impl authoring::Deployer for AppState {
             .activate(binding.into(), digest.into(), grant, revision)
             .await;
         activated.map(drop).map_err(engine)
+    }
+
+    async fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[authoring::model::Artifact],
+        removed: &[String],
+    ) -> Result<()> {
+        let driver = self.internal_work.authoring().driver()?;
+        let Some((grant, revision, _, None)) = grant_row(self, source).await? else {
+            return Err(Error::Conflict(format!("{source} has no grant")));
+        };
+        driver
+            .publish_family(artifacts, removed, grant, revision)
+            .await
+            .map_err(engine)
     }
 }
 

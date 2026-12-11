@@ -2,6 +2,7 @@ use super::catalog::{HEAD_IN_MAIN, RETAINED_PATCH};
 use super::*;
 
 mod pickup;
+mod terminal;
 
 const MIN: u64 = 60_000;
 const T0: u64 = 1_796_000_000_000;
@@ -127,6 +128,7 @@ fn incident(now: u64) -> Observation {
         supervised: [SERVER, WORKER].into(),
         grants: all,
         unsettled: BTreeSet::new(),
+        terminal: BTreeSet::new(),
     }
 }
 
@@ -547,6 +549,7 @@ fn deployment(global_may_deploy: bool) -> Observation {
         supervised: [SERVER, WORKER].into(),
         grants,
         unsettled: BTreeSet::new(),
+        terminal: BTreeSet::new(),
     }
 }
 
@@ -1224,4 +1227,53 @@ fn result_ready_remains_blocked_across_publication_stage_changes() {
     );
     assert_eq!(resolved_notices(&after, a2), 1);
     assert_eq!(resolved_notices(&after, publication), 0);
+}
+
+#[test]
+fn merge_queue_wait_uses_its_deadline_and_then_inspects_merge() {
+    let operation = Uuid::from_u128(678);
+    let mut obs = Observation {
+        now_ms: T0 + 24 * MIN,
+        transitions: vec![Transition {
+            project: SERVER,
+            task: A1,
+            stage: Stage::Merge,
+            subject: operation,
+            state: "merge_in_flight".into(),
+            mechanism: "merge_queue".into(),
+            since_ms: T0,
+            expected_by_ms: T0 + 60 * MIN,
+            evidence: vec![format!(
+                "delivery/CI owns merge operation {operation} for PR #678; checks running/green"
+            )],
+            facts: BTreeSet::new(),
+        }],
+        supervised: [SERVER].into(),
+        grants: grants(Actor::ProjectSupervisor(SERVER), &SUPERVISOR_COMMANDS),
+        ..Default::default()
+    };
+    let mut ledger = Ledger::default();
+    assert!(step(&mut ledger, &obs, &Policy::v1()).is_empty());
+    assert!(ledger.findings.is_empty());
+    obs.now_ms = T0 + 60 * MIN - 1;
+    assert!(step(&mut ledger, &obs, &Policy::v1()).is_empty());
+    assert!(ledger.findings.is_empty());
+    obs.now_ms = T0 + 60 * MIN + 1;
+    let effects = step(&mut ledger, &obs, &Policy::v1());
+    let finding = ledger.findings.values().next().unwrap();
+    assert_eq!(ledger.findings.len(), 1);
+    assert!(finding.evidence[0].contains(&operation.to_string()));
+    assert!(finding.evidence[0].contains("PR #678"));
+    assert!(
+        finding
+            .next_action
+            .contains("inspect the merge queue and required checks")
+    );
+    assert!(!finding.next_action.contains("driver.recover"));
+    assert!(!finding.next_action.contains("publication"));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Run { .. }))
+    );
 }

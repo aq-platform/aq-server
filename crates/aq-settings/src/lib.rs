@@ -1,4 +1,5 @@
 //! The settings command contract, scope and backend interface.
+mod backends;
 mod error;
 pub mod journal;
 mod key;
@@ -7,12 +8,13 @@ mod scope;
 mod service;
 pub mod transport;
 
+pub use backends::{Backends, join, merged};
 pub use error::{Error, Problem};
-pub use key::{Key, under};
+pub use key::{Key, decode_segment, encode_segment, under};
 pub use merge::{authorize_changes, changed_fields, merge_field};
 pub use scope::{Access, Actor, Caller, Class, OWNER_WRITE_KEYS, field_class};
 pub use service::{
-    Backend, Depth, List, Member, Pattern, Read, Service, Set, Shape, Unit, WriteRequest,
+    Backend, Depth, List, Member, Pattern, Presence, Read, Service, Set, Shape, Unit, WriteRequest,
     collect_fields, field_value, resolve,
 };
 

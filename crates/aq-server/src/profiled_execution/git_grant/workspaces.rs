@@ -182,7 +182,7 @@ async fn checked_scope(
     let sources = sources_locked(db, id, attempt)
         .await
         .map_err(crate::error::db)?;
-    let services: Vec<String> = sqlx::query_scalar(
+    let mut services: Vec<String> = sqlx::query_scalar(
         "SELECT s.service FROM task_workspace_services s
          JOIN task_workspace_offer_fences f ON f.attempt_id=$3
          WHERE s.home_project_id=$1 AND s.task_id=$2 AND s.requested_attempt_id IS DISTINCT FROM $3
@@ -206,6 +206,9 @@ async fn checked_scope(
             || scope["services"].as_array().map(Vec::len) != Some(services.len())
         {
             return Err(stale());
+        }
+        if let Some(available) = scope["available_services"].as_array() {
+            services.retain(|service| available.iter().any(|a| a.as_str() == Some(service)));
         }
     } else {
         let workspace_required: bool = sqlx::query_scalar(

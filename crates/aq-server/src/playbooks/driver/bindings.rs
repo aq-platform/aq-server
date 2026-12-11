@@ -4,6 +4,43 @@ fn valid_binding(value: &str) -> bool {
     (1..=128).contains(&value.len()) && !value.contains('\0')
 }
 impl Driver {
+    pub(crate) async fn publish_family(
+        &self,
+        artifacts: &[aq_playbook_host::model::Artifact],
+        removed: &[String],
+        grant: Uuid,
+        revision: i64,
+    ) -> Result<()> {
+        let _guard = self.binding_gate.lock().await;
+        let authority = self
+            .service
+            .active_authority(&self.runtime, grant, revision)
+            .await?;
+        let set = aq_playbook_host::BindingSet {
+            artifacts: artifacts.to_vec(),
+            removed: removed.to_vec(),
+            authority,
+            now_ms: self.service.current_time(),
+        };
+        self.owner
+            .call(
+                Request::PublishBindings { set: Box::new(set) },
+                self.deadline,
+            )
+            .await
+            .map_err(host_error)?;
+        for artifact in artifacts {
+            self.installed(artifact).await;
+            self.service
+                .binding_activated(&artifact.content.playbook.id, &artifact.digest)
+                .await?;
+        }
+        for binding in removed {
+            self.service.binding_deactivated(binding).await?;
+        }
+        Ok(())
+    }
+
     pub async fn install(&self, artifact: aq_playbook_host::model::Artifact) -> Result<()> {
         let registered = artifact.clone();
         self.owner
@@ -246,7 +283,6 @@ impl Driver {
         }
     }
 
-    #[cfg(feature = "playbook_calls")]
     pub(crate) async fn active_artifacts(
         &self,
         bindings: &[String],

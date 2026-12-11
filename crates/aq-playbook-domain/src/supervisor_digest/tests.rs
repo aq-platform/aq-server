@@ -906,7 +906,7 @@ fn truncated_context_is_visible_in_its_project_digest_without_capacity_samples()
 
 #[test]
 fn missing_observation_source_is_a_gap_not_a_stall() {
-    let sources = Sources {
+    let mut sources = Sources {
         active: vec![ActiveAttempt {
             project: P,
             task: id(1),
@@ -923,6 +923,16 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
         let gap = of(&findings, Signal::ObservationGap)[0];
         assert_eq!(gap.cause, "no_observation_source");
         assert!(gap.detail.contains("progress is unknown"));
+    }
+    sources.telemetry_degraded = true;
+    for enrolled in [false, true] {
+        sources.active[0].observation_enrolled = enrolled;
+        let findings = project(&sources);
+        assert!(of(&findings, Signal::NoProgress).is_empty());
+        assert_eq!(
+            of(&findings, Signal::ObservationGap)[0].cause,
+            "telemetry_ingress_refused"
+        );
     }
 }
 

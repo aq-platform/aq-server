@@ -59,6 +59,20 @@ pub const OWNER_WRITE_KEYS: &[&str] = &[
 ];
 
 pub fn field_class(key: &str, unit_class: Class, global_conversation: Option<Uuid>) -> Class {
+    if let Some(field) = key
+        .strip_prefix("project.")
+        .and_then(|key| key.split_once('.'))
+        .and_then(|(_, path)| path.strip_prefix("binding."))
+    {
+        return match field {
+            "default_role" | "default_intelligence" | "default_environment" => Class::Delegable,
+            "schema_version" | "project_id" | "repository_binding_generation" | "enabled" => {
+                Class::ReadOnly
+            }
+            field if field.starts_with("role_notes.") => Class::Delegable,
+            _ => unit_class,
+        };
+    }
     if OWNER_WRITE_KEYS
         .iter()
         .any(|prefix| crate::key::under(key, prefix))
@@ -86,10 +100,30 @@ impl Actor {
         }
     }
 
+    pub fn store_actor(self) -> Uuid {
+        self.on_behalf_of.unwrap_or(self.id)
+    }
+
     pub fn project(self) -> Option<Uuid> {
         match self.caller {
             Caller::ProjectSupervisor(id) => Some(id),
             _ => None,
         }
     }
+}
+
+/// A binding replacement is authorized by its changed fields.
+pub(crate) fn setting_access(class: Class, key: &Key<'_>, caller: Caller) -> Access {
+    let mut access = class.access(key, caller);
+    if access.read
+        && class == Class::Project
+        && key
+            .as_str()
+            .strip_prefix("project.")
+            .and_then(|key| key.split_once('.'))
+            .is_some_and(|(_, path)| path == "binding")
+    {
+        access.write = true;
+    }
+    access
 }

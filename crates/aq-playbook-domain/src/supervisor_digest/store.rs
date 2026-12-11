@@ -203,9 +203,14 @@ pub async fn gather(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT set_config('statement_timeout','10s',true)")
-        .execute(&mut *tx)
-        .await?;
+    // A dedicated reporting pool can impose a tighter session budget.
+    sqlx::query(
+        "SELECT set_config('statement_timeout',
+            LEAST(COALESCE(NULLIF(setting::int, 0), 10000), 10000)::text, true)
+         FROM pg_settings WHERE name = 'statement_timeout'",
+    )
+    .execute(&mut *tx)
+    .await?;
     let db = &mut *tx;
     let active = ACTIVE.replace("{progress}", aq_stall_ladder::evidence::PROGRESS_SQL);
     let active = sqlx::query(&active)
@@ -440,6 +445,7 @@ pub async fn gather(
         worker_slots,
         default_branch_checks,
         active,
+        telemetry_degraded: false,
         failures,
         running,
         holds,
@@ -515,6 +521,7 @@ pub async fn tick<E: Debug>(
     pool: &PgPool,
     now: i64,
     worker_scope: WorkerScope<'_>,
+    telemetry_degraded: bool,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -537,7 +544,8 @@ pub async fn tick<E: Debug>(
             limits: limits.clone(),
             longest_merge_queue_wait_ms: delivery.longest_merge_queue_wait_ms,
         };
-        let sources = gather(pool, now, &limits, worker_scope).await?;
+        let mut sources = gather(pool, now, &limits, worker_scope).await?;
+        sources.telemetry_degraded = telemetry_degraded;
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =

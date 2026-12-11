@@ -6,7 +6,7 @@ pub async fn upload(
     node: &AuthenticatedNode,
     r: &PeerUpload,
 ) -> Result<UploadAck> {
-    upload_in(&state.terminal_read_view(), node, r).await
+    upload_in(&state.terminal_upload_view(), node, r).await
 }
 pub async fn control_upload(
     state: &AppState,

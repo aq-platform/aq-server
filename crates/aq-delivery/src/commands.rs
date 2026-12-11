@@ -22,7 +22,9 @@ pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
+mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+mod requeue;
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
@@ -37,8 +39,8 @@ pub use host::{
 
 use crate::github::GitHubApiError;
 use crate::policy::{
-    ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeOutcome, MergeRefusal,
-    Mergeability, PullRequestState, QueueWait,
+    CheckProgress, ChecksState, GitHubAdapter, GitHubRepository, InvalidQueueRemoval, MergeMethod,
+    MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequestState, QueueWait,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -100,6 +102,8 @@ pub struct PullRequestObserved {
     /// The pull request head `checks_state` was evaluated on, when this
     /// command evaluated checks (`work.read` `pull_request.checks_head`).
     pub checks_head: Option<String>,
+    hold_head: Option<String>,
+    required_progress: Option<CheckProgress>,
     /// The redacted log tail of the failed checks on the head that was
     /// checked, when the forge gave one.
     pub checks_log: Option<CheckLog>,
@@ -191,6 +195,11 @@ pub enum Step {
 enum MergeAttempt {
     Confirmed(String),
     Unconfirmed(Step),
+    /// The merge queue took the pull request out with `invalid_merge_commit`
+    /// ([`requeue`]): the caller decides between a retry and a refresh.
+    InvalidMergeCommit(InvalidQueueRemoval),
+    QueueReady,
+    EnqueueDeferred,
     /// Enqueued in the merge queue at the expected head, at GitHub's
     /// `enqueuedAt` (ms): the operation keeps it, then looks again.
     Enqueued(i64),
@@ -272,7 +281,7 @@ pub struct MergeGuard<'a> {
     pub result_head: Option<&'a str>,
     /// A base branch with a merge queue: when the merge began and whether its
     /// wait (Settings `delivery-limits.longest_merge_queue_wait_ms`) is over.
-    pub queue: QueueWait,
+    pub queue: QueueWait<'a>,
     /// Settings `delivery-limits.check_log_bytes`, for the failed checks of a
     /// merge group the queue took the pull request out for.
     pub check_log_bytes: u64,
@@ -578,6 +587,8 @@ impl Delivery {
                         checks_state: "none",
                         checks_failed: vec![],
                         checks_head: None,
+                        hold_head: None,
+                        required_progress: None,
                         checks_log: None,
                     },
                 )
@@ -594,6 +605,8 @@ impl Delivery {
                 checks_state: "none",
                 checks_failed: vec![],
                 checks_head: None,
+                hold_head: None,
+                required_progress: None,
                 checks_log: None,
             }),
             Err(GitHubApiError::Invalid { .. }) => {
@@ -648,13 +661,28 @@ impl Delivery {
         guard: MergeGuard<'_>,
     ) -> Step {
         match self
-            .merge_on_github(scope.target, (scope.operation, pr), guard)
+            .merge_on_github(
+                scope.target,
+                (scope.operation, pr),
+                guard,
+                &mut MergeObservation::default(),
+            )
             .await
         {
             MergeAttempt::Confirmed(_) => {}
             MergeAttempt::Unconfirmed(step) => return step,
             MergeAttempt::Enqueued(_) => {
                 return Step::Retry("enqueued in the merge queue".into());
+            }
+            // Without the host's records there is no earlier retry to know of.
+            MergeAttempt::InvalidMergeCommit(_) => {
+                return Step::Done(Completion::invalid_merge_commit_unrecovered(
+                    "no durable queue recovery is available for this merge".into(),
+                ));
+            }
+            MergeAttempt::QueueReady => return Step::Retry("the merge queue is ready".into()),
+            MergeAttempt::EnqueueDeferred => {
+                return Step::Retry("the queue state is not confirmed".into());
             }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
@@ -667,6 +695,7 @@ impl Delivery {
         target: &DeliveryTarget,
         (operation, pr): (Uuid, u64),
         guard: MergeGuard<'_>,
+        observation: &mut MergeObservation,
     ) -> MergeAttempt {
         let MergeGuard {
             method,
@@ -678,13 +707,14 @@ impl Delivery {
         let done = |completion| MergeAttempt::Unconfirmed(Step::Done(completion));
         let merged = self
             .github
-            .merge(
+            .merge_observed(
                 &target.github,
                 pr,
                 method,
                 expected_head,
                 &target.default_branch,
                 queue,
+                observation,
             )
             .await;
         match merged {
@@ -698,6 +728,11 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::NotMergeable { message })
+                if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
+            {
+                done(Completion::invalid_merge_commit_unrecovered(message))
+            }
             Ok(MergeOutcome::QueueRemovedManually { removal }) => {
                 done(queue_removal(operation, pr, expected_head, removal))
             }
@@ -730,6 +765,11 @@ impl Delivery {
                 };
                 done(Self::merge_group_failed(pr, expected_head, &names, log))
             }
+            Ok(MergeOutcome::InvalidMergeCommit(removal)) => {
+                MergeAttempt::InvalidMergeCommit(removal)
+            }
+            Ok(MergeOutcome::QueueReady) => MergeAttempt::QueueReady,
+            Ok(MergeOutcome::EnqueueDeferred) => MergeAttempt::EnqueueDeferred,
             Ok(MergeOutcome::Refused { reason, .. }) => done(match reason {
                 MergeRefusal::HeadMoved => Completion::refused("head_changed"),
                 MergeRefusal::Closed => Completion::refused("no_pull_request"),
@@ -777,6 +817,8 @@ impl Delivery {
                 .map(|n| n.chars().take(NAME_BYTES).collect())
                 .collect(),
             checks_head: Some(head.to_owned()),
+            hold_head: None,
+            required_progress: None,
             checks_log: log.map(|tail| CheckLog {
                 head: head.to_owned(),
                 tail,
@@ -824,6 +866,8 @@ impl Delivery {
                 checks_state: "passed",
                 checks_failed: vec![],
                 checks_head: None,
+                hold_head: None,
+                required_progress: None,
                 checks_log: None,
             }),
         )
@@ -867,6 +911,8 @@ impl Delivery {
                 checks_state: "none",
                 checks_failed: vec![],
                 checks_head: None,
+                hold_head: None,
+                required_progress: None,
                 checks_log: None,
             }),
         )

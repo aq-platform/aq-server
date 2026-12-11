@@ -83,6 +83,9 @@ async fn record(
     if let Some(receipt) = prior {
         return Ok(Json(answer(&q, receipt)));
     }
+    if let Some(settled) = settle_recorded(&s, &id, &q).await? {
+        return Ok(Json(settled));
+    }
     let frozen = freeze(&s, &id, &q).await?;
     let delivery = ServerDelivery::new(s.clone())
         .commands()
@@ -239,6 +242,46 @@ pub(crate) async fn record_task_branch_merge(
     tracing::info!(%report, task = %id.task_id, pull_request = merged.pull_request,
         merge = %merged.merge_sha, "expired delivery hold: the task's merged pull request is recorded");
     Ok(true)
+}
+
+/// Task a013e310: the playbook's own merge of the result is already
+/// recorded. The result is settled from it, as `work.complete` settles it
+/// (idempotent), and the recorded merge is answered with the result's
+/// delivery decision instead of a refusal. `None`: no merge is recorded.
+async fn settle_recorded(s: &AppState, id: &Identity, q: &Report) -> Result<Option<Value>> {
+    use aq_playbook_domain::delivery_decisions::settle_recorded_merge;
+    let merge: Option<(Uuid, i64, String, String)> = sqlx::query_as(
+        "SELECT operation_id,pull_request,expected_head_sha,merge_sha FROM delivery_merge_evidence
+         WHERE result_id=$1 AND task_id=$2 AND attempt_id=$3 ORDER BY observed_at_ms,operation_id LIMIT 1",
+    )
+    .bind(id.report_id)
+    .bind(id.task_id)
+    .bind(id.attempt_id)
+    .fetch_optional(&s.store.pool)
+    .await
+    .map_err(db)?;
+    let Some((operation, pull_request, head, merge_sha)) = merge else {
+        return Ok(None);
+    };
+    if q.attempt_id != id.attempt_id {
+        return Err(refused("the report names another attempt"));
+    }
+    let port = crate::playbooks::host_adapters::ServerSettlement(s.clone());
+    let now = (s.clock)().timestamp_millis();
+    let decision = settle_recorded_merge(&port, &s.store.pool, now, (id.task_id, id.report_id))
+        .await
+        .map_err(|_| AppError::Busy)?;
+    let next = match decision.as_deref() {
+        Some("completed") => "The result is settled from the recorded merge.",
+        Some(_) => "The result already has another delivery decision.",
+        None => "The settlement is pending; send the same report again.",
+    };
+    Ok(Some(
+        json!({"operation_id":q.operation_id,"verdict":"recorded","replayed_from":operation,
+        "receipt":{"kind":"aq.delivery.playbook-merge","operation_id":operation,
+            "pull_request":pull_request,"result_head":head,"merge_sha":merge_sha},
+        "delivery_decision":decision,"next":next}),
+    ))
 }
 
 fn answer(q: &Report, receipt: Value) -> Value {

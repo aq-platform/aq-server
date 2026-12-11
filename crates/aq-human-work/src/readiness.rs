@@ -1,6 +1,22 @@
 use super::Hold;
+use aq_profiled_state::replacement_sql::{OWNER_QUESTION_PENDING, pending_owner_question};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use uuid::Uuid;
+
+pub async fn owner_question_wait(
+    pool: &PgPool,
+    scope: (Uuid, Uuid),
+    task: Uuid,
+) -> Result<Option<Value>, aq_machine_control::Error> {
+    let mut conn = pool.acquire().await?;
+    let question = pending_owner_question(&mut conn, task, Some(scope)).await?;
+    Ok(question.map(|decision_id| {
+        json!({"code":OWNER_QUESTION_PENDING,"decision_id":decision_id,
+            "blocker_owner":"project_owner","wake_condition":"owner_question_answered",
+            "message":format!("AQ is waiting for an answer to owner question {decision_id} before starting a replacement attempt.")})
+    }))
+}
 
 /// Graph's aggregate of every live `blocks` edge that targets a task
 /// (`GET .../nodes/{id}/readiness`), independent of any Context bound.
@@ -138,10 +154,10 @@ pub fn readiness(
     }) {
         held.retain(|reason| reason["wake_condition"] != "owner_retry_authorized");
     }
-    if held
-        .iter()
-        .any(|reason| reason["wake_condition"] == "owner_retry_authorized")
-    {
+    if held.iter().any(|reason| {
+        reason["wake_condition"] == "owner_retry_authorized"
+            || reason["code"] == OWNER_QUESTION_PENDING
+    }) {
         held.retain(|reason| reason["code"] != "replacement_facts_ready");
     }
     let closed_launch = held.iter().any(|reason| {
