@@ -55,6 +55,9 @@ pub struct StepNode {
     /// Command (invoke) or event (wait) contract name, or `dependency/entry`
     /// (call). Never inputs, expressions or values.
     pub target: Option<String>,
+    /// The sealed dependency artifact of a call step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_artifact: Option<String>,
     /// Labelled successors in label order.
     pub edges: Vec<Edge>,
     pub on_error: Option<String>,
@@ -67,9 +70,25 @@ pub struct Graph {
     pub steps: BTreeMap<String, StepNode>,
 }
 
-pub fn graph_for_storage(playbook: &Playbook) -> Result<Option<serde_json::Value>> {
-    let graph = serde_json::to_value(graph(playbook))?;
+pub fn graph_for_storage(artifact: &Artifact) -> Result<Option<serde_json::Value>> {
+    let mut graph = graph(&artifact.content.playbook);
+    graph.attach_call_artifacts(artifact);
+    let graph = serde_json::to_value(graph)?;
     Ok((serde_json::to_vec(&graph)?.len() <= 65536).then_some(graph))
+}
+
+impl Graph {
+    pub fn attach_call_artifacts(&mut self, artifact: &Artifact) {
+        for (id, step) in &artifact.content.playbook.steps {
+            if let Operation::Call { dependency, .. } = &step.op
+                && let Some(target) = artifact.content.dependencies.get(dependency)
+                && let Some(node) = self.steps.get_mut(id)
+                && node.kind == "call"
+            {
+                node.child_artifact = Some(target.artifact.clone());
+            }
+        }
+    }
 }
 
 pub fn validate_artifact_id(artifact: &str) -> Result<()> {
@@ -135,7 +154,10 @@ impl DefinitionDetails {
         if let Some((registered, artifact)) = registered.zip(authored) {
             let playbook = &artifact.content.playbook;
             details.step_facts = step_facts(playbook);
-            if registered == &graph(playbook) {
+            let mut sealed = graph(playbook);
+            let legacy_matches = registered == &sealed;
+            sealed.attach_call_artifacts(artifact);
+            if legacy_matches || registered == &sealed {
                 details.step_inspection = step_inspection::project(&artifact.content, registered);
             }
         }
@@ -198,6 +220,7 @@ pub fn graph(playbook: &Playbook) -> Graph {
                     id: id.clone(),
                     kind: kind.into(),
                     target,
+                    child_artifact: None,
                     edges,
                     on_error: step.on_error.clone(),
                 },
@@ -389,6 +412,7 @@ mod tests {
             id: id.into(),
             kind: kind.into(),
             target: None,
+            child_artifact: None,
             edges: edges
                 .iter()
                 .map(|(l, t)| Edge {

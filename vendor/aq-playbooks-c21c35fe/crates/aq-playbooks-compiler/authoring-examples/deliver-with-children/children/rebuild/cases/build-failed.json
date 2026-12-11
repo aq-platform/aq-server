@@ -1,0 +1,48 @@
+{
+  "name": "build-failed",
+  "situation": "Rebuilding on the new base fails, and the supervisor is told",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {
+    "environment.build": [
+      {
+        "outcome": "failed",
+        "output": {
+          "step": "install",
+          "recipe": "rust-base",
+          "log": "install failed"
+        }
+      }
+    ],
+    "supervisor.notify": [
+      {
+        "outcome": "sent",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "reported",
+    "calls": [
+      {
+        "command": "environment.build",
+        "input": {
+          "project": "project-1"
+        }
+      },
+      {
+        "command": "supervisor.notify",
+        "input": {
+          "project": "project-1",
+          "identity": "project-1",
+          "text": "A project's environments could not be rebuilt on the new base, so the project keeps the environments it has."
+        }
+      }
+    ]
+  }
+}
