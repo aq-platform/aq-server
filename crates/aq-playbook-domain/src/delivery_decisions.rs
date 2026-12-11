@@ -451,7 +451,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` can explain a return or a hold.
+/// A decision on one result. `detail` can explain a return.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,

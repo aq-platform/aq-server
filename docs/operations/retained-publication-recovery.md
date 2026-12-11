@@ -325,12 +325,14 @@ queued or that the engine has accepted but still needs to fan out. Use its
 For `identity_conflict`, check the active delivery artifact's
 `branch.publish` contract against the namespace catalog. Catalog 2.3.0
 (`8ec04dff…`) and the builtin delivery source's 2.10.0 pin have the same
-contract. The playbook runner derives the intent key from the run and step
-execution. The server's request digest also binds the command contract,
-input digest, authority and absolute deadline. The server checks this digest
-before it freezes the retained head and Git lease (`expected_old`). A catalog
-match can still leave a conflicting retained request or a stale result-ready
-event.
+contract. The playbook runner derives the intent key from the run, step,
+visit, loop positions and retry attempt. The server's request digest also
+binds the command contract, input digest, authority and absolute deadline.
+The runner's clock rebase can cap an existing intent's deadline while
+preserving its key. If the host has retained a request under that key, a
+different deadline alone is enough to produce `identity_conflict`. The server
+checks the digest before it freezes the retained head and Git lease
+(`expected_old`).
 
 If the active artifact has a different contract, the global supervisor can run
 `aq run playbook.source.author --param source_id=delivery --json` and verify

@@ -333,7 +333,8 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
         "SELECT CASE WHEN d.decision IS NOT NULL
                   THEN jsonb_build_object('decision',d.decision,'reason',d.reason,'decided_at_ms',d.decided_at_ms) END,
                 COALESCE(o.engine_receipt->'publication_refusal',
-                  CASE WHEN d.reason=$3 THEN jsonb_build_object('class','permanent','code',d.detail) END),
+                  CASE WHEN d.reason=$3 AND d.reannounced_refusal IS NOT NULL
+                  THEN jsonb_build_object('class','permanent','code',d.reannounced_refusal) END),
                 CASE WHEN o.status='pending' OR (o.status='engine_accepted' AND NOT o.fanout_complete)
                   THEN jsonb_build_object('event_id',o.event_id,'status',o.status,'created_at_ms',o.created_at_ms) END
          FROM (SELECT $1::uuid AS report,$2::uuid AS task) r
@@ -346,9 +347,13 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     .bind(HOST_REFUSAL_HOLD)
     .fetch_one(&mut *conn)
     .await?;
-    let waiting_events: Vec<_> = waiting.into_iter().collect();
-    Ok(
-        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"host_refusal":host_refusal,"waiting_events":waiting_events,"next_after":more.then_some(cursor).flatten(),
+    let with_host_state = |mut response: Value| {
+        response["host_refusal"] = host_refusal.unwrap_or(Value::Null);
+        response["waiting_events"] = Value::Array(waiting.into_iter().collect());
+        Ok(response)
+    };
+    with_host_state(
+        json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
         "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. No force, worker replacement or claim release is authorized."}),
     )
 }

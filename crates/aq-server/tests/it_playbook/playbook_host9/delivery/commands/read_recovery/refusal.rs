@@ -162,12 +162,24 @@ async fn a_stale_publication_contract_is_detected_and_held() {
     assert_eq!(intent.command, pinned.commands["branch.publish"]);
     intent.command.deadline_ms -= 1;
     assert_eq!(h.try_run(&intent).await.unwrap_err(), Error::Invalid);
-    let shown = publication::inspect(&h.pool().await, &id, None)
-        .await
-        .unwrap();
+    let pool = h.pool().await;
+    let shown = publication::inspect(&pool, &id, None).await.unwrap();
     assert_eq!(shown["host_refusal"]["class"], "permanent");
     assert_eq!(shown["host_refusal"]["code"], "invalid_request");
     assert_eq!(shown["delivery_decision"]["reason"], HOST_REFUSAL_HOLD);
     assert_eq!(shown["operations"], json!([]));
     assert!(fake.log.lock().unwrap().is_empty());
+
+    // The decision still carries the refusal after the event is pruned.
+    assert_eq!(
+        sqlx::query("DELETE FROM playbook_outbox WHERE (engine_receipt->'runs') ? $1")
+            .bind(&intent.run)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let shown = publication::inspect(&pool, &id, None).await.unwrap();
+    assert_eq!(shown["host_refusal"]["code"], "invalid_request");
 }

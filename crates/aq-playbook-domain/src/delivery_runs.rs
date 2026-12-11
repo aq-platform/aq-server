@@ -183,35 +183,34 @@ impl DeliveryRuns<'_> {
         if recorded.rows_affected() == 0 {
             return Ok(());
         }
-        let held = delivery_decisions::record(
+        delivery_decisions::record(
             db,
             &delivery_decisions::Decision {
                 task: event.task_id,
                 result: event.result_id,
                 decision: "held",
                 reason: Some(HOST_REFUSAL_HOLD),
-                detail: Some(cause.code),
+                detail: None,
                 update_from_main: None,
             },
             now,
         )
         .await?;
-        if !held {
-            // These holds can re-enter delivery automatically. Preserve other
-            // decisions and require operator redispatch after a host refusal.
-            sqlx::query(
-                "UPDATE delivery_decisions SET reason=$2,detail=$3,decided_at_ms=$4
-                 WHERE result_id=$1 AND decision='held'
-                 AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5)",
-            )
-            .bind(event.result_id)
-            .bind(HOST_REFUSAL_HOLD)
-            .bind(cause.code)
-            .bind(now)
-            .bind(delivery::PR_HEAD_HOLD)
-            .execute(&mut **db)
-            .await?;
-        }
+        // Keep the reannouncement blocker with the decision after outbox pruning.
+        // Upgrade holds that could otherwise re-enter delivery automatically.
+        sqlx::query(
+            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4
+             WHERE result_id=$1 AND decision='held'
+             AND ((reason=$2 AND reannounced_refusal IS NULL)
+               OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5))",
+        )
+        .bind(event.result_id)
+        .bind(HOST_REFUSAL_HOLD)
+        .bind(cause.code)
+        .bind(now)
+        .bind(delivery::PR_HEAD_HOLD)
+        .execute(&mut **db)
+        .await?;
         crate::host_rejection::notify_supervisor(
             db,
             now,

@@ -543,8 +543,9 @@ async fn owner_publication_command_reads_retained_outcome_only_for_its_repositor
 
     let c = Box::pin(Case::new()).await;
     let original = c.original().await;
+    // The receipt remains readable after the originating outbox row is gone.
     sqlx::query(
-        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms)
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,reannounced_refusal,decided_at_ms)
          VALUES($1,$2,'held',$3,'identity_conflict',1)",
     )
     .bind(c.id.report_id)
