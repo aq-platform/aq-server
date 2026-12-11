@@ -469,3 +469,117 @@ async fn node_signed_uploads_and_registration_skip_the_node_row_and_append_each_
         Err(aq_server::error::AppError::CredentialRevoked)
     ));
 }
+
+/// Fleet load (task e7a3c915): eight running attempts on one node. A node's
+/// observation batch row-locks every attempt it carries (as
+/// `observations::unbound_attempts` does), then waits for the node's
+/// `observation_nodes` row behind another batch or retention. Each relay
+/// uploads output meanwhile, and again once the batch has committed. Before
+/// the fix the upload pool's 100 ms lock timeout turned that ordinary wait
+/// into HTTP 503 (`AppError::Busy`), and the telemetry was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_attempts_upload_while_an_observation_batch_holds_their_rows() {
+    use aq_server::execution::authority::{self, Policy};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    const ATTEMPTS: usize = 8;
+    let (mut f, _dir, r) = running().await;
+    register(&f, &r).await;
+    let mut terminals = vec![r.clone()];
+    while terminals.len() < ATTEMPTS {
+        terminals.push(super::dispatch::sibling_terminal(&mut f, &r).await);
+    }
+    let pool = f.db.pool().await;
+    sqlx::query("INSERT INTO observation_nodes(node_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(f.node.node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Another batch (or retention) of the node holds its observation row.
+    let mut node_holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM observation_nodes WHERE node_id=$1 FOR UPDATE")
+        .bind(f.node.node_id)
+        .execute(&mut *node_holder)
+        .await
+        .unwrap();
+    let (locked, attempts_locked) = tokio::sync::oneshot::channel();
+    let batch = {
+        let state = f.state.clone();
+        let pool = pool.clone();
+        let node = f.node.node_id;
+        let mut sessions: Vec<_> = terminals.iter().map(|t| t.terminal.session.clone()).collect();
+        sessions.sort_by_key(|s| match s {
+            aq_session_protocol::SessionIdentity::Remote { attempt_id, .. } => *attempt_id,
+            _ => unreachable!(),
+        });
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            for session in &sessions {
+                authority::load_locked(&state, &mut tx, session, Policy::TerminalHistorical)
+                    .await
+                    .unwrap();
+            }
+            locked.send(()).unwrap();
+            sqlx::query("SELECT 1 FROM observation_nodes WHERE node_id=$1 FOR UPDATE")
+                .bind(node)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        })
+    };
+    attempts_locked.await.unwrap();
+    let app = aq_server::build_worker_router(f.state.clone());
+    let relays = terminals.into_iter().map(|terminal| {
+        let app = app.clone();
+        let credential = f.credential.clone();
+        tokio::spawn(async move {
+            let mut refused = Vec::new();
+            for sequence in 1..=2u64 {
+                let mut upload = empty_upload(&terminal, 0);
+                upload.snapshots = vec![retained_snapshot(&terminal)];
+                upload.frames = vec![aq_session_protocol::OutputFrame {
+                    sequence,
+                    ..output_frame(&terminal, &[sequence as u8; 64])
+                }];
+                let request = Request::post("/v1/terminal-relay/upload")
+                    .header("authorization", format!("Bearer {credential}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&upload).unwrap()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                if response.status() != StatusCode::OK {
+                    let status = response.status();
+                    let body = http_body_util::BodyExt::collect(response.into_body());
+                    let body = body.await.unwrap().to_bytes();
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    refused.push((sequence, status, body));
+                }
+            }
+            refused
+        })
+    });
+    let relays = tokio::spawn(futures_util::future::join_all(relays));
+    // The other holder commits after an ordinary half second; the batch follows.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    node_holder.commit().await.unwrap();
+    batch.await.unwrap();
+    let mut refused = Vec::new();
+    for relay in relays.await.unwrap() {
+        refused.extend(relay.unwrap());
+    }
+    let admission = f.state.store.admission_for_testing();
+    assert!(
+        refused.is_empty(),
+        "uploads refused: {refused:?}; reasons {:?}",
+        admission.terminal_upload_refusals()
+    );
+    assert!(admission.terminal_upload_refusals().is_empty());
+}
