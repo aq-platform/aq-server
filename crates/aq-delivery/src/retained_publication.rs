@@ -17,6 +17,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub(crate) mod resume;
 type Result<T> = std::result::Result<T, DeliveryError>;
+pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";
 pub const MISSING_RESULT: &str = "exact retained result not found";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +326,24 @@ pub async fn in_flight_operation(
     .await
 }
 
+/// Diagnostic only: preserve the in-flight fence while naming merge operations accurately.
+pub async fn in_flight_reason(db: &mut PgConnection, operation: Uuid) -> sqlx::Result<String> {
+    let merge: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT request->>'pull_request' FROM playbook_host_operations
+         WHERE operation_id=$1 AND command_name='pull_request.merge'",
+    )
+    .bind(operation)
+    .fetch_optional(db)
+    .await?;
+    Ok(match merge {
+        Some(pr) => format!(
+            "{MERGE_IN_FLIGHT}: {operation}; PR #{}",
+            pr.as_deref().unwrap_or("unknown")
+        ),
+        None => format!("publication_in_flight: {operation}"),
+    })
+}
+
 /// UUID keyset pagination preserves access to all original and subsequent identities.
 pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) -> Result<Value> {
     let rows = sqlx::query(
@@ -620,8 +639,12 @@ async fn observe(
             "result is no longer held and eligible",
         ));
     }
-    let row = sqlx::query("SELECT request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1 AND command_name='branch.publish'")
+    let row = sqlx::query("SELECT command_name,request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1")
         .bind(original).fetch_optional(&mut *db).await?.ok_or(DeliveryError::InvalidInput("publication not found"))?;
+    let operation_kind: String = row.get("command_name");
+    if operation_kind != "branch.publish" {
+        return Err(DeliveryError::NotAPublicationOperation { operation_kind });
+    }
     let frozen: Value = row.get("request");
     if !identity.matches(&frozen, row.get("subject_id"))
         || !identity.matches_target(&frozen, target)
