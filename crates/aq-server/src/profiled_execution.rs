@@ -50,6 +50,7 @@ pub mod replacement;
 pub mod phase_terminal;
 mod receipt_inventory;
 pub mod registration;
+pub(crate) mod service_provisioning;
 pub mod source;
 pub mod started;
 

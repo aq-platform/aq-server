@@ -7,7 +7,7 @@
 use crate::{
     DeliveryError,
     commands::{
-        CheckpointCandidate, Completion, Delivery, DeliveryTarget, FrozenCommand, GitFailure, Step,
+        CheckpointCandidate, Completion, Delivery, DeliveryTarget, FrozenCommand, Step,
         TaskOperation, task_branch,
     },
 };
@@ -17,6 +17,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub(crate) mod resume;
 type Result<T> = std::result::Result<T, DeliveryError>;
+pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";
 pub const MISSING_RESULT: &str = "exact retained result not found";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +53,18 @@ impl Identity {
         &self,
         delivery: &Delivery,
         target: &DeliveryTarget,
-    ) -> std::result::Result<(), GitFailure> {
+    ) -> std::result::Result<(), Step> {
         if let Some((checkpoint, candidate)) = self.checkpoint.as_ref().zip(self.candidate()) {
             delivery
                 .prepare_checkpoint(target, candidate, checkpoint.retention_handle)
-                .await?;
+                .await
+                .map_err(|failure| match failure.code.as_str() {
+                    "object_unavailable" => Step::Done(pre_dispatch_refusal("object_unavailable")),
+                    "retention_not_found" => {
+                        Step::Done(pre_dispatch_refusal("retention_not_found"))
+                    }
+                    _ => Step::Retry("prepare the retained checkpoint".into()),
+                })?;
         }
         Ok(())
     }
@@ -143,6 +151,45 @@ pub async fn identity(
         checkpoint,
     })
 }
+/// Retains the pre-dispatch marker alongside a specific cause without changing
+/// the playbook catalog's closed set of refusal reasons.
+pub(crate) fn pre_dispatch_refusal(cause: &'static str) -> Completion {
+    Completion {
+        diagnostic: Some("publication_not_dispatched"),
+        detail: Some(cause.into()),
+        ..Completion::refused("unreachable")
+    }
+}
+
+/// Only allowlisted host diagnostics become evidence and recovery instructions.
+pub fn pre_dispatch_issue(note: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let reupload = "Recover the exact checkpoint from the worker that has it and re-upload it to central AQ Git under the reporting attempt. Submit a corrected result with the new source receipt.";
+    let review = "Ask the owner or authorized project supervisor to decide whether to request publication with result.publication.redispatch.";
+    Some(match note.strip_prefix("publication_not_dispatched: ")? {
+        "object_unavailable" => (
+            "object_unavailable",
+            "Central AQ Git is missing Git objects for the retained commit",
+            reupload,
+        ),
+        "retention_not_found" => (
+            "retention_not_found",
+            "Central AQ Git is missing the retention handle for the retained commit",
+            reupload,
+        ),
+        crate::result_guard::OWNER_DRAFT => (
+            crate::result_guard::OWNER_DRAFT,
+            "The task branch has an owner-controlled draft hold",
+            review,
+        ),
+        crate::result_guard::ACTORLESS_LINEAGE => (
+            crate::result_guard::ACTORLESS_LINEAGE,
+            "The result's attempt lineage lacks a recorded owner or supervisor action",
+            review,
+        ),
+        _ => return None,
+    })
+}
+
 /// Only structured, bounded diagnostics leave the publisher. No raw stderr or credentials.
 fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
     fn oid(value: &Value) -> Option<&str> {
@@ -152,26 +199,49 @@ fn summary(id: Uuid, status: &str, request: &Value, output: &Value) -> Value {
     }
     let status =
         matches!(status, "running" | "published" | "conflict" | "refused").then_some(status);
-    let diagnostic = request["answer_note"].as_str().filter(|s| {
-        matches!(
-            *s,
-            "remote_rejected"
-                | "rejected"
-                | "git_transport"
-                | "git_protocol"
-                | "git_error"
-                | "reconciliation_required"
-                | "publication_not_dispatched"
-                | "publication_indeterminate"
-                | crate::external_merge::PUBLICATION_REPLAY
-        )
-    });
+    let note = request["answer_note"].as_str();
+    let pre_dispatch = note
+        .and_then(pre_dispatch_issue)
+        .filter(|_| status == Some("refused"));
+    let diagnostic = note
+        .map(|note| {
+            if pre_dispatch.is_some() {
+                "publication_not_dispatched"
+            } else {
+                note
+            }
+        })
+        .filter(|s| {
+            matches!(
+                *s,
+                "remote_rejected"
+                    | "rejected"
+                    | "git_transport"
+                    | "git_protocol"
+                    | "git_error"
+                    | "reconciliation_required"
+                    | "publication_not_dispatched"
+                    | "publication_indeterminate"
+                    | crate::external_merge::PUBLICATION_REPLAY
+            )
+        });
     let reason = output["reason"]
         .as_str()
         .filter(|s| matches!(*s, "no_branch" | "no_access" | "unreachable"));
-    json!({"operation_id":id,"status":status,"expected_old":oid(&request["expected_old"]),
+    let mut summary = json!({"operation_id":id,"status":status,"expected_old":oid(&request["expected_old"]),
         "head":oid(&request["result_head"]),"diagnostic":diagnostic,
-        "reason":reason,"rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."})
+        "reason":reason,"rejection_detail":"Raw remote rejection text is not exposed by this host; do not infer a permission change from this diagnostic."});
+    if let Some((code, cause, action)) = pre_dispatch {
+        summary["blocking_reason"] = json!(code);
+        summary["cause"] = json!(cause);
+        summary["required_action"] = json!(action);
+    }
+    summary
+}
+
+fn pre_dispatch_publisher(publication: &Value) -> Option<Value> {
+    publication["blocking_reason"].as_str()?;
+    Some(json!({"state":"not_dispatched","operation_id":publication["operation_id"]}))
 }
 /// Immutable evidence that the queued first publication was superseded. A
 /// possible outgoing push, including one made before dispatch journaling,
@@ -193,6 +263,84 @@ pub async fn superseded_first(
         return Ok(None);
     }
     Ok(proof)
+}
+
+/// A first publication that `result.publication.redispatch` queued and no
+/// dispatch has carried yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedFirst {
+    /// The redispatch request's operation ID.
+    pub operation: Uuid,
+    /// Why no `aq.work.result_ready` announcement can carry it now; `None`
+    /// while the next announcement still can.
+    pub refusal: Option<QueuedRefusal>,
+}
+
+/// The typed reason a queued first publication is settled as refused instead
+/// of staying queued with no publication operation (task
+/// 0890c907-cb15-4970-91bc-20261210e734).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedRefusal {
+    /// [`QUEUED_REFUSED_BEFORE_DISPATCH`], [`QUEUED_DELIVERY_DECISION`] or
+    /// [`QUEUED_ATTEMPT_RELEASED`].
+    pub reason: &'static str,
+    /// The refused publication operation and its reason, or the delivery
+    /// decision; `null` for a released attempt.
+    pub detail: Value,
+}
+
+/// The latest publication of the result since the request was refused before
+/// it reached aq-git (for example `unreachable`). A later announcement may still
+/// carry the request; until then it is not queued.
+pub const QUEUED_REFUSED_BEFORE_DISPATCH: &str = "refused_before_dispatch";
+/// Delivery recorded a decision on the result since the request, so the result
+/// is no longer announced.
+pub const QUEUED_DELIVERY_DECISION: &str = "delivery_decision";
+/// The result's attempt no longer holds the task, so the result is no longer announced.
+pub const QUEUED_ATTEMPT_RELEASED: &str = "attempt_released";
+
+/// The first publication queued for `report` that no dispatch carried yet, if
+/// any, and why it can no longer be carried. Only an announcement of a pending
+/// result carries such a request: one whose attempt holds the task and that has
+/// no delivery decision (`aq_playbook_domain::delivery_store`). An outside merge
+/// supersedes the request instead ([`superseded_first`]).
+pub async fn queued_first(
+    db: &mut PgConnection,
+    report: Uuid,
+) -> sqlx::Result<Option<QueuedFirst>> {
+    let row: Option<(Uuid, bool, Option<Value>, Option<Value>)> = sqlx::query_as(
+        "SELECT q.operation_id,
+           EXISTS(SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id)
+                  WHERE r.report_id=q.report_id AND a.holds_task),
+           (SELECT jsonb_build_object('decision',d.decision,'reason',d.reason,'decided_at_ms',d.decided_at_ms)
+              FROM delivery_decisions d WHERE d.result_id=q.report_id),
+           (SELECT jsonb_build_object('operation_id',o.operation_id,'reason',o.output->'reason')
+              FROM (SELECT p.operation_id,p.status,p.request,p.output FROM playbook_host_operations p
+                    WHERE p.command_name='branch.publish'
+                      AND p.request#>>'{result_ready,result_id}'=q.report_id::text
+                      AND p.created_at_ms>=(extract(epoch FROM q.created_at)*1000)::bigint
+                    ORDER BY p.created_at_ms DESC,p.operation_id DESC LIMIT 1) o
+              WHERE o.status='refused' AND split_part(o.request->>'answer_note', ':', 1)='publication_not_dispatched')
+         FROM retained_publication_redispatch_requests q
+         WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)
+           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)",
+    )
+    .bind(report)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(operation, claimed, decision, refused)| {
+        let refusal = match (refused, decision) {
+            (Some(detail), _) => Some((QUEUED_REFUSED_BEFORE_DISPATCH, detail)),
+            (None, Some(detail)) => Some((QUEUED_DELIVERY_DECISION, detail)),
+            (None, None) if !claimed => Some((QUEUED_ATTEMPT_RELEASED, Value::Null)),
+            (None, None) => None,
+        };
+        QueuedFirst {
+            operation,
+            refusal: refusal.map(|(reason, detail)| QueuedRefusal { reason, detail }),
+        }
+    }))
 }
 
 pub async fn lock_publication(db: &mut PgConnection, report: Uuid) -> sqlx::Result<()> {
@@ -245,6 +393,24 @@ pub async fn in_flight_operation(
     .bind(superseded)
     .fetch_optional(db)
     .await
+}
+
+/// Diagnostic only: preserve the in-flight fence while naming merge operations accurately.
+pub async fn in_flight_reason(db: &mut PgConnection, operation: Uuid) -> sqlx::Result<String> {
+    let merge: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT request->>'pull_request' FROM playbook_host_operations
+         WHERE operation_id=$1 AND command_name='pull_request.merge'",
+    )
+    .bind(operation)
+    .fetch_optional(db)
+    .await?;
+    Ok(match merge {
+        Some(pr) => format!(
+            "{MERGE_IN_FLIGHT}: {operation}; PR #{}",
+            pr.as_deref().unwrap_or("unknown")
+        ),
+        None => format!("publication_in_flight: {operation}"),
+    })
 }
 
 /// UUID keyset pagination preserves access to all original and subsequent identities.
@@ -300,6 +466,9 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     let mut conn = pool.acquire().await?;
     let superseded = superseded_first(&mut conn, identity.report_id).await?;
     let correction = crate::reviewed_revision::receipt(&mut conn, identity.report_id).await?;
+    // A queued first publication that no announcement can carry any more is
+    // shown refused with its typed reason, never queued with no operation.
+    let queued = queued_first(&mut conn, identity.report_id).await?;
     let redispatches: Vec<Value> = requests
         .into_iter()
         .map(|(operation, fence, dispatched, requested)| {
@@ -307,12 +476,18 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             let reviewed = correction
                 .as_ref()
                 .filter(|r| r["superseded_first_publication"] == json!(operation));
+            let refusal = queued
+                .as_ref()
+                .filter(|q| q.operation == operation && dispatched.is_none())
+                .and_then(|q| q.refusal.as_ref());
             let state = if dispatched.is_some() {
                 json!("dispatched")
             } else if merged.is_some() {
                 json!("superseded_by_external_merge")
             } else if reviewed.is_some() {
                 json!("superseded_by_reviewed_revision")
+            } else if refusal.is_some() {
+                json!("refused")
             } else {
                 requested.clone()
             };
@@ -323,6 +498,9 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             }
             if let Some(review) = reviewed {
                 row["review_operation_id"] = review["operation_id"].clone();
+            } else if let Some(refusal) = refusal.filter(|_| merged.is_none()) {
+                row["refusal_reason"] = json!(refusal.reason);
+                row["refusal_detail"] = refusal.detail.clone();
             }
             row
         })
@@ -354,7 +532,7 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     };
     with_host_state(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. No force, worker replacement or claim release is authorized."}),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. A queued first publication keeps its attempt's claim until an announcement carries it; one that no announcement can carry any more is listed as refused, with refusal_reason refused_before_dispatch, delivery_decision or attempt_released. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.
@@ -399,7 +577,7 @@ pub async fn dispatched(
         "SELECT EXISTS(SELECT 1 FROM retained_publication_dispatches WHERE report_id=$2)
         OR EXISTS(SELECT 1 FROM playbook_host_operations WHERE command_name='branch.publish'
         AND operation_id<>$1 AND request#>>'{result_ready,result_id}'=$2::uuid::text
-        AND NOT ((status='refused' AND request->>'answer_note' IS NOT DISTINCT FROM 'publication_not_dispatched')
+        AND NOT ((status='refused' AND split_part(request->>'answer_note', ':', 1) IS NOT DISTINCT FROM 'publication_not_dispatched')
               OR (status='published' AND request->>'answer_note' IS NOT DISTINCT FROM $3)))",
     )
     .bind(operation)
@@ -543,8 +721,12 @@ async fn observe(
             "result is no longer held and eligible",
         ));
     }
-    let row = sqlx::query("SELECT request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1 AND command_name='branch.publish'")
+    let row = sqlx::query("SELECT command_name,request,subject_id,status,output FROM playbook_host_operations WHERE operation_id=$1")
         .bind(original).fetch_optional(&mut *db).await?.ok_or(DeliveryError::InvalidInput("publication not found"))?;
+    let operation_kind: String = row.get("command_name");
+    if operation_kind != "branch.publish" {
+        return Err(DeliveryError::NotAPublicationOperation { operation_kind });
+    }
     let frozen: Value = row.get("request");
     if !identity.matches(&frozen, row.get("subject_id"))
         || !identity.matches_target(&frozen, target)
@@ -553,6 +735,12 @@ async fn observe(
             "publication identity or repository binding differs",
         ));
     }
+    let publication = summary(
+        original,
+        row.get("status"),
+        &frozen,
+        &row.get::<Option<Value>, _>("output").unwrap_or(Value::Null),
+    );
     // The outer operation lock serializes callers. Persist this request in its
     // own transaction before the journal-changing reconciliation, even if this
     // transaction later loses its receipt or the process stops.
@@ -561,7 +749,10 @@ async fn observe(
         if row.get::<Value,_>("request") != request { return Err(DeliveryError::IdempotencyConflict); }
         row.get("publisher")
     } else {
-        let journal = identity.inspect_publisher(delivery, target, original, &frozen).await;
+        let journal = match pre_dispatch_publisher(&publication) {
+            Some(evidence) => evidence,
+            None => identity.inspect_publisher(delivery, target, original, &frozen).await,
+        };
         let insert = sqlx::query("INSERT INTO retained_publication_recovery_requests(operation_id,publication_operation_id,report_id,request,publisher) VALUES($1,$2,$3,$4,$5)")
             .bind(operation).bind(original).bind(identity.report_id).bind(&request).bind(&journal);
         match writer {
@@ -589,6 +780,12 @@ async fn observe(
                 .reconcile_publication(target, operation, fence, &identity.head, &bound["journal"])
                 .await
         }
+        None if journal["state"] == "not_dispatched"
+            && !dispatched(&mut *db, original, identity.report_id).await? =>
+        {
+            json!({"state":"held","reason":publication["blocking_reason"],
+                "required_action":publication["required_action"]})
+        }
         None => {
             delivery
                 .reconcile_publication(target, operation, original, &identity.head, &journal)
@@ -600,7 +797,7 @@ async fn observe(
     let hold_cleared = observation["state"] == "published"
         && observation["head"] == json!(identity.head)
         && clear_publication_hold(db, identity).await?;
-    let evidence = json!({"operation_id":operation,"publication":summary(original,row.get("status"),&frozen,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
+    let evidence = json!({"operation_id":operation,"publication":publication,
         "identity":identity,"target_ref":task_branch(identity.task_id),
         "publisher":journal,"dispatch":dispatch,"hold_cleared":hold_cleared,
         "observation":observation});
@@ -1292,10 +1489,23 @@ pub async fn inspect_operation(
     }
     let receipt: Option<Value> = sqlx::query_scalar("SELECT evidence FROM retained_publication_recoveries WHERE report_id=$1 AND publication_operation_id=$2 ORDER BY recorded_at DESC,operation_id LIMIT 1")
         .bind(identity.report_id).bind(original).fetch_optional(pool).await?;
+    let publication = summary(
+        original,
+        row.get("status"),
+        &request,
+        &row.get::<Option<Value>, _>("output").unwrap_or(Value::Null),
+    );
+    let publisher = match pre_dispatch_publisher(&publication) {
+        Some(evidence) => evidence,
+        None => {
+            identity
+                .inspect_publisher(delivery, target, original, &request)
+                .await
+        }
+    };
     Ok(
-        json!({"publication":summary(original,row.get("status"),&request,&row.get::<Option<Value>,_>("output").unwrap_or(Value::Null)),
-        "frozen_target":request["publication_target"]["git"],"recovery_receipt":receipt,
-        "publisher":identity.inspect_publisher(delivery, target, original, &request).await}),
+        json!({"publication":publication,"frozen_target":request["publication_target"]["git"],
+        "recovery_receipt":receipt,"publisher":publisher}),
     )
 }
 
@@ -1335,5 +1545,36 @@ mod tests {
             summary(Uuid::new_v4(), "refused", &held, &Value::Null)["diagnostic"],
             "publication_indeterminate"
         );
+    }
+
+    #[test]
+    fn retained_publication_summary_names_the_pre_dispatch_blocker() {
+        let operation = Uuid::new_v4();
+        let output = json!({"reason":"unreachable"});
+        for (detail, action) in [
+            ("object_unavailable", "re-upload"),
+            ("retention_not_found", "re-upload"),
+            (
+                crate::result_guard::OWNER_DRAFT,
+                "result.publication.redispatch",
+            ),
+        ] {
+            let request = json!({"answer_note":format!("publication_not_dispatched: {detail}")});
+            let evidence = summary(operation, "refused", &request, &output);
+            assert_eq!(evidence["blocking_reason"], detail);
+            assert!(
+                evidence["required_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains(action)
+            );
+            assert_eq!(
+                pre_dispatch_publisher(&evidence),
+                Some(json!({"state":"not_dispatched","operation_id":operation}))
+            );
+            assert!(
+                pre_dispatch_publisher(&summary(operation, "running", &request, &output)).is_none()
+            );
+        }
     }
 }

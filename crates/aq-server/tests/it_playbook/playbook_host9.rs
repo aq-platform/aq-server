@@ -1339,7 +1339,7 @@ mod adapters {
         use aq_playbooks_compiler::draft;
         use aq_server::playbooks::driver::Driver;
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+            .join("../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
         let workspace = draft::Workspace::read(&example).unwrap();
         let artifact = draft::seal(&workspace).unwrap();
         let h = host(true, Some(Arc::new(LowRisk))).await;
@@ -1951,16 +1951,22 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record's catalog is 2.10.0 whole.
-        {
+        // record keeps 2.10.0 with only the milestone work.read extended.
+        let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned, v2_10);
+            assert_eq!(pinned.commands["work.read"].version, "2.12.0");
+            let mut historical = pinned.clone();
+            historical
+                .commands
+                .insert("work.read".into(), v2_10.commands["work.read"].clone());
+            assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
-        }
+            pinned
+        };
         let host9 = CatalogProfile::Host9.registry();
-        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9, &v2_10] {
+        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9, &v2_10, &milestone_catalog] {
             for contract in catalog.commands.values() {
                 assert!(
                     aq_playbook_host::accepts_command(&registry, contract),
@@ -1974,6 +1980,13 @@ mod delivery {
                 &catalog.commands["work.read"]
             ));
         }
+        // A version string alone grants no authority to alter the contract.
+        let mut altered = milestone_catalog.commands["work.read"].clone();
+        altered.capabilities.clear();
+        assert!(!aq_playbook_host::accepts_command(&registry, &altered));
+        altered = milestone_catalog.commands["work.read"].clone();
+        altered.version = "2.12.1".into();
+        assert!(!aq_playbook_host::accepts_command(&registry, &altered));
         assert!(aq_playbook_host::accepts_command(
             &registry,
             &host9.commands["work.read"]
