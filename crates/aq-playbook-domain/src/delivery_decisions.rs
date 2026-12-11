@@ -23,9 +23,11 @@ use uuid::Uuid;
 
 mod deliverable;
 mod recorded_merge;
+mod stopped_hold;
 pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
 pub use recorded_merge::*;
+pub use stopped_hold::stopped_hold_expires;
 
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.

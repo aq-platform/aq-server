@@ -1,0 +1,105 @@
+{
+  "op": "and",
+  "values": [
+    {
+      "op": "not",
+      "value": {
+        "op": "ref",
+        "root": "facts",
+        "path": [
+          "has_result"
+        ]
+      }
+    },
+    {
+      "op": "not",
+      "value": {
+        "op": "ref",
+        "root": "facts",
+        "path": [
+          "owner_hold"
+        ]
+      }
+    },
+    {
+      "op": "not",
+      "value": {
+        "op": "ref",
+        "root": "facts",
+        "path": [
+          "owner_decision"
+        ]
+      }
+    },
+    {
+      "op": "not",
+      "value": {
+        "op": "and",
+        "values": [
+          {
+            "op": "eq",
+            "left": {
+              "op": "ref",
+              "root": "facts",
+              "path": [
+                "retention"
+              ]
+            },
+            "right": {
+              "op": "literal",
+              "value": "pending"
+            }
+          },
+          {
+            "op": "ref",
+            "root": "facts",
+            "path": [
+              "node_slot_held"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "op": "contains",
+      "collection": {
+        "op": "literal",
+        "value": [
+          "retained",
+          "not_required"
+        ]
+      },
+      "value": {
+        "op": "ref",
+        "root": "facts",
+        "path": [
+          "retention"
+        ]
+      }
+    },
+    {
+      "op": "eq",
+      "left": {
+        "op": "ref",
+        "root": "facts",
+        "path": [
+          "effects"
+        ]
+      },
+      "right": {
+        "op": "literal",
+        "value": "quiescent"
+      }
+    },
+    {
+      "op": "not",
+      "value": {
+        "op": "ref",
+        "root": "facts",
+        "path": [
+          "publication_indeterminate"
+        ]
+      }
+    }
+  ]
+}
