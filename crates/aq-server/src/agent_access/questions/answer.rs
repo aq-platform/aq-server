@@ -120,25 +120,40 @@ pub async fn answer_choice(
     operation_id: Uuid,
     option_id: &str,
 ) -> Result<Value> {
-    if operation_id.is_nil() {
-        return Err(QuestionError("invalid_request"));
-    }
     let mut tx = state.store.pool.begin().await?;
-    let (receipt, recorded) = record_in(
-        state,
-        &mut tx,
-        owner,
-        decision,
-        operation_id,
-        Reply::Choice(option_id),
-    )
-    .await?;
+    let (receipt, recorded) =
+        answer_choice_in(state, &mut tx, owner, decision, operation_id, option_id).await?;
     tx.commit().await?;
     if let Some(recorded) = recorded {
         recorded.notify(state).await;
     }
     Ok(receipt)
 }
+
+/// Record a typed choice with other transactional owner writes. The caller
+/// may notify after commit using the returned record.
+pub async fn answer_choice_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    operation_id: Uuid,
+    option_id: &str,
+) -> Result<(Value, Option<Recorded>)> {
+    if operation_id.is_nil() {
+        return Err(QuestionError("invalid_request"));
+    }
+    record_in(
+        state,
+        tx,
+        owner,
+        decision,
+        operation_id,
+        Reply::Choice(option_id),
+    )
+    .await
+}
+
 /// A reply that does not fit the question (text for a choice question, an
 /// option for a free-text question, an unknown option) is `invalid_request`.
 /// An answered question refuses another operation's answer as
