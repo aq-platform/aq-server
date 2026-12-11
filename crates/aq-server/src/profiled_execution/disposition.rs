@@ -158,7 +158,7 @@ pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec
         .collect();
     if !deferred.is_empty() {
         tracing::debug!(target: crate::platform_diagnostics::DISPATCH_TICK_TARGET,
-            attempts = ?deferred, "stopped attempt holds extended pending retention or effects");
+            attempts = ?deferred, "stopped attempt hold expiry deferred");
     }
     if !stopped.iter().any(|(_, ready)| *ready) {
         return Ok(Vec::new());

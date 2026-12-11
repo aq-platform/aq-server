@@ -15,6 +15,7 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
+use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -271,16 +272,15 @@ pub async fn record_hold_watch(
 /// Delivery hold reasons that no timer ends (task 0890c907): the playbook's `policy` and
 /// `returns_exhausted` holds hand the result to the supervisor and owner, and an owner draft or
 /// an actorless lineage waits for its owner. A supervisor dequeue also waits for a command.
-/// Only an explicit command ends such a hold: the playbook's `work.return` or `work.complete`,
-/// or an owner's `task.retry`. A restart never turns one into a new attempt, however long it
-/// has been held.
-pub const OWNER_GATED_HOLDS: [&str; 6] = [
+/// A permanent publication host refusal waits for an authorized redispatch.
+pub const OWNER_GATED_HOLDS: [&str; 7] = [
     "policy",
     "supervisor_dequeued",
     NOT_DELIVERABLE,
     "returns_exhausted",
     OWNER_DRAFT,
     ACTORLESS_LINEAGE,
+    HOST_REFUSAL_HOLD,
 ];
 
 /// Older dequeue completions used `not_mergeable`. Preserve the supervisor's
@@ -488,8 +488,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` and `update_from_main` are given only
-/// for `returned`.
+/// A decision on one result. `detail` can explain a return.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,
@@ -777,6 +776,7 @@ mod tests {
             "returns_exhausted",
             OWNER_DRAFT,
             ACTORLESS_LINEAGE,
+            HOST_REFUSAL_HOLD,
         ] {
             assert!(owner_gated(Some(reason)), "{reason}");
         }
