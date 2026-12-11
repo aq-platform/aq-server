@@ -70,7 +70,7 @@ lineage could therefore be treated as new work. `hold_observation`'s
 `recovery_running` is the replacement attempt's session, not a separate recovery
 owner; preventing that new attempt prevents that recovery session too.
 
-Migration 0267 preserves owner gates on ordinary claim release and refuses new
+Migration 0268 preserves owner gates on ordinary claim release and refuses new
 attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
 owner-gated delivery decisions after claim release, before a scheduling hold has
 been projected. Historical `hold_expired` abandonments do not count as explicit
@@ -655,7 +655,7 @@ hold against the new count still produces its own comment. Production hold
 semantics were not relaxed to satisfy the old fixture.
 
 The integrated tree also supplied `0266_playbook_source_children.sql`, so the
-owner-hold migration is now `0267_authoritative_owner_holds.sql`, with format
+owner-hold migration is now `0268_authoritative_owner_holds.sql`, with format
 267 in its SQL and both machine-control and history-attestation boundaries.
 The attestation's boundary regression derives its versions from that constant.
 `task_holds_migration.rs` has no hard-coded migration number or filename to
