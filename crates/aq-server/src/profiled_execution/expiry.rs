@@ -5,6 +5,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+/// Disposable cursor for project-filtered checkpoint recovery pages.
+#[cfg(feature = "test-support")]
+pub use crate::checkpoint_feedback::recovery::Sweep as CheckpointRecoverySweep;
+
 const PAGE: i64 = 8;
 #[derive(Default)]
 pub struct Sweep {
