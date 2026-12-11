@@ -1092,7 +1092,16 @@ async fn offers(
                         let seen = holds::history(pool, task).await;
                         let a =
                             replacement::assess_task_for_revision(state, task, polled_at, revision);
-                        let a = a.await?;
+                        let mut a = a.await?;
+                        if !matches!(a, Assessment::Blocked(_)) {
+                            let mut conn = pool.acquire().await.map_err(db)?;
+                            let predecessor = a.replacement().map(|r| r.predecessor);
+                            if let Some(code) =
+                                replacement::result_retry_hold(&mut conn, task, predecessor).await?
+                            {
+                                a = Assessment::Blocked(code);
+                            }
+                        }
                         match (&a, print) {
                             (Assessment::Blocked(reason), Some(print)) => {
                                 hold_memo::remember(task, revision, print, reason, polled_at)
@@ -1370,7 +1379,18 @@ async fn offers(
                     let code = match reason.as_str() {
                         replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
                         BLOCKED => BLOCKED,
-                        _ => return Err(AppError::Conflict(reason)),
+                        replacement::RETRY_REQUIRED => replacement::RETRY_REQUIRED,
+                        aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING => {
+                            aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
+                        }
+                        "delivery_result_held" => "delivery_result_held",
+                        code => match holds::OWNER_GATED_TASK_HOLDS
+                            .into_iter()
+                            .find(|hold| *hold == code)
+                        {
+                            Some(hold) => hold,
+                            None => return Err(AppError::Conflict(reason)),
+                        },
                     };
                     diagnostics.record(Some(task.task_id), code);
                     skipped.insert(task.task_id);

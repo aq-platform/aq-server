@@ -104,6 +104,18 @@ pub(super) async fn publish(
     {
         return Ok(Outcome::TaskBlocked(code));
     }
+    let predecessor = built
+        .decision
+        .inputs
+        .replacement
+        .as_ref()
+        .map(|r| r.predecessor_attempt_id);
+    if let Some(code) =
+        super::super::replacement::result_retry_hold(&mut tx, built.spec.task.task_id, predecessor)
+            .await?
+    {
+        return Ok(Outcome::TaskBlocked(code));
+    }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
     let task_held: bool = sqlx::query_scalar(
