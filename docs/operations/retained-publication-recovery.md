@@ -290,20 +290,27 @@ run ends without requesting the publication and its end is never on record
 (an engine restart), the result is announced again after Settings
 `delivery-limits.longest_check_wait_ms` plus `decision_repeat_ms`.
 
-A queued request that no announcement can carry any more is listed with
-`state: "refused"` and a typed `refusal_reason`, never left queued:
-`attempt_released` (the result's attempt no longer holds the task),
-`delivery_decision` (delivery decided or held the result since; a held result
-is not announced) or `refused_before_dispatch` (the publication it queued was
-refused before dispatch). `refusal_detail` names the decision or the refusing
-operation and its reason. Run the command again after fixing the cause. Until
-the request has been carried out, and while the result's latest publication is
-refused before dispatch as `unreachable`, AQ keeps the attempt's claim. The task
-then waits as `replacement_publication_redispatch_pending` or
-`replacement_publication_unreachable`, and AQ does not release the attempt or
-start another one. An owner retry overrides the wait (task 0890c907, aq-dashboard
-task 5a1c7e20: such releases started replacements no action authorized, delivery
-held each new result as `actorless_lineage`, and the cycle repeated).
+Only an announcement of a result whose attempt holds the task, with no
+delivery decision, carries a queued request. While the request is queued, the
+attempt keeps its claim: the task waits as
+`replacement_publication_redispatch_pending` and is not replaced. When no
+announcement can carry the request any more, `result.publication.show` lists it
+as `state: "refused"`, with `refusal_reason` and `refusal_detail`:
+
+- `refused_before_dispatch`: the latest publication of the result since the
+  request was refused before it reached aq-git. The detail names that
+  operation and its reason. A later publication can still carry the request.
+- `delivery_decision`: delivery recorded a decision on the result since the
+  request. The detail is the decision.
+- `attempt_released`: the result's attempt no longer holds the task.
+
+A result with no delivery decision whose latest publication was refused before
+dispatch as `unreachable` also keeps its attempt's claim
+(`replacement_publication_unreachable`). A new attempt publishes to the same
+place, so AQ does not start one by itself. Fix the target, then run
+`result.publication.redispatch`, or retry the task as owner; a retry records an
+override for the attempt and replaces it (task
+0890c907-cb15-4970-91bc-20261210e734).
 
 The dispatcher (the `aq.work.result_ready` emitter of each driver quantum and
 the delivery operation runner) logs under the target `aq_delivery_dispatch`:

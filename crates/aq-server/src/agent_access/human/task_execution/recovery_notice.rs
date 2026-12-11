@@ -69,11 +69,11 @@ fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "inspect_retry_evidence",
             "Inspect the stopped result, retained workspace and operation receipts to identify the missing proof.",
         ),
-        // Task 0890c907-cb15-4970-91bc-20261210e734: the result's publication, not a budget.
+        // Task 0890c907-cb15-4970-91bc-20261210e734: the wait is the result's publication.
         "replacement_publication_redispatch_pending" | "replacement_publication_unreachable" => (
             "project_supervisor",
             "inspect_publication",
-            "Inspect the result's publication with result.publication.show. Once its source is reachable, run result.publication.redispatch to queue it again, or obtain an explicit owner retry decision for this attempt.",
+            "Inspect the result's publication with result.publication.show. When its target is reachable, result.publication.redispatch queues it again; an owner retry of this attempt starts a new one instead.",
         ),
         code if holds::is_budget_hold(code) => (
             "project_supervisor",

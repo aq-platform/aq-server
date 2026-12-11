@@ -195,35 +195,83 @@ pub async fn superseded_first(
     Ok(proof)
 }
 
-/// SQL over a redispatch request `q` and a publication operation `o`: `o` is a
-/// `branch.publish` of `q`'s result refused before dispatch after `q` was made.
-macro_rules! refused_after_request {
-    () => {
-        "o.command_name='branch.publish'
-    AND o.request#>>'{result_ready,result_id}'=q.report_id::text AND o.status='refused'
-    AND o.request->>'answer_note'='publication_not_dispatched'
-    AND o.created_at_ms>=(extract(epoch FROM q.created_at)*1000)::bigint"
-    };
+/// A first publication that `result.publication.redispatch` queued and no
+/// dispatch has carried yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedFirst {
+    /// The redispatch request's operation ID.
+    pub operation: Uuid,
+    /// Why no `aq.work.result_ready` announcement can carry it now; `None`
+    /// while the next announcement still can.
+    pub refusal: Option<QueuedRefusal>,
 }
-pub(crate) const REFUSED_AFTER_REQUEST: &str = refused_after_request!();
 
-/// SQL over a queued first-publication request `q` (no dispatch fences it):
-/// why no `aq.work.result_ready` announcement can carry it any more, or NULL
-/// while one can. Its attempt released the task (`attempt_released`), delivery
-/// decided the result since (`delivery_decision`: a held result is not
-/// announced), or the publication it queued was refused before dispatch
-/// (`refused_before_dispatch`). Task 0890c907-cb15-4970-91bc-20261210e734:
-/// such a request was shown queued, with no publication operation, for good.
-pub(crate) const QUEUED_REFUSAL: &str = concat!(
-    "(CASE
-    WHEN NOT EXISTS(SELECT 1 FROM profiled_result_reports qr JOIN execution_attempts qa USING(attempt_id)
-      WHERE qr.report_id=q.report_id AND qa.holds_task) THEN 'attempt_released'
-    WHEN EXISTS(SELECT 1 FROM delivery_decisions qd WHERE qd.result_id=q.report_id) THEN 'delivery_decision'
-    WHEN EXISTS(SELECT 1 FROM playbook_host_operations o WHERE ",
-    refused_after_request!(),
-    ") THEN 'refused_before_dispatch'
-    END)"
-);
+/// The typed reason a queued first publication is settled as refused instead
+/// of staying queued with no publication operation (task
+/// 0890c907-cb15-4970-91bc-20261210e734).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedRefusal {
+    /// [`QUEUED_REFUSED_BEFORE_DISPATCH`], [`QUEUED_DELIVERY_DECISION`] or
+    /// [`QUEUED_ATTEMPT_RELEASED`].
+    pub reason: &'static str,
+    /// The refused publication operation and its reason, or the delivery
+    /// decision; `null` for a released attempt.
+    pub detail: Value,
+}
+
+/// The latest publication of the result since the request was refused before
+/// it reached aq-git (for example `unreachable`). A later announcement may still
+/// carry the request; until then it is not queued.
+pub const QUEUED_REFUSED_BEFORE_DISPATCH: &str = "refused_before_dispatch";
+/// Delivery recorded a decision on the result since the request, so the result
+/// is no longer announced.
+pub const QUEUED_DELIVERY_DECISION: &str = "delivery_decision";
+/// The result's attempt no longer holds the task, so the result is no longer announced.
+pub const QUEUED_ATTEMPT_RELEASED: &str = "attempt_released";
+
+/// The first publication queued for `report` that no dispatch carried yet, if
+/// any, and why it can no longer be carried. Only an announcement of a pending
+/// result carries such a request: one whose attempt holds the task and that has
+/// no delivery decision (`aq_playbook_domain::delivery_store`). An outside merge
+/// supersedes the request instead ([`superseded_first`]).
+pub async fn queued_first(
+    db: &mut PgConnection,
+    report: Uuid,
+) -> sqlx::Result<Option<QueuedFirst>> {
+    let row: Option<(Uuid, bool, Option<Value>, Option<Value>)> = sqlx::query_as(
+        "SELECT q.operation_id,
+           EXISTS(SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a USING(attempt_id)
+                  WHERE r.report_id=q.report_id AND a.holds_task),
+           (SELECT jsonb_build_object('decision',d.decision,'reason',d.reason,'decided_at_ms',d.decided_at_ms)
+              FROM delivery_decisions d WHERE d.result_id=q.report_id),
+           (SELECT jsonb_build_object('operation_id',o.operation_id,'reason',o.output->'reason')
+              FROM (SELECT p.operation_id,p.status,p.request,p.output FROM playbook_host_operations p
+                    WHERE p.command_name='branch.publish'
+                      AND p.request#>>'{result_ready,result_id}'=q.report_id::text
+                      AND p.created_at_ms>=(extract(epoch FROM q.created_at)*1000)::bigint
+                    ORDER BY p.created_at_ms DESC,p.operation_id DESC LIMIT 1) o
+              WHERE o.status='refused' AND o.request->>'answer_note'='publication_not_dispatched')
+         FROM retained_publication_redispatch_requests q
+         WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)
+           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)",
+    )
+    .bind(report)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(operation, claimed, decision, refused)| {
+        let refusal = match (refused, decision) {
+            (Some(detail), _) => Some((QUEUED_REFUSED_BEFORE_DISPATCH, detail)),
+            (None, Some(detail)) => Some((QUEUED_DELIVERY_DECISION, detail)),
+            (None, None) if !claimed => Some((QUEUED_ATTEMPT_RELEASED, Value::Null)),
+            (None, None) => None,
+        };
+        QueuedFirst {
+            operation,
+            refusal: refusal.map(|(reason, detail)| QueuedRefusal { reason, detail }),
+        }
+    }))
+}
 
 pub async fn lock_publication(db: &mut PgConnection, report: Uuid) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,179))")
@@ -314,73 +362,60 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     // Each `result.publication.redispatch` of the result and the publication
     // operation that carried it out: the first dispatch for a queued first
     // publication, the operator's re-dispatch for an authorized one.
-    type Request = (
-        Uuid,
-        Option<Uuid>,
-        Option<Uuid>,
-        Value,
-        Option<String>,
-        Value,
-    );
-    let requests: Vec<Request> = sqlx::query_as(&format!(
+    let requests: Vec<(Uuid, Option<Uuid>, Option<Uuid>, Value)> = sqlx::query_as(
         "SELECT q.operation_id,q.publication_operation_id,
            COALESCE((SELECT r.operation_id FROM retained_publication_redispatches r
                      WHERE r.authorization_id=q.operation_id),
                     CASE WHEN q.publication_operation_id IS NULL THEN d.operation_id END),
-           q.request->'state',
-           CASE WHEN q.publication_operation_id IS NULL AND d.operation_id IS NULL
-             THEN {QUEUED_REFUSAL} END AS refusal,
-           COALESCE((SELECT jsonb_build_object('decision',x.decision,'reason',x.reason)
-                     FROM delivery_decisions x WHERE x.result_id=q.report_id),
-                    (SELECT jsonb_build_object('operation_id',o.operation_id,'reason',o.output->'reason')
-                     FROM playbook_host_operations o WHERE {REFUSED_AFTER_REQUEST}
-                     ORDER BY o.created_at_ms DESC,o.operation_id DESC LIMIT 1),'null'::jsonb)
+           q.request->'state'
          FROM retained_publication_redispatch_requests q
          LEFT JOIN retained_publication_dispatches d ON d.report_id=q.report_id
-         WHERE q.report_id=$1 ORDER BY q.created_at,q.operation_id LIMIT 25"
-    ))
+         WHERE q.report_id=$1 ORDER BY q.created_at,q.operation_id LIMIT 25",
+    )
     .bind(identity.report_id)
     .fetch_all(pool)
     .await?;
     let mut conn = pool.acquire().await?;
     let superseded = superseded_first(&mut conn, identity.report_id).await?;
     let correction = crate::reviewed_revision::receipt(&mut conn, identity.report_id).await?;
+    // A queued first publication that no announcement can carry any more is
+    // shown refused with its typed reason, never queued with no operation.
+    let queued = queued_first(&mut conn, identity.report_id).await?;
     let redispatches: Vec<Value> = requests
         .into_iter()
-        .map(
-            |(operation, fence, dispatched, requested, refusal, detail)| {
-                let merged = superseded.filter(|(retry, _)| *retry == operation);
-                let reviewed = correction
-                    .as_ref()
-                    .filter(|r| r["superseded_first_publication"] == json!(operation));
-                let state = if dispatched.is_some() {
-                    json!("dispatched")
-                } else if merged.is_some() {
-                    json!("superseded_by_external_merge")
-                } else if reviewed.is_some() {
-                    json!("superseded_by_reviewed_revision")
-                } else if refusal.is_some() {
-                    // A queued request no announcement can carry any more is
-                    // settled here, never left queued without an operation.
-                    json!("refused")
-                } else {
-                    requested.clone()
-                };
-                let mut row = json!({"operation_id":operation,"requested":requested,"state":state,
+        .map(|(operation, fence, dispatched, requested)| {
+            let merged = superseded.filter(|(retry, _)| *retry == operation);
+            let reviewed = correction
+                .as_ref()
+                .filter(|r| r["superseded_first_publication"] == json!(operation));
+            let refusal = queued
+                .as_ref()
+                .filter(|q| q.operation == operation && dispatched.is_none())
+                .and_then(|q| q.refusal.as_ref());
+            let state = if dispatched.is_some() {
+                json!("dispatched")
+            } else if merged.is_some() {
+                json!("superseded_by_external_merge")
+            } else if reviewed.is_some() {
+                json!("superseded_by_reviewed_revision")
+            } else if refusal.is_some() {
+                json!("refused")
+            } else {
+                requested.clone()
+            };
+            let mut row = json!({"operation_id":operation,"requested":requested,"state":state,
                 "fence_operation_id":fence,"publication_operation_id":dispatched});
-                if let Some((_, merge)) = merged {
-                    row["merge_operation_id"] = json!(merge);
-                }
-                if let Some(review) = reviewed {
-                    row["review_operation_id"] = review["operation_id"].clone();
-                }
-                if state == "refused" {
-                    row["refusal_reason"] = json!(refusal);
-                    row["refusal_detail"] = detail;
-                }
-                row
-            },
-        )
+            if let Some((_, merge)) = merged {
+                row["merge_operation_id"] = json!(merge);
+            }
+            if let Some(review) = reviewed {
+                row["review_operation_id"] = review["operation_id"].clone();
+            } else if let Some(refusal) = refusal.filter(|_| merged.is_none()) {
+                row["refusal_reason"] = json!(refusal.reason);
+                row["refusal_detail"] = refusal.detail.clone();
+            }
+            row
+        })
         .collect();
     // The result's delivery hold, if any, so that a supervisor finds the
     // decision that stopped its delivery events next to its operations.
@@ -396,7 +431,7 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     );
     Ok(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
-        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. No force, worker replacement or claim release is authorized."}),
+        "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. A queued first publication keeps its attempt's claim until an announcement carries it; one that no announcement can carry any more is listed as refused, with refusal_reason refused_before_dispatch, delivery_decision or attempt_released. No force, worker replacement or claim release is authorized."}),
     )
 }
 /// Validate the immutable result/repository before any publication-related read.

@@ -81,10 +81,10 @@ pub fn phrase(code: &str) -> String {
             "a delivery operation for its held result is still running"
         }
         "replacement_publication_redispatch_pending" => {
-            "its result waits for the publication result.publication.redispatch queued"
+            "its result keeps the claim until delivery carries out the publication result.publication.redispatch queued"
         }
         "replacement_publication_unreachable" => {
-            "its result's publication was refused before dispatch as unreachable (see result.publication.show)"
+            "its result's publication was refused before dispatch as unreachable, which a new attempt does not change"
         }
         _ => return format!("held by the retry policy: {code}"),
     };
@@ -113,7 +113,7 @@ pub fn retry_refusal(code: &str) -> String {
 /// `replacement_policy_*` codes are holds recorded before the budgets became one). An owner retry overrides it and
 /// every budget starts again (owner decision 2026-11-18). So does the delivery playbook's hold of
 /// a result an owner retry reconciles: its return limit, or its policy hold, and the publication
-/// wait of an undecided result (`aq_delivery::git_grant::held_gate`).
+/// wait of a result with no delivery decision (`aq_delivery::git_grant::held_gate`).
 /// Quarantine is separately retryable with an explicit reason; other safety holds remain.
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
@@ -945,9 +945,8 @@ mod tests {
         ] {
             assert!(is_budget_hold(code) && is_hold(code), "{code}");
         }
-        // A delivery hold is the playbook's, never recorded by the offer path. So are the
-        // publication waits of an undecided result (task 0890c907-cb15-4970-91bc-20261210e734):
-        // an owner retry overrides them instead of AQ releasing the attempt.
+        // A delivery hold is the playbook's, never recorded by the offer path. So is the
+        // publication wait of a result with no delivery decision: an owner retry overrides it.
         for code in [
             "returns_exhausted",
             "delivery_policy_held",
