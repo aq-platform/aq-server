@@ -1254,10 +1254,14 @@ async fn offers(
             // The failed predecessor's claim is released under its locks before
             // the successor's generation; a later refusal retries idempotently.
             match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
-                Err(AppError::Conflict(reason))
-                    if reason == replacement::OWNER_QUESTION_PENDING =>
-                {
-                    diagnostics.record(Some(task.task_id), replacement::OWNER_QUESTION_PENDING);
+                Err(AppError::Conflict(reason)) => {
+                    use crate::checkpoint_feedback::recovery::BLOCKED;
+                    let code = match reason.as_str() {
+                        replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
+                        BLOCKED => BLOCKED,
+                        _ => return Err(AppError::Conflict(reason)),
+                    };
+                    diagnostics.record(Some(task.task_id), code);
                     skipped.insert(task.task_id);
                     continue;
                 }

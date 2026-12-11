@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+pub(super) mod checkpoint;
 pub(super) mod deliverable;
 pub(super) mod failed_checkpoint;
 pub(crate) mod independent;
@@ -139,6 +140,18 @@ async fn settle_after_record_at(
     let existing = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?;
+    if let Some(row) = &existing
+        && checkpoint::key(row).is_some()
+    {
+        return status(row).map(Some);
+    }
+    if existing
+        .as_ref()
+        .is_none_or(|row| row.get::<i32, _>("dispatch_count") == 0)
+        && crate::checkpoint_feedback::recovery::blocks_settlement(&mut tx, report_id).await?
+    {
+        return Ok(None);
+    }
     let mut conflict = None;
     let mut publication_rework = None;
     if let Some(row) = &existing {
@@ -948,7 +961,24 @@ async fn dispatch(
         // before the effect check existed. Look for their receipt first.
         // Authoritative absence allows a resend only with current owner facts.
         let decided_by = row.get::<Value, _>("evidence")["decided_by"].clone();
-        if decided_by != "playbook" {
+        if let Some(key) = checkpoint::key(row) {
+            let r = results::load_locked(state, &mut tx, report_id).await?;
+            let current = graph_completion::lock_row(&mut tx, report_id)
+                .await
+                .map_err(db)?
+                .ok_or_else(unavailable)?;
+            if current.get::<String, _>("disposition") != "possible"
+                || current.get::<Option<i64>, _>("next_graph_check_at_ms") != Some(next)
+            {
+                return status(&current);
+            }
+            let Some(checked) = checkpoint::evidence(state, &mut tx, &r, key).await? else {
+                return status(&current);
+            };
+            sqlx::query("UPDATE profiled_auto_settlements SET evidence=jsonb_set(evidence,'{checkpoint}',$2)
+                         WHERE report_id=$1")
+                .bind(report_id).bind(checked).execute(&mut *tx).await.map_err(db)?;
+        } else if decided_by != "playbook" {
             let r = results::load_locked(state, &mut tx, report_id).await?;
             let current = graph_completion::lock_row(&mut tx, report_id)
                 .await
@@ -1067,6 +1097,9 @@ async fn confirm_dispatch_locked(
         graph_completion::confirm(tx, report_id, current.get("attempt_id"), time, receipt)
             .await
             .map_err(db)?;
+        if let Some(key) = checkpoint::key(current) {
+            crate::checkpoint_feedback::recovery::confirmed(tx, key).await?;
+        }
         // An independent delivery ends the original result's delivery hold in
         // the same transaction as the task's completion and claim release.
         if current.get::<Value, _>("evidence")["independent_delivery"].is_string() {
@@ -1209,6 +1242,18 @@ pub(super) async fn complete_at(
     let fenced = fenced
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
+    if let Some(row) = &existing
+        && checkpoint::key(row).is_some()
+    {
+        return Ok(settled(&status(row)?));
+    }
+    if existing
+        .as_ref()
+        .is_none_or(|row| row.get::<i32, _>("dispatch_count") == 0)
+        && crate::checkpoint_feedback::recovery::blocks_settlement(&mut tx, report_id).await?
+    {
+        return Ok(Settled::Pending);
+    }
     let prior = existing.as_ref().map(status).transpose()?;
     if let Some(actor) = recovery
         && prior

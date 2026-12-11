@@ -185,6 +185,13 @@ pub(super) async fn publish(
             return Err(refused("replacement source pin mismatch"));
         }
     }
+    if crate::checkpoint_feedback::recovery::blocks_replacement(&mut tx, built.spec.task.task_id)
+        .await?
+    {
+        return Ok(Outcome::TaskBlocked(
+            crate::checkpoint_feedback::recovery::BLOCKED,
+        ));
+    }
     let expected_generation=sqlx::query_scalar::<_,Option<i64>>("SELECT max(COALESCE((state#>>'{offer,binding,assignment_generation}')::BIGINT,(state#>>'{offer,attempt,generation}')::BIGINT)) FROM execution_attempts WHERE task_id=$1").bind(built.spec.task.task_id).fetch_one(&mut *tx).await.map_err(db)?.unwrap_or(0).checked_add(1).ok_or_else(|| refused("assignment generation overflow"))?;
     let binding = &built.state.offer.binding;
     if expected_generation as u64 != binding.assignment_generation {

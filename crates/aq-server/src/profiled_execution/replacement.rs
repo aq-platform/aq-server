@@ -39,6 +39,29 @@ pub async fn assess_task_in(
     task: Uuid,
     now: u64,
 ) -> Result<Assessment, AppError> {
+    if crate::checkpoint_feedback::recovery::blocks_replacement(conn, task).await? {
+        return Ok(Assessment::Blocked(
+            crate::checkpoint_feedback::recovery::BLOCKED,
+        ));
+    }
+    let assessment = assess_checkpoint_continuation(conn, task, now).await?;
+    // H5: a retained parked predecessor keeps its claim until its wait is ready.
+    if let Some(r) = assessment.replacement()
+        && r.needs_release
+        && let Some(held) = crate::hibernation::claim_hold(conn, r.predecessor, now).await?
+    {
+        return Ok(Assessment::Blocked(held));
+    }
+    Ok(assessment)
+}
+
+/// The ordinary release and budget assessment before the checkpoint's own
+/// decision to permit a continuation is recorded.
+pub(crate) async fn assess_checkpoint_continuation(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    now: u64,
+) -> Result<Assessment, AppError> {
     let assessment = assess_on(conn, task, now, assess, false).await?;
     // Fence scheduling admission while internal fresh/release assessments establish
     // the explicit owner command that ends a gate.
@@ -61,13 +84,6 @@ pub async fn assess_task_in(
     if let Assessment::Replace(_) = assessment
         && let Some(held) =
             (aq_delivery::git_grant::held_gate(conn, task).await).map_err(internal)?
-    {
-        return Ok(Assessment::Blocked(held));
-    }
-    // H5: a retained parked predecessor keeps its claim until its wait is ready.
-    if let Some(r) = assessment.replacement()
-        && r.needs_release
-        && let Some(held) = crate::hibernation::claim_hold(conn, r.predecessor, now).await?
     {
         return Ok(Assessment::Blocked(held));
     }
@@ -333,6 +349,11 @@ pub(crate) async fn release_with_policy_input(
         .is_some()
     {
         return Err(AppError::Conflict(OWNER_QUESTION_PENDING.into()));
+    }
+    if crate::checkpoint_feedback::recovery::blocks_replacement(&mut tx, task).await? {
+        return Err(AppError::Conflict(
+            crate::checkpoint_feedback::recovery::BLOCKED.into(),
+        ));
     }
     // A poll can have selected this replacement before the decision was recorded.
     if independent_delivery_pending(&mut tx, task).await? {
