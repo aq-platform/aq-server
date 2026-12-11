@@ -335,6 +335,11 @@ pub async fn result_facts(
         ..Default::default()
     };
     if let Some(latest) = latest {
+        facts.milestone_handin_complete =
+            sqlx::query_scalar("SELECT milestone_handin_complete($1)")
+                .bind(latest.result_id)
+                .fetch_one(&mut *db)
+                .await?;
         facts.outcome = latest.outcome.clone();
         facts.changed = latest.changed;
         facts.branch = branch_of(task);

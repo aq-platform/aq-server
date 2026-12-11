@@ -26,6 +26,7 @@ pub(crate) fn registry(
         .register(crate::reviews::action::ResolveDecision(reviews))
         .expect("static decision adapter");
     crate::results_feedback::actions::register(&mut registry);
+    crate::agent_access::human::milestones::register(&mut registry);
     crate::agent_access::human::graph_actions::register(state, &mut registry);
     crate::agent_access::human::task_execution::register(state, &mut registry);
     crate::agent_access::messaging::session_action::register(&mut registry);
@@ -53,6 +54,7 @@ pub(crate) fn schemas() -> Registry {
         .register_schema::<crate::reviews::action::ResolveDecision>()
         .expect("decision schema");
     crate::results_feedback::actions::schemas(&mut registry);
+    crate::agent_access::human::milestones::schemas(&mut registry);
     crate::agent_access::human::graph_actions::schemas(&mut registry);
     crate::agent_access::human::task_execution::schemas(&mut registry);
     crate::agent_access::messaging::session_action::schemas(&mut registry);
