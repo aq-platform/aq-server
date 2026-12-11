@@ -962,7 +962,13 @@ async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
 // restarts and intervals pass.
 #[tokio::test]
 async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
-    for reason in ["policy", "returns_exhausted"] {
+    for reason in [
+        "policy",
+        "returns_exhausted",
+        "supervisor_dequeued",
+        "delivery_result_not_deliverable",
+        "not_mergeable",
+    ] {
         let mut h = delivery(false).await;
         let (result, limits) = held_and_watched(&h, reason).await;
         let pool = h.pool().await;
@@ -973,6 +979,14 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
         .fetch_one(&pool)
         .await
         .unwrap();
+        if reason == "not_mergeable" {
+            let operation = Uuid::new_v4();
+            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'pull_request.merge',$4,0,$5,'not_mergeable','{}',$6,$6)")
+                .bind(operation).bind(h.service.namespace.namespace_id).bind(operation.to_string())
+                .bind(task.to_string())
+                .bind(json!({"result_ready":{"result_id":result},"pull_request_intervention":"dequeue"}))
+                .bind(held_since).execute(&pool).await.unwrap();
+        }
         let (after, gap) = (
             limits.hold_followup_interval_ms as i64,
             limits.hold_watch_restart_gap_ms as i64,

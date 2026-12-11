@@ -219,8 +219,43 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         .bind(attempt).bind(task).bind(operation).bind(actor).bind(receipt)
         .execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',1)")
+        .bind(result).bind(task).execute(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        holds::owner_gate(&mut conn, task).await.unwrap(),
+        None,
+        "ordinary merge-readiness holds can still expire"
+    );
+    drop(conn);
+    // Synthetic operation tied to this report, as complete_wait records a dequeue.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let operation = Uuid::new_v4();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'pull_request.merge',$4,0,$5,'not_mergeable','{}',1,1)")
+        .bind(operation).bind(Uuid::new_v4()).bind(operation.to_string()).bind(task.to_string())
+        .bind(json!({"result_ready":{"result_id":result},"pull_request_intervention":"dequeue"}))
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE playbook_host_operations SET request=jsonb_set(request,'{result_ready,result_id}',to_jsonb($2::text)) WHERE operation_id=$1")
+        .bind(operation).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        holds::owner_gate(&mut conn, task).await.unwrap(),
+        None,
+        "a dequeue of another report must not fence this result"
+    );
+    sqlx::query("UPDATE playbook_host_operations SET request=jsonb_set(request,'{result_ready,result_id}',to_jsonb($2::text)) WHERE operation_id=$1")
+        .bind(operation).bind(result.to_string()).execute(&mut *conn).await.unwrap();
+    drop(conn);
     for (reason, expected) in [
         ("policy", "delivery_policy_held"),
+        ("supervisor_dequeued", "delivery_policy_held"),
+        ("delivery_result_not_deliverable", "delivery_policy_held"),
+        ("not_mergeable", "delivery_policy_held"),
         ("returns_exhausted", "returns_exhausted"),
         ("owner_draft", "delivery_policy_held"),
         ("actorless_lineage", "delivery_policy_held"),

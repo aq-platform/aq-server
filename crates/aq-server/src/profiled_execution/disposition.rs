@@ -119,11 +119,11 @@ fn sql_codes(codes: &[&str]) -> String {
 /// delivery hold no timer ends ([`aq_playbook_domain::delivery_decisions::OWNER_GATED_HOLDS`]),
 /// or its task has a current [`OWNER_GATED_TASK_HOLDS`] hold.
 fn owner_gated_sql() -> String {
-    use aq_playbook_domain::delivery_decisions::OWNER_GATED_HOLDS;
+    use aq_playbook_domain::delivery_decisions::{OWNER_GATED_HOLDS, SUPERVISOR_DEQUEUE_HOLD_SQL};
     format!(
-        "(EXISTS(SELECT 1 FROM profiled_result_reports gr JOIN delivery_decisions gd \
-           ON gd.result_id=gr.report_id AND gd.task_id=a.task_id \
-           WHERE gr.attempt_id=a.attempt_id AND gd.decision='held' AND gd.reason IN ({})) \
+        "(EXISTS(SELECT 1 FROM profiled_result_reports gr JOIN delivery_decisions d \
+           ON d.result_id=gr.report_id AND d.task_id=a.task_id \
+           WHERE gr.attempt_id=a.attempt_id AND d.decision='held' AND (d.reason IN ({}) OR {SUPERVISOR_DEQUEUE_HOLD_SQL})) \
          OR EXISTS(SELECT 1 FROM task_holds_current gt WHERE gt.task_id=a.task_id \
            AND gt.reason IN ({})))",
         sql_codes(&OWNER_GATED_HOLDS),

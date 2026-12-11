@@ -389,3 +389,77 @@ restart assertion or real worker process was exercised, and full CI remains
 unverified. No commit, push, queue operation or result-client submission was made.
 The final diff was reviewed: only the hold migration's filename/format, its Rust
 format gate and comments, and this investigation note changed in this retry.
+
+## Supplied-tree verification and supervisor dequeue (2026-12-11)
+
+The supplied tree retains migration 0266 and the policy/budget restart guards
+identified above for S8 and fb0874d5. Neither Git metadata nor `/aq/main` is
+present here, despite the startup description; no upstream integration was
+attempted. The original fb0874d5 owner-override account above comes from the
+prior investigation, while the pinned assignment reports no retry. This
+sandbox has not independently reconciled those historical accounts.
+
+The newer bd9a1c5e evidence names a concrete remaining path: a supervisor
+dequeue left a `not_mergeable` hold, and `hold_expiry` launched attempt
+9400b28b-90c7-51b4-9a4e-de45e5dd5861. The retained timer allowlist excluded
+neither the newer `supervisor_dequeued` reason nor legacy dequeue completions.
+Both delivery return expiry and stopped-attempt abandonment could therefore
+release the task. The retained admission function also omitted those result
+gates after claim release.
+
+The owner-gated reasons now include `supervisor_dequeued` and
+`delivery_result_not_deliverable`. The supplied tree documents the latter in
+`delivery_decisions/deliverable.rs` as awaiting the supervisor, but it was
+missing from the retained timer exclusions. A shared SQL
+predicate recognizes legacy `not_mergeable` decisions only when a merge
+operation for that same task and result records `pull_request_intervention`
+as `dequeue`. Ordinary merge-readiness holds and dequeues of other reports
+keep their existing behavior. Delivery expiry selection, deferred timer
+updates, and the locked stopped-disposition recheck use the predicate.
+Migration 0266 applies the same predicate to the durable result gate, covering
+replacement assessment, offer publication/redelivery and both grant paths
+through their existing `owner_gate` checks. Explicit release receipts and
+retry overrides retain their existing admission rules.
+
+The service restart regression now includes current and legacy supervisor
+holds through repeated restarts and expiry intervals, then explicit
+`work.return`. The migration regression checks both gates, new-attempt
+refusal, ordinary merge-readiness holds, and an unrelated result's dequeue.
+The retained native-router regression covers server store reopen and worker
+boot registration. These fixtures do not run a real worker process.
+
+Checks for this supplied-tree verification (superseding prior retry results):
+
+| Exact command | Observed outcome |
+| --- | --- |
+| `cargo fmt --all --check` | Passed after the final Rust edits. |
+| `python3 scripts/migration_catalog.py` | Passed, 266 contiguous migrations. |
+| `python3 scripts/build-budget.py` | Passed ceilings: 74 integration binaries; aq-server 140784 library lines. No main comparison. |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2: no Git metadata / origin/main. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py` | Passed, 2 tests. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py` | Passed, 7 tests. |
+| `cargo test -p aq-machine-control --locked --lib holds::` | Passed, 6 tests. |
+| `cargo test -p aq-playbook-domain --locked --lib delivery_decisions::` | Passed, 11 tests, including hold classification and the database-free restart cutoff test. |
+| `cargo test -p aq-server --locked --test it_native owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release` | Compiled; exit 101, 1 failed at missing `DATABASE_URL` before hold assertions. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed on the final Rust source. |
+| `cargo test -p aq-server --locked --features project_environments --test it_playbook playbook_host9::delivery::` | Compiled; exit 101: 2 passed, 85 failed at missing `DATABASE_URL`, 1 ignored. The expanded restart regression failed at setup before assertions. |
+| `cargo test -p aq-server --locked --test it_schema task_holds_migration::` | Compiled; exit 101: both tests failed at missing `DATABASE_URL`, before assertions. |
+| `cargo test -p aq-server --locked --test it_profiled stopped_dispositions::` | Compiled; exit 101: 1 pure test passed, 9 failed at missing `DATABASE_URL`. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+
+All four database-backed command logs were checked: their 97 panics match
+97 missing-`DATABASE_URL` setup errors; no database assertion ran. In addition
+to the 17 unit tests, three pure integration tests passed, and one existing
+measurement was ignored. Full CI, a real worker restart and recovery smoke
+remain unrun here; PostgreSQL and Docker are absent. Git fetch/merge, migration
+renumbering against main and the comparative line budget remain unavailable.
+The source implementation is complete, with database behavior left to CI.
+
+Rust build output and logs stayed under `/tmp/aq-target` and `/tmp`. Initial
+checks used Cargo's default registry cache; later checks used
+`CARGO_HOME=/tmp/aq-cargo-home`, which caused a dependency recheck. The generated
+Python bytecode cache was removed from the worktree. No commit, push, queue
+operation or result-client submission was made. The final source diff was
+reviewed; the six changed files are the domain hold guards, stopped-disposition
+guards, migration 0266, the migration and restart regressions, and this note.
