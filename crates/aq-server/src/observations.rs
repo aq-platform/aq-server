@@ -23,11 +23,8 @@ pub mod api;
 pub mod budget;
 pub mod catalog;
 pub mod inspection;
-<<<<<<< HEAD
 pub mod quarantine;
-=======
 pub(crate) mod quota;
->>>>>>> refs/remotes/central/main
 pub mod transport;
 pub mod vm_time;
 
@@ -325,11 +322,7 @@ async fn unbound_attempts(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     batch: &ObservationBatch,
-<<<<<<< HEAD
-    retention_enabled: bool,
     rows: authority::Rows,
-=======
->>>>>>> refs/remotes/central/main
 ) -> Result<BTreeSet<Uuid>> {
     let mut unbound = BTreeSet::new();
     for binding in batch_bindings(batch).values() {
@@ -514,12 +507,7 @@ async fn ingest_subject(
             true
         }
     };
-<<<<<<< HEAD
-    let rows = authority::Rows::Lock;
-    let unbound = unbound_attempts(state, &mut tx, batch, retention_enabled, rows).await?;
-=======
-    let mut unbound = unbound_attempts(state, &mut tx, batch).await?;
->>>>>>> refs/remotes/central/main
+    let mut unbound = unbound_attempts(state, &mut tx, batch, authority::Rows::Lock).await?;
     let row=sqlx::query("SELECT through_sequence,retained_bytes,event_count FROM observation_nodes WHERE node_id=$1 FOR UPDATE").bind(authenticated_node).fetch_optional(&mut *tx).await?.ok_or(Error::Refused)?;
     if retention_enabled {
         fenced_attempts(&mut tx, batch, &mut unbound).await?;

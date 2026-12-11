@@ -23,7 +23,7 @@ receipt still acknowledges the whole sequence range so that one source cannot
 stall the node. The worker then deletes every record the receipt covers, so a
 refused record's only copy was gone.
 
-## What the server does now (migration 0252)
+## What the server does now (migration 0267)
 
 Ingest still refuses both classes as `unknown_source`, with the same reply
 bytes, and still advances the node's cursor. In the same transaction that
@@ -94,7 +94,7 @@ into tasks.
 
 ```sh
 # Read-only. Never migrates; every session is read-only. Works against a
-# database that is not yet migrated to 0252.
+# database that is not yet migrated to 0267.
 aq-server observation-preflight --vault /vault --node <node-id> --records queued.json
 
 # Read-only per-sequence report, at most 4096 sequences per call.
@@ -104,6 +104,10 @@ aq-server observation-reconcile --vault /vault --node <node-id> --from <n> --thr
 # with a new operation ID until `recovered` is empty.
 aq-server observation-recover --vault /vault --node <node-id> --operation-id <uuid> --limit 256
 ```
+
+Recovery charges each admitted record as ingest does: to the node's event and
+retained-bytes limits and to its attempt's quota share
+(`observation_attempt_usage`). A run that would pass a limit admits nothing.
 
 `queued.json` is a JSON array of the node's queued sealed records
 (`ObservationRecord`, as the worker sends them in a batch), in any order, at
@@ -150,7 +154,7 @@ data; the protected CI evidence is the `it_access` module
    Save the output. Then run `observation-reconcile` over the queued range:
    every sequence is `unresolved`/`not_acknowledged` and the cursor is
    unchanged, which shows the preflight moved nothing.
-4. **Release** through the updater as usual. Migration 0252 is additive; an
+4. **Release** through the updater as usual. Migration 0267 is additive; an
    older server never reads the new tables.
 5. **Let the worker deliver.** From now on every acknowledged record is in the
    ledger or in quarantine before the worker deletes it.

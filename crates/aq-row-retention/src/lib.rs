@@ -384,14 +384,9 @@ impl Sweep<'_> {
         sqlx::query("SET LOCAL aq.row_retention='on'")
             .execute(&mut *tx)
             .await?;
-<<<<<<< HEAD
-        // Lock nodes before their accounting rows, as ingestion does. Candidates
+        // Lock nodes as ingestion does (`lock_observation_node`). Candidates
         // whose attempts are not all fenced/eligible or still have events stay put,
         // and so do those with a quarantined record not yet recovered.
-=======
-        // Lock nodes as ingestion does (`lock_observation_node`). Candidates
-        // whose attempts are not all fenced/eligible or still have events stay put.
->>>>>>> refs/remotes/central/main
         let query = format!(
             r#"SELECT p.node_id,p.message_id,p.charged_bytes,p.attempt_ids FROM observation_packet_retention p
       WHERE p.recorded_at_ms<$2 AND cardinality(p.attempt_ids)>0

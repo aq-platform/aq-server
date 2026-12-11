@@ -512,6 +512,16 @@ async fn recovery_admits_only_authenticated_facts_and_reconciles_every_sequence(
         scalar(f, "SELECT event_count FROM observation_nodes").await,
         events
     );
+    // Recovered events are charged to their attempts' quota shares, as ingest
+    // charges admitted ones (row retention subtracts them per attempt).
+    assert_eq!(
+        scalar(
+            f,
+            "SELECT COALESCE(sum(event_count),0)::bigint FROM observation_attempt_usage"
+        )
+        .await,
+        events
+    );
     // The recovered facts are in the ledger under their own attempts, with
     // the exact signed record; the unprovable ones are not, under any source.
     assert_eq!(stored_sequences(f).await, [1, 2, 3, 4, 5, 6]);

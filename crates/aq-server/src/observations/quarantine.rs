@@ -436,6 +436,7 @@ pub async fn recover(
     .ok_or(Error::Refused)?;
     let mut recovered = Vec::new();
     let mut retained_total = 0i64;
+    let mut charges = Vec::new();
     for (message, group) in &proven {
         let events: Vec<&ObservationRecord> = group.iter().map(|(r, _)| r).collect();
         let mut sources = BatchSources::new();
@@ -458,12 +459,20 @@ pub async fn recover(
             .checked_add(4096 * projections.projection_count() as i64)
             .ok_or(Error::Capacity)?;
         projections.persist(&mut tx, now, &events).await?;
-        sqlx::query("UPDATE observation_packet_retention SET charged_bytes=charged_bytes+$3 WHERE node_id=$1 AND message_id=$2")
+        let packet: Option<Vec<Uuid>> = sqlx::query_scalar("UPDATE observation_packet_retention SET charged_bytes=charged_bytes+$3 WHERE node_id=$1 AND message_id=$2 RETURNING attempt_ids")
             .bind(node)
             .bind(message)
             .bind(retained)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
+        // Charged after admission, as ingest does: events to their attempts'
+        // shares, and the packet's bytes to its attempt when it has exactly
+        // one (what row retention returns when it deletes the packet).
+        let charged = match packet.as_deref() {
+            Some([attempt]) => Some((*attempt, retained)),
+            _ => None,
+        };
+        charges.push((events, charged));
         retained_total = retained_total
             .checked_add(retained)
             .ok_or(Error::Capacity)?;
@@ -493,14 +502,15 @@ pub async fn recover(
     }
     recovered.sort_by_key(|r| r.sequence);
     let added = recovered.len() as i64;
-    let limits = aq_role_settings::observation_limits(&mut tx).await?.0;
-    use aq_role_settings::observation::Increase;
-    limits
-        .admit_events(
-            Increase::new(row.get("event_count"), added),
-            Increase::new(row.get("retained_bytes"), retained_total),
-        )
-        .map_err(Error::Limit)?;
+    let used = quota::Held {
+        events: row.get("event_count"),
+        bytes: row.get("retained_bytes"),
+    };
+    quota::admit(&mut tx, node, used, (recovered.len(), retained_total), now).await?;
+    for (events, charged) in &charges {
+        let charged = charged.as_ref().map(|(attempt, bytes)| (attempt, *bytes));
+        quota::charge(&mut tx, node, events, charged).await?;
+    }
     sqlx::query("UPDATE observation_nodes SET retained_bytes=retained_bytes+$2,event_count=event_count+$3 WHERE node_id=$1")
         .bind(node)
         .bind(retained_total)
@@ -902,7 +912,8 @@ pub async fn preflight(
                 last_sequence: chunk[chunk.len() - 1].body.sequence,
                 events: chunk.iter().map(|r| (*r).clone()).collect(),
             };
-            let unbound = unbound_attempts(state, &mut tx, &batch, true, Rows::Snapshot).await?;
+            let mut unbound = unbound_attempts(state, &mut tx, &batch, Rows::Snapshot).await?;
+            fenced_attempts(&mut tx, &batch, &mut unbound).await?;
             let (_, refusals, held) = batch_sources(&mut tx, &batch, &unbound, now).await?;
             let reasons: BTreeMap<_, _> = refusals
                 .list()
