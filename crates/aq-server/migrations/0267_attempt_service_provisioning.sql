@@ -13,4 +13,4 @@ CREATE TABLE attempt_service_provisioning (
     PRIMARY KEY (attempt_id, report)
 );
 
-UPDATE meta SET value='266' WHERE key='state_format_version';
+UPDATE meta SET value='267' WHERE key='state_format_version';

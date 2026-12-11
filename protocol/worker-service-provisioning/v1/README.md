@@ -56,7 +56,7 @@ inside `original` is still an unknown field of the frozen DTO and is refused.
 
 After the owner accepts (or replays) the request, the server keeps the first
 evidence of each kind for the attempt in `attempt_service_provisioning`
-(migration 0266); a replay does not change it. It is shown as
+(migration 0267); a replay does not change it. It is shown as
 `service_provisioning` on the attempt in task.work (`execution`) and in the
 task history's `attempts` (see `protocol/human-graph/v1/README.md`). It is a
 worker claim: it proves no service ran and grants nothing.
