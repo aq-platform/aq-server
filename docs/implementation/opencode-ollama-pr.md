@@ -73,6 +73,10 @@ Regression tests cover exact catalog resolution, old-shape inventory decoding,
 node route/model selection, OpenAI exclusion, empty manifest credential
 references, settings suggestions and work-view refusal text. Server inventory
 tests cover old-shape recording and unknown-reference rejection.
+The material regression retains OpenAI API-key write-back rejection and checks
+that switching an otherwise valid OpenAI selection to Ollama refuses lease
+issuance with either an API-key or subscription-login credential configured.
+It no longer tries to create an Ollama lease as a prerequisite for write-back.
 
 Relay this exact wire contract to aq-worker task
 385a723e-e279-438d-aef2-278f2cd12f61 before deploying its advertisement change.
