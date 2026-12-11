@@ -292,7 +292,8 @@ pub fn classify(path: &str) -> Class {
 
 async fn terminal_upload(admission: &Admission, request: Request, next: Next) -> Response {
     let class = Class::TerminalOutput;
-    let deadline = Instant::now() + TERMINAL_UPLOAD_DEADLINE;
+    let arrival = Instant::now();
+    let deadline = arrival + TERMINAL_UPLOAD_DEADLINE;
     let path = request.uri().path();
     let _permits = match admission
         .terminal_output
@@ -307,7 +308,7 @@ async fn terminal_upload(admission: &Admission, request: Request, next: Next) ->
             } else {
                 "terminal upload queue wait exceeded"
             };
-            return busy(path, message);
+            return busy(class, path, message, arrival.elapsed());
         }
     };
     match tokio::time::timeout_at(deadline, next.run(request)).await {
@@ -323,8 +324,10 @@ async fn terminal_upload(admission: &Admission, request: Request, next: Next) ->
         Err(_) => {
             admission.refused(class, "deadline");
             busy(
+                class,
                 "/v1/terminal-relay/upload",
                 "terminal upload deadline exceeded",
+                arrival.elapsed(),
             )
         }
     }
@@ -374,11 +377,12 @@ fn profiled_class(path: &str) -> Option<Class> {
     None
 }
 
-fn busy(path: &str, message: &'static str) -> Response {
+fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> Response {
     if path == "/v1/worker/observations/batch" {
         tracing::warn!(route = %path, status = 503, code = "overloaded", gate = "request_admission", worker = "unauthenticated", reason = message, "observation batch refused");
     }
-    tracing::warn!(%path, "request refused with 503: {message}");
+    tracing::warn!(%path, lane = ?class, elapsed_ms = elapsed.as_millis(),
+        "request refused with 503: {message}");
     let mut response = if matches!(
         path,
         "/v1/worker/profiled/renew" | "/v1/worker/profiled/reconcile"
@@ -478,8 +482,10 @@ async fn gate_inner(
     let Ok(_permits) = lane.admit((timeout / 4).min(MAX_QUEUE_WAIT)).await else {
         admission.refused(class, "capacity");
         return busy(
+            class,
             &path,
             "request capacity exhausted; retry the same operation",
+            arrival.elapsed(),
         );
     };
     let handled = next.run(request);
@@ -497,8 +503,10 @@ async fn gate_inner(
         Err(_) => {
             admission.refused(class, "deadline");
             busy(
+                class,
                 &path,
                 "request deadline exceeded; reconcile or retry the same operation",
+                arrival.elapsed(),
             )
         }
     }

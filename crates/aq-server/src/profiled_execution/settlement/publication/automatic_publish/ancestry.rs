@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 mod external;
 mod granted;
 mod retained;
+pub use aq_delivery::retained_publication::MERGE_IN_FLIGHT;
 pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
 pub(crate) use granted::fence_recovery_settlement;

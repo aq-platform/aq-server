@@ -181,6 +181,22 @@ impl authoring::Deployer for AppState {
             .await;
         activated.map(drop).map_err(engine)
     }
+
+    async fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[authoring::model::Artifact],
+        removed: &[String],
+    ) -> Result<()> {
+        let driver = self.internal_work.authoring().driver()?;
+        let Some((grant, revision, _, None)) = grant_row(self, source).await? else {
+            return Err(Error::Conflict(format!("{source} has no grant")));
+        };
+        driver
+            .publish_family(artifacts, removed, grant, revision)
+            .await
+            .map_err(engine)
+    }
 }
 
 impl authoring::Server for AppState {

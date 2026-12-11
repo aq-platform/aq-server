@@ -195,9 +195,9 @@ async fn list_matches_the_dashboard_contract() {
     .execute(&f.pool)
     .await
     .unwrap();
-    inbox_mail(&f, f.conversation, "unread", 100).await;
+    let received = inbox_mail(&f, f.conversation, "unread", 100).await;
     let read = inbox_mail(&f, f.conversation, "read", 101).await;
-    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,'read',102)").bind(read).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,'read',102),($2,'received',102)").bind(read).bind(received).execute(&f.pool).await.unwrap();
     sqlx::query("INSERT INTO supervisor_digests(conversation_id,composed_at_ms,findings_digest,findings) VALUES($1,100,$2,'[{},{}]'),($1,101,$2,'[{}]')")
         .bind(f.conversation).bind(format!("sha256:{}","a".repeat(64))).execute(&f.pool).await.unwrap();
     let actor: Uuid =
@@ -236,6 +236,10 @@ async fn list_matches_the_dashboard_contract() {
     for key in ["command", "decision", "recorded_at_ms"] {
         assert_eq!(row["last_command"][key], expected["last_command"][key]);
     }
+    assert_eq!(
+        row["last_command"]["conversation_id"],
+        f.conversation.to_string()
+    );
     assert!(!row["session_id"].is_null());
     // Supervisors without a session expose stable empty values.
     let empty = project(&f, "Archive").await;

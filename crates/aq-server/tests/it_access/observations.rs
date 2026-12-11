@@ -814,12 +814,14 @@ async fn worker_route_requires_node_credentials_and_rejects_wrong_packet_scope()
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     assert_eq!(counts(&f).await, (0, 0));
+    let reports = f.state.store.hold_report_connections_for_testing().await;
     let r = router
         .clone()
         .oneshot(request(&f.credential, bytes.clone()))
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    drop(reports);
     assert_eq!(r.headers()["cache-control"], "no-store");
     let got: Receipt =
         serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 2048).await.unwrap()).unwrap();

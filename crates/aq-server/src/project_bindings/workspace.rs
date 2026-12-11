@@ -46,6 +46,13 @@ impl RequestBody {
         Ok(list)
     }
 }
+/// A withdrawal identifies the request, without requiring source access again.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Withdrawal {
+    Source { target_project_id: Uuid },
+    Service { service: Service },
+}
 #[derive(serde::Serialize, Deserialize)]
 pub(crate) enum Selected {
     Source(SourcePin, Disposition),
@@ -70,6 +77,10 @@ pub(crate) fn owner_routes() -> Router<AppState> {
         .route(
             "/api/projects/{home}/tasks/{task}/workspace",
             get(show).post(request),
+        )
+        .route(
+            "/api/projects/{home}/tasks/{task}/workspace/withdraw",
+            post(withdraw),
         )
         .route("/api/projects/{target}/workspace-requests", get(inbox))
         .route(
@@ -124,6 +135,66 @@ async fn request(
         .await
         .map(Json)
 }
+async fn withdraw(
+    State(s): State<AppState>,
+    RequireOwner(actor): RequireOwner,
+    Path((home, task)): Path<(Uuid, Uuid)>,
+    Json(body): Json<Withdrawal>,
+) -> Result<Json<Value>> {
+    let home = home_task(&s, home, task).await?;
+    withdraw_request(&s, &home, task, body, Caller::Owner(actor.id))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn withdraw_request(
+    s: &AppState,
+    home: &ProjectRecord,
+    task: Uuid,
+    body: Withdrawal,
+    caller: Caller<'_>,
+) -> Result<Value> {
+    let project = home.binding.project_id;
+    let mut tx = s.store.pool.begin().await.map_err(db)?;
+    caller.fence(s, &mut tx).await?;
+    #[cfg(feature = "supervisor_full_access")]
+    if let Caller::Owner(actor) = &caller
+        && aq_supervisor_control::owner::fence(
+            &mut tx,
+            (s.clock)().timestamp_millis().max(0) as u64,
+        )
+        .await
+        .map_err(|e| match e.0 {
+            axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
+            axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
+            _ => AppError::Internal,
+        })?
+        .is_some_and(|owner| owner.id != *actor)
+    {
+        return Err(AppError::Forbidden(
+            "supervisor owner authorization changed".into(),
+        ));
+    }
+
+    store::lock_task(&mut tx, project, task).await?;
+    store::fence(&mut tx, project, home.revision).await?;
+    match body {
+        Withdrawal::Source { target_project_id } => {
+            sqlx::query("DELETE FROM task_workspace_sources WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3")
+                .bind(project).bind(task).bind(target_project_id).execute(&mut *tx).await.map_err(db)?;
+        }
+        Withdrawal::Service {
+            service: Service::Postgres,
+        } => {
+            sqlx::query("DELETE FROM task_workspace_services WHERE home_project_id=$1 AND task_id=$2 AND service='postgres'")
+                .bind(project).bind(task).execute(&mut *tx).await.map_err(db)?;
+        }
+    }
+    tx.commit().await.map_err(db)?;
+    aq_machine_control::skip_memo::forget(task);
+    store::view(s, project, task).await
+}
+
 pub(crate) enum Caller<'a> {
     Owner(Uuid),
     Attempt(
@@ -211,14 +282,25 @@ async fn select_all(
     task: Uuid,
     requested: &[Requirement],
 ) -> Result<Vec<Selected>> {
-    if !cfg!(feature = "project_environments")
-        && requested
-            .iter()
-            .any(|r| matches!(r, Requirement::Service { .. }))
+    // Check services before retaining any sibling source pins in a batch.
+    if requested
+        .iter()
+        .any(|r| matches!(r, Requirement::Service { .. }))
     {
-        return Err(AppError::Maintenance(
-            "Task workspace services require an AQ server built with project_environments".into(),
-        ));
+        if !cfg!(feature = "project_environments") {
+            return Err(AppError::Maintenance(
+                "Task workspace services require an AQ server built with project_environments"
+                    .into(),
+            ));
+        }
+        if !crate::task_workspace_resume::available_services(s, &home.binding)
+            .await?
+            .contains("postgres")
+        {
+            return Err(conflict(
+                "Workspace service postgres is unavailable: no live worker lists an allowed environment that provides it. Continue without this service; no request was recorded.",
+            ));
+        }
     }
     let mut requirements = Vec::with_capacity(requested.len());
     let mut repositories = std::collections::BTreeSet::new();

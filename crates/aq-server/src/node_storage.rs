@@ -18,6 +18,7 @@ pub const RESOLVE_BELOW_BPS: i32 = 7500;
 pub const CENTRAL: &str = "central";
 /// Central state root sampled with statvfs.
 pub const CENTRAL_ROOT: &str = "/var/lib/aq";
+const UNCHANGED_REFRESH_MS: i64 = 60_000;
 
 /// Measured disk accounting. Older nodes omit the whole report.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +90,8 @@ impl StorageReport {
     }
 }
 
-/// Upsert the latest report for a node, or for the central host when no node is supplied.
+/// Publish changes immediately. Identical samples refresh the stored clock at
+/// most once per minute, so repeated inventory reports avoid rewriting the row.
 pub async fn record(
     conn: &mut PgConnection,
     node_id: Option<Uuid>,
@@ -98,19 +100,31 @@ pub async fn record(
 ) -> Result<(), AppError> {
     report.validate()?;
     let value = serde_json::to_value(report).map_err(|_| AppError::Internal)?;
-    sqlx::query(
-        "INSERT INTO node_storage_reports(subject,node_id,used_bps,report,observed_at_ms) \
-         VALUES($1,$2,$3,$4,$5) ON CONFLICT(subject) DO UPDATE SET node_id=excluded.node_id,\
-         used_bps=excluded.used_bps,report=excluded.report,observed_at_ms=excluded.observed_at_ms",
-    )
-    .bind(node_id.map_or_else(|| CENTRAL.to_owned(), |id| id.to_string()))
-    .bind(node_id)
-    .bind(report.used_bps())
-    .bind(value)
-    .bind(i64::try_from(observed_at_ms).map_err(|_| AppError::Internal)?)
-    .execute(conn)
-    .await
-    .map_err(|_| AppError::Internal)?;
+    let started = std::time::Instant::now();
+    let result = sqlx::query(include_str!("node_storage/upsert.sql"))
+        .bind(node_id.map_or_else(|| CENTRAL.to_owned(), |id| id.to_string()))
+        .bind(node_id)
+        .bind(report.used_bps())
+        .bind(value)
+        .bind(i64::try_from(observed_at_ms).map_err(|_| AppError::Internal)?)
+        .bind(UNCHANGED_REFRESH_MS)
+        .execute(conn)
+        .await;
+    if result.is_err() || started.elapsed().as_millis() >= 250 {
+        tracing::warn!(
+            job = if node_id.is_some() {
+                "legacy_inventory"
+            } else {
+                "central_storage"
+            },
+            statement = "node_storage_reports.upsert",
+            ?node_id,
+            elapsed_ms = started.elapsed().as_millis(),
+            failed = result.is_err(),
+            "storage report upsert slow or deferred"
+        );
+    }
+    result.map_err(crate::error::db)?;
     Ok(())
 }
 
@@ -225,5 +239,43 @@ async fn preserved(
         Err(Error::Invalid) => Err(AppError::BadRequest("invalid preserve event".into())),
         Err(Error::NotFound) => Err(AppError::NotFound("attempt not found on node".into())),
         Err(_) => Err(AppError::Internal),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn storage_upsert_bounds_unchanged_refreshes_and_publishes_pressure_changes() {
+        let test = crate::test_support::TestDb::create().await;
+        let store = test.store().await;
+        let pool = &store.report_pool;
+        let mut conn = pool.acquire().await.unwrap();
+        let current = || {
+            sqlx::query_as::<_, (i64, i32)>(
+                "SELECT observed_at_ms,used_bps FROM node_storage_reports WHERE subject='central'",
+            )
+            .fetch_one(pool)
+        };
+        let mut report = StorageReport {
+            disk_total_bytes: 100,
+            disk_used_bytes: 70,
+            disk_free_bytes: 30,
+            ..Default::default()
+        };
+        record(&mut conn, None, &report, 1).await.unwrap();
+        record(&mut conn, None, &report, 60_000).await.unwrap();
+        assert_eq!(current().await.unwrap(), (1, 7000));
+        record(&mut conn, None, &report, 60_001).await.unwrap();
+        assert_eq!(current().await.unwrap(), (60_001, 7000));
+        report.disk_used_bytes = 86;
+        report.disk_free_bytes = 14;
+        record(&mut conn, None, &report, 60_002).await.unwrap();
+        assert_eq!(current().await.unwrap(), (60_002, 8600));
+        report.disk_used_bytes = 60;
+        report.disk_free_bytes = 40;
+        record(&mut conn, None, &report, 60_001).await.unwrap();
+        assert_eq!(current().await.unwrap(), (60_002, 8600));
     }
 }

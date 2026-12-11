@@ -1204,6 +1204,7 @@ dependencies = [
  "sqlx-postgres",
  "tokio",
  "tower",
+ "tracing",
  "uuid",
 ]
 
