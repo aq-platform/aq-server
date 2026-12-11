@@ -1878,6 +1878,9 @@
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
                     },
                     {
+                      "$ref": "#/components/schemas/HumanRetryCustodyMismatch"
+                    },
+                    {
                       "$ref": "#/components/schemas/HumanOwnerQuestionWait"
                     },
                     {
@@ -2938,6 +2941,21 @@
             "next_check_at_ms"
           ]
         },
+        "additionalProperties": false
+      },
+      "HumanRetryCustodyMismatch": {
+        "type": "object",
+        "description": "A released policy retry whose retained work requires approval against the current task.",
+        "properties": {
+          "code": { "const": "retry_custody_mismatch" },
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "bound_version": { "type": "integer", "minimum": 1 },
+          "bound_content_revision": { "type": "integer", "minimum": 1 },
+          "current_version": { "type": "integer", "minimum": 1 },
+          "current_content_revision": { "type": "integer", "minimum": 1 },
+          "message": { "type": "string", "maxLength": 512 }
+        },
+        "required": ["code", "attempt_id", "bound_version", "bound_content_revision", "current_version", "current_content_revision", "message"],
         "additionalProperties": false
       },
       "HumanAttemptRecoveryWait": {

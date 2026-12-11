@@ -461,6 +461,9 @@ pub(crate) async fn release_with_policy_input(
         .map_err(db)?;
     }
     tx.commit().await.map_err(db)?;
+    if policy_input.is_some() {
+        aq_machine_control::skip_memo::forget(task);
+    }
     Ok(())
 }
 

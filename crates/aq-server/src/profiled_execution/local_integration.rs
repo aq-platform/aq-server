@@ -14,7 +14,7 @@ use uuid::Uuid;
 fn refused() -> AppError {
     AppError::Conflict("retained local integration input changed or unavailable".into())
 }
-async fn available(db: &mut PgConnection) -> Result<bool, AppError> {
+pub(super) async fn available(db: &mut PgConnection) -> Result<bool, AppError> {
     let version: String =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
             .fetch_one(db)
