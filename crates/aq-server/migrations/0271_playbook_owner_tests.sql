@@ -10,4 +10,4 @@ CREATE TABLE playbook_owner_tests (
     last_result JSONB,
     UNIQUE(source_id, playbook, name)
 );
-UPDATE meta SET value='270' WHERE key='state_format_version';
+UPDATE meta SET value='271' WHERE key='state_format_version';
