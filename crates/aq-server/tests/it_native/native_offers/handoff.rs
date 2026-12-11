@@ -733,6 +733,7 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
         .validate_for(&request, &plan, &successor, nonce)
         .unwrap();
     assert_eq!(delivery.original.grant.binding.attempt_id, attempt);
+    start(&c, &delivery).await;
 }
 
 #[tokio::test]
