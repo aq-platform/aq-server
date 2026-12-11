@@ -213,6 +213,57 @@ fn ollama_uses_only_exact_node_route_and_models_without_credentials() {
 }
 
 #[test]
+fn ollama_selection_rejects_non_catalog_route_references() {
+    let (fx, input) = ollama_fixture();
+    for field in ["key", "id", "version", "digest"] {
+        let mut changed = input.clone();
+        let qualifications = &mut changed.node.harnesses[0].template_harness_qualifications;
+        let mut reference = qualifications.remove(OPENCODE_OLLAMA).unwrap();
+        let key = match field {
+            "key" => "unknown",
+            "id" => {
+                reference.id = Text::new("unknown").unwrap();
+                OPENCODE_OLLAMA
+            }
+            "version" => {
+                reference.version = Text::new("2").unwrap();
+                OPENCODE_OLLAMA
+            }
+            "digest" => {
+                reference.digest = Digest::of(b"unknown route qualification");
+                OPENCODE_OLLAMA
+            }
+            _ => unreachable!(),
+        };
+        qualifications.insert(key.into(), reference);
+        let outcome = select(&fx, &changed).unwrap();
+        assert!(outcome.resolved.is_none(), "{field}");
+        assert_eq!(
+            outcome.traces[0].reason_codes,
+            ["node_does_not_advertise_opencode_on_ollama"],
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn ollama_ignores_configured_openai_credentials() {
+    let (mut fx, mut input) = ollama_fixture();
+    fx.execution
+        .credentials
+        .insert("opencode".into(), "account-a".into());
+    input.credentials[0].provider = "openai".into();
+    for kind in [CredentialKind::ApiKey, CredentialKind::SubscriptionLogin] {
+        input.credentials[0].kind = kind;
+        let resolved = select(&fx, &input).unwrap().resolved.unwrap();
+        assert!(resolved.choice.manifest_credentials().is_empty());
+        assert!(resolved.choice.credential_delivery.is_none());
+        assert_eq!(resolved.credential_revision, 0);
+        assert!(resolved.traces[0].credential_profile.is_none());
+    }
+}
+
+#[test]
 fn template_catalog_requires_exact_key_id_version_and_digest() {
     let reference = opencode_ollama_qualification();
     let known = [(OPENCODE_OLLAMA.into(), reference.clone())].into();
