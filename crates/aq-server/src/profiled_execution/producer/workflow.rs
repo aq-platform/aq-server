@@ -884,15 +884,7 @@ async fn offers(
             else {
                 continue;
             };
-            let ready = on_heap(|| {
-                graph.scheduling_ready_for_project(
-                    &record.binding,
-                    8,
-                    None,
-                    state.clock.as_ref(),
-                    &state.store.pool,
-                )
-            });
+            let ready = on_heap(|| graph.scheduling_ready_for_project(&record, 8, None, state));
             if let Ok(ready) = ready.await {
                 for task in ready.items {
                     diagnostics.record(Some(task.revision.task_id), reason);
@@ -945,16 +937,9 @@ async fn offers(
                 // global digest can explain which work this node cannot run.
                 // A diagnostic read failure must not block other projects.
                 if diagnostics.capture.is_some()
-                    && let Ok(ready) = on_heap(|| {
-                        graph.scheduling_ready_for_project(
-                            &record.binding,
-                            8,
-                            None,
-                            state.clock.as_ref(),
-                            &state.store.pool,
-                        )
-                    })
-                    .await
+                    && let Ok(ready) =
+                        on_heap(|| graph.scheduling_ready_for_project(&record, 8, None, state))
+                            .await
                 {
                     for task in ready.items {
                         diagnostics.record(Some(task.revision.task_id), "project_node_ineligible");
@@ -970,13 +955,7 @@ async fn offers(
                 .unwrap_or_else(|| rotation::get(policy.project_id));
             for _ in 0..2 {
                 let read = on_heap(|| {
-                    graph.scheduling_ready_for_project(
-                        &record.binding,
-                        8,
-                        cursor.as_deref(),
-                        state.clock.as_ref(),
-                        &state.store.pool,
-                    )
+                    graph.scheduling_ready_for_project(&record, 8, cursor.as_deref(), state)
                 })
                 .await;
                 let mut ready = match read {
@@ -1146,6 +1125,7 @@ async fn offers(
                             }
                         }
                         if let Assessment::Blocked(reason) = a {
+                            use crate::agent_access::human::task_execution::recovery_notice;
                             holds::selection_hold(
                                 pool,
                                 seen,
@@ -1157,6 +1137,18 @@ async fn offers(
                                 at,
                             )
                             .await;
+                            if recovery_notice::available(state)
+                                && let Err(error) = recovery_notice::track(
+                                    pool,
+                                    (project, revision),
+                                    &[task],
+                                    reason,
+                                    at.timestamp_millis(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(%task, ?error, "attempt recovery tracking deferred");
+                            }
                         } else if placement == Some(&Placement::Reroute) {
                             let attempt = a.replacement().map(|r| (r.predecessor, seen));
                             let r = crate::routing::reroute(state, project, items, task, attempt);
@@ -1262,10 +1254,14 @@ async fn offers(
             // The failed predecessor's claim is released under its locks before
             // the successor's generation; a later refusal retries idempotently.
             match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
-                Err(AppError::Conflict(reason))
-                    if reason == replacement::OWNER_QUESTION_PENDING =>
-                {
-                    diagnostics.record(Some(task.task_id), replacement::OWNER_QUESTION_PENDING);
+                Err(AppError::Conflict(reason)) => {
+                    use crate::checkpoint_feedback::recovery::BLOCKED;
+                    let code = match reason.as_str() {
+                        replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
+                        BLOCKED => BLOCKED,
+                        _ => return Err(AppError::Conflict(reason)),
+                    };
+                    diagnostics.record(Some(task.task_id), code);
                     skipped.insert(task.task_id);
                     continue;
                 }

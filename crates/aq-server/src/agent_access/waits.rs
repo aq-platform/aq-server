@@ -245,6 +245,15 @@ async fn persist_effects(
     Ok(())
 }
 
+pub(crate) async fn checkpoint_continuation(
+    tx: &mut Transaction<'_, Postgres>,
+    wait_id: Uuid,
+) -> Result<Option<wire::ContinuationRef>> {
+    Ok(storage::continuation_of(tx, wait_id)
+        .await?
+        .map(|wait| wait.continuation))
+}
+
 /// Register (or replay) a wait for the authenticated attempt.
 pub async fn register(
     state: &AppState,

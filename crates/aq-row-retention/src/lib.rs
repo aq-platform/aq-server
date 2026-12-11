@@ -65,6 +65,27 @@ const ELIGIBLE: &str = r#"EXISTS(SELECT 1 FROM retention_tasks t WHERE t.task_id
  AND NOT EXISTS(SELECT 1 FROM execution_attempts a LEFT JOIN profiled_authority_hot h USING(attempt_id)
  WHERE a.task_id=e.task_id AND (a.holds_task OR COALESCE(h.state->>'status',a.state->>'status','unknown') NOT IN ('finished','declined','never_granted')))"#;
 
+/// Retention takes a node's locks in ingestion's order and modes: the `nodes`
+/// row FOR KEY SHARE, then the `observation_nodes` ledger FOR UPDATE, which
+/// serializes the counters with ingestion (it reads fences under that lock).
+/// Never `nodes` FOR UPDATE: that conflicts with every FOR KEY SHARE taker
+/// (permit authentication and terminal relay uploads, `lock_current_node`) and
+/// held through a batch it refused their requests with 503 overloaded.
+async fn lock_observation_node(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    node: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR KEY SHARE")
+        .bind(node)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT node_id FROM observation_nodes WHERE node_id=$1 FOR UPDATE")
+        .bind(node)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Stable observation time and row limit for one retention sweep.
 #[derive(Clone, Copy)]
 struct Sweep<'a> {
@@ -225,7 +246,7 @@ impl Sweep<'_> {
 
     async fn observation_events(self, report: &mut Report) -> anyhow::Result<()> {
         let Self { pool, now, batch } = self;
-        // Node locks match ingestion's first lock and serialize counters and fences.
+        // Node locks match ingestion's (`lock_observation_node`) and serialize counters and fences.
         let nodes: Vec<Uuid> = sqlx::query_scalar(&format!(
             r#"SELECT DISTINCT o.node_id FROM observation_events o
       JOIN execution_attempts e USING(attempt_id) JOIN retention_closed_attempts c USING(attempt_id)
@@ -245,10 +266,7 @@ impl Sweep<'_> {
             sqlx::query("SET LOCAL aq.row_retention='on'")
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR UPDATE")
-                .bind(node)
-                .execute(&mut *tx)
-                .await?;
+            lock_observation_node(&mut tx, *node).await?;
             let ids: Vec<Uuid> = sqlx::query_scalar(&format!(r#"SELECT o.event_id FROM observation_events o
           JOIN execution_attempts e USING(attempt_id) JOIN retention_closed_attempts c USING(attempt_id)
           WHERE o.node_id=$4 AND o.recorded_at_ms<$2 AND {ELIGIBLE} ORDER BY o.sequence LIMIT $3"#))
@@ -366,7 +384,7 @@ impl Sweep<'_> {
         sqlx::query("SET LOCAL aq.row_retention='on'")
             .execute(&mut *tx)
             .await?;
-        // Lock nodes before their accounting rows, as ingestion does. Candidates
+        // Lock nodes as ingestion does (`lock_observation_node`). Candidates
         // whose attempts are not all fenced/eligible or still have events stay put.
         let query = format!(
             r#"SELECT p.node_id,p.message_id,p.charged_bytes,p.attempt_ids FROM observation_packet_retention p
@@ -386,10 +404,7 @@ impl Sweep<'_> {
         for row in &rows {
             let node: Uuid = row.get("node_id");
             let message: Uuid = row.get("message_id");
-            sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR UPDATE")
-                .bind(node)
-                .execute(&mut *tx)
-                .await?;
+            lock_observation_node(&mut tx, node).await?;
             let charge: Option<i64> = sqlx::query_scalar("DELETE FROM observation_packet_retention WHERE node_id=$1 AND message_id=$2 RETURNING charged_bytes")
             .bind(node)
             .bind(message)

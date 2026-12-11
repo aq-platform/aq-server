@@ -2,7 +2,7 @@
 //! playbooks-inspection-1: definition name and version, pinned-versus-active
 //! comparison, the ordered public step graph and the pending human decision.
 //! Read-only: no activation, install or decision authority.
-use super::{RunView, bounded, catalog};
+use super::{RunView, catalog};
 use crate::{
     authz::RequireOwner,
     playbooks::{domain::Result, driver::Driver, service::Service},
@@ -37,21 +37,24 @@ pub(super) async fn definition_graph(
     service.authorize_inspection(actor.id).await?;
     let mut tx = service.tx().await?;
     let registered = registered_graph(&mut *tx, &service.namespace, &artifact).await?;
+    let (limits, _) = aq_role_settings::authoring_limits(&mut tx).await?;
     let (description_markdown, authored) = if registered.is_some() {
-        aq_playbook_authoring::runs::inspection_source(&mut *tx, &artifact).await?
+        aq_playbook_authoring::runs::inspection_source(&mut *tx, &artifact, &limits).await?
     } else {
         (None, None)
     };
     tx.commit().await?;
-    let graph = registered.flatten();
+    let mut graph = registered.flatten();
     let details = DefinitionDetails::new(graph.as_ref(), authored.as_ref(), description_markdown);
+    if let Some((graph, artifact)) = graph.as_mut().zip(authored.as_ref()) {
+        graph.attach_call_artifacts(artifact);
+    }
     service.authorize_inspection(actor.id).await?;
-    bounded(DefinitionGraph::new(
-        &service.namespace,
-        artifact,
-        graph,
-        details,
-    ))
+    let response = DefinitionGraph::new(&service.namespace, artifact, graph, details);
+    let extra = limits
+        .inspection_description_bytes
+        .saturating_sub(aq_role_settings::authoring::BASE_DESCRIPTION_BYTES);
+    super::bounded_to(response, super::MAX_BYTES.saturating_add(extra as usize))
 }
 
 impl Service {

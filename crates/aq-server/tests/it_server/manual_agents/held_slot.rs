@@ -1,4 +1,4 @@
-use super::{StatusCode, Uuid, Value, build_worker_router, call, common, json};
+use super::{StatusCode, Uuid, Value, build_worker_router, call, common, json, receiver_poll};
 use crate::common::supervisor::{supervised, supervisor_token};
 use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
@@ -189,6 +189,18 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
         })
     );
     assert_eq!(compatible_poll(&worker, &f.credential).await, job);
+    assert!(
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "local_diagnosis",
+            "held_slot_diagnosis_v1",
+            json!({})
+        )
+        .await
+        .1["operation_id"]
+            .is_null()
+    );
     assert_eq!(read(&global, show.clone()).await.1["status"], "running");
 
     let diagnosis = json!({
@@ -204,6 +216,18 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let ack = json!({"operation_id":operation_id,"report":{
         "phase":"held_slot_diagnosis","ok":true,"details":{"status":"observed","diagnosis":diagnosis}
     }});
+    assert_eq!(
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "local_diagnosis",
+            "held_slot_diagnosis_v1",
+            ack.clone()
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         call(
             &worker,
@@ -271,22 +295,30 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     drop(conn);
 
     let missing_id = Uuid::new_v4();
+    let hosted = |body| {
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "hosted",
+            "held_slot_diagnosis_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1",
+            body,
+        )
+    };
     assert_eq!(
         queue(&global, json!({"operation_id":missing_id,"target":target}))
             .await
             .1["status"],
         "queued"
     );
-    assert_eq!(
-        compatible_poll(&worker, &f.credential).await["operation_id"],
-        json!(missing_id)
-    );
+    assert_eq!(hosted(json!({})).await.1["operation_id"], json!(missing_id));
     let mut missing = diagnosis.clone();
     missing["journal_attempt"] = Value::Null;
     missing["missing_evidence"] = json!("journal_missing");
-    assert_eq!(receipt(json!({"operation_id":missing_id,"report":{
+    let missing_ack = json!({"operation_id":missing_id,"report":{
         "phase":"held_slot_diagnosis","ok":false,"details":{"status":"unavailable","diagnosis":missing}
-    }})).await.0, StatusCode::OK);
+    }});
+    assert_eq!(receipt(missing_ack.clone()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(hosted(missing_ack).await.0, StatusCode::OK);
     let gap = read(&supervisor, json!({"operation_id":missing_id}))
         .await
         .1;
@@ -457,7 +489,8 @@ async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
         StatusCode::OK
     );
     let (job, features): (Value, Value) = sqlx::query_as(
-        "SELECT to_jsonb(j),r.features FROM worker_diagnostic_jobs j JOIN worker_diagnostic_receivers r USING(node_id) WHERE j.id=$1",
+        "SELECT to_jsonb(j),r.features FROM worker_diagnostic_jobs j
+         JOIN worker_diagnostic_receivers r USING(node_id,receiver_id) WHERE j.id=$1",
     )
     .bind(id)
     .fetch_one(&pool)
@@ -467,14 +500,5 @@ async fn global_supervisor_releases_a_slot_the_worker_reports_held() {
         (&job["status"], &job["result"]),
         (&json!("completed"), &done)
     );
-    // What either of the node's receivers named: the deployer reads this.
-    assert_eq!(
-        features,
-        json!([
-            "held_slot_diagnosis_v1",
-            "receiver_update_v1",
-            "sandbox_startup_v1",
-            "slot_release_v1"
-        ])
-    );
+    assert_eq!(features, json!(["slot_release_v1"]));
 }

@@ -43,8 +43,9 @@ pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
     BaseProtection, BranchDeletion, CheckProgress, Checks, CommitPullRequest, GitHubRepository,
-    MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
-    PullRequestState, QueueEntry, QueueRemoval, QueueWait, RemovalProvenance, TaskPullRequest,
+    InvalidQueueRemoval, MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability,
+    PullRequest, PullRequestState, QueueAction, QueueEntry, QueueRemoval, QueueWait,
+    RemovalProvenance, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,

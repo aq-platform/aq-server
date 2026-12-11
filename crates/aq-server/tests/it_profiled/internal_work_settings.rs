@@ -23,7 +23,7 @@ async fn default_and_override_round_trip_and_replay_returns_the_same_receipt() {
     let (_db, app, _pool, initial) = fixture().await;
     assert_eq!(initial["revision"], "0");
     assert_eq!(initial["default_profile_id"], Value::Null);
-    // A fresh install compiles playbooks with a complex-level agent (migration 0261).
+    // A fresh install compiles playbooks with a complex-level agent (migration 0266).
     assert_eq!(
         initial["overrides"],
         json!({"playbook_compilation":"complex-high"})

@@ -15,6 +15,8 @@ pub(crate) use facts::retained_bundle_head;
 mod owner;
 pub mod publication;
 mod reopen;
+pub(crate) use automatic::checkpoint::complete as complete_checkpoint;
+pub(crate) use automatic::deliverable::source_locked as checkpoint_source;
 pub(crate) use automatic::independent;
 pub(crate) use automatic::recover_held_for_retry_exact;
 pub(crate) use automatic::require_squash_eligible;

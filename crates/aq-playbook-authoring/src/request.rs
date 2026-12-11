@@ -20,10 +20,14 @@ Your workspace holds everything you need:
 - examples/ holds complete worked workspaces.
 - previous.artifact.json and previous/ are there when a playbook from an earlier version of the document is in effect.
 
-Write draft.json and the cases under cases/, and check them with the aq-playbooks tool, run from this directory. \
+Write draft.json and the cases under cases/. When part of the document belongs in a child playbook, \
+put its draft.json and cases/ in children/<name>/ and call it by name in wait mode from the parent. \
+A child has its own purpose and no triggers. Use source.md for source-map lines in every draft. \
+Check the drafts and cases with the aq-playbooks tool, run from this directory. \
 Every case under previous/cases/ stays a case of the new playbook: the server runs the ones you do not write again \
 against your draft, and when one no longer passes it asks the owner instead of saving. When the document's change \
-deliberately alters a case, write it again under the same name with its new expectation. \
+deliberately alters a case, write it again under the same name with its new expectation. The same rule applies to \
+cases of each child you keep, supplied under previous/children/<name>/cases/. \
 There is nobody to ask while you work. When the document can be read in two ways that would act differently, or names \
 something the host does not offer, do not guess: end with `aq-playbooks ask`. When the document cannot be turned into a \
 playbook at all, end with `aq-playbooks unable`. Otherwise end with `aq-playbooks save`. End exactly once, and only \
@@ -361,22 +365,32 @@ pub(crate) fn workspace_files_with_callables(
         put(&format!("examples/{path}"), text.to_owned());
     }
     if let Some(previous) = previous {
-        put("previous.artifact.json", pretty(&previous.artifact)?);
-        put(
-            "previous/draft.json",
-            pretty(&draft::unfill(&previous.artifact))?,
-        );
-        if let Some(markdown) = &previous.markdown {
-            put("previous/source.md", markdown.clone());
-        }
-        for (index, case) in previous.cases.iter().enumerate() {
-            put(
-                &format!("previous/cases/{}", case_file(index, case)),
-                pretty(case)?,
-            );
-        }
+        write_previous(&mut files, "previous", "previous.artifact.json", previous)?;
     }
     Ok(files)
+}
+
+pub(crate) fn write_previous(
+    files: &mut BTreeMap<String, String>,
+    directory: &str,
+    artifact_path: &str,
+    previous: &PreviousPlaybook,
+) -> Result<()> {
+    files.insert(artifact_path.into(), pretty(&previous.artifact)?);
+    files.insert(
+        format!("{directory}/draft.json"),
+        pretty(&draft::unfill(&previous.artifact))?,
+    );
+    if let Some(markdown) = &previous.markdown {
+        files.insert(format!("{directory}/source.md"), markdown.clone());
+    }
+    for (index, case) in previous.cases.iter().enumerate() {
+        files.insert(
+            format!("{directory}/cases/{}", case_file(index, case)),
+            pretty(case)?,
+        );
+    }
+    Ok(())
 }
 
 /// The internal work request of one authoring run of `record`.

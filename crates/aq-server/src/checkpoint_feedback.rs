@@ -26,6 +26,7 @@ pub(crate) mod action;
 mod decide;
 mod deliver;
 mod origin;
+pub(crate) mod recovery;
 pub use decide::{Actor, DecideError, Decision, Outcome, decide};
 pub(crate) use deliver::settle_answered;
 pub use deliver::{deliver_pending, run};

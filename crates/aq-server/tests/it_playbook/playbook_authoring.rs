@@ -140,6 +140,14 @@ impl authoring::Deployer for Host {
         engine.activations.push((binding.into(), digest.into()));
         Ok(())
     }
+    async fn publish_family(
+        &self,
+        _: &str,
+        _: &[authoring::model::Artifact],
+        _: &[String],
+    ) -> authoring::Result<()> {
+        panic!("family publication is tested against the server's real driver")
+    }
 }
 
 fn login_candidate() -> aq_internal_work::Candidate {

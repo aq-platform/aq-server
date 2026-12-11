@@ -80,6 +80,7 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures-util = "0.3"
 hex.workspace = true
 jsonwebtoken.workspace = true
 nix.workspace = true
@@ -112,11 +113,10 @@ test-support = ["aq-notifications/test-support", "aq-delivery/test-support", "aq
 recovery-test-support = ["test-support"]
 
 [dev-dependencies]
-futures-util = "0.3"
 tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 nix = { workspace = true, features = ["signal", "process"] }
-aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
+aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-compiler", version = "=0.2.0" }
 aq-server = { path = ".", default-features = false, features = ["test-support"] }
 http-body-util.workspace = true
 rsa.workspace = true
