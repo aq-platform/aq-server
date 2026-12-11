@@ -6,12 +6,64 @@
 //!
 //! "Held" has one definition, the `task_holds_current` view: the task view ([`current`]) and the
 //! swarm read ([`counts`]) both read it. A hold is cleared when the task gets a new attempt or
-//! its claim is released (migration 0106 triggers, whatever the path), and when AQ observes the
-//! task closed or retired in Graph ([`clear_closed`] from the task view, [`sweep`]).
+//! its claim is released (owner gates survive ordinary releases since migration 0268), and when
+//! AQ observes the task closed or retired in Graph ([`clear_closed`] from the task view, [`sweep`]).
 use crate::Error;
 use chrono::{DateTime, Utc};
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use uuid::Uuid;
+
+/// First format with owner gates independent of the attempt's claim.
+pub const OWNER_HOLDS_FORMAT: u32 = 268;
+
+/// Holds whose release requires an explicit owner or delivery command. Keep in sync with
+/// migration 0268's claim-release predicate; transient recovery holds still clear normally.
+pub const OWNER_GATED_TASK_HOLDS: [&str; 10] = [
+    "lineage_retry_budget_exhausted",
+    "lineage_cost_budget_exhausted",
+    "never_granted_retry_bound_exhausted",
+    "replacement_policy_retry_budget_exhausted",
+    "replacement_policy_time_budget_exhausted",
+    "returns_exhausted",
+    "delivery_policy_held",
+    "delivery_result_held",
+    "stall_quarantined",
+    "owner_question_pending",
+];
+
+/// A durable owner gate, even after its attempt released its claim. Read on the caller's
+/// transaction so offer publication fences holds recorded after selection.
+pub async fn owner_gate(
+    conn: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<&'static str>, Error> {
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await?;
+    let version = version
+        .parse::<u32>()
+        .map_err(|_| Error::Invalid("format"))?;
+    let code: Option<String> = if version >= OWNER_HOLDS_FORMAT {
+        sqlx::query_scalar("SELECT task_owner_hold_reason($1)")
+            .bind(task)
+            .fetch_one(conn)
+            .await?
+    } else if version >= HOLDS_FORMAT {
+        sqlx::query_scalar(
+            "SELECT reason FROM task_holds_current WHERE task_id=$1 AND reason=ANY($2)",
+        )
+        .bind(task)
+        .bind(&OWNER_GATED_TASK_HOLDS[..])
+        .fetch_optional(conn)
+        .await?
+    } else {
+        None
+    };
+    Ok(OWNER_GATED_TASK_HOLDS
+        .into_iter()
+        .find(|c| Some(*c) == code.as_deref()))
+}
 
 /// First `state_format_version` with `task_holds` and `successor_skips`.
 pub const HOLDS_FORMAT: u32 = 106;

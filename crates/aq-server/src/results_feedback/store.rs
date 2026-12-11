@@ -658,6 +658,9 @@ pub(super) async fn detail(state: &AppState, user: &User, p: &Pin) -> Result<Det
         vec![]
     };
     Ok(Detail {
+        presentation: crate::milestones::presentation(state, p.report)
+            .await
+            .map_err(ApiError::from)?,
         feedback_read_version: FeedbackReadVersion::V1_1,
         follow_up_submission: FollowUpSubmission::Unsupported,
         result: ResultProjection {

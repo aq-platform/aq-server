@@ -273,3 +273,147 @@ async fn attempt_scoped_listing_matches_cross_project_requests_and_owner_review(
     }
     git.abort();
 }
+
+/// Task d71e4a92: workers hit 503 `deadline 15s` on discovery. Each target and
+/// access mode refreshed a stale main sync through aq-git, one after another.
+/// Discovery now reads the recorded head, checks each target once, a few at a
+/// time, so concurrent listings finish inside the general lane's deadline even
+/// while `repo.retain_ref` never answers.
+#[tokio::test]
+async fn concurrent_discovery_stays_inside_its_deadline_while_main_sync_stalls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut e = setup_with(Some(
+        json!([{"operation":"task.workspace.request","scope":"attempt:self"}]),
+    ))
+    .await;
+    let home: Uuid = serde_json::from_value(e.binding["project_id"].clone()).unwrap();
+    seed(&e, home, Uuid::new_v4(), json!([]), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let git_socket = dir.path().join("git.sock");
+    let listener = tokio::net::UnixListener::bind(&git_socket).unwrap();
+    let (handle, commit) = (Uuid::new_v4(), "a".repeat(40));
+    let retains = Arc::new(AtomicUsize::new(0));
+    let git = tokio::spawn({
+        let (retains, commit) = (retains.clone(), commit.clone());
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (retains, commit) = (retains.clone(), commit.clone());
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let result = match request["operation"].as_str().unwrap() {
+                        // A fetch that never ends, as main sync saw on 2026-12-11.
+                        "repo.retain_ref" => {
+                            retains.fetch_add(1, Ordering::SeqCst);
+                            std::future::pending::<()>().await;
+                            unreachable!()
+                        }
+                        "inspect" => {
+                            json!({"oid":request["params"]["oid"],"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})
+                        }
+                        "retention.inspect" => {
+                            json!({"version":1,"id":handle,"repository_id":request["repository_id"],
+                                "binding_generation":1,"generation":1,"state":"active",
+                                "refs":[{"name":"refs/aq-git/checkpoints/fixture","oid":commit}],
+                                "release_operation":null,"release_reason":null})
+                        }
+                        other => panic!("unexpected Git operation {other}"),
+                    };
+                    // Slow but answering local reads.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
+                    let reply = format!("{reply}\n");
+                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                });
+            }
+        }
+    });
+    e.state.source_retention = Some(Arc::new(
+        Runtime::new(SourceRetentionConfig {
+            git_root: dir.path().join("git"),
+            git_socket,
+            staging_root: dir.path().join("staging"),
+            bulk_concurrency: 1,
+            incomplete_ttl_secs: 60,
+            keep_per_task: 2,
+            max_age: 3600,
+            git_deadline_ms: 30_000,
+        })
+        .unwrap(),
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (mut projects, mut enrolled) = (Vec::new(), std::collections::BTreeSet::new());
+    for _ in 0..6 {
+        let (project, repository) = (Uuid::new_v4(), Uuid::new_v4());
+        let grant = json!([{"operation":"workspace.share.write","scope_reference":format!("project:{home}")}]);
+        seed(&e, project, repository, grant, true).await;
+        projects.push(ProjectPolicy {
+            project_id: project,
+            enabled: true,
+            priority: 0,
+            source: SourceSelection::NamedRef {
+                reference: aq_admission::Label::new("refs/heads/main").unwrap(),
+            },
+            retention_handle: Uuid::new_v4(),
+            placement: None,
+            agent_grants: None,
+        });
+        enrolled.insert(project);
+        // The main sync loop's last record, long past `main_freshness_ms`.
+        let synced = aq_delivery::main_sync::MainSync {
+            schema_version: 1,
+            project_id: project,
+            repository_id: repository,
+            binding_generation: 1,
+            reference: "refs/heads/main".into(),
+            head: commit.clone(),
+            retention_handle: handle,
+            synced_at_ms: 1,
+        };
+        aq_delivery::main_sync::record(&e.pool, &synced, now)
+            .await
+            .unwrap();
+    }
+    let config = Arc::make_mut(&mut e.state.config);
+    config.profiled_execution = Some(Arc::new(ProfiledConfig {
+        revision: 1,
+        qualified_runtimes: vec![],
+        projects,
+        definition_bodies: vec![],
+    }));
+    config.delivery = Some(aq_delivery::github::DeliveryConfig {
+        project_allowlist: enrolled.clone(),
+        ..Default::default()
+    });
+    e.app = aq_server::build_worker_router(e.state.clone());
+    let empty = json!({});
+    let started = std::time::Instant::now();
+    let listings = futures_util::future::join_all(
+        (0..8).map(|_| structured(&e, "/v1/agent/workspace/targets", &empty)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    for (status, listing) in listings {
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        let listed: std::collections::BTreeSet<Uuid> = listing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                assert_eq!(item["access"], json!(["read", "write"]), "{item}");
+                serde_json::from_value(item["project_id"].clone()).unwrap()
+            })
+            .collect();
+        assert_eq!(listed, enrolled);
+    }
+    // Under the 15 s lane deadline with room to spare, and no remote sync.
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(retains.load(Ordering::SeqCst), 0);
+    git.abort();
+}

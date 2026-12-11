@@ -27,9 +27,10 @@ pub const BULK_LIMIT: usize = LaunchLimits::DEFAULT.bulk_transfers;
 pub(crate) const TERMINAL_UPLOAD_LIMIT: u32 = 4;
 // Leave time to send the response before the pinned worker's four-second timeout.
 const TERMINAL_UPLOAD_DEADLINE: Duration = Duration::from_millis(3750);
-// A queued upload still gets the upload pool's 1 s acquire plus 750 ms statement
-// budget before the deadline. Four slots at <= 500 ms each drain 16 waiters in
-// that window; a deeper queue would only time out (boot burst, task baa7f2ad).
+// Four slots at <= 500 ms each drain 16 waiters in the queue wait; a deeper
+// queue would only time out (boot burst, task baa7f2ad). A running upload may
+// wait up to the upload pool's 1.5 s lock timeout for its attempt row (an
+// observation batch holds it, task e7a3c915); the deadline bounds the total.
 const TERMINAL_UPLOAD_QUEUE: usize = 16;
 const TERMINAL_UPLOAD_QUEUE_WAIT: Duration = Duration::from_millis(2000);
 // Other lanes: a burst over a lane's size (a worker booting with a backlog)
@@ -313,11 +314,31 @@ async fn terminal_upload(admission: &Admission, request: Request, next: Next) ->
     };
     match tokio::time::timeout_at(deadline, next.run(request)).await {
         Ok(mut response) => {
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                admission.refused(class, "unavailable");
+            let status = response.status();
+            if status.is_server_error() {
+                // The relay endpoint names its refusal (`terminal::api::refusal`).
+                let reason = response
+                    .extensions()
+                    .get::<telemetry::AdmissionReason>()
+                    .map_or(
+                        if status == StatusCode::SERVICE_UNAVAILABLE {
+                            "unavailable"
+                        } else {
+                            "handler_error"
+                        },
+                        |r| r.0,
+                    );
+                admission.refused(class, reason);
+                tracing::warn!(
+                    route = "/v1/terminal-relay/upload",
+                    status = status.as_u16(),
+                    reason,
+                    elapsed_ms = arrival.elapsed().as_millis(),
+                    "terminal upload refused by its handler"
+                );
+            }
+            if status == StatusCode::SERVICE_UNAVAILABLE {
                 terminal_backpressure(&mut response);
-            } else if response.status().is_server_error() {
-                admission.refused(class, "handler_error");
             }
             response
         }
