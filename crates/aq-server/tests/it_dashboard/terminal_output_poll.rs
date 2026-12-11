@@ -655,7 +655,7 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let diagnostics: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        diagnostics["terminal_upload_refused_total"]["unavailable"],
+        diagnostics["terminal_upload_refused_total"]["runtime_owner_changed"],
         1
     );
 }
