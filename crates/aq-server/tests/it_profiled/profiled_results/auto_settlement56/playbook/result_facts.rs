@@ -326,8 +326,40 @@ async fn conclusion_text_never_reworks_a_result() {
         assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 0);
         let facts = result_facts(&env.f, env.report.report_id).await.unwrap();
         assert_eq!(facts["outcome"], json!(outcome));
-        assert_eq!(facts["source"]["changed"], json!(false));
+        if matches!(outcome, ProcessOutcome::Failed) {
+            assert!(facts["source"].is_null());
+        } else {
+            assert_eq!(facts["source"]["changed"], json!(false));
+        }
         assert_eq!(env.writes.load(Ordering::SeqCst), 0);
         assert!(env.holds_task().await);
     }
+}
+
+#[tokio::test]
+async fn replay_of_a_no_changes_report_does_not_bind_a_checkpoint_as_a_delivery_head() {
+    let (f, _, mut report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(default_policy("not_required")),
+        false,
+    ))
+    .await;
+    report.conclusion = Label::new("Changes: none").unwrap();
+    let receipt = Uuid::new_v4();
+    let env = finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::UnverifiedReceipt(receipt),
+    )
+    .await;
+    retained_checkpoint_at(&env.f, &env.report, receipt, &"4".repeat(40)).await;
+    results::record(&env.f.state, &context(&env.f).await, &env.report)
+        .await
+        .unwrap();
+    let facts = result_facts(&env.f, env.report.report_id).await.unwrap();
+    assert!(facts["source"].is_null());
 }
