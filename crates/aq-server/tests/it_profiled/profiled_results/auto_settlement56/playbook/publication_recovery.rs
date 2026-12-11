@@ -1285,6 +1285,8 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
 mod followthrough;
 #[path = "publication_recovery/intent.rs"]
 mod intent;
+#[path = "publication_recovery/unreachable_loop.rs"]
+mod unreachable_loop;
 
 #[tokio::test]
 async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {

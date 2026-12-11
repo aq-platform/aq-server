@@ -195,6 +195,36 @@ pub async fn superseded_first(
     Ok(proof)
 }
 
+/// SQL over a redispatch request `q` and a publication operation `o`: `o` is a
+/// `branch.publish` of `q`'s result refused before dispatch after `q` was made.
+macro_rules! refused_after_request {
+    () => {
+        "o.command_name='branch.publish'
+    AND o.request#>>'{result_ready,result_id}'=q.report_id::text AND o.status='refused'
+    AND o.request->>'answer_note'='publication_not_dispatched'
+    AND o.created_at_ms>=(extract(epoch FROM q.created_at)*1000)::bigint"
+    };
+}
+pub(crate) const REFUSED_AFTER_REQUEST: &str = refused_after_request!();
+
+/// SQL over a queued first-publication request `q` (no dispatch fences it):
+/// why no `aq.work.result_ready` announcement can carry it any more, or NULL
+/// while one can. Its attempt released the task (`attempt_released`), delivery
+/// decided the result since (`delivery_decision`: a held result is not
+/// announced), or the publication it queued was refused before dispatch
+/// (`refused_before_dispatch`). Task 0890c907-cb15-4970-91bc-20261210e734:
+/// such a request was shown queued, with no publication operation, for good.
+pub(crate) const QUEUED_REFUSAL: &str = concat!(
+    "(CASE
+    WHEN NOT EXISTS(SELECT 1 FROM profiled_result_reports qr JOIN execution_attempts qa USING(attempt_id)
+      WHERE qr.report_id=q.report_id AND qa.holds_task) THEN 'attempt_released'
+    WHEN EXISTS(SELECT 1 FROM delivery_decisions qd WHERE qd.result_id=q.report_id) THEN 'delivery_decision'
+    WHEN EXISTS(SELECT 1 FROM playbook_host_operations o WHERE ",
+    refused_after_request!(),
+    ") THEN 'refused_before_dispatch'
+    END)"
+);
+
 pub async fn lock_publication(db: &mut PgConnection, report: Uuid) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,179))")
         .bind(report.to_string())
@@ -284,16 +314,31 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     // Each `result.publication.redispatch` of the result and the publication
     // operation that carried it out: the first dispatch for a queued first
     // publication, the operator's re-dispatch for an authorized one.
-    let requests: Vec<(Uuid, Option<Uuid>, Option<Uuid>, Value)> = sqlx::query_as(
+    type Request = (
+        Uuid,
+        Option<Uuid>,
+        Option<Uuid>,
+        Value,
+        Option<String>,
+        Value,
+    );
+    let requests: Vec<Request> = sqlx::query_as(&format!(
         "SELECT q.operation_id,q.publication_operation_id,
            COALESCE((SELECT r.operation_id FROM retained_publication_redispatches r
                      WHERE r.authorization_id=q.operation_id),
                     CASE WHEN q.publication_operation_id IS NULL THEN d.operation_id END),
-           q.request->'state'
+           q.request->'state',
+           CASE WHEN q.publication_operation_id IS NULL AND d.operation_id IS NULL
+             THEN {QUEUED_REFUSAL} END AS refusal,
+           COALESCE((SELECT jsonb_build_object('decision',x.decision,'reason',x.reason)
+                     FROM delivery_decisions x WHERE x.result_id=q.report_id),
+                    (SELECT jsonb_build_object('operation_id',o.operation_id,'reason',o.output->'reason')
+                     FROM playbook_host_operations o WHERE {REFUSED_AFTER_REQUEST}
+                     ORDER BY o.created_at_ms DESC,o.operation_id DESC LIMIT 1),'null'::jsonb)
          FROM retained_publication_redispatch_requests q
          LEFT JOIN retained_publication_dispatches d ON d.report_id=q.report_id
-         WHERE q.report_id=$1 ORDER BY q.created_at,q.operation_id LIMIT 25",
-    )
+         WHERE q.report_id=$1 ORDER BY q.created_at,q.operation_id LIMIT 25"
+    ))
     .bind(identity.report_id)
     .fetch_all(pool)
     .await?;
@@ -302,30 +347,40 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
     let correction = crate::reviewed_revision::receipt(&mut conn, identity.report_id).await?;
     let redispatches: Vec<Value> = requests
         .into_iter()
-        .map(|(operation, fence, dispatched, requested)| {
-            let merged = superseded.filter(|(retry, _)| *retry == operation);
-            let reviewed = correction
-                .as_ref()
-                .filter(|r| r["superseded_first_publication"] == json!(operation));
-            let state = if dispatched.is_some() {
-                json!("dispatched")
-            } else if merged.is_some() {
-                json!("superseded_by_external_merge")
-            } else if reviewed.is_some() {
-                json!("superseded_by_reviewed_revision")
-            } else {
-                requested.clone()
-            };
-            let mut row = json!({"operation_id":operation,"requested":requested,"state":state,
+        .map(
+            |(operation, fence, dispatched, requested, refusal, detail)| {
+                let merged = superseded.filter(|(retry, _)| *retry == operation);
+                let reviewed = correction
+                    .as_ref()
+                    .filter(|r| r["superseded_first_publication"] == json!(operation));
+                let state = if dispatched.is_some() {
+                    json!("dispatched")
+                } else if merged.is_some() {
+                    json!("superseded_by_external_merge")
+                } else if reviewed.is_some() {
+                    json!("superseded_by_reviewed_revision")
+                } else if refusal.is_some() {
+                    // A queued request no announcement can carry any more is
+                    // settled here, never left queued without an operation.
+                    json!("refused")
+                } else {
+                    requested.clone()
+                };
+                let mut row = json!({"operation_id":operation,"requested":requested,"state":state,
                 "fence_operation_id":fence,"publication_operation_id":dispatched});
-            if let Some((_, merge)) = merged {
-                row["merge_operation_id"] = json!(merge);
-            }
-            if let Some(review) = reviewed {
-                row["review_operation_id"] = review["operation_id"].clone();
-            }
-            row
-        })
+                if let Some((_, merge)) = merged {
+                    row["merge_operation_id"] = json!(merge);
+                }
+                if let Some(review) = reviewed {
+                    row["review_operation_id"] = review["operation_id"].clone();
+                }
+                if state == "refused" {
+                    row["refusal_reason"] = json!(refusal);
+                    row["refusal_detail"] = detail;
+                }
+                row
+            },
+        )
         .collect();
     // The result's delivery hold, if any, so that a supervisor finds the
     // decision that stopped its delivery events next to its operations.

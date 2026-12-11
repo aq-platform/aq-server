@@ -80,6 +80,12 @@ pub fn phrase(code: &str) -> String {
         "replacement_delivery_effects_pending" => {
             "a delivery operation for its held result is still running"
         }
+        "replacement_publication_redispatch_pending" => {
+            "its result waits for the publication result.publication.redispatch queued"
+        }
+        "replacement_publication_unreachable" => {
+            "its result's publication was refused before dispatch as unreachable (see result.publication.show)"
+        }
         _ => return format!("held by the retry policy: {code}"),
     };
     fixed.into()
@@ -106,14 +112,15 @@ pub fn retry_refusal(code: &str) -> String {
 /// A hold that is only a limit: attempts, cost or never-granted offers used up (the
 /// `replacement_policy_*` codes are holds recorded before the budgets became one). An owner retry overrides it and
 /// every budget starts again (owner decision 2026-11-18). So does the delivery playbook's hold of
-/// a result an owner retry reconciles: its return limit, or its policy hold.
+/// a result an owner retry reconciles: its return limit, or its policy hold, and the publication
+/// wait of an undecided result (`aq_delivery::git_grant::held_gate`).
 /// Quarantine is separately retryable with an explicit reason; other safety holds remain.
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
 }
 /// `code` as the fixed code of a limit hold, if it is one.
 pub fn budget_code(code: &str) -> Option<&'static str> {
-    const CODES: [&str; 7] = [
+    const CODES: [&str; 9] = [
         "lineage_retry_budget_exhausted",
         "lineage_cost_budget_exhausted",
         "never_granted_retry_bound_exhausted",
@@ -121,6 +128,8 @@ pub fn budget_code(code: &str) -> Option<&'static str> {
         "replacement_policy_time_budget_exhausted",
         "returns_exhausted",
         "delivery_policy_held",
+        "replacement_publication_redispatch_pending",
+        "replacement_publication_unreachable",
     ];
     CODES.into_iter().find(|c| *c == code)
 }
@@ -893,6 +902,8 @@ mod tests {
             "handoff_successor_stuck",
             "replacement_successor_stuck",
             "route_class_unassigned",
+            "replacement_publication_redispatch_pending",
+            "replacement_publication_unreachable",
         ];
         let phrases: std::collections::BTreeSet<String> = known.iter().map(|c| phrase(c)).collect();
         assert_eq!(phrases.len(), known.len(), "one distinct phrase per code");
@@ -934,8 +945,15 @@ mod tests {
         ] {
             assert!(is_budget_hold(code) && is_hold(code), "{code}");
         }
-        // A delivery hold is the playbook's, never recorded by the offer path.
-        for code in ["returns_exhausted", "delivery_policy_held"] {
+        // A delivery hold is the playbook's, never recorded by the offer path. So are the
+        // publication waits of an undecided result (task 0890c907-cb15-4970-91bc-20261210e734):
+        // an owner retry overrides them instead of AQ releasing the attempt.
+        for code in [
+            "returns_exhausted",
+            "delivery_policy_held",
+            "replacement_publication_redispatch_pending",
+            "replacement_publication_unreachable",
+        ] {
             assert!(is_budget_hold(code) && !is_hold(code), "{code}");
         }
         // These are not budget holds; quarantine has its own explicit retry path.
