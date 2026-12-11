@@ -72,12 +72,22 @@ pub fn fixtures() -> serde_json::Value {
         successor: attachment.successor.clone(),
         fresh_offer_digest: attachment.fresh_offer_digest.clone(),
     };
+    let continuation_lookup = ContinuationLookup {
+        successor: continuation_request.successor.clone(),
+        fresh_offer_digest: continuation_request.fresh_offer_digest.clone(),
+    };
+    let continuation_identity = ContinuationIdentity {
+        continuation_id: Some(continuation_request.continuation_id),
+    };
     let continuation_packet =
         lc::Packet::seal(id(44), lc::Message::Continuation(Box::new(attachment))).unwrap();
     serde_json::json!({
         "suspend": suspend, "checkpoint": packet, "checkpoint_receipt": receipt,
         "effects_request": effects, "effects_pending": EffectsResponse { fence, observation: lc::EffectsObservation::Pending { operation_ids: vec![id(50)] } },
         "effects_reconciled": reconciled,
+        "continuation_lookup": continuation_lookup,
+        "continuation_identity": continuation_identity,
+        "continuation_identity_without_handoff": ContinuationIdentity { continuation_id: None },
         "continuation_request": continuation_request, "continuation_packet": continuation_packet,
         "fetch_query": FetchQuery { attempt_id: id(4), offset: 0, limit: fetch_limit() },
         "permit_request": PermitRequest { operation_id: id(60), attempt_id: id(4), manifest_digest: Digest::of(b"manifest"), machine_boot_id: id(6), now_boot_ms: 100, span_ms: 1000 },
