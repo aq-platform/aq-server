@@ -42,6 +42,13 @@ defaults are unchanged. The benchmark remains unrun; owner decision
 `8a3f5d21` (rescope to an offline analysis, or grant a non-production
 supervisor environment) is still the open path.
 
+Re-checked again on 2026-12-11 after the delivery hold expired and main was
+merged in again: `aq commands` still lists no session telemetry or profile
+read, `DATABASE_URL` is unset, and `aq task workspace targets` succeeded but
+listed only the aq-dashboard checkout. `session/mod.rs` still calls
+`self.renew(...)` before `self.deliver(...)`, and `aq-role-settings`
+(`supervisor.rs`) still defaults to 150,000 renew tokens and 65,536 notes bytes.
+
 So no latency, tool count, cache-usage or quality number is reported here, and
 **no profile change is recommended**: the quality gate below has not been
 passed. The rest of this document is the executable protocol, plus the notes
