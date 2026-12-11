@@ -398,11 +398,7 @@ fn profiled_class(path: &str) -> Option<Class> {
     None
 }
 
-<<<<<<< HEAD
-fn busy(path: &str, message: &'static str) -> Response {
-=======
 fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> Response {
->>>>>>> refs/remotes/central/main
     if path == "/v1/worker/observations/batch" {
         tracing::warn!(route = %path, status = 503, code = "overloaded", gate = "request_admission", worker = "unauthenticated", reason = message, "observation batch refused");
     }

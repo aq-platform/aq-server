@@ -44,14 +44,6 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     }
     let cannot_deploy =
         "The playbook cannot be put into effect because playbooks are not running on this server.";
-<<<<<<< HEAD
-    if let Err(e) = s.ensure_grant(source, &now.record.capabilities).await {
-        tracing::warn!(source, error = %e, "no grant for an authored playbook");
-        fail(pool, run.id, Ended::Refused, cannot_deploy).await?;
-        return Ok(());
-    }
-=======
->>>>>>> refs/remotes/central/main
     let (_gate, callee_changes) = crate::calls::lock(pool).await?;
     let in_effect = active(pool, source).await?;
     let previous_children = match &in_effect {
@@ -67,10 +59,6 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     )?;
     let calls = crate::calls::Context::read(s, &inputs.record).await?;
     let markdown = inputs.markdown.clone();
-<<<<<<< HEAD
-    let claimed = claim.artifact;
-    let checked = check(config, claim.draft, claim.cases, inputs, calls).await;
-=======
     let record = inputs.record.clone();
     let claimed = claim.artifact.clone();
     let deadline = Duration::from_millis(config.check_deadline_ms);
@@ -78,7 +66,6 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         check_set(&config, claim, &inputs, &calls, previous_children)
     })
     .await;
->>>>>>> refs/remotes/central/main
     let checked = match checked {
         Ok(checked) => checked,
         Err(refused) if !refused.regressed.is_empty() => {
@@ -283,20 +270,6 @@ async fn previous_cases(pool: &PgPool, in_effect: Option<&ActiveRun>) -> Result<
     }))
 }
 
-<<<<<<< HEAD
-async fn check(
-    config: Config,
-    draft: Value,
-    cases: Vec<Case>,
-    inputs: save::Inputs,
-    calls: crate::calls::Context,
-) -> std::result::Result<save::Saved, save::Refusal> {
-    let deadline = Duration::from_millis(config.check_deadline_ms);
-    bounded(deadline, move || {
-        save::check_saved_inner(&draft, &cases, &inputs, &config, &calls)
-    })
-    .await
-=======
 fn check_set(
     config: &Config,
     claim: Claim,
@@ -365,7 +338,6 @@ fn check_set(
     calls.verify_interfaces(&inputs.record, &sealed.artifact)?;
     let parent = save::check_cases(sealed.artifact, &claim.cases, inputs, config)?;
     Ok(Checked { parent, children })
->>>>>>> refs/remotes/central/main
 }
 
 /// Runs the server's check of a save on a blocking thread and gives up on it

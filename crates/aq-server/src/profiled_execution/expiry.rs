@@ -179,8 +179,6 @@ pub async fn check_attempt_recovery(state: &AppState) -> Result<(), AppError> {
     crate::agent_access::human::task_execution::recovery_notice::deliver(state).await
 }
 
-<<<<<<< HEAD
-=======
 /// Run one restart-safe page of checkpoint evaluations.
 pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError> {
     crate::checkpoint_feedback::recovery::Sweep::default()
@@ -188,7 +186,6 @@ pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError>
         .await
 }
 
->>>>>>> refs/remotes/central/main
 /// Central-only housekeeping. No new scheduler, external service, or worker
 /// connection is required. Shutdown can cancel an uncertain close; its atomic
 /// owner receipt, not this cursor, remains authoritative on the next startup.

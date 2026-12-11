@@ -503,10 +503,7 @@ impl DeliveryRuns<'_> {
                         project,
                         number,
                         origin.task_id,
-<<<<<<< HEAD
-=======
                         request["expected_head_sha"].as_str(),
->>>>>>> refs/remotes/central/main
                     )
                     .await?
                 {
@@ -540,10 +537,6 @@ impl DeliveryRuns<'_> {
                         now,
                     )
                     .await?;
-<<<<<<< HEAD
-                    return Ok(Some(Completion {
-                        diagnostic: Some(reason),
-=======
                     // The catalog's merge outcomes have no hold of their
                     // own; the diagnostic and detail name the real reason.
                     let detail = (reason == "supervisor_dequeued").then(|| {
@@ -556,7 +549,6 @@ impl DeliveryRuns<'_> {
                     return Ok(Some(Completion {
                         diagnostic: Some(reason),
                         detail,
->>>>>>> refs/remotes/central/main
                         ..Completion::new("not_mergeable", json!({}))
                     }));
                 }

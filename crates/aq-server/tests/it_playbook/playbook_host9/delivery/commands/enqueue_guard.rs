@@ -50,11 +50,6 @@ async fn retry(h: &D, task: Uuid, enqueue: bool, disposition: &str, at: i64) {
 }
 
 async fn blocked(h: &D, task: Uuid) -> bool {
-<<<<<<< HEAD
-    let pool = h.pool().await;
-    let mut tx = pool.begin().await.unwrap();
-    interventions::enqueue_blocked(&mut tx, h.scope.project_id, 7, task)
-=======
     blocked_head(h, task, &oid('a')).await
 }
 
@@ -62,18 +57,11 @@ async fn blocked_head(h: &D, task: Uuid, head: &str) -> bool {
     let pool = h.pool().await;
     let mut tx = pool.begin().await.unwrap();
     interventions::enqueue_blocked(&mut tx, h.scope.project_id, 7, task, Some(head))
->>>>>>> refs/remotes/central/main
         .await
         .unwrap()
 }
 
 async fn merge(h: &D, task: Uuid) {
-<<<<<<< HEAD
-    h.accepted(
-        "pull_request.merge",
-        json!({
-            "task":task,"method":"merge","expected_head_sha":oid('a')
-=======
     merge_head(h, task, &oid('a')).await;
 }
 
@@ -82,15 +70,12 @@ async fn merge_head(h: &D, task: Uuid, head: &str) {
         "pull_request.merge",
         json!({
             "task":task,"method":"merge","expected_head_sha":head
->>>>>>> refs/remotes/central/main
         }),
     )
     .await;
     assert_eq!(h.pass().await, 1);
 }
 
-<<<<<<< HEAD
-=======
 /// The merge of `head` that a supervisor dequeue ended, as
 /// [`interventions::complete_wait`] leaves it.
 async fn dequeued_merge(h: &D, task: Uuid, head: &str, at: i64) {
@@ -140,7 +125,6 @@ async fn decision(h: &D, task: Uuid) -> Option<(Uuid, String, Option<String>)> {
         .unwrap()
 }
 
->>>>>>> refs/remotes/central/main
 fn merges(fake: &Fake) -> usize {
     fake.log
         .lock()
@@ -239,8 +223,6 @@ async fn unmet_dependencies_hold_before_any_forge_merge_even_after_enqueue_appro
     merge(&h, task).await;
     assert_eq!(merges(&fake), 1);
 }
-<<<<<<< HEAD
-=======
 
 /// Task e720 (e318, PR #667): a supervisor dequeued head `a`, a global
 /// `task.retry` without enqueue intent ran, and the new attempt's result has
@@ -313,4 +295,3 @@ async fn a_supervisor_dequeue_still_holds_a_new_result_on_the_dequeued_head() {
     assert!(note.starts_with("supervisor_dequeued: "), "{note}");
     assert!(note.contains(&oid('a')), "{note}");
 }
->>>>>>> refs/remotes/central/main

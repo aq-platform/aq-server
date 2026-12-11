@@ -305,14 +305,11 @@ pub(super) async fn work(
     let owner_retry_operation = owner_retry
         .as_ref()
         .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
-<<<<<<< HEAD
-=======
     let retry_custody = if open && hold.is_none() {
         crate::profiled_execution::policy_retry::work_reason(&r.pool, &a.record, id, &raw).await?
     } else {
         None
     };
->>>>>>> refs/remotes/central/main
     let held = held
         .into_iter()
         .chain(owner_question)

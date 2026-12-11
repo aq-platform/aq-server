@@ -108,10 +108,6 @@ pub async fn register(pool: &PgPool, record: &SourceRecord, markdown: &str) -> R
 
 async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> Result<()> {
     let mut tx = pool.begin().await?;
-<<<<<<< HEAD
-    validate_callees(&mut tx, record).await?;
-=======
->>>>>>> refs/remotes/central/main
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS},markdown,deleted_at_ms,parent_source_id FROM playbook_sources WHERE id=$1 FOR UPDATE"
     ))
@@ -146,16 +142,7 @@ async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> 
     if let Some(other) = used {
         return Err(binding_used(&record.binding, &other));
     }
-<<<<<<< HEAD
-    upsert(&mut tx, record, markdown, revision).await?;
-    sqlx::query("UPDATE playbook_sources SET callees=$2 WHERE id=$1")
-        .bind(&record.id)
-        .bind(Json(&record.callees))
-        .execute(&mut *tx)
-        .await?;
-=======
     upsert(&mut tx, &record, markdown, revision, None).await?;
->>>>>>> refs/remotes/central/main
     tx.commit().await?;
     Ok(())
 }

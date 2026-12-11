@@ -243,10 +243,6 @@ pub async fn task_history(pool: &PgPool, task: Uuid, limit: i64) -> sqlx::Result
         .collect())
 }
 
-<<<<<<< HEAD
-/// A dequeue fences future results too. Only a later confirmed retry that
-/// explicitly requests enqueueing lifts it; ordinary retries are insufficient.
-=======
 /// A dequeue fences the head it removed from the queue: a later result with
 /// that same head is not queued again automatically. Only a later confirmed
 /// retry that explicitly requests enqueueing lifts it; ordinary retries are
@@ -255,24 +251,12 @@ pub async fn task_history(pool: &PgPool, task: Uuid, limit: i64) -> sqlx::Result
 /// The dequeued head is the head of the latest merge or check wait on the
 /// pull request created at or before the dequeue. When none is known, or
 /// `head` is `None`, the dequeue fences every head, as before.
->>>>>>> refs/remotes/central/main
 /// Call under the pull request lock, shared with intervention recording.
 pub async fn enqueue_blocked(
     db: &mut PgConnection,
     project: Uuid,
     number: u64,
     task: Uuid,
-<<<<<<< HEAD
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-         SELECT 1 FROM (
-           SELECT action,recorded_at_ms FROM pull_request_interventions
-           WHERE project_id=$1 AND number=$2
-           ORDER BY recorded_at_ms DESC,operation_id DESC LIMIT 1
-         ) i WHERE i.action='dequeue' AND NOT EXISTS (
-           SELECT 1 FROM owner_task_retry_intents r
-=======
     head: Option<&str>,
 ) -> sqlx::Result<bool> {
     sqlx::query_scalar(
@@ -282,15 +266,10 @@ pub async fn enqueue_blocked(
            ORDER BY recorded_at_ms DESC,operation_id DESC LIMIT 1
          ), approved AS (
            SELECT max(d.created_at) AS at FROM owner_task_retry_intents r
->>>>>>> refs/remotes/central/main
            JOIN dashboard_operations d USING(operation_id)
            WHERE r.project_id=$1 AND r.task_id=$3 AND d.kind='task.retry'
              AND d.disposition='confirmed'
              AND r.request#>'{payload,enqueue}'='true'::jsonb
-<<<<<<< HEAD
-             AND d.created_at>to_timestamp(i.recorded_at_ms::double precision/1000)
-         ))",
-=======
          ), closed AS (
            SELECT max(recorded_at_ms) AS at FROM pull_request_interventions
            WHERE project_id=$1 AND number=$2 AND action='close'
@@ -314,16 +293,12 @@ pub async fn enqueue_blocked(
                  ORDER BY o.created_at_ms DESC,o.operation_id DESC LIMIT 1
                ),$4)=$4
            )))",
->>>>>>> refs/remotes/central/main
     )
     .bind(project)
     .bind(i64::try_from(number).unwrap_or(i64::MAX))
     .bind(task)
-<<<<<<< HEAD
-=======
     .bind(head)
     .bind(commands(WAITS))
->>>>>>> refs/remotes/central/main
     .fetch_one(db)
     .await
 }

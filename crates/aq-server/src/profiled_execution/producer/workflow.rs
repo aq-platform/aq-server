@@ -1355,12 +1355,7 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
-<<<<<<< HEAD
         let policy_record = effective::record(state, &state.store.pool, policy.project_id).await?;
-=======
-        let policy_record = config
-            .project_policy_record(policy.project_id)
-            .map_err(|_| refused("project policy record"))?;
         if let Some(replacement) = &replacement {
             // Composition and selection must succeed before admission releases
             // the predecessor. Unofferable tasks leave no replacement admission.
@@ -1391,7 +1386,6 @@ async fn offers(
         let generation =
             on_heap(|| super::super::no_grant::next_generation(&state.store.pool, task.task_id))
                 .await?;
->>>>>>> refs/remotes/central/main
         let handoff = match &replacement {
             Some(r) => {
                 on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?

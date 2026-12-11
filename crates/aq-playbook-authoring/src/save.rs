@@ -80,11 +80,7 @@ pub(crate) fn workspace(
     draft: &Value,
     inputs: &Inputs,
     calls: &crate::calls::Context,
-<<<<<<< HEAD
-) -> Result<Artifact, Refusal> {
-=======
 ) -> Result<draft::Workspace, Refusal> {
->>>>>>> refs/remotes/central/main
     let record = &inputs.record;
     let catalog = request::catalog_for(record, &inputs.catalog).map_err(|e| {
         Refusal::new(
@@ -96,11 +92,7 @@ pub(crate) fn workspace(
         calls.verify_callees(record)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
-<<<<<<< HEAD
-    let ws = draft::Workspace {
-=======
     Ok(draft::Workspace {
->>>>>>> refs/remotes/central/main
         markdown: inputs.markdown.clone(),
         record: engine_record,
         catalog,
@@ -117,13 +109,7 @@ pub(crate) fn verify(
     artifact
         .verify()
         .map_err(|e| Refusal::new(DOES_NOT_CHECK, e.to_string()))?;
-<<<<<<< HEAD
-    verify_contract(&artifact, &catalog, inputs)?;
-    calls.verify_interfaces(record, &artifact)?;
-    Ok(artifact)
-=======
     verify_contract(artifact, catalog, inputs)
->>>>>>> refs/remotes/central/main
 }
 
 fn verify_contract(
@@ -286,10 +272,6 @@ pub(crate) fn check_saved_inner(
     inputs: &Inputs,
     config: &Config,
     calls: &crate::calls::Context,
-<<<<<<< HEAD
-) -> Result<Saved, Refusal> {
-    let artifact = seal(draft, inputs, calls)?;
-=======
 ) -> Result<Saved, Refusal> {
     let ws = workspace(draft, inputs, calls)?;
     let artifact =
@@ -305,7 +287,6 @@ pub(crate) fn check_cases(
     inputs: &Inputs,
     config: &Config,
 ) -> Result<Saved, Refusal> {
->>>>>>> refs/remotes/central/main
     let previous_cases: &[Case] = match &inputs.previous {
         Some(_) => &inputs.previous_cases,
         None => &[],

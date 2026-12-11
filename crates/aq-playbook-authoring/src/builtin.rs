@@ -45,12 +45,8 @@ pub fn routing() -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![ROUTING_OPTIONS.into()],
-<<<<<<< HEAD
-        callees: vec![],
-=======
         // Child sources are persisted separately when this document is compiled.
         callees: Vec::new(),
->>>>>>> refs/remotes/central/main
         revision: 0,
     };
     // What those commands need, the reconciliation of the judgment included.
@@ -124,12 +120,8 @@ pub fn delivery(environments: bool) -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![],
-<<<<<<< HEAD
-        callees: vec![],
-=======
         // Child sources are persisted separately when this document is compiled.
         callees: Vec::new(),
->>>>>>> refs/remotes/central/main
         revision: 0,
     };
     #[cfg(not(feature = "project_environments"))]

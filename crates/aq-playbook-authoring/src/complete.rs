@@ -352,10 +352,7 @@ pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
     let (_gate, mut tx) = crate::calls::lock(pool).await?;
-<<<<<<< HEAD
-=======
     store::require_parent(&mut *tx, source).await?;
->>>>>>> refs/remotes/central/main
     sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
         .bind(source)
         .execute(&mut *tx)
