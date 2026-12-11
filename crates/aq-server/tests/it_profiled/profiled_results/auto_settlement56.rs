@@ -34,6 +34,7 @@ struct GraphRecovery {
     /// (Graph's compare-and-set), answering 409 otherwise.
     cas: AtomicBool,
     downstream: Mutex<Vec<Value>>,
+    ready_reads: Mutex<Vec<(Uuid, bool)>>,
 }
 
 pub(crate) struct AutoEnv {
@@ -457,3 +458,6 @@ pub(crate) use publication::{admitted, evidence_rows, head_of, ready_candidate};
 /// was neither revoked nor cancelled.
 #[path = "auto_settlement56/playbook.rs"]
 mod playbook;
+
+#[path = "auto_settlement56/checkpoint_recovery.rs"]
+mod checkpoint_recovery;
