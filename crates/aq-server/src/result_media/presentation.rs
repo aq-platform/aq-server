@@ -6,11 +6,24 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+/// A store held at an earlier migration has no staged presentations.
+async fn installed(
+    tx: &mut Transaction<'_, Postgres>,
+) -> std::result::Result<bool, crate::error::AppError> {
+    sqlx::query_scalar("SELECT to_regclass('result_presentation_files') IS NOT NULL")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(crate::error::db)
+}
+
 // Called under the presentation fence, before the result owner's node locks.
 pub(crate) async fn lock_budgets(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
 ) -> std::result::Result<(), crate::error::AppError> {
+    if !installed(tx).await? {
+        return Ok(());
+    }
     let project: Option<Uuid> = sqlx::query_scalar("SELECT (execution_spec#>>'{lifecycle,project_id}')::uuid FROM profiled_launches WHERE attempt_id=$1 AND EXISTS(SELECT 1 FROM result_presentation_files WHERE attempt_id=$1)")
         .bind(attempt).fetch_optional(&mut **tx).await.map_err(crate::error::db)?;
     if let Some(project) = project {
@@ -27,6 +40,9 @@ pub(crate) async fn attach(
     report: Uuid,
     attempt: Uuid,
 ) -> std::result::Result<(), crate::error::AppError> {
+    if !installed(tx).await? {
+        return Ok(());
+    }
     let staged: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM result_presentations WHERE attempt_id=$1)")
             .bind(attempt)

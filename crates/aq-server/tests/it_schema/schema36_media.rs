@@ -46,7 +46,7 @@ async fn fresh36_and_actual35_upgrade_preserve_conversation_and_refuse_old_reade
 }
 #[tokio::test]
 async fn milestone_upgrade_attests_attempt_uploaders_and_refuses_media_guard_drift() {
-    const PRESENTATION_FORMAT: u32 = 265;
+    const PRESENTATION_FORMAT: u32 = 266;
     let (_db, pool) = database(PRESENTATION_FORMAT - 1).await;
     let media = rows(&pool, "result_media_intents").await;
     migrate_profile(&pool, PRESENTATION_FORMAT).await.unwrap();

@@ -12,6 +12,16 @@ pub async fn policy(
     project: Uuid,
     task: Uuid,
 ) -> Result<Option<CapturePolicy>, AppError> {
+    // A store held at an earlier migration has no milestones.
+    let present: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('current_capture_policy(uuid,uuid)') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(crate::error::db)?;
+    if !present {
+        return Ok(None);
+    }
     let value: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT current_capture_policy($1,$2)")
             .bind(project)

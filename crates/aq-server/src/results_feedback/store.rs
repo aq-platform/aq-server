@@ -684,13 +684,7 @@ pub(super) async fn detail(state: &AppState, user: &User, p: &Pin) -> Result<Det
             submitted_at_ms: p.submitted as u64,
             parent_results,
             capture_policy: p.policy.clone(),
-            artifacts: artifacts
-                .iter()
-                .map(|a| ArtifactPin {
-                    artifact_id: a.get("operation_id"),
-                    digest: a.get("input_digest"),
-                })
-                .collect(),
+            artifacts: vec![],
             check_refs: vec![],
             evidence_refs: m.source_receipt_ids,
             addressed_feedback,

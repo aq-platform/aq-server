@@ -35,6 +35,16 @@ next delivery playbook with this rule:
 This installation Settings edit is outside this source assignment. Existing
 activated playbooks need reauthoring to consume the added fact.
 
+A store held at an earlier migration has no milestones: the startup policy
+read and result recording (`lock_budgets`, `attach`) return early when
+`current_capture_policy` or `result_presentation_files` is absent, as
+`aq-role-settings` does for its own table. Without this, schema-33 attempt
+tests failed with 500 `unavailable` at startup composition.
+
+The result revision's `artifacts` stays empty as on main, so the revision is
+immutable while media arrive. Presented media appear in `presentation.media`
+and `assessment.artifacts`.
+
 ## Successor integration (2026-12-10)
 
 Recovered the complete retained patch through `result.review.patch` for report
@@ -45,9 +55,9 @@ Applied the milestone changes while preserving the current checkout's already
 integrated Settings, observation and terminal changes. Kept main's
 `0259_delivery_reporting_settings_digest.sql` and
 `0260_release_unlinked_verified_source_exports.sql`. The new migration was
-renumbered as main moved; after main gained `0264_task_attempt_recovery.sql`
-it is `0265_milestone_presentations.sql`, and its format stamp, media guard
-boundaries and upgrade regression use 265. The check records below name the
+renumbered as main moved; after main gained `0265_checkpoint_recovery.sql`
+it is `0266_milestone_presentations.sql`, and its format stamp, media guard
+boundaries and upgrade regression use 266. The check records below name the
 numbers current when each ran.
 
 This sandbox has no Git metadata or `/aq/main`, so this is source integration,
