@@ -528,3 +528,110 @@ this retry. The source diff was reviewed. No migration, hold-release policy,
 worker archive, build budget, commit, push or external delivery state changed.
 Build output, registry downloads and check logs remain under `/tmp`; no result
 client was invoked.
+
+## Feature-on merge-group repair (2026-12-11, retained 51640a61)
+
+The supplied tree lacked owner-cited main `d7eee063fed81eee98bf85fc2ee544b5a785a1b6`
+(#678); its first parent is the advertised startup main `2dbd3ac7`. With no Git
+metadata or `/aq/main`, the public commit diff was checked with
+`git apply --check /tmp/aq-678.diff`, applied unchanged, and verified with
+`git apply --reverse --check /tmp/aq-678.diff`. Six files match that commit's
+Git blob hashes exactly; `aq-machine-control/src/holds.rs` also retains this
+task's authoritative hold guards. This is source integration, not a Git rebase.
+Migration `0266_authoritative_owner_holds.sql` and its format remain unchanged.
+
+The previously failing test was reproduced against PostgreSQL 15.19 with
+`project_environments` enabled. Its backtrace reaches `held_and_watched`'s
+initial `work.hold`, before the restart assertions: the pinned Host10 catalog
+rejects internal reason `supervisor_dequeued`. `delivery_result_not_deliverable`
+is likewise outside that command's reason enumeration. Reusing those reasons
+for explicit `work.return` was also invalid. The observed failure is a fixture
+contract error; it does not establish a conflict in #678's publication waits.
+
+The regression now establishes a valid policy hold, seeds the internal decision
+reason as settlement/dequeue paths do, and uses valid policy commands to
+reobserve and explicitly release it. It additionally covers `actorless_lineage`
+and `owner_draft`. Every reason must retain its original decision and timestamp
+through short restarts, long outages and repeated expiry intervals; only the
+explicit return may settle it. The existing native reconnect regression checks
+that no replacement attempt/session appears. #678's queued-publication and
+unreachable-publication waits remain intact alongside the owner hold guards.
+
+Running the native reconnect regression against the database exposed another
+fixture defect: it registered a new boot but retained the old boot's capability
+inventory, so the mounted poll correctly returned 409 before checking grants.
+It now publishes the fixture inventory for the new boot before polling, and
+waits for asynchronous offer assembly before asserting that the original hold
+and sole attempt remain. No production inventory check was relaxed.
+
+The same focused run passed the reconnect and all ten stopped-disposition tests,
+then exposed invalid metadata in this task's migration fixture: a synthetic
+`returned` decision omitted the `update_from_main` value required since migration
+0144. The fixture now sets it to false on return and clears it on each subsequent
+synthetic hold. The database constraints and migration 0266 remain unchanged.
+
+For this retry PostgreSQL packages and nextest were downloaded and extracted
+under `/tmp`. The sandbox cannot switch Unix users; only the local PostgreSQL
+processes use a temporary UID/stat shim to initialize and operate their private
+cluster. Tests connect to loopback port 55432 without that shim. Database data,
+Cargo output, registry downloads and all check logs remain under `/tmp`.
+
+Current verification supersedes the earlier attempts' database-unavailable
+results. Rust commands used `CARGO_TARGET_DIR=/tmp/aq-target` and
+`CARGO_HOME=/tmp/aq-cargo-home`; database commands used
+`DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres`. Nextest was on
+`PATH` from `/tmp/aq-tools`. Its relative JUnit output was moved from the
+worktree to `/tmp/aq-nextest-worktree-output` after all runs finished.
+
+| Exact command | Outcome |
+| --- | --- |
+| `cargo test -p aq-server --locked --features project_environments --test it_playbook an_owner_gated_hold_survives_restarts_and_never_returns_its_task` | Final run: 1 passed. Initially failed without DATABASE_URL; with PostgreSQL, reproduced the invalid catalog reason before repair. |
+| `cargo nextest run -p aq-server --locked --profile ci --features project_environments --test it_playbook` | 386 passed (1 slow), 9 existing skips. Includes the named hold-survival regression. |
+| `cargo nextest run -p aq-server --locked --no-fail-fast --features project_environments --test it_schema -E 'test(/^task_holds_migration::/)'` | Final run: 2 passed, 118 filtered out. Includes all owner hold codes, claim release, attempt-insert refusal and explicit release. |
+| `cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) \| test(/^readiness::/)'` | 37 passed, 159 filtered out. |
+| `cargo test -p aq-history-caps -p aq-machine-control -p aq-playbook-domain --locked --lib` | 147 passed: 6 history, 32 machine-control, 109 domain tests. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. Later fixture edits were checked by the focused native/schema commands below. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+| `cargo clippy -p aq-server --locked --features project_environments --test it_native -- -D warnings` | Passed on the corrected reconnect fixture. |
+| `cargo clippy -p aq-server --locked --features project_environments --test it_schema -- -D warnings` | Passed on the corrected migration fixture. |
+| `cargo fmt --all --check` | Passed on final Rust source. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/migration_catalog.py` | Passed, 266 contiguous migrations. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/build-budget.py` | Passed ceilings: 74 binaries; aq-server 140859 library lines, aq-delivery 34131. No origin/main comparison. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py` | 2 passed. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py` | 7 passed. |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2: no Git metadata / origin/main. |
+| `git apply --reverse --check /tmp/aq-678.diff` | Passed; upstream integration remains unchanged. Migration 0266 also matches retained 51640a61's Git blob hash. |
+
+The exact CI project-environments filter ran locally against PostgreSQL:
+
+```sh
+cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
+```
+
+Result: **254 passed**, 1328 filtered out. This includes the repaired
+`an_owner_gated_hold_survives_restarts_and_never_returns_its_task` and #678's
+three publication-claim regressions (`a_queued_redispatch_keeps_the_claim_until_its_publication_dispatches`,
+`a_queued_redispatch_that_cannot_be_carried_is_refused_with_a_typed_reason`,
+`an_unreachable_publication_keeps_the_claim_with_a_typed_wait_and_is_not_held_actorless`).
+
+The additional hold regressions ran with:
+
+```sh
+cargo nextest run -p aq-server --locked --no-fail-fast --features project_environments --test it_native --test it_schema --test it_profiled -E 'test(owner_gates_survive_server_restart_and_worker_reconnect_after_claim_release) | test(/^task_holds_migration::/) | test(/^stopped_dispositions::/)'
+```
+
+Result before the migration-fixture repair: **12 passed**, 1 failed, 1002
+filtered out. The reconnect test and all ten stopped-disposition tests passed;
+the failure was the constraint violation described above. Both schema tests
+then passed with the final focused command in the table. The first invocation
+of this combined filter omitted `--no-fail-fast`, exposed the stale-inventory
+fixture, and ended with 2 passed, 1 failed and 10 selected tests unrun.
+
+The final diffs were reviewed. This retry integrates #678, repairs three existing
+regression fixtures, expands the playbook hold cases, and records evidence here.
+It does not change migration 0266, the production hold guards or the build budget.
+No commit, push, queue mutation or result-client submission was performed.
+Full CI and Docker smoke were not run; Git rebase and comparative main checks
+remain unavailable. PostgreSQL 15.19 and synthetic worker peers were used, not
+a physical worker restart. Local run times do not establish CI job timings.

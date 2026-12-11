@@ -260,7 +260,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         ("owner_draft", "delivery_policy_held"),
         ("actorless_lineage", "delivery_policy_held"),
     ] {
-        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,1) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason=EXCLUDED.reason")
+        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,1) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason=EXCLUDED.reason,update_from_main=NULL")
             .bind(result).bind(task).bind(reason).execute(&pool).await.unwrap();
         let mut conn = pool.acquire().await.unwrap();
         assert_eq!(
@@ -274,14 +274,14 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
             "{reason}: {insert:?}"
         );
         // A recorded explicit work.return ends the result gate.
-        sqlx::query("UPDATE delivery_decisions SET decision='returned' WHERE result_id=$1")
+        sqlx::query("UPDATE delivery_decisions SET decision='returned',update_from_main=false WHERE result_id=$1")
             .bind(result)
             .execute(&mut *conn)
             .await
             .unwrap();
         assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
     }
-    sqlx::query("UPDATE delivery_decisions SET decision='held',reason='policy' WHERE result_id=$1")
+    sqlx::query("UPDATE delivery_decisions SET decision='held',reason='policy',update_from_main=NULL WHERE result_id=$1")
         .bind(result)
         .execute(&pool)
         .await

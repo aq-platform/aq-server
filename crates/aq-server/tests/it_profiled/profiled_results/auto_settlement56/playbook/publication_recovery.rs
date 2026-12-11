@@ -339,6 +339,10 @@ struct Case {
 impl Case {
     async fn new() -> Self {
         let env = Box::pin(auto_env("not_required", axum::http::StatusCode::OK)).await;
+        Self::of(env).await
+    }
+    /// The publication recovery case of `env`'s result.
+    async fn of(env: AutoEnv) -> Self {
         let pool = env.f.db.pool().await;
         let report = env.report.report_id;
         let project = env.f.selection.lineage.project_id;
@@ -1280,6 +1284,8 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
     assert!(c.env.holds_task().await);
 }
 
+#[path = "publication_recovery/claim.rs"]
+mod claim;
 #[cfg(feature = "supervisor_full_access")]
 #[path = "publication_recovery/followthrough.rs"]
 mod followthrough;

@@ -1781,6 +1781,19 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             let registered = super::node_slots::register(&c, 1, Some(Uuid::new_v4())).await;
             c.request.identity = registered.identity;
             c.request.operation_id = Uuid::new_v4();
+            // A reconnect advertises inventory for its new boot before polling.
+            // Keeping the old boot's inventory correctly refuses the poll as stale.
+            let target = aq_selection::ExecutionTarget::Worker {
+                node_id: c.request.identity.node_id,
+                boot_id: c.request.identity.boot_id,
+            };
+            sqlx::query("UPDATE intelligence_node_snapshots SET boot_id=$2,snapshot=jsonb_set(snapshot,'{target}',$3) WHERE node_id=$1")
+                .bind(c.request.identity.node_id)
+                .bind(c.request.identity.boot_id)
+                .bind(serde_json::json!(target))
+                .execute(&pool)
+                .await
+                .unwrap();
             let assessed =
                 replacement::assess_task(&c.env.env.state, task, at.timestamp_millis() as u64)
                     .await
@@ -1789,6 +1802,7 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             let (status, body) = poll(&c).await;
             assert_eq!(status, 200, "{body}");
             assert!(offered_tasks(&body).is_empty(), "{reason}: {body}");
+            native_offer::assembled(&c).await;
             assert_eq!(
                 holds::current(&pool, project, task).await.unwrap().unwrap(),
                 original

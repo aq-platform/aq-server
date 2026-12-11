@@ -967,10 +967,12 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
         "returns_exhausted",
         "supervisor_dequeued",
         "delivery_result_not_deliverable",
+        "actorless_lineage",
+        "owner_draft",
         "not_mergeable",
     ] {
         let mut h = delivery(false).await;
-        let (result, limits) = held_and_watched(&h, reason).await;
+        let (result, limits) = held_and_watched(&h, "policy").await;
         let pool = h.pool().await;
         let (task, held_since): (Uuid, i64) = sqlx::query_as(
             "SELECT task_id,decided_at_ms FROM delivery_decisions WHERE result_id=$1",
@@ -979,6 +981,15 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
         .fetch_one(&pool)
         .await
         .unwrap();
+        // Settlement and dequeue paths record internal reasons that the pinned
+        // work.hold catalog does not accept. Model their persisted decision;
+        // later playbook observations still use the catalog's policy reason.
+        sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
+            .bind(result)
+            .bind(reason)
+            .execute(&pool)
+            .await
+            .unwrap();
         if reason == "not_mergeable" {
             let operation = Uuid::new_v4();
             sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'pull_request.merge',$4,0,$5,'not_mergeable','{}',$6,$6)")
@@ -1003,7 +1014,7 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
                 // A later playbook run may observe the same held result again.
                 // Neither that observation nor the expiry sweep restarts its timer.
                 let id = format!("hold-again-{}", h.clock());
-                let held = h.run(&id, "work.hold", hold(task, result, reason));
+                let held = h.run(&id, "work.hold", hold(task, result, "policy"));
                 assert_eq!(held.await, empty("held"));
                 let decided_at: i64 = sqlx::query_scalar(
                     "SELECT decided_at_ms FROM delivery_decisions WHERE result_id=$1",
@@ -1022,9 +1033,9 @@ async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
             "{reason}: the hold is still recorded"
         );
         // The explicit command still ends it.
-        let sent = h.run("return", "work.return", back(task, result, reason));
+        let sent = h.run("return", "work.return", back(task, result, "policy"));
         assert_eq!(sent.await, empty("returned"), "{reason}");
-        assert_eq!(h.settled(), [(reason.to_owned(), result)]);
+        assert_eq!(h.settled(), [("policy".to_owned(), result)]);
     }
 }
 
