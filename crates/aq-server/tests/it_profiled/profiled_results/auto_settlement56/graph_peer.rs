@@ -25,6 +25,7 @@ impl GraphPeer {
             context: Mutex::new(graph.clone()),
             cas: AtomicBool::new(false),
             downstream: Mutex::default(),
+            ready_reads: Mutex::default(),
         });
         let mut node = graph["node"].clone();
         node["task_state"] = json!("completed");
@@ -43,6 +44,7 @@ impl GraphPeer {
         let served = recovery.clone();
         let relationships = recovery.clone();
         let readiness = recovery.clone();
+        let ready_task = recovery.clone();
         let app = Router::new()
             .route(
                 "/v1/workspaces/{workspace}/nodes/{id}",
@@ -85,6 +87,18 @@ impl GraphPeer {
                         "ready":!blocked,"total_blockers":u64::from(root != json!(id)),
                         "satisfied_blockers":u64::from(!blocked && root != json!(id)),
                         "unsatisfied_blocker_ids":unsatisfied,"unsatisfied_blockers_truncated":false
+                    }))))
+                }),
+            )
+            .route(
+                "/v1/workspaces/{workspace}/ready/{id}",
+                axum::routing::get(move |axum::extract::Path((_, id)): axum::extract::Path<(Uuid, Uuid)>| {
+                    let ready = ready_task.has_receipt.load(Ordering::SeqCst);
+                    let items: Vec<_> = ready_task.downstream.lock().unwrap().iter()
+                        .filter(|node| ready && node["id"] == json!(id)).cloned().collect();
+                    ready_task.ready_reads.lock().unwrap().push((id, !items.is_empty()));
+                    std::future::ready(([( "X-AQ-Graph-API-Version", "1")], Json(json!({
+                        "items":items,"next_cursor":null
                     }))))
                 }),
             )
