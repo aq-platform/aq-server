@@ -70,7 +70,7 @@ lineage could therefore be treated as new work. `hold_observation`'s
 `recovery_running` is the replacement attempt's session, not a separate recovery
 owner; preventing that new attempt prevents that recovery session too.
 
-Migration 0264 preserves owner gates on ordinary claim release and refuses new
+Migration 0265 preserves owner gates on ordinary claim release and refuses new
 attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
 owner-gated delivery decisions after claim release, before a scheduling hold has
 been projected. Historical `hold_expired` abandonments do not count as explicit
@@ -319,3 +319,25 @@ Generated Python caches and downloaded registry packages were moved under
 `/tmp` after checks completed; no build output remains in the worktree.
 `DATABASE_URL` is unset and PostgreSQL is absent. Database behavior, a real
 worker restart, and full CI still require the required CI environment.
+
+## Merge-queue retry after #617 (2026-12-11)
+
+Run 48675150884 tested this branch on main `cbbfc256`, which added #617's
+`0264_task_attempt_recovery.sql`. The tree then contained two 0264 migrations,
+and `python3 scripts/migration_catalog.py` reported "expected migration 0265,
+found 0264". Main moved, so the hold migration is now
+`0265_authoritative_owner_holds.sql`, with state format 265, and
+`OWNER_HOLDS_FORMAT` is now 265. #617's `recovery_notice` format remains 264. The
+startup integration conflict in `tests/it_playbook/playbook_host9.rs` was
+resolved by keeping main's `dependencies_unmet` fake field and initializer.
+Hold semantics are unchanged.
+
+Checks (`CARGO_TARGET_DIR=/tmp/aq-target`): `migration_catalog.py` returned 265;
+`cargo fmt --all --check` passed; `cargo test -p aq-machine-control --locked
+--lib holds::` passed 6 tests; `cargo test --locked -p aq-server --features
+research_loops --test it_schema --test it_native --test it_playbook --no-run`
+compiled; `cargo clippy --workspace --all-targets --locked -- -D warnings`
+passed; and `cargo clippy -p aq-server --locked --features project_environments
+--test it_playbook -- -D warnings` passed. `build-budget.py` returned OK.
+The research-loops migration test failed during setup because `DATABASE_URL` is
+unset. Docker is absent, so `scripts/execution-smoke` could not run here.

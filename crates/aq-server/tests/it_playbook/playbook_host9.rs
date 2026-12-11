@@ -3199,10 +3199,7 @@ mod delivery {
             publication_transport_lost: Mutex<bool>,
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
-<<<<<<< HEAD
-=======
             dependencies_unmet: Mutex<bool>,
->>>>>>> refs/remotes/central/main
             queue: Mutex<Option<queue_recovery::Queue>>,
         }
         #[async_trait::async_trait]
@@ -3614,10 +3611,7 @@ mod delivery {
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
-<<<<<<< HEAD
-=======
                 dependencies_unmet: Mutex::default(),
->>>>>>> refs/remotes/central/main
                 queue: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
