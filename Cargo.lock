@@ -127,6 +127,7 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -337,6 +338,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-harness-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aq-history-caps"
 version = "0.1.0"
 dependencies = [
@@ -421,6 +430,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-accounting",
+ "aq-harness-catalog",
  "aq-selection",
  "hex",
  "nix",
@@ -808,6 +818,7 @@ version = "0.1.2"
 dependencies = [
  "aq-agent-api",
  "aq-agent-grants",
+ "aq-harness-catalog",
  "aq-session-api",
  "aq-session-protocol",
  "serde",
@@ -984,6 +995,7 @@ dependencies = [
 name = "aq-selection"
 version = "0.1.5"
 dependencies = [
+ "aq-harness-catalog",
  "aq-profiles",
  "aq-routing",
  "aq-session-protocol",
