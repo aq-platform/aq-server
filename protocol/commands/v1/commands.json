@@ -3834,6 +3834,314 @@
     {
       "cli": [
         "playbook",
+        "source",
+        "test",
+        "add"
+      ],
+      "grant": "playbook.author",
+      "kind": "mutation",
+      "name": "playbook.source.test.add",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:90fce6a5d4bb3d622264c8cbe1fc68eb1753a5550dc5850baa8362b7abb81778",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "description": "Optional exact aq_playbooks_simulation Case JSON, with the same name and situation",
+                "type": "object"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "playbook": {
+                "description": "Parent binding or child name/binding; omitted means parent",
+                "minLength": 1,
+                "type": "string"
+              },
+              "situation": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "name",
+              "situation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/playbooks/sources/{id}/tests"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:90fce6a5d4bb3d622264c8cbe1fc68eb1753a5550dc5850baa8362b7abb81778",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "description": "Optional exact aq_playbooks_simulation Case JSON, with the same name and situation",
+                "type": "object"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "playbook": {
+                "description": "Parent binding or child name/binding; omitted means parent",
+                "minLength": 1,
+                "type": "string"
+              },
+              "situation": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "name",
+              "situation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests"
+          }
+        }
+      },
+      "summary": "Add an owner test and start authoring; duplicate names on the same playbook are refused",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
+        "test",
+        "list"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "playbook.source.test.list",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:e37d0d358a01726ca3f25be1eca5930aa20259752356c7120771f76e5935e93f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/playbooks/sources/{id}/tests"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:e37d0d358a01726ca3f25be1eca5930aa20259752356c7120771f76e5935e93f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests"
+          }
+        }
+      },
+      "summary": "List owner tests and their last results",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
+        "test",
+        "remove"
+      ],
+      "grant": "playbook.author",
+      "kind": "mutation",
+      "name": "playbook.source.test.remove",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:cd2d56c9e88a18b5c4762e19cd2f86a31f060fe0fb7d3dff3258b3401a6b9098",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "DELETE",
+            "path": "/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:cd2d56c9e88a18b5c4762e19cd2f86a31f060fe0fb7d3dff3258b3401a6b9098",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "DELETE",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        }
+      },
+      "summary": "Remove an owner test and start authoring; a missing test is refused",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
+        "test",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "playbook.source.test.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6eedca522282ace5fb8901446eb8e857a7744cc082bf1cf690d77ea6b842172d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6eedca522282ace5fb8901446eb8e857a7744cc082bf1cf690d77ea6b842172d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        }
+      },
+      "summary": "Show one owner test and its last result",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
         "status"
       ],
       "grant": "dashboard.read",

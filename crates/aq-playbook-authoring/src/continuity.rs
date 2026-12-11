@@ -131,6 +131,14 @@ pub(crate) async fn activate<S: Server>(
     let retained = storage::load(pool, current.id).await?;
     let inputs = retained.inputs(s, record).await?;
     let checked = Checked::new(s.config().await?, &target.no_result, retained, inputs).await?;
+    let tests = crate::owner_tests::list(pool, source).await?;
+    crate::owner_tests::check(
+        &tests,
+        &[(&checked.candidate.artifact, &checked.cases)],
+        &s.config().await?,
+        &mut vec![],
+    )
+    .map_err(|r| Error::Conflict(r.owner))?;
     if checked.candidate.artifact.digest != request.to_artifact {
         return Err(Error::Conflict(
             "The checked routing artifact did not match the expected Host10 digest".into(),
@@ -206,7 +214,12 @@ impl Retained {
         let facts = serde_json::from_str(&self.facts).map_err(|_| Error::Corrupt)?;
         let source_matches =
             markdown == self.markdown && crate::source_digest(&markdown) == self.source_digest;
-        let digests_match = crate::record_digest(&record) == self.record_digest
+        let tests = crate::owner_tests::list(s.as_ref(), &record.id).await?;
+        let digests_match = crate::owner_tests::record_digest(
+            &record,
+            &tests,
+            crate::owner_tests::revision(s.as_ref(), &record.id).await?,
+        ) == self.record_digest
             && crate::facts_digest(&facts) == self.facts_digest;
         if !(source_matches && digests_match) {
             return Err(Error::Conflict(

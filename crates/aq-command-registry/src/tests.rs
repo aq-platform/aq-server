@@ -2022,3 +2022,48 @@ fn published_workspace_withdraw_matches_registry() {
     };
     assert_eq!(entry(&generated), entry(&published));
 }
+
+#[test]
+fn owner_test_commands_publish_schemas_and_forward_scoped_routes() {
+    let registry = Registry::new(&actions()).unwrap();
+    let test = Uuid::from_u128(42).to_string();
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    for (action, method) in [
+        ("add", "POST"),
+        ("list", "GET"),
+        ("show", "GET"),
+        ("remove", "DELETE"),
+    ] {
+        let name = format!("playbook.source.test.{action}");
+        let spec = registry.get(&name).unwrap();
+        assert!(spec.agent.is_none());
+        let route = spec.owner.unwrap();
+        let schema = params_schema(&route, &BTreeMap::new(), &name);
+        assert!(schema["properties"]["source_id"].is_object());
+        let entry = published["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        assert_eq!(entry["principals"]["owner"]["params_schema"], schema);
+        let mut params = json!({"source_id":"routing"});
+        if matches!(action, "show" | "remove") {
+            params["test_id"] = json!(test);
+        }
+        if action == "add" {
+            params["name"] = json!("A requirement");
+            params["situation"] = json!("Handle the situation");
+            assert!(schema["properties"]["case"].is_object());
+        }
+        let forwarded = spec.forward(&route, &request(params), None).unwrap();
+        assert_eq!(forwarded.method, method);
+        let expected = if matches!(action, "show" | "remove") {
+            format!("/api/playbooks/sources/routing/tests/{test}")
+        } else {
+            "/api/playbooks/sources/routing/tests".into()
+        };
+        assert_eq!(forwarded.uri, expected);
+    }
+}

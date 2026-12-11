@@ -15,6 +15,7 @@ pub mod continuity;
 pub mod deploy;
 pub mod document;
 pub mod http;
+pub mod owner_tests;
 pub mod request;
 pub mod runs;
 pub mod save;

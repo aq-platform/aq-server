@@ -27,9 +27,22 @@ fn default_inspection_description_bytes() -> u64 {
     262_144
 }
 
+fn default_owner_tests() -> u64 {
+    100
+}
+fn default_owner_test_bytes() -> u64 {
+    65_536
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoringLimits {
+    /// Owner tests allowed per source.
+    #[serde(default = "default_owner_tests")]
+    pub owner_tests: u64,
+    /// Encoded bytes of one owner test, including its name and situation.
+    #[serde(default = "default_owner_test_bytes")]
+    pub owner_test_bytes: u64,
     /// How long an agent may work on one source, from submission.
     pub deadline_ms: u64,
     /// How many turns the agent's harness may take.
@@ -60,6 +73,8 @@ pub struct AuthoringLimits {
 impl Default for AuthoringLimits {
     fn default() -> Self {
         Self {
+            owner_tests: default_owner_tests(),
+            owner_test_bytes: default_owner_test_bytes(),
             deadline_ms: 1_800_000,
             max_turns: 200,
             outcome_bytes: 4_194_304,
@@ -77,6 +92,8 @@ impl AuthoringLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
         let fields = [
+            ("owner_tests", self.owner_tests, 1, 100_000),
+            ("owner_test_bytes", self.owner_test_bytes, 1, 4_194_304),
             (
                 "deadline_ms",
                 self.deadline_ms,
