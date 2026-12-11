@@ -1,4 +1,5 @@
 //! Bounded worker transport. Routes convey reports/history, never launch authority.
+use super::super::service_provisioning::{self as provisioning, Report};
 use crate::{AppState, error::AppError, worker_api};
 use aq_phase_terminal_protocol::{self as wire, refresh_v1 as refresh_wire};
 use axum::{
@@ -71,7 +72,7 @@ fn profile(bytes: &[u8]) -> Result<wire::Profile, AppError> {
         .map_err(|_| AppError::BadRequest("invalid phase terminal request".into()))
 }
 macro_rules! endpoint {
-    ($name:ident, $lane:ident, $decode:ident, $receipt:ident, $owner:ident, $method:ident, $($binding:ident).+) => {
+    ($name:ident, $lane:ident, $decode:ident, $receipt:ident, $owner:ident, $method:ident, $report:expr, $($binding:ident).+) => {
         async fn $name(
             State(state): State<AppState>,
             request: Request,
@@ -105,24 +106,34 @@ macro_rules! endpoint {
                 let bytes = to_bytes(request.into_body(), wire::MAX_BYTES)
                     .await
                     .map_err(|_| AppError::PayloadTooLarge("phase terminal body".into()))?;
+                // The optional evidence (task bd9a1c5e) is a sibling of `original`,
+                // outside the frozen envelope; only Started and closure take it.
+                let report: Option<Report> = $report;
+                let (bytes, evidence) = match report {
+                    Some(_) => provisioning::split(&bytes)?,
+                    None => (std::borrow::Cow::Borrowed(&bytes[..]), None),
+                };
                 match profile(&bytes)? {
                     wire::Profile::FrozenV1 => {
                         let q = wire::$decode(&bytes).map_err(|_| {
                             AppError::BadRequest("invalid phase terminal request".into())
                         })?;
                         crate::delegated_permits::runtime::require_binding(&node, &q.$($binding).+)?;
-                        super::$owner::$method(&state, &node, &q)
-                            .await
-                            .map(|r| Json(r).into_response())
+                        let r = super::$owner::$method(&state, &node, &q).await?;
+                        let attempt = q.$($binding).+.attempt_id;
+                        provisioning::record(&state, attempt, report, evidence.as_ref()).await?;
+                        Ok(Json(r).into_response())
                     }
                     wire::Profile::RegistryRefreshV1 => {
                         let q = refresh_wire::$decode(&bytes).map_err(|_| {
                             AppError::BadRequest("invalid phase terminal request".into())
                         })?;
                         crate::delegated_permits::runtime::require_binding(&node, &q.$($binding).+)?;
-                        super::super::phase_refresh_terminal::$owner::$method(&state, &node, &q)
-                            .await
-                            .map(|r| Json(r).into_response())
+                        let r = super::super::phase_refresh_terminal::$owner::$method(&state, &node, &q)
+                            .await?;
+                        let attempt = q.$($binding).+.attempt_id;
+                        provisioning::record(&state, attempt, report, evidence.as_ref()).await?;
+                        Ok(Json(r).into_response())
                     }
                 }
             })
@@ -140,6 +151,7 @@ endpoint!(
     StartedReceipt,
     started,
     record,
+    Some(Report::Started),
     original.binding
 );
 endpoint!(
@@ -149,6 +161,7 @@ endpoint!(
     HistoryReceipt,
     history,
     read,
+    None,
     binding
 );
 endpoint!(
@@ -158,6 +171,7 @@ endpoint!(
     StoppedReceipt,
     stopped,
     record,
+    None,
     original.evidence.binding
 );
 endpoint!(
@@ -167,6 +181,7 @@ endpoint!(
     ClosureReceipt,
     closure,
     record,
+    Some(Report::LaunchClosure),
     original.binding
 );
 

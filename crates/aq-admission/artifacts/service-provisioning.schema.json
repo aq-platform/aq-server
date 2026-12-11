@@ -1,0 +1,79 @@
+{
+  "$comment": "Optional top-level `service_provisioning` member of a document posted to a Started or launch-closure route (for phase-terminal routes, a sibling of `original`). Removed before the frozen request decoder; never covered by the request digest. Absent on requests from workers that predate it. A worker claim, not server verification.",
+  "$defs": {
+    "ServiceEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "description": "Human-readable detail; no control characters.",
+          "maxLength": 512,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "Required when `status` is `unavailable` and absent when `provided`;\nfor example `required_service_unavailable`.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "The requested service, for example `postgres`.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ServiceStatus"
+        },
+        "version": {
+          "description": "The provided service's version, when known.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "service",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ServiceStatus": {
+      "enum": [
+        "provided",
+        "unavailable"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "urn:aq:service-provisioning:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Per requested service, whether the worker provided it.",
+  "properties": {
+    "services": {
+      "items": {
+        "$ref": "#/$defs/ServiceEvidence"
+      },
+      "maxItems": 16,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "services"
+  ],
+  "title": "ServiceProvisioning",
+  "type": "object"
+}

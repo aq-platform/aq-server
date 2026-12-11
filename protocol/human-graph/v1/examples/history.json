@@ -145,7 +145,21 @@
           "actor": "aq.swarm",
           "reason": "hold_expired",
           "predecessor_attempt_id": "00000000-0000-0000-0000-000000000006"
-        }
+        },
+        "service_provisioning": [
+          {
+            "report": "started",
+            "recorded_at_ms": 1767225600000,
+            "services": [
+              {
+                "service": "postgres",
+                "status": "unavailable",
+                "reason": "required_service_unavailable",
+                "detail": "the sandbox runtime has no PostgreSQL service"
+              }
+            ]
+          }
+        ]
       }
     ],
     "attempts_truncated": false
