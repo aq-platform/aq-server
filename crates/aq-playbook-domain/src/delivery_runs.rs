@@ -420,6 +420,7 @@ impl DeliveryRuns<'_> {
                         project,
                         number,
                         origin.task_id,
+                        request["expected_head_sha"].as_str(),
                     )
                     .await?
                 {
@@ -453,8 +454,18 @@ impl DeliveryRuns<'_> {
                         now,
                     )
                     .await?;
+                    // The catalog's merge outcomes have no hold of their
+                    // own; the diagnostic and detail name the real reason.
+                    let detail = (reason == "supervisor_dequeued").then(|| {
+                        format!(
+                            "{}; head {} stays out of the merge queue until a confirmed task.retry requests enqueue",
+                            aq_delivery::pull_request_interventions::DEQUEUE_DETAIL,
+                            request["expected_head_sha"].as_str().unwrap_or("unknown"),
+                        )
+                    });
                     return Ok(Some(Completion {
                         diagnostic: Some(reason),
+                        detail,
                         ..Completion::new("not_mergeable", json!({}))
                     }));
                 }
