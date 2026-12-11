@@ -359,11 +359,19 @@ async fn granted_publication(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     report: Uuid,
 ) -> Result<&'static str> {
-    use aq_delivery::retained_publication::{dispatched, in_flight, lock_publication};
+    use aq_delivery::retained_publication::{
+        dispatched, in_flight_operation, in_flight_reason, lock_publication,
+    };
 
     lock_publication(tx, report).await.map_err(db)?;
-    if in_flight(tx, report, None).await.map_err(db)? {
-        return Err(refused("publication_in_flight"));
+    if let Some(operation) = in_flight_operation(tx, report, None).await.map_err(db)? {
+        let detail = in_flight_reason(tx, operation).await.map_err(db)?;
+        let code = if detail.starts_with(MERGE_IN_FLIGHT) {
+            MERGE_IN_FLIGHT
+        } else {
+            PUBLICATION_IN_FLIGHT
+        };
+        return Err(AppError::ExternalSettlementRefused(code, detail));
     }
     // A grant can retain a task ref without any outbound publication. Respect
     // all known success receipts and treat dispatch with an unknown effect as

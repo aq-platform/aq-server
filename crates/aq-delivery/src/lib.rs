@@ -76,6 +76,8 @@ pub enum DeliveryError {
     Indeterminate,
     #[error("destination_blocked: unresolved publication")]
     DestinationBlocked,
+    #[error("not_a_publication_operation: operation kind {operation_kind}")]
+    NotAPublicationOperation { operation_kind: String },
     #[error("invalid delivery input: {0}")]
     InvalidInput(&'static str),
     #[error("invalid or incompatible aq-git response")]

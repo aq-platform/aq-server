@@ -172,7 +172,11 @@ async fn fences(
         .await
         .map_err(db)?
     {
-        return Err(refused(&format!("{PUBLICATION_IN_FLIGHT}: {operation}")));
+        return Err(refused(
+            &aq_delivery::retained_publication::in_flight_reason(tx, operation)
+                .await
+                .map_err(db)?,
+        ));
     }
     Ok(retired)
 }
