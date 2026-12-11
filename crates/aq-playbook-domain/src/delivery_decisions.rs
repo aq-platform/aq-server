@@ -22,7 +22,10 @@ use std::{sync::Mutex, time::Duration};
 use uuid::Uuid;
 
 mod deliverable;
+mod recorded_merge;
+pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
+pub use recorded_merge::*;
 
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.
@@ -60,6 +63,11 @@ pub trait DeliverySettlement: Send + Sync {
     /// `owner`'s name, with the hold removed, so the playbook completes it.
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
+    }
+    /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
+    /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
+    async fn release_stopped(&self, _owner: Uuid, _cutoff_ms: i64) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
     }
 }
 
@@ -192,7 +200,69 @@ pub async fn settle(
 /// The reason of the return that ends an expired hold.
 pub const HOLD_EXPIRED: &str = "hold_expired";
 
-/// No hold is kept for good. The oldest hold that has lasted `after_ms` ends. If the task's
+/// The latest `decided_at_ms` of a hold that ends at `now_ms`, or `None` when no hold
+/// can end yet. Only time held while this server watches holds (`watched_since_ms`, when
+/// the running server first looked) counts: a restart or deploy never ends a hold at once,
+/// however long ago it was placed (task e3a91f5c).
+pub fn hold_expiry_cutoff(now_ms: i64, after_ms: i64, watched_since_ms: i64) -> Option<i64> {
+    let cutoff = now_ms.saturating_sub(after_ms);
+    (cutoff >= watched_since_ms).then_some(cutoff)
+}
+
+/// When the hold watch of a server starting at `now_ms` began. The previous watch
+/// (`previous`: when it began and when it was last seen) continues if it was seen at
+/// most `gap_ms` ago, a routine restart or deploy; after a longer absence (an
+/// outage), or with no previous watch, a new one begins now.
+pub fn continued_hold_watch(previous: Option<(i64, i64)>, now_ms: i64, gap_ms: i64) -> i64 {
+    match previous {
+        Some((since, seen))
+            if since <= seen && seen <= now_ms && now_ms.saturating_sub(seen) <= gap_ms =>
+        {
+            since
+        }
+        _ => now_ms,
+    }
+}
+
+/// The start of this server's hold watch in `namespace`, from the persisted record
+/// ([`continued_hold_watch`]). Read once when the server first looks for expired holds.
+pub async fn hold_watch_start(
+    pool: &PgPool,
+    namespace: Uuid,
+    now_ms: i64,
+    gap_ms: i64,
+) -> Result<i64> {
+    let previous: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT watching_since_ms,last_seen_ms FROM delivery_hold_watch WHERE namespace_id=$1",
+    )
+    .bind(namespace)
+    .fetch_optional(pool)
+    .await?;
+    Ok(continued_hold_watch(previous, now_ms, gap_ms))
+}
+
+/// Persists that the server watching since `since_ms` was watching at `now_ms`.
+pub async fn record_hold_watch(
+    pool: &PgPool,
+    namespace: Uuid,
+    since_ms: i64,
+    now_ms: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO delivery_hold_watch(namespace_id,watching_since_ms,last_seen_ms) \
+         VALUES($1,$2,$3) ON CONFLICT (namespace_id) DO UPDATE \
+         SET watching_since_ms=EXCLUDED.watching_since_ms,last_seen_ms=EXCLUDED.last_seen_ms",
+    )
+    .bind(namespace)
+    .bind(since_ms)
+    .bind(now_ms.max(since_ms))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// No hold is kept for good. The oldest hold that has lasted `after_ms` while this server
+/// watched it ([`hold_expiry_cutoff`]) ends. If the task's
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
 /// main merged in, told to test again. One per call. A result that can go neither way now
@@ -202,17 +272,23 @@ pub async fn expire_hold(
     pool: &PgPool,
     owner: Uuid,
     now_ms: i64,
-    after_ms: i64,
+    (after_ms, watched_since_ms): (i64, i64),
 ) -> Result<Option<Uuid>> {
+    let Some(cutoff) = hold_expiry_cutoff(now_ms, after_ms, watched_since_ms) else {
+        return Ok(None);
+    };
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND NOT EXISTS(\
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND d.reason IS DISTINCT FROM $2
+           AND d.reason IS DISTINCT FROM $3 AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
     )
-    .bind(now_ms.saturating_sub(after_ms))
+    .bind(cutoff)
+    .bind(OWNER_DRAFT)
+    .bind(ACTORLESS_LINEAGE)
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -239,10 +315,13 @@ pub async fn expire_hold(
         return Ok(Some(task));
     }
     sqlx::query(
-        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'",
+        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
+         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4",
     )
     .bind(result)
     .bind(now_ms)
+    .bind(OWNER_DRAFT)
+    .bind(ACTORLESS_LINEAGE)
     .execute(pool)
     .await?;
     ended.map(|_| None)
@@ -611,6 +690,83 @@ pub async fn record_told(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: i64 = 86_400_000;
+
+    /// Panics if the expiry reaches the settlement: nothing may be returned.
+    struct NoSettlement;
+    #[async_trait::async_trait]
+    impl DeliverySettlement for NoSettlement {
+        async fn complete(&self, _: Uuid) -> Result<Settled> {
+            panic!("completed after a restart")
+        }
+        async fn send_back(&self, _: Uuid, _: &str) -> Result<Settled> {
+            panic!("a held result was sent back after a restart")
+        }
+        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
+            panic!("a held result was looked at after a restart")
+        }
+    }
+
+    // Task e3a91f5c: holds placed more than a day before the 25ca6e63 boot all
+    // expired into automatic retries within minutes of it.
+    #[test]
+    fn a_hold_counts_only_the_time_this_server_has_watched_it() {
+        let boot = 10 * DAY;
+        // Right after a restart, and until a whole interval has passed, no hold ends.
+        for now in [boot, boot + 1, boot + DAY - 1] {
+            assert_eq!(hold_expiry_cutoff(now, DAY, boot), None, "{now}");
+        }
+        // Then holds placed before the restart end with those placed after it.
+        assert_eq!(hold_expiry_cutoff(boot + DAY, DAY, boot), Some(boot));
+        assert_eq!(
+            hold_expiry_cutoff(boot + 3 * DAY, DAY, boot),
+            Some(boot + 2 * DAY)
+        );
+        // A server that has watched for longer ends a hold after the interval, as before.
+        assert_eq!(hold_expiry_cutoff(boot, DAY, 0), Some(boot - DAY));
+    }
+
+    #[test]
+    fn a_short_restart_continues_the_hold_watch_and_an_outage_starts_a_new_one() {
+        const GAP: i64 = 300_000;
+        let (since, seen) = (10 * DAY, 10 * DAY + 900_000);
+        // A deploy a minute after the server was last seen continues its watch.
+        assert_eq!(
+            continued_hold_watch(Some((since, seen)), seen + 60_000, GAP),
+            since
+        );
+        assert_eq!(
+            continued_hold_watch(Some((since, seen)), seen + GAP, GAP),
+            since
+        );
+        // An outage longer than the gap, or no previous watch, starts a new one.
+        let back = seen + GAP + 1;
+        assert_eq!(continued_hold_watch(Some((since, seen)), back, GAP), back);
+        assert_eq!(continued_hold_watch(None, back, GAP), back);
+        // A record from the future (a clock that went back) is not trusted.
+        assert_eq!(
+            continued_hold_watch(Some((since, seen)), seen - 1, GAP),
+            seen - 1
+        );
+        // The continued watch ends a hold once the whole interval has been watched.
+        let resumed = continued_hold_watch(Some((since, seen)), seen + 60_000, GAP);
+        assert_eq!(hold_expiry_cutoff(since + DAY - 1, DAY, resumed), None);
+        assert_eq!(hold_expiry_cutoff(since + DAY, DAY, resumed), Some(since));
+    }
+
+    #[tokio::test]
+    async fn no_held_task_is_returned_to_an_agent_across_a_restart() {
+        // No database is reached: the pool is never connected.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://aq@127.0.0.1:1/none")
+            .unwrap();
+        let boot = 10 * DAY;
+        for now in [boot, boot + DAY - 1] {
+            let ended = expire_hold(&NoSettlement, &pool, Uuid::nil(), now, (DAY, boot)).await;
+            assert_eq!(ended.unwrap(), None);
+        }
+    }
 
     #[test]
     fn delivery_notice_preserves_context_evidence_and_retry_guidance() {

@@ -45,7 +45,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "vendor/worker-candidate.json"
 ENGINE = "crates/aq-observation-engine/"
-HARNESSES = ("claude", "codex")
+PROVIDERS = {"claude": "anthropic", "codex": "openai"}
+HARNESSES = tuple(PROVIDERS)
 # Bounds: these are deploy inputs, not data to stream.
 MAX_ARCHIVE = 128 << 20
 MAX_MEMBER = 1 << 20
@@ -175,9 +176,10 @@ def catalog(config_path):
 
 
 def source_for(sources, harness):
-    found = [s for s in sources if s.get("harness") == harness]
+    provider = PROVIDERS[harness]
+    found = [s for s in sources if (s.get("provider"), s.get("harness")) == (provider, harness)]
     if len(found) > 1:
-        raise ValueError(f"the catalog has {len(found)} sources for harness {harness}; the server takes one per provider")
+        raise ValueError(f"the catalog has {len(found)} sources for {provider}/{harness}")
     return found[0] if found else None
 
 
@@ -211,7 +213,7 @@ def check(args):
             "status": status,
             "worker_parser": as_ref(worker),
             "catalog_parsers": [as_ref(p) for p, _ in listed],
-            "provider": source.get("provider") if source else None,
+            "provider": PROVIDERS[harness],
             "selected_cli_versions": sorted(selected.get(harness, ())),
         }
         if status == "parser_drift":
@@ -219,6 +221,8 @@ def check(args):
                                     "events, no usage, stall detection blind")
             if same_name:
                 entry["drift"] = f"same parser id and version, different digest ({worker[2][:16]} vs {same_name[0][2][:16]})"
+        if status == "no_source":
+            entry["consequence"] = "the offer carries no observation source for this provider and harness"
         report["harnesses"][harness] = entry
         print(f"{harness}: {status} (worker {worker[0]} {worker[2][:16]})", file=sys.stderr)
     print(json.dumps(report, indent=2))
@@ -317,6 +321,25 @@ def toml_parsers(parsers):
     return "parsers = [" + ", ".join(items) + "]"
 
 
+def toml_source(harness, parsers):
+    provider = PROVIDERS[harness]
+
+    def named(kind):
+        name = f"aq.accounting.{kind}/{provider}-{harness}"
+        return toml_ref((name, "1", sha256(f"{name}/v1".encode())))
+
+    cache_read = "true" if harness == "codex" else "false"
+    return "\n".join([
+        "[[intelligence.accounting.sources]]",
+        f'provider = "{provider}"',
+        f'harness = "{harness}"',
+        f'reference = {named("source")}',
+        f'layout = {{ policy = {named("layout")}, input_includes_cache_read = {cache_read}, '
+        'input_includes_cache_write = false, output_includes_reasoning = true }',
+        toml_parsers(parsers),
+    ])
+
+
 def authorize(args):
     rel = release(args.manifest)
     sources, selected = catalog(args.config)
@@ -325,32 +348,32 @@ def authorize(args):
     harness = qualify(record, rel, selected, Path(args.qualification).resolve().parent)
     worker = rel["parsers"][harness]["parser"]
     source = source_for(sources, harness)
-    if source is None:
-        raise Refused(f"the catalog has no {harness} source; add one first (vault.production.example/config.toml)")
     status, _ = compare(worker, source)
     if status == "authorized":
         print(json.dumps({"harness": harness, "status": "authorized", "change": None}, indent=2))
         return 0
     if status == "category_claim":
         raise Refused("the catalog lists the parser with another category claim; fix that entry by hand")
-    before = source["parsers"]
+    before = source["parsers"] if source else []
     # Same priority as the legacy entries: a replay parsed by either parser
     # yields identical facts, which the ledger deduplicates instead of recounting.
-    priority = max(p["priority"] for p in before)
+    priority = max((p["priority"] for p in before), default=1)
     after = before + [{"parser": as_ref(worker), "category_claim": as_ref(worker), "priority": priority}]
+    previous = toml_parsers(before) if source else ""
+    replacement = toml_parsers(after) if source else toml_source(harness, after)
     change = {
         "harness": harness,
-        "provider": source["provider"],
+        "provider": PROVIDERS[harness],
         "status": "qualified; apply, restart, then verify-fresh",
-        "change_id": sha256(json.dumps([toml_parsers(before), toml_parsers(after), sha256(record_bytes)]).encode()),
+        "change_id": sha256(json.dumps([previous, replacement, sha256(record_bytes)]).encode()),
         "worker_source_revision": rel["source_revision"],
         "qualification_sha256": sha256(record_bytes),
         "selected_cli_version": record["cli"]["version"],
         "kept_parsers": [as_ref(ref(p["parser"])) for p in before],
         "added_parser": as_ref(worker),
-        "before": toml_parsers(before),
-        "after": toml_parsers(after),
-        "rollback": toml_parsers(before),
+        "before": previous,
+        "after": replacement,
+        "rollback": previous,
     }
     print(json.dumps(change, indent=2))
     return 0

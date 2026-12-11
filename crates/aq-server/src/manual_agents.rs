@@ -53,7 +53,9 @@ pub(super) fn service(state: &AppState) -> Service {
 }
 
 pub(super) fn supervisor_controls(state: &AppState) -> axum::Router<AppState> {
-    aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner).routes()
+    aq_supervisor_control::Service::new(state.store.pool.clone(), service(state).owner)
+        .with_list_pool(state.store.report_pool.clone())
+        .routes()
 }
 
 pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Router<AppState>) {
@@ -116,10 +118,12 @@ pub(super) fn supervisor_terminals(state: &AppState) -> (Router<AppState>, Route
 }
 
 pub(super) fn supervisor_nests(state: &AppState, owner: Option<Router>) -> Router<AppState> {
-    let settings = crate::routing::settings_routes()
-        .merge(crate::role_settings::admin_routes())
-        .merge(internal_work::admin_routes())
-        .merge(crate::playbook_authoring::admin_routes());
+    let settings = (!cfg!(feature = "supervisor_full_access")).then(|| {
+        crate::routing::settings_routes()
+            .merge(crate::role_settings::admin_routes())
+            .merge(internal_work::admin_routes())
+            .merge(crate::playbook_authoring::admin_routes())
+    });
     let human = crate::results_feedback::with_feed(Router::new())
         .merge(crate::agent_access::human::routes(state))
         .merge(crate::execution::api::inspection());

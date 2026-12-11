@@ -1,4 +1,8 @@
 //! S1: real command and listener routes over the role store and journal.
+mod controls;
+mod credentials;
+mod stores;
+mod values;
 use crate::common::supervisor::supervisor_token;
 use aq_server::{AppState, config::Config, identity::verifier_from_config, test_support::TestDb};
 use axum::{
@@ -29,6 +33,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_config(|_| {}).await
+    }
+
+    async fn with_config(configure: impl FnOnce(&mut Config)) -> Self {
         let db = TestDb::create().await;
         let store = db.store().await;
         let pool = db.pool().await;
@@ -39,7 +47,7 @@ impl Fixture {
             .unwrap()
             .unwrap()
             .id;
-        let config: Config = toml::from_str(
+        let mut config: Config = toml::from_str(
             r#"
 format_version=1
 environment="development"
@@ -56,6 +64,7 @@ enabled=true
 "#,
         )
         .unwrap();
+        configure(&mut config);
         let state = AppState {
             internal_work: Default::default(),
             identity: verifier_from_config(&config.auth, reqwest::Client::new()),

@@ -140,6 +140,26 @@ impl DeliveryOps for ServerDelivery {
         if self.external_merge(tx, origin).await?.is_some() {
             return Ok(delivery_runs::MergeReadiness::AlreadyDelivered);
         }
+        let binding = crate::project_bindings::current(&self.state, origin.project_id)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .binding;
+        let runtime = self.state.agent_access.as_ref().ok_or(Error::Unknown)?;
+        let revision = aq_admission::TaskRevision {
+            workspace_id: binding.graph_workspace_id,
+            task_id: origin.task_id,
+            version: u64::try_from(origin.version).map_err(|_| Error::Unknown)?,
+            content_revision: 1,
+        };
+        let readiness = runtime
+            .scheduling_readiness(&revision)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if readiness.unsatisfied_count() > 0 {
+            return Ok(delivery_runs::MergeReadiness::Held(
+                "task_dependencies_unmet",
+            ));
+        }
         if !workspaces::has_scope(
             &self.state,
             tx,

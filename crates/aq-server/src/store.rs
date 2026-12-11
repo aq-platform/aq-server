@@ -319,12 +319,16 @@ pub struct Store {
     pub(crate) fixture_profile: Option<u32>,
     pub(crate) pool: PgPool,
     control_pool: PgPool,
+    pub(crate) offer_export_owners: std::sync::Arc<tokio::sync::Semaphore>,
     renewal_pool: PgPool,
     presence_pool: PgPool,
+    pub(crate) report_pool: PgPool,
     pub(crate) notification_pool: PgPool,
     pub(crate) observation_pool: PgPool,
+    observation_read_pool: PgPool,
     terminal_pool: PgPool,
     terminal_data_pool: PgPool,
+    terminal_upload_pool: PgPool,
     pub(crate) admission: std::sync::Arc<crate::admission::Admission>,
     pub(crate) verified_profiled_facts:
         std::sync::Arc<std::sync::Mutex<crate::execution::authority::cache::VerifiedCache>>,
@@ -399,6 +403,16 @@ impl Store {
     pub fn terminal_data_pool_for_testing(&self) -> PgPool {
         self.terminal_data_pool.clone()
     }
+    pub(crate) fn terminal_upload_view(&self) -> Self {
+        Self {
+            pool: self.terminal_upload_pool.clone(),
+            ..self.clone()
+        }
+    }
+    #[cfg(feature = "test-support")]
+    pub fn admission_for_testing(&self) -> std::sync::Arc<crate::admission::Admission> {
+        self.admission.clone()
+    }
     pub(crate) fn terminal_view(&self) -> Self {
         Self {
             pool: self.terminal_pool.clone(),
@@ -409,6 +423,28 @@ impl Store {
     pub(crate) fn observation_view(&self) -> Self {
         Self {
             pool: self.observation_pool.clone(),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn report_view(&self) -> Self {
+        Self {
+            pool: self.report_pool.clone(),
+            ..self.clone()
+        }
+    }
+    #[cfg(feature = "test-support")]
+    pub async fn hold_report_connections_for_testing(
+        &self,
+    ) -> Vec<sqlx::pool::PoolConnection<Postgres>> {
+        let mut held = Vec::new();
+        for _ in 0..self.report_pool.options().get_max_connections() {
+            held.push(self.report_pool.acquire().await.unwrap());
+        }
+        held
+    }
+    pub(crate) fn observation_read_view(&self) -> Self {
+        Self {
+            pool: self.observation_read_pool.clone(),
             ..self.clone()
         }
     }
@@ -478,10 +514,13 @@ impl Store {
         self.control_pool.close().await;
         self.renewal_pool.close().await;
         self.presence_pool.close().await;
+        self.report_pool.close().await;
         self.notification_pool.close().await;
         self.observation_pool.close().await;
+        self.observation_read_pool.close().await;
         self.terminal_pool.close().await;
         self.terminal_data_pool.close().await;
+        self.terminal_upload_pool.close().await;
     }
 
     pub async fn connect(database_url: &str) -> Result<Store> {
@@ -548,12 +587,26 @@ impl Store {
         let renewal_pool = timed(&pool, renewals as u32, reserved(), name);
         let name = Some("aq-material-presence");
         let presence_pool = timed(&pool, presences as u32, reserved(), name);
+        let report_pool = timed(
+            &pool,
+            aq_machine_control::connections::REPORT_POOL,
+            Waits::of(ms(1000), "2s", "250ms", "2s"),
+            Some("aq-background-reports"),
+        );
         let notification_pool = timed(&pool, 4, Waits::of(ms(2000), "3s", "2s", "0"), None);
-        let observation_pool = timed(&pool, 4, Waits::of(ms(2000), "3s", "2s", "0"), None);
+        let observation = || Waits::of(ms(2000), "3s", "2s", "0");
+        let observation_pool = timed(&pool, 4, observation(), Some("aq-observation"));
+        let observation_read_pool = timed(&pool, 4, observation(), Some("aq-observation-read"));
         let terminal = || Waits::of(ms(1000), "750ms", "100ms", "2s");
         let terminal_pool = timed(&pool, 4, terminal(), Some("aq-terminal"));
-        // Human tail/info/output reads and worker uploads (QA N-01: 2 was too few).
+        // Human tail/info/output reads use separate connections from upload ingress.
         let terminal_data_pool = timed(&pool, 4, terminal(), Some("aq-terminal-data"));
+        let terminal_upload_pool = timed(
+            &pool,
+            crate::admission::TERMINAL_UPLOAD_LIMIT,
+            terminal(),
+            Some("aq-terminal-upload"),
+        );
         Ok(Store {
             scheduling_diagnostics: None,
             inventory_diagnostics: Default::default(),
@@ -564,10 +617,19 @@ impl Store {
             fixture_profile: None,
             terminal_pool,
             terminal_data_pool,
+            terminal_upload_pool,
             observation_pool,
+            observation_read_pool,
             notification_pool,
+            report_pool,
             pool,
             control_pool,
+            // Each export owner holds one control connection while its assembler
+            // uses other connections for reads and publication.
+            offer_export_owners: tokio::sync::Semaphore::new(
+                (limits.control_connections / 2).max(1),
+            )
+            .into(),
             renewal_pool,
             presence_pool,
             admission: crate::admission::Admission::new(&aq_machine_control::limits::current())

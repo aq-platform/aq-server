@@ -86,6 +86,7 @@ pub enum MergeReadiness {
     Proceed,
     PendingEvidence,
     AlreadyDelivered,
+    Held(&'static str),
 }
 
 /// What the delivery commands need of the server besides the recorded results.
@@ -393,6 +394,13 @@ impl DeliveryRuns<'_> {
             else {
                 return Ok(Some(stale_completion(command)));
             };
+            // Task a013e310: a merge whose recorded merge already settled its
+            // result has nothing left to do, whatever its cleanup still waits on.
+            if command == "pull_request.merge"
+                && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+            {
+                return Ok(Some(Completion::new("merged", json!({}))));
+            }
             // The workspace port loads retained owner facts under the common
             // node→attempt lock order. Fence below before exposing any answer.
             let replay = if matches!(
@@ -406,7 +414,20 @@ impl DeliveryRuns<'_> {
                 None
             };
             let merge = if command == "pull_request.merge" {
-                self.operations.merge_readiness(db, &origin).await?
+                if let Some(number) = request["pull_request"].as_u64()
+                    && aq_delivery::pull_request_interventions::enqueue_blocked(
+                        db,
+                        project,
+                        number,
+                        origin.task_id,
+                        request["expected_head_sha"].as_str(),
+                    )
+                    .await?
+                {
+                    MergeReadiness::Held("supervisor_dequeued")
+                } else {
+                    self.operations.merge_readiness(db, &origin).await?
+                }
             } else {
                 MergeReadiness::Proceed
             };
@@ -419,6 +440,35 @@ impl DeliveryRuns<'_> {
             match merge {
                 MergeReadiness::Proceed => {}
                 MergeReadiness::PendingEvidence => return Ok(None),
+                MergeReadiness::Held(reason) => {
+                    delivery_decisions::record(
+                        db,
+                        &delivery_decisions::Decision {
+                            task: origin.task_id,
+                            result: origin.result_id,
+                            decision: "held",
+                            reason: Some(reason),
+                            detail: None,
+                            update_from_main: None,
+                        },
+                        now,
+                    )
+                    .await?;
+                    // The catalog's merge outcomes have no hold of their
+                    // own; the diagnostic and detail name the real reason.
+                    let detail = (reason == "supervisor_dequeued").then(|| {
+                        format!(
+                            "{}; head {} stays out of the merge queue until a confirmed task.retry requests enqueue",
+                            aq_delivery::pull_request_interventions::DEQUEUE_DETAIL,
+                            request["expected_head_sha"].as_str().unwrap_or("unknown"),
+                        )
+                    });
+                    return Ok(Some(Completion {
+                        diagnostic: Some(reason),
+                        detail,
+                        ..Completion::new("not_mergeable", json!({}))
+                    }));
+                }
                 MergeReadiness::AlreadyDelivered => {
                     return Ok(Some(Completion::new("merged", json!({}))));
                 }

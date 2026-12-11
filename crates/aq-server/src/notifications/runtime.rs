@@ -56,21 +56,28 @@ impl Dispatch {
     }
 }
 
-fn sample(state: &AppState, service: &Service, sampling: &mut Option<JoinHandle<()>>) {
+fn sample(state: &AppState, sampling: &mut Option<JoinHandle<()>>) {
     if sampling.as_ref().is_some_and(|h| !h.is_finished()) {
         return;
     }
-    let pool = service.pool.clone();
+    let pool = state.store.report_pool.clone();
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0);
     *sampling = Some(tokio::spawn(async move {
+        let started = Instant::now();
         let root = std::path::Path::new(crate::node_storage::CENTRAL_ROOT);
         let sampled = tokio::time::timeout(
             TIMEOUT,
             crate::node_storage::sample_central(&pool, root, now),
         )
         .await;
-        if !matches!(sampled, Ok(Ok(_))) {
-            tracing::warn!("central storage sample deferred");
+        let failed = !matches!(sampled, Ok(Ok(_)));
+        if failed || started.elapsed().as_millis() >= 250 {
+            tracing::warn!(
+                job = "central_storage",
+                elapsed_ms = started.elapsed().as_millis(),
+                failed,
+                "central storage sample slow or deferred"
+            );
         }
     }));
 }
@@ -168,7 +175,7 @@ pub async fn run(
         tokio::select! {
             _=shutdown_requested(&mut shutdown)=>break,
             _=dispatch_tick.tick()=>dispatch.tick(&state),
-            _=central.tick()=>sample(&state,&service,&mut sampling),
+            _=central.tick()=>sample(&state,&mut sampling),
             _=flush.tick()=>maintenance.tick(&state,&mut warnings).await,
             Some(result)=dispatch.work.join_next(),if !dispatch.work.is_empty()=>{
                 if fenced(result, &mut warnings) { break; }

@@ -11,6 +11,7 @@ pub mod resolve;
 pub mod runs;
 pub mod service;
 pub mod settings;
+pub mod settings_backend;
 pub mod store;
 pub mod validate;
 

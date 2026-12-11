@@ -117,6 +117,7 @@ async fn project_body(
     // data directly to the project.
     if !reads_own_project(project, method, uri.path())
         && !project_result_delivery(method, uri.path())
+        && !workspace_withdrawal(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
@@ -130,6 +131,23 @@ async fn project_body(
         }
     }
     Ok(body)
+}
+
+fn workspace_withdrawal(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            [
+                "",
+                "api",
+                "projects",
+                _,
+                "tasks",
+                _,
+                "workspace",
+                "withdraw"
+            ]
+        )
 }
 
 fn project_result_delivery(method: &Method, path: &str) -> bool {
@@ -314,6 +332,15 @@ mod tests {
     const Q: Uuid = Uuid::from_u128(2);
 
     #[test]
+    fn workspace_withdrawal_is_scoped_to_its_home_project() {
+        let path = format!("/api/projects/{P}/tasks/{Q}/workspace/withdraw");
+        assert!(super::workspace_withdrawal(&Method::POST, &path));
+        assert!(!super::workspace_withdrawal(&Method::GET, &path));
+        assert!(names_only(P, &Method::POST, &path, None));
+        assert!(!names_only(Q, &Method::POST, &path, None));
+    }
+
+    #[test]
     fn names_only_accepts_the_own_project_path() {
         let path = format!("/api/human/projects/{P}/tasks");
         assert!(names_only(P, &Method::GET, &path, None));
@@ -441,6 +468,21 @@ mod tests {
         ));
         let show = format!("/api/owner-escalations/{Q}/revisions/1");
         assert!(!names_only(P, &Method::GET, &show, None));
+    }
+
+    /// `question.ask` for a supervisor names the project in its path, so a
+    /// project supervisor asks the owner about its own project only.
+    #[test]
+    fn project_supervisors_ask_the_owner_only_about_their_own_project() {
+        let path = |p| format!("/api/projects/{p}/owner-questions");
+        assert!(names_only(P, &Method::POST, &path(P), None));
+        assert!(!names_only(P, &Method::POST, &path(Q), None));
+        assert!(!names_only(
+            P,
+            &Method::POST,
+            "/api/projects/not-a-uuid/owner-questions",
+            None
+        ));
     }
 
     /// `attempt.settle_closed_launch` names its project in the path; the owner handler then

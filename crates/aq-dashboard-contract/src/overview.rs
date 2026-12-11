@@ -64,6 +64,7 @@ pub fn attention(
         since: detail.since,
         action: None,
         dismissible: false,
+        question: None,
     }
 }
 
@@ -71,10 +72,10 @@ pub struct OverviewSources {
     pub attempts: Contribution,
     pub ready: Contribution,
     pub reviews: Contribution,
+    pub questions: Contribution,
     pub results: Contribution,
     pub settlements: Contribution,
     pub operations: Contribution,
-    pub internal: Contribution,
 }
 impl Contribution {
     fn in_motion(
@@ -108,10 +109,10 @@ impl OverviewSources {
             &self.attempts,
             &self.ready,
             &self.reviews,
+            &self.questions,
             &self.results,
             &self.settlements,
             &self.operations,
-            &self.internal,
         ]
         .into_iter()
         .flat_map(|c| &c.attention)
@@ -126,10 +127,10 @@ impl OverviewSources {
             &mut self.attempts,
             &mut self.ready,
             &mut self.reviews,
+            &mut self.questions,
             &mut self.results,
             &mut self.settlements,
             &mut self.operations,
-            &mut self.internal,
         ] {
             c.attention
                 .retain(|a| !(cleared.contains(&a.id) && crate::attention::dismissible(&a.id)));
@@ -144,10 +145,10 @@ impl OverviewSources {
             attempts,
             ready,
             reviews,
+            questions,
             results,
             settlements,
             operations,
-            internal,
         } = self;
         let counts = Counts {
             running: attempts.running.clone().unwrap_or_else(Total::unknown),
@@ -165,25 +166,25 @@ impl OverviewSources {
             attention: vec![],
             in_motion,
             recent_outcomes: vec![],
-            sources: vec![
-                unavailable("questions", "question_owner_not_mounted"),
-                unavailable("blocked_tasks", "blocked_task_owner_not_mounted"),
-            ],
+            sources: vec![],
         };
         let decisions = reviews.needs_you.is_some();
         for c in [
             attempts,
             ready,
             reviews,
+            questions,
             results,
             settlements,
             operations,
-            internal,
         ] {
             data.sources.extend(c.sources);
             data.attention.extend(c.attention);
             data.recent_outcomes.extend(c.outcomes);
         }
+        // Owner decision 2026-12-09: the list holds what the owner answers.
+        // Failures and uncertain records stay on their own reads.
+        data.attention.retain(|item| item.kind.listed());
         for item in &mut data.attention {
             item.dismissible = crate::attention::dismissible(&item.id);
         }
@@ -191,8 +192,8 @@ impl OverviewSources {
             data.sources
                 .push(unavailable("projects", "project_sample_truncated"));
         }
-        // SO-07: "need you" counts the attention list it heads, not only decisions
-        // (the decision count stays the `reviews` source total). Unknown while the
+        // SO-07: "need you" counts the attention list it heads: decisions and open
+        // questions (the decision count alone stays the `reviews` source total). Unknown while the
         // decision owner is; estimated while any source is partial or unknown.
         if decisions {
             let complete = data

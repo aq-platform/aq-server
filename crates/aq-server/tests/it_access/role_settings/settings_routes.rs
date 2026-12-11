@@ -211,7 +211,8 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         "decision_repeat_ms": 120000, "longest_check_wait_ms": 3600000,
         "git_transfer_timeout_ms": 600000, "max_push_bytes": 268435456,
         "require_landed_results": true, "check_log_bytes": 16384,
-        "hold_followup_interval_ms": 86400000, "longest_merge_queue_wait_ms": 14400000,
+        "hold_followup_interval_ms": 86400000, "hold_watch_restart_gap_ms": 300000,
+        "longest_merge_queue_wait_ms": 14400000,
         "github_poll_interval_ms": 30000, "publication_refusal_limit": 5,
         "pr_head_owner_id": null});
     let (status, body) = f.owner().get(PATH).await;
@@ -323,6 +324,7 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
             "require_landed_results",
             "check_log_bytes",
             "hold_followup_interval_ms",
+            "hold_watch_restart_gap_ms",
             "longest_merge_queue_wait_ms",
             "github_poll_interval_ms",
             "publication_refusal_limit",

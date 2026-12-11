@@ -175,6 +175,8 @@ async fn a_task_past_its_policy_max_attempts_is_held_visibly_once_and_other_work
         .unwrap_or_else(|| panic!("{readiness}"));
     assert_eq!(reason["hold_reason"], "lineage_retry_budget_exhausted");
     assert_eq!(reason["attempt_id"], serde_json::json!(predecessor));
+    assert_eq!(readiness["recovery"]["owner"], "project_supervisor");
+    assert_eq!(readiness["recovery"]["action"], "inspect_retry_exhaustion");
     let project = c.env.lineage.project_id;
     assert_eq!(
         swarm(&c).await,
@@ -211,6 +213,140 @@ async fn a_task_past_its_policy_max_attempts_is_held_visibly_once_and_other_work
         0,
         "the view agrees once it is open again"
     );
+}
+
+#[tokio::test]
+async fn uncertain_effects_receive_due_recovery_without_restarting_the_worker() {
+    use aq_server::profiled_execution::{expiry::check_attempt_recovery, replacement};
+    use serde_json::json;
+    use std::sync::{Arc, atomic::AtomicI64};
+
+    let mut c = setup().await;
+    super::node_slots::register(&c, 2, None).await;
+    let offer = super::node_slots::offered(&c, 1).await;
+    let attempt = offer.offered.offer.binding.attempt_id;
+    let task = c.env.lineage.task_id;
+    native_offer::fail(&c, attempt).await;
+    let clock = Arc::new(AtomicI64::new((c.env.env.state.clock)().timestamp_millis()));
+    c.env.env.state.clock = {
+        let clock = clock.clone();
+        Arc::new(move || {
+            chrono::DateTime::from_timestamp_millis(clock.load(Ordering::SeqCst)).unwrap()
+        })
+    };
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    let project_revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM project_execution_bindings WHERE project_id=$1")
+            .bind(c.env.lineage.project_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (guardian_id, launch_id, reservation_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let set_effects = |effects: Value| async move {
+        // Seed the stopped attempt owner's evidence at the replacement boundary.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE profiled_authority_hot
+                 SET state=jsonb_set(jsonb_set(state,'{effects}',$2),'{owner}',$3),
+                     record_revision=record_revision+1 WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .bind(effects)
+        .bind(json!({"guardian_id":guardian_id,"launch_id":launch_id,"reservation_id":reservation_id}))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    set_effects(json!({"kind":"unknown"})).await;
+    let assessment = || {
+        replacement::assess_task_for_revision(
+            state,
+            task,
+            clock.load(Ordering::SeqCst) as u64,
+            project_revision as u64,
+        )
+    };
+    let attempts = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let notices = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mailbox_operations
+            WHERE response->>'contract'='internal-work-supervisor-notice-1'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+
+    c.mode.store(7, Ordering::SeqCst);
+    let independent = super::node_slots::offered(&c, 2).await;
+    assert_eq!(
+        independent.offered.offer.manifest.bindings.task_id,
+        c.second_task
+    );
+    assert_eq!(attempts().await, 1);
+    check_attempt_recovery(state).await.unwrap();
+    let readiness = work(&c, task).await;
+    assert_eq!(readiness["state"], "held");
+    assert_eq!(readiness["recovery"]["owner"], "aq_worker");
+    assert_eq!(readiness["recovery"]["action"], "reconcile_worker_effects");
+    assert!(readiness["recovery"].get("owner_decision").is_none());
+    assert_eq!(notices().await, 1);
+    let first_due = chrono::DateTime::parse_from_rfc3339(
+        readiness["recovery"]["next_check_at"].as_str().unwrap(),
+    )
+    .unwrap()
+    .timestamp_millis();
+    assert!(first_due > clock.load(Ordering::SeqCst));
+    for at in [first_due - 1, first_due, first_due] {
+        clock.store(at, Ordering::SeqCst);
+        check_attempt_recovery(state).await.unwrap();
+        assert_eq!(
+            assessment().await.unwrap().blocked(),
+            Some("replacement_effects_unreconciled")
+        );
+        assert!(holds_claim(&c, attempt).await);
+        assert_eq!(attempts().await, 1);
+        assert_eq!(notices().await, 1);
+    }
+    let (checked, next): (i64, i64) = sqlx::query_as(
+        "SELECT last_checked_at_ms,next_check_at_ms FROM task_attempt_recovery WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(checked, first_due, "the fake clock made the inspection due");
+    assert!(next > first_due);
+
+    // The existing receipt gate is the only way this effect becomes quiescent.
+    let receipt = crate::common::profiled::artifact(
+        &format!("aq.replacement-effects/{attempt}"),
+        &serde_json::to_vec(&(task, project_revision, &offer.offered.offer.binding)).unwrap(),
+    );
+    set_effects(json!({"kind":"quiescent","receipt":receipt})).await;
+    clock.store(next, Ordering::SeqCst);
+    check_attempt_recovery(state).await.unwrap();
+    let replacement = assessment().await.unwrap();
+    let replacement = replacement
+        .replacement()
+        .expect("verified effects permit replacement");
+    assert_eq!(replacement.effect_reconciliation_receipt, receipt);
+    assert_eq!(replacement.predecessor, attempt);
+    assert!(holds_claim(&c, attempt).await);
+    assert!(work(&c, task).await.get("recovery").is_none());
+    assert_eq!(attempts().await, 1);
 }
 
 /// Spec 0014 §5.5 (step 3a): a task whose effective role is disabled gets no

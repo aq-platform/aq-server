@@ -27,7 +27,13 @@ fn canonical(value: &impl serde::Serialize) -> Result<Vec<u8>, AppError> {
 /// Production attempt path (H2): best-effort enrollment of the attempt's trusted
 /// catalog observation source once the attempt has started. A failure here
 /// never fails `started`; the batch route retries enrollment before ingest.
-async fn enroll_observation_source(state: &AppState, attempt: uuid::Uuid, node: uuid::Uuid) {
+/// Both Started routes call it: this legacy one and the phase route
+/// (`phase_terminal::started`) that accepted-preparation launches report to.
+pub(crate) async fn enroll_observation_source(
+    state: &AppState,
+    attempt: uuid::Uuid,
+    node: uuid::Uuid,
+) {
     if let Err(error) =
         crate::observations::catalog::register_attempt(state, attempt, Some(node)).await
     {

@@ -35,6 +35,7 @@ const RESOLVED_KEPT: usize = 64;
 pub enum Stage {
     Attempt,
     Publication,
+    Merge,
     Ci,
     Deployment,
 }
@@ -159,6 +160,12 @@ pub struct Observation {
     /// still open. Their waiting tasks cannot be expected to be picked up.
     #[serde(default)]
     pub unsettled: BTreeSet<Uuid>,
+    /// Cause tasks of retained findings that Graph reports completed or
+    /// canceled (or retired or deleted). A resolved finding of such a task
+    /// is never reopened for recovery: whatever its retained result still
+    /// shows, for example a delivery ancestry refusal, cannot stall it.
+    #[serde(default)]
+    pub terminal: BTreeSet<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +307,11 @@ pub struct Finding {
     /// repeat of the same (cause, waiting task) is not mailed again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reported_late: BTreeSet<Uuid>,
+    /// The current resolution was already announced. Re-checking the
+    /// waiting tasks of a resolved finding does not announce it again; only
+    /// a reopened recovery starts a new resolution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolution_notified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,6 +632,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         notices: 0,
         escalations: 0,
         reported_late: BTreeSet::new(),
+        resolution_notified: false,
     }
 }
 
@@ -636,6 +649,15 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
     for g in &groups {
         let id = finding_id(g.root);
         roots.insert(id);
+        if obs.terminal.contains(&g.root.task)
+            && ledger
+                .findings
+                .get(&id)
+                .is_some_and(|f| matches!(f.status, Status::Resolved { .. }))
+        {
+            // The task is completed or canceled: its finding stays resolved.
+            continue;
+        }
         let fresh = !ledger.findings.contains_key(&id);
         let f = ledger
             .findings
@@ -664,6 +686,7 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             // The cause is overdue again: recovery resumes from what failed.
             f.status = Status::Recovering;
             f.next_check_ms = now;
+            f.resolution_notified = false;
         }
         if fresh {
             opened.push(id);
@@ -848,6 +871,10 @@ fn recover(
                         path_actor(*actor)
                     )
                 }
+                Missing::Decision { .. } if t.stage == Stage::Merge => format!(
+                    "inspect the merge queue and required checks: {}; follow delivery's merge outcome before retrying",
+                    t.evidence.join("; ")
+                ),
                 Missing::Decision { failed } => format!(
                     "owner: decide how task {} proceeds; failed mechanisms: {}",
                     t.task,
@@ -924,7 +951,10 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
     if f.affected.is_empty() {
         f.status = Status::Resolved { at_ms: now };
         f.next_action = "none: no waiting task is ready and unplaced".into();
-        notify(f, f.owner, "resolved", out);
+        if !f.resolution_notified {
+            f.resolution_notified = true;
+            notify(f, f.owner, "resolved", out);
+        }
         return;
     }
     if obs.unsettled.contains(&f.cause.task) {

@@ -1,4 +1,4 @@
-//! Bounded independent cleanup of unowned pending staging reservations.
+//! Bounded independent cleanup of unowned staging reservations.
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{Json, Router, extract::State, routing::post};
 use serde::Deserialize;
@@ -77,6 +77,29 @@ pub async fn own_offer(
             .await
             .map_err(crate::error::db)?;
     }
+}
+
+/// Settle a failed assembly before letting any retry or reaper take ownership.
+pub(in crate::profiled_execution) async fn release_offer(
+    state: &AppState,
+    mut owner: Transaction<'static, Postgres>,
+    operation: Uuid,
+    project: Uuid,
+) -> Result<(), AppError> {
+    use crate::error::db;
+    use aq_history_caps::source_exports as storage;
+    storage::set_timeouts(&mut owner).await.map_err(db)?;
+    storage::lock_staging(&mut owner).await.map_err(db)?;
+    storage::orphans::release_owned(
+        &mut owner,
+        operation,
+        project,
+        (state.clock)().timestamp_millis(),
+        "offer_assembly",
+    )
+    .await
+    .map_err(db)?;
+    owner.commit().await.map_err(db)
 }
 
 /// Dry run and release use the same current eligibility predicate and locks.

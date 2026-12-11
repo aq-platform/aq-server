@@ -111,7 +111,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         no_write()
     }
@@ -638,3 +638,5 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
 
 #[path = "external_merge/renumbered.rs"]
 mod renumbered;
+#[path = "external_merge/stuck_merge.rs"]
+mod stuck_merge;

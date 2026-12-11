@@ -23,6 +23,8 @@ pub enum State {
     /// No observation arrived within the grace window: the session cannot be
     /// judged, which the ladder treats as a monitoring incident, not a stall.
     Stale,
+    /// Recent worker telemetry refusals leave a gap in the evidence.
+    Degraded,
     /// The attempt's process is over.
     Ended,
 }
@@ -34,6 +36,7 @@ impl State {
             Self::Working => "working",
             Self::Quiet => "quiet",
             Self::Stale => "stale",
+            Self::Degraded => "degraded",
             Self::Ended => "ended",
         }
     }
@@ -69,6 +72,20 @@ pub fn state(facts: &Facts, policy: &ExecutionPolicy, now: u64) -> (State, Optio
         (State::Working, None)
     } else {
         (State::Quiet, Some("no_progress_within_evidence_window"))
+    }
+}
+
+pub fn state_with_ingress(
+    facts: &Facts,
+    policy: &ExecutionPolicy,
+    now: u64,
+    recently_refused: bool,
+) -> (State, Option<&'static str>) {
+    let observed = state(facts, policy, now);
+    if recently_refused && !matches!(observed.0, State::Ended | State::Working) {
+        (State::Degraded, Some("telemetry_ingress_refused"))
+    } else {
+        observed
     }
 }
 
@@ -126,5 +143,31 @@ mod tests {
                 "{facts:?}"
             );
         }
+    }
+
+    #[test]
+    fn refusal_explains_absent_progress_within_the_ingress_window() {
+        let policy = ExecutionPolicy::v1();
+        let now = 100 * MIN;
+        let mut facts = Facts::default();
+        assert_eq!(
+            state_with_ingress(&facts, &policy, now, true),
+            (State::Degraded, Some("telemetry_ingress_refused"))
+        );
+        facts.last_observation_ms = Some(now);
+        assert_eq!(
+            state_with_ingress(&facts, &policy, now, true).0,
+            State::Degraded
+        );
+        facts.last_progress_ms = Some(now);
+        assert_eq!(
+            state_with_ingress(&facts, &policy, now, true).0,
+            State::Working
+        );
+        facts.ended = true;
+        assert_eq!(
+            state_with_ingress(&facts, &policy, now, true).0,
+            State::Ended
+        );
     }
 }

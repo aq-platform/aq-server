@@ -58,7 +58,7 @@ async fn started() -> (Recovery, (Pending, Pending)) {
 
 impl Recovery {
     /// Quanta at the current time until `result` has a published publication.
-    async fn until_published(&self, result: Uuid) -> Publication {
+    pub(super) async fn until_published(&self, result: Uuid) -> Publication {
         for _ in 0..40 {
             self.driver.quantum().await.unwrap();
             let mut publications = self.publications().await;

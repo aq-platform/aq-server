@@ -1,46 +1,21 @@
 use super::*;
 
 // A node the owner removed in worker settings is not a worker that needs attention.
-const WORKER: &str = "SELECT id,name,worker_version,protocol_version,enrolled_at,last_seen_at,revoked_at,xmin::text AS revision FROM nodes WHERE id=$1 AND revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM worker_settings s WHERE s.kind='node' AND s.removed AND s.id=nodes.id::text)";
 const WORKERS: &str = "SELECT id,name,worker_version,protocol_version,enrolled_at,last_seen_at,revoked_at,xmin::text AS revision FROM nodes WHERE revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM worker_settings s WHERE s.kind='node' AND s.removed AND s.id=nodes.id::text) ORDER BY id LIMIT 101";
-fn offline(
-    state: &AppState,
-    w: &sqlx::postgres::PgRow,
-    project: Option<ProjectRef>,
-) -> Result<Option<AttentionItem>> {
-    let seen: Option<chrono::DateTime<chrono::Utc>> = w.get("last_seen_at");
+/// An offline worker is not attention (its own read, Agents/workers, shows it),
+/// and its last admission deferral is no longer current.
+fn offline(state: &AppState, w: &sqlx::postgres::PgRow) -> bool {
     let worker = crate::store::Node {
         id: w.get("id"),
         name: w.get("name"),
         worker_version: w.get("worker_version"),
         protocol_version: w.get::<i32, _>("protocol_version") as u32,
         enrolled_at: w.get("enrolled_at"),
-        last_seen_at: seen,
+        last_seen_at: w.get("last_seen_at"),
         revoked_at: w.get("revoked_at"),
     };
     let after = Duration::from_secs(state.config.workers.offline_after_secs);
-    if crate::admin_api::worker_status(&worker, (state.clock)(), after) != "offline" {
-        return Ok(None);
-    }
-    let since = seen
-        .map(|at| {
-            timestamp((at.timestamp_millis() as u64).saturating_add(after.as_millis() as u64))
-        })
-        .transpose()?;
-    Ok(Some(attention(
-        AttentionKind::WorkerOffline,
-        reference("worker", worker.id, Revision(w.get("revision")).into()),
-        project,
-        AttentionDescription {
-            title: "Worker offline",
-            reason: if seen.is_some() {
-                "Heartbeat exceeds the configured offline threshold"
-            } else {
-                "No heartbeat has been observed"
-            },
-            since,
-        },
-    )))
+    crate::admin_api::worker_status(&worker, (state.clock)(), after) == "offline"
 }
 /// An online worker whose machine has deferred sandbox admission for at least `after_ms` (the
 /// Settings value `node-limits`), measured on the worker's own clock.
@@ -85,7 +60,7 @@ struct Activity {
     recovering: usize,
     unknown_running: bool,
     per_project_running: BTreeMap<Uuid, u32>,
-    workers: BTreeMap<(Uuid, Option<Uuid>), AttentionItem>,
+    workers: BTreeMap<Uuid, AttentionItem>,
 }
 impl OverviewRead<'_> {
     pub(super) async fn attempts(&self, installation: bool) -> Result<Contribution> {
@@ -113,23 +88,21 @@ impl OverviewRead<'_> {
             },
             None,
         )?);
-        // SO-06: across all projects every enrolled offline worker is attention,
-        // not only those linked to retained attempts (those keep their project).
-        let nodes_more = if installation {
-            activity.worker_inventory(self.request).await?
-        } else {
-            false
-        };
-        c.sources.push(source(
-            "workers",
-            None,
-            SourceSample {
-                at: stamp(state)?,
-                count: activity.workers.len(),
-                truncated: more || nodes_more,
-            },
-            (!installation).then_some("association_from_retained_attempts"),
-        )?);
+        // Across all projects, a worker deferring sandbox admission past the
+        // node-limits Setting is attention. Offline workers are not (2026-12-09).
+        if installation {
+            let nodes_more = activity.worker_inventory(self.request).await?;
+            c.sources.push(source(
+                "workers",
+                None,
+                SourceSample {
+                    at: stamp(state)?,
+                    count: activity.workers.len(),
+                    truncated: nodes_more,
+                },
+                None,
+            )?);
+        }
         c.attention.extend(activity.workers.into_values());
         c.running = (!activity.unknown_running).then(|| total(activity.running, more));
         if activity.unknown_running {
@@ -178,15 +151,6 @@ impl Activity {
             return Err(Error::Unavailable);
         }
         self.count(state, &v)?;
-        let worker = sqlx::query(WORKER)
-            .bind(node)
-            .fetch_optional(&mut *transaction)
-            .await?;
-        if let Some(w) = worker
-            && let Some(item) = offline(state, &w, read.labels.get(&v.project_id).cloned())?
-        {
-            self.workers.insert((node, Some(v.project_id)), item);
-        }
         transaction.commit().await?;
         Ok(())
     }
@@ -201,19 +165,15 @@ impl Activity {
         let nodes_more = rows.len() > MEMBERS;
         for w in rows.iter().take(MEMBERS) {
             let id: Uuid = w.get("id");
-            if self.workers.keys().any(|(node, _)| *node == id) {
+            if offline(state, w) {
                 continue;
             }
-            let item = match offline(state, w, None)? {
-                Some(item) => Some(item),
-                None => deferred(
-                    w,
-                    deferrals.get(&id),
-                    limits.admission_deferral_attention_ms,
-                )?,
-            };
-            if let Some(item) = item {
-                self.workers.insert((id, None), item);
+            if let Some(item) = deferred(
+                w,
+                deferrals.get(&id),
+                limits.admission_deferral_attention_ms,
+            )? {
+                self.workers.insert(id, item);
             }
         }
         Ok(nodes_more)

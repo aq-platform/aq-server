@@ -31,6 +31,7 @@ pub fn routes(mut state: AppState) -> Router<AppState> {
         .route("/api/notifications/retry", post(retry))
         .route("/api/notifications/{message}", get(inspect))
         .route("/api/owner-escalations", post(escalate))
+        .route("/api/projects/{id}/owner-questions", post(ask))
         .route(
             "/api/owner-escalations/{decision_id}/revisions/{revision}",
             get(escalation),
@@ -97,16 +98,38 @@ async fn retry(
 /// `supervisor.owner_escalate`: the owner, or the global supervisor through
 /// the owner bridge (the path names no project, so a project supervisor is
 /// refused there). An escalation of an actual open owner question or startup
-/// exception also gets its interactive Discord prompt.
+/// exception also gets its interactive Discord prompt; any other decision ID
+/// first becomes a supervisor question with the escalation's choices.
 async fn escalate(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
     Json(request): Json<aq_notifications::escalation::OwnerEscalation>,
-) -> Result<Json<Value>> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if request.choices.len() < 2 && !request.resolved {
+        return crate::owner_gates::too_few_choices();
+    }
     let policy = super::policy::Policy::new(service(&state));
-    Ok(Json(
-        crate::owner_gates::escalate(&state, &policy, request).await?,
-    ))
+    match crate::owner_gates::escalate(&state, &policy, request).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+/// `question.ask` for a supervisor: the global supervisor, or a project
+/// supervisor for its own project (the path names it), through the owner
+/// bridge. The question is escalated as `supervisor.owner_escalate` does.
+async fn ask(
+    State(state): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path(project): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let policy = super::policy::Policy::new(service(&state));
+    match crate::owner_gates::ask(&state, &policy, project, body).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(response) => response,
+    }
 }
 /// `supervisor.owner_escalation.show`.
 async fn escalation(

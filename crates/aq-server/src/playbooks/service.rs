@@ -77,6 +77,11 @@ pub struct Service {
     pub(super) delivery: Arc<dyn aq_playbook_domain::delivery_store::DeliveryPort>,
     /// Epic 0: the server's settlement, for `work.complete` and `work.return`.
     pub(super) settlement: Arc<dyn super::host_adapters::DeliverySettlement>,
+    /// When this service's watch of delivery holds began: only time held since
+    /// then counts toward a hold's expiry (task e3a91f5c). Set when the service
+    /// first looks; it continues the persisted watch of a server restarted
+    /// within `hold_watch_restart_gap_ms` (task dfef977f).
+    pub(super) holds_watched_since: Arc<tokio::sync::OnceCell<i64>>,
 }
 pub use aq_playbook_domain::intent_store::MessageResult;
 

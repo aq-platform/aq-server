@@ -32,6 +32,12 @@ type Key = (Uuid, Uuid, String);
 pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
     match e {
         aq_delivery::DeliveryError::InvalidInput(s) => AppError::BadRequest(s.into()),
+        aq_delivery::DeliveryError::NotAPublicationOperation { operation_kind } => {
+            AppError::ExternalSettlementRefused(
+                "not_a_publication_operation",
+                format!("operation kind: {operation_kind}"),
+            )
+        }
         aq_delivery::DeliveryError::IdempotencyConflict => {
             AppError::Conflict("recovery request differs".into())
         }
@@ -42,6 +48,7 @@ pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()
     let page = Page {
         profile: Some(ReadProfile::RecordedNativeV2),
         project_id: Some(key.0),
+        task_id: None,
         after: None,
         limit: Some(1),
     };

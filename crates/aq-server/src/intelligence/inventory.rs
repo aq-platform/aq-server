@@ -15,10 +15,11 @@ type InventoryReport =
 type Tx<'a> = Transaction<'a, Postgres>;
 
 pub(super) async fn report(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<InventoryReport>,
 ) -> Result<Json<Value>> {
+    state.store = state.store.report_view();
     let auth = crate::worker_api::authenticate_context(&state, &headers).await?;
     let report = Report::new(&state, auth.id(), request)?;
     let mut material = MaterialObservation::read(&state, &report).await?;

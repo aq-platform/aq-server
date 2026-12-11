@@ -8,22 +8,29 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
     notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let telemetry_grace_ms = crate::stall::policy::ExecutionPolicy::v1().grace_ms;
     loop {
         if *stop.borrow() {
             break;
         }
         tokio::select! {
             _ = notices.tick() => {
-                if let Err(error) = aq_playbook_domain::supervisor_digest::store::tick(
-                    &state.store.pool,
+                let start = std::time::Instant::now();
+                let degraded = state.store.admission.telemetry_degraded(telemetry_grace_ms);
+                let digest = aq_playbook_domain::supervisor_digest::store::tick(
+                    &state.store.report_pool,
                     (state.clock)().timestamp_millis(),
                     aq_playbook_domain::supervisor_digest::WorkerScope {
                         projects: &state.config.projects,
                         offline_after_secs: state.config.workers.offline_after_secs,
                     },
+                    degraded,
                     crate::agent_access::supervisor_conversation::digest_in,
-                ).await {
-                    tracing::warn!(?error, "supervisor digest deferred");
+                );
+                let result = tokio::time::timeout(std::time::Duration::from_secs(15), digest).await;
+                if !matches!(&result, Ok(Ok(_))) || start.elapsed().as_secs() >= 2 {
+                    tracing::warn!(?result, telemetry_degraded = degraded, elapsed_ms = start.elapsed().as_millis(),
+                        job = "supervisor_digest", "supervisor digest slow or deferred");
                 }
             },
             changed = stop.changed() => {

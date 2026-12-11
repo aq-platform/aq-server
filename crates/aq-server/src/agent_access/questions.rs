@@ -30,7 +30,7 @@ pub mod inbox;
 
 mod answer;
 mod ask;
-pub use answer::{Recorded, answer, answer_choice, answer_in};
+pub use answer::{Recorded, answer, answer_choice, answer_choice_in, answer_in};
 pub(crate) use answer::{record_handoff_in, record_in};
 pub use ask::{ask, ask_checkpoint, ask_with};
 
@@ -74,10 +74,10 @@ fn view(row: &sqlx::postgres::PgRow, with_answer: bool) -> Value {
         "decision_revision": row.get::<i64, _>("decision_revision").to_string(),
         "kind": "question",
         "state": row.get::<String, _>("state"),
-        "subject_id": row.get::<Uuid, _>("task_id"),
+        "subject_id": row.get::<Option<Uuid>, _>("task_id"),
         "subject_revision": row.get::<String, _>("subject_revision"),
         "question_digest": row.get::<String, _>("question_digest"),
-        "wait_id": row.get::<Uuid, _>("wait_id"),
+        "wait_id": row.get::<Option<Uuid>, _>("wait_id"),
         "expires_at_ms": row.get::<i64, _>("expires_at_ms"),
     });
     let shape = shape(row);
@@ -129,7 +129,8 @@ pub async fn show(state: &AppState, node: Uuid, attempt: Uuid, decision_id: Uuid
         "SELECT *,{CHECKPOINT_JSON},
          (SELECT refusal FROM supervisor_technical_handoffs h WHERE h.decision_id=question_decisions.decision_id)
             AS handoff_refusal
-         FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND workspace_id=$3 AND task_id=$4",
+         FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND workspace_id=$3 AND task_id=$4
+           AND attempt_id IS NOT NULL",
     ))
     .bind(decision_id)
     .bind(caller.fence.scope.project_id)

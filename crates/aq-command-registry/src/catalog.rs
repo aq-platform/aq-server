@@ -1,6 +1,6 @@
 //! The static catalog: reads, agent commands and the non-owner routes of
 //! action kinds. Mutations that are `ActionKind`s are added by `Registry::new`.
-use super::{Body, CommandSpec, Kind, Params, Route, TargetRule};
+use super::{Body, CommandSpec, Kind, Params, ReplacedBy, Route, TargetRule};
 use aq_agent_grants::op;
 
 const fn read(
@@ -41,6 +41,7 @@ const fn mutation(
         owner: None,
         supervisor: None,
         agent: None,
+        replaced_by: None,
     }
 }
 
@@ -128,6 +129,7 @@ pub fn catalog() -> Vec<CommandSpec> {
     .concat();
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
+    commands.extend(operations::receipt_recoveries());
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
         c.supervisor = c.owner.map(|owner| Route {
@@ -205,6 +207,7 @@ pub fn catalog() -> Vec<CommandSpec> {
             command.supervisor = Some(Route { path, ..owner });
         }
     }
+    settings::deprecate(&mut commands);
     commands
 }
 

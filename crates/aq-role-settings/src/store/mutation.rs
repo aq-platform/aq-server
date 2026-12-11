@@ -46,6 +46,15 @@ pub(super) async fn apply_locked(
         });
     }
     let mutation = operation.mutation;
+    // A supervisor may not change an owner-write field: compare the unit's
+    // value before and after the change, under the same lock.
+    let guarded = match (
+        operation.writer.supervisor,
+        values::guarded(&mutation.change),
+    ) {
+        (true, Some(group)) => Some((group, values::read_group(conn, &state, group).await?.0)),
+        _ => None,
+    };
     let mut change = Candidate {
         version: Version {
             revision: state.revision + 1,
@@ -71,6 +80,12 @@ pub(super) async fn apply_locked(
     let current = change.stage(&mutation.change, conn).await?;
     if current != mutation.expected_revision {
         return Err(ApplyError::Stale(current));
+    }
+    if let Some((group, before)) = guarded {
+        let after = values::value_after(&mutation.change, &change.state)?;
+        if let Some(field) = values::owner_write_change(group, &before, &after) {
+            return Err(ApplyError::Forbidden(field));
+        }
     }
     change
         .check_references(&mutation.change, references, conn)
@@ -98,6 +113,8 @@ pub(super) enum ApplyError {
     Store(Error),
     Stale(i64),
     OperationConflict,
+    /// A supervisor's change to this owner-write key.
+    Forbidden(String),
 }
 
 impl From<Error> for ApplyError {
@@ -114,6 +131,7 @@ impl ApplyError {
                 "This changed since it was read; reload before saving. Its current revision is {current}, not the expected_revision {expected}"
             )),
             Self::OperationConflict => conflict("Operation ID already used for another request"),
+            Self::Forbidden(key) => Error::Forbidden(key),
         }
     }
 }

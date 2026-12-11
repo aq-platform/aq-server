@@ -14,6 +14,10 @@ fn qualified() -> InstalledHarness {
 
 #[test]
 fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
+    assert_eq!(
+        ANTIGRAVITY_ADAPTER,
+        "aq.antigravity-docker-result-local-adapter"
+    );
     let mut h = qualified();
     assert_eq!(validate_antigravity(&h), Ok(()));
     for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
@@ -22,6 +26,8 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     }
     h = qualified();
     h.adapter = artifact("unknown-adapter");
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
+    h.adapter = artifact("aq.antigravity-result-local-adapter");
     assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
     h = qualified();
     h.capabilities.push(aq_session_protocol::Capability {
@@ -78,9 +84,11 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         ("antigravity", "google", ANTIGRAVITY_VERSION)
     );
     assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
-    let mut denied = input.clone();
-    denied.credentials[0].kind = CredentialKind::SubscriptionLogin;
-    assert!(select(&fx, &denied).unwrap().resolved.is_none());
+    let mut subscription = input.clone();
+    subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
+    assert!(select(&fx, &subscription).unwrap().resolved.is_some());
+    subscription.node.material_delivery = None;
+    assert!(select(&fx, &subscription).unwrap().resolved.is_none());
     let mut no_lease = input.clone();
     no_lease.node.material_delivery = None;
     assert!(select(&fx, &no_lease).unwrap().resolved.is_none());
@@ -111,7 +119,10 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
     );
     for confinement in [Confinement::Native, Confinement::NativeRequired] {
         let denied = change_confinement(&fx, confinement, &mut input);
-        assert!(select(&denied, &input).unwrap().resolved.is_none());
+        for kind in [CredentialKind::ApiKey, CredentialKind::SubscriptionLogin] {
+            input.credentials[0].kind = kind;
+            assert!(select(&denied, &input).unwrap().resolved.is_none());
+        }
     }
     input.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &input).unwrap().resolved.is_none());
@@ -142,8 +153,15 @@ fn models_and_api_key_proxy_mapping_are_exact() {
         serde_json::to_value(AntigravityRoute::GeminiApiProxy).unwrap(),
         "gemini-api-proxy"
     );
+    assert_eq!(
+        AntigravityRoute::resolve("google", CredentialKind::SubscriptionLogin),
+        Ok(AntigravityRoute::Subscription)
+    );
+    assert_eq!(
+        serde_json::to_value(AntigravityRoute::Subscription).unwrap(),
+        "subscription"
+    );
     for (provider, kind) in [
-        ("google", CredentialKind::SubscriptionLogin),
         ("adc", CredentialKind::ApiKey),
         ("openai", CredentialKind::ApiKey),
     ] {

@@ -1,0 +1,86 @@
+{
+  "name": "admit-refused",
+  "situation": "The builds are refused admission, and the supervisor is told",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {
+    "environment.build": [
+      {
+        "outcome": "built",
+        "output": {
+          "builds": [
+            {
+              "name": "rust-base",
+              "digest": "sha256-build-1",
+              "recipe_hash": "recipe-1",
+              "toolchains": [
+                {
+                  "name": "rust",
+                  "version": "1.96.1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "environment.admit": [
+      {
+        "outcome": "refused",
+        "output": {
+          "reason": "unknown_build",
+          "step": "admit"
+        }
+      }
+    ],
+    "supervisor.notify": [
+      {
+        "outcome": "duplicate",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "reported",
+    "calls": [
+      {
+        "command": "environment.build",
+        "input": {
+          "project": "project-1"
+        }
+      },
+      {
+        "command": "environment.admit",
+        "input": {
+          "project": "project-1",
+          "builds": [
+            {
+              "name": "rust-base",
+              "digest": "sha256-build-1",
+              "recipe_hash": "recipe-1",
+              "toolchains": [
+                {
+                  "name": "rust",
+                  "version": "1.96.1"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "command": "supervisor.notify",
+        "input": {
+          "project": "project-1",
+          "identity": "project-1",
+          "text": "A project's environments could not be rebuilt on the new base, so the project keeps the environments it has."
+        }
+      }
+    ]
+  }
+}

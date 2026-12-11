@@ -877,6 +877,86 @@ async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     assert_eq!(returns, 1);
 }
 
+/// A held result and the delivery limits (the live 30-minute interval), with the
+/// hold watch begun now.
+async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryLimits) {
+    h.limits(aq_role_settings::delivery::DeliveryLimits {
+        hold_followup_interval_ms: 1_800_000,
+        ..Default::default()
+    })
+    .await;
+    h.activated().await;
+    let (task, p) = h.stopped(h.scope.project_id, "failed");
+    assert_eq!(h.asked().await, 1);
+    let held = h.run(
+        "hold-1",
+        "work.hold",
+        hold(task, p.result_id, "returns_exhausted"),
+    );
+    assert_eq!(held.await, empty("held"));
+    h.answers(Settled::Returned);
+    let (limits, _) = aq_role_settings::delivery_limits(&h.pool().await)
+        .await
+        .unwrap();
+    (p.result_id, limits)
+}
+
+// Task dfef977f: deploys every 15 to 20 minutes kept restarting the 30-minute watch.
+#[tokio::test]
+async fn a_short_restart_continues_the_hold_watch() {
+    let mut h = delivery(false).await;
+    let (result, limits) = held_and_watched(&h).await;
+    let (after, gap) = (
+        limits.hold_followup_interval_ms as i64,
+        limits.hold_watch_restart_gap_ms as i64,
+    );
+    let watched = h.clock();
+    h.later(after / 2);
+    h.asked().await;
+    // A deploy: the server is back within the gap and continues its watch.
+    h.service = h.service.clone().restarted();
+    h.later(gap);
+    h.asked().await;
+    assert!(h.settled().is_empty());
+    h.later(watched + after - 1 - h.clock());
+    h.asked().await;
+    assert!(h.settled().is_empty(), "only a whole interval ends a hold");
+    h.later(1);
+    h.asked().await;
+    assert_eq!(h.settled(), [("hold_expired".to_owned(), result)]);
+    // Stopped attempts' holds are released on the same watch.
+    let released = h.settle.released.lock().unwrap().clone();
+    assert_eq!(released, [watched]);
+}
+
+#[tokio::test]
+async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
+    let mut h = delivery(false).await;
+    let (result, limits) = held_and_watched(&h).await;
+    let (after, gap) = (
+        limits.hold_followup_interval_ms as i64,
+        limits.hold_watch_restart_gap_ms as i64,
+    );
+    h.later(after / 2);
+    h.asked().await;
+    // An outage: the server is back after longer than the gap.
+    h.service = h.service.clone().restarted();
+    h.later(gap + 1);
+    let back = h.clock();
+    h.asked().await;
+    h.later(after - 1);
+    h.asked().await;
+    assert!(
+        h.settled().is_empty(),
+        "the new watch has not lasted an interval"
+    );
+    assert!(h.settle.released.lock().unwrap().is_empty());
+    h.later(1);
+    h.asked().await;
+    assert_eq!(h.settled(), [("hold_expired".to_owned(), result)]);
+    assert_eq!(*h.settle.released.lock().unwrap(), [back]);
+}
+
 #[tokio::test]
 async fn a_stale_hold_and_its_notification_cannot_act_on_a_same_head_replacement() {
     let h = delivery(false).await;

@@ -92,7 +92,8 @@ async fn delete(
     }
     let digest = aq_profiles::digest(&json!({"kind":"delete","project_id":id,"request":request}))
         .map_err(|_| bad("invalid project mutation"))?;
-    if let Some(receipt) = existing_receipt(&state, actor.id, request.operation_id, &digest).await?
+    if let Some(receipt) =
+        existing_receipt(&state.store.pool, actor.id, request.operation_id, &digest).await?
     {
         return Ok(Json(receipt).into_response());
     }

@@ -805,6 +805,20 @@ fn an_owner_retry_hold_takes_precedence_over_ready_replacement_evidence() {
 }
 
 #[test]
+fn a_pending_owner_question_takes_precedence_over_ready_replacement_evidence() {
+    let question = json!({"code":"owner_question_pending","decision_id":Uuid::new_v4()});
+    let proof = json!({"code":"replacement_facts_ready","wake_condition":"worker_poll"});
+    let blocked = readiness(
+        Some("active"),
+        None,
+        [proof, question.clone()],
+        TaskDependencies::new(vec![], true),
+    );
+    assert_eq!(blocked["state"], "held");
+    assert_eq!(blocked["reasons"], json!([question]));
+}
+
+#[test]
 fn closed_launch_shows_the_owner_and_the_event_that_can_release_it() {
     let attempt = Uuid::new_v4();
     let hold = Hold::from_authority(attempt, &authority("cancelling", "unknown", Value::Null));
@@ -1050,4 +1064,99 @@ fn expired_owner_retry_escalates_with_original_evidence_reason() {
             crate::holds::retry_escalation(operation, attempt, None, disposition, reason).is_none()
         );
     }
+}
+
+// Task e3a91f5c: task.history names what started each attempt, so a retry
+// after a delivery hold expired is told apart from a supervisor's or owner's.
+#[test]
+fn history_names_the_mechanism_and_actor_that_started_each_attempt() {
+    use crate::history::Start;
+    let (before, owner) = (Uuid::from_u128(7), Uuid::from_u128(9));
+    let replaced = |rework: Option<(Option<&str>, Option<&str>)>| Start {
+        launched: true,
+        predecessor: Some(before),
+        rework: rework.map(|(r, by)| (r.map(str::to_owned), by.map(str::to_owned))),
+        ..Default::default()
+    };
+    let view = |s: &Start| {
+        let v = s.view();
+        (
+            v["mechanism"].clone(),
+            v["actor"].clone(),
+            v["reason"].clone(),
+        )
+    };
+    let first = Start {
+        launched: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        view(&first),
+        (json!("first_attempt"), json!("aq.scheduler"), json!(null))
+    );
+    assert_eq!(first.view()["predecessor_attempt_id"], json!(null));
+    let expired = replaced(Some((Some("hold_expired"), Some("playbook"))));
+    assert_eq!(
+        view(&expired),
+        (
+            json!("hold_expiry"),
+            json!("aq.swarm"),
+            json!("hold_expired")
+        )
+    );
+    assert_eq!(expired.view()["predecessor_attempt_id"], json!(before));
+    assert_eq!(
+        view(&replaced(Some((Some("checks_failed"), Some("playbook"))))),
+        (
+            json!("delivery_return"),
+            json!("aq.delivery.playbook"),
+            json!("checks_failed")
+        )
+    );
+    assert_eq!(
+        view(&replaced(Some((Some("not_deliverable"), None)))).0,
+        json!("settlement_rework")
+    );
+    assert_eq!(
+        view(&replaced(None)),
+        (
+            json!("automatic_replacement"),
+            json!("aq.scheduler"),
+            json!(null)
+        )
+    );
+    // An explicit retry or a wait handoff names its starter, whatever the predecessor's settlement.
+    let mut retried = replaced(Some((Some("hold_expired"), Some("playbook"))));
+    retried.retried_by = Some(owner);
+    assert_eq!(
+        view(&retried),
+        (json!("task_retry"), json!(owner.to_string()), json!(null))
+    );
+    let mut resumed = replaced(None);
+    resumed.resumed = true;
+    assert_eq!(view(&resumed).0, json!("wait_resume"));
+    let unknown = Start::default();
+    assert_eq!(view(&unknown), (json!("unknown"), json!(null), json!(null)));
+}
+
+#[test]
+fn retry_enqueue_requires_an_explicit_boolean_and_survives_recording() {
+    let mut payload = json!({
+        "operation_id": Uuid::new_v4(), "project_id": Uuid::new_v4(),
+        "expected_version": "1"
+    });
+    let ordinary: TaskRetry = serde_json::from_value(payload.clone()).unwrap();
+    assert!(!ordinary.enqueue);
+    assert!(
+        serde_json::to_value(ordinary)
+            .unwrap()
+            .get("enqueue")
+            .is_none()
+    );
+    payload["enqueue"] = json!(true);
+    let approved: TaskRetry = serde_json::from_value(payload.clone()).unwrap();
+    assert!(approved.enqueue);
+    assert_eq!(serde_json::to_value(approved).unwrap()["enqueue"], true);
+    payload["enqueue"] = json!("true");
+    assert!(serde_json::from_value::<TaskRetry>(payload).is_err());
 }

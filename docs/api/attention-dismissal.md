@@ -3,6 +3,14 @@
 Implemented server contract for task 602c3994, based on the proposed dashboard
 contract at aq-dashboard commit 11349ba. Dashboard controls are a separate task.
 
+**Since owner decision 2026-12-09 the list holds what the owner answers:**
+review decisions and open questions, which are never dismissible, plus
+`sandbox_admission_deferred` workers (id `worker:…`, dismissible as before).
+Failed results, failed internal work, blocked tasks, offline workers and
+uncertain operations are no longer attention entries; they stay on their own
+reads. An answered question leaves the list because it is answered. The
+endpoint below keeps working for older clients, and its rules are unchanged.
+
 `GET /api/v1/bootstrap` advertises `attention.dismiss`. It is enabled for owners.
 Owner authorization is checked against current server state on **every** call,
 including repeats and requests for subjects that are already gone. Other

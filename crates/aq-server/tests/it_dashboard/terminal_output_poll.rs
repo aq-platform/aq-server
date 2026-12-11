@@ -554,6 +554,113 @@ fn unwatched_upload(r: &Register) -> PeerUpload {
 }
 
 #[tokio::test]
+async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_visible() {
+    let (f, dir, r) = Box::pin(setup()).await;
+    sqlx::query("UPDATE nodes SET machine_key='relay-fixture',slot=1 WHERE id=$1")
+        .bind(f.node.node_id)
+        .execute(&f.db.pool().await)
+        .await
+        .unwrap();
+    let request = || {
+        Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&unwatched_upload(&r)).unwrap(),
+            ))
+            .unwrap()
+    };
+    let admin = aq_server::build_admin_router(f.state.clone());
+    let read = |path: String| {
+        admin.clone().oneshot(
+            Request::get(path)
+                .header("x-aq-dev-email", "owner@localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let project = f.selection.lineage.project_id;
+    let path = format!("/api/projects/{project}/attempt-activity");
+    let admission = f.state.store.admission_for_testing();
+    let general = admission.hold_general_for_testing();
+    assert_eq!(
+        read(path.clone()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let data_pool = f.state.store.terminal_data_pool_for_testing();
+    let mut held = Vec::new();
+    for _ in 0..data_pool.options().get_max_connections() {
+        held.push(data_pool.acquire().await.unwrap());
+    }
+    let general_pool = f.db.pool().await;
+    let mut worker_state = f.state.clone();
+    worker_state.store = worker_state
+        .store
+        .with_pool_for_testing(general_pool.clone());
+    let worker = aq_server::build_worker_router(worker_state);
+    let mut general_connections = Vec::new();
+    for _ in 0..general_pool.options().get_max_connections() {
+        general_connections.push(general_pool.acquire().await.unwrap());
+    }
+    let reports = f.state.store.hold_report_connections_for_testing().await;
+    let worker_post = |path, body: &'static str| {
+        worker.clone().oneshot(
+            Request::post(path)
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let control = worker_post("/v1/worker/control", r#"{"schema_version":1}"#);
+    #[cfg(feature = "project_environments")]
+    let ready = worker_post("/v1/worker/environments/ready", r#"{"ready":[]}"#);
+    assert_eq!(control.await.unwrap().status(), StatusCode::OK);
+    #[cfg(feature = "project_environments")]
+    assert_eq!(ready.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        worker.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    drop(reports);
+    drop(general_connections);
+    drop(held);
+    drop(general);
+
+    let activity = async || {
+        let response = read(path.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["attempts"][0]["activity"].clone()
+    };
+    assert_eq!(activity().await["last_output_at_ms"], NOW);
+    assert_eq!(activity().await["telemetry"], "missing");
+
+    // Another runtime that does not own the persisted terminal returns 503.
+    let mut unavailable = f.state.clone();
+    Arc::make_mut(&mut unavailable.config).terminals = Some(loaded(&dir));
+    let refused = aq_server::build_worker_router(unavailable)
+        .oneshot(request())
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()["retry-after"], "5");
+    let degraded = activity().await;
+    assert_eq!(degraded["telemetry"], "degraded");
+    assert_eq!(degraded["reason"], "telemetry_ingress_refused");
+    assert_eq!(degraded["last_output_at_ms"], NOW);
+    let response = read("/api/platform/diagnostics".into()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let diagnostics: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        diagnostics["terminal_upload_refused_total"]["unavailable"],
+        1
+    );
+}
+
+#[tokio::test]
 async fn upload_without_watcher_discards_output_and_keeps_peer_checks() {
     use aq_session_protocol::OutputGap;
     let (f, _dir, r) = Box::pin(setup()).await;

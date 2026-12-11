@@ -19,7 +19,7 @@ fn error(error: aq_swarm_settings::Error) -> AppError {
 }
 /// The configured providers; one whose saved Codex login is past the owner's age limit
 /// says so, since selection then treats that credential as missing.
-async fn available(
+pub(crate) async fn available(
     state: &AppState,
 ) -> Result<Vec<aq_swarm_settings::providers::Provider>, AppError> {
     let Some(loaded) = state.config.intelligence.as_deref() else {

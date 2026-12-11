@@ -23,7 +23,7 @@ impl Decision<'_> {
         if let Some(row) = row {
             return self.observe(&row, Owner::Review, now);
         }
-        let row = sqlx::query("SELECT task_id,project_id,workspace_id,subject_revision,question_digest,decision_revision,state,expires_at_ms,receipt_digest FROM question_decisions WHERE decision_id=$1")
+        let row = sqlx::query("SELECT task_id,project_id,workspace_id,subject_revision,question_digest,decision_revision,state,expires_at_ms,receipt_digest FROM question_decisions WHERE decision_id=$1 AND attempt_id IS NOT NULL")
         .bind(self.id)
         .fetch_optional(&mut **tx)
         .await?;

@@ -328,20 +328,22 @@ Optional: `AQ_DEV_INTERNAL_POLL_MS`. The generated file is owned by you and hold
 
 ## Supervisor access
 
-A supervisor can change Intelligence settings and see and retry internal runs
-(spec 0012 §8). It calls the owner handlers through `/v1/supervisor/admin` on the
-machine listener, with its bearer and no CSRF header. The credential needs the
-`settings` scope. Only paths under these prefixes are reachable; every other
-path is 404:
+Supervisors discover settings with `settings.list`, read them with `settings.get`,
+and change them with `settings.set`. Internal-work defaults and overrides are
+under `global.internal_work`; routing is under `global.routing`, and intelligence
+profiles are under `global.intelligence.profiles`. Global settings require a
+global supervisor. Read the revision before changing a value, echo it as the
+string `expected_revision`, and supply a fresh outer `operation_id`.
 
-- `/api/settings/routing` (the routing switch and the routing playbook's status)
-- `/api/settings/routing-document` (the routing document; GET and PUT)
-- `/api/settings/intelligence-profiles` (the level documents; GET, PUT and DELETE)
-- `/api/settings/internal-work` (the internal work default and overrides)
-- `/api/internal-work/` (runs, a run, and retry)
+The limited supervisor admin nest `/v1/supervisor/admin` on the machine listener
+keeps only these owner-handler paths, with the supervisor bearer and no CSRF
+header:
 
-New supervisor credentials carry six scopes, including `settings`. A credential
-issued before this change keeps its five scopes and gets 403 on
-`/v1/supervisor/admin` until it is reissued. A supervisor gets a new credential
-when its next session starts. A save is recorded under the user id of the owner
-who approved the supervisor.
+- `/api/internal-work/` (runs, a run, retry, escalate and resolve)
+- `/api/playbooks/sources` (the source list and source lifecycle below it)
+
+Every `/api/settings/*` path in this nest returns 404. Playbook-source writes
+require a global supervisor. The credential needs the `settings` scope. New
+supervisor credentials carry this scope; older credentials need to be reissued
+when the next supervisor session starts. A save is recorded under the user id
+of the owner who approved the supervisor.

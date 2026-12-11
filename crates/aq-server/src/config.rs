@@ -9,6 +9,9 @@ const SUPPORTED_FORMAT_VERSION: u32 = 1;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Checkpoint recovery sweep projects; absent or empty evaluates all projects.
+    #[serde(default)]
+    pub checkpoint_recovery_projects: Vec<uuid::Uuid>,
     #[serde(
         default,
         deserialize_with = "crate::delegated_permits::config::deserialize"
@@ -467,6 +470,7 @@ mod tests {
 
     fn cfg(env: Environment, dev: bool) -> Config {
         Config {
+            checkpoint_recovery_projects: Vec::new(),
             intelligence_preferences_file: None,
             delegated_permits: None,
             playbooks: None,

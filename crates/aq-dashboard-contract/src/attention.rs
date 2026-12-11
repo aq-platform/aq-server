@@ -323,24 +323,24 @@ mod tests {
                 needs_you: Some(overview::total(0, false)),
                 ..Default::default()
             },
-            results: overview::Contribution {
+            questions: overview::Contribution {
                 attention: items,
                 ..Default::default()
             },
+            results: Default::default(),
             settlements: Default::default(),
             operations: Default::default(),
-            internal: Default::default(),
         }
     }
 
     #[test]
-    fn non_decision_overview_items_are_reachable_beyond_the_first_page() {
-        // Reproduce the reported ten Needs you entries with an empty decisions
-        // inbox, then exercise more entries than the default View All page.
+    fn open_questions_are_reachable_beyond_the_first_page() {
+        // Ten open questions with an empty decisions inbox, then more entries
+        // than the default View All page.
         for count in [10, DEFAULT_LIMIT + 10] {
             let overview = sources(
                 (0..count)
-                    .map(|n| item(AttentionKind::Failed, &format!("result:{n:03}")))
+                    .map(|n| item(AttentionKind::Question, &format!("question:{n:03}")))
                     .collect(),
             )
             .overview([], false);
@@ -376,25 +376,53 @@ mod tests {
         }
     }
 
+    /// Owner decision 2026-12-09: failed internal work, failed or blocked
+    /// tasks, offline workers and uncertain operations are not in the list or
+    /// in `needs_you`, whichever source reports them.
     #[test]
-    fn clearing_updates_both_views_and_cannot_hide_an_unresolved_decision() {
-        let mut sources = sources(vec![
-            item(AttentionKind::Failed, "result:1"),
-            item(AttentionKind::Failed, "result:2"),
-        ]);
+    fn only_owner_decisions_are_listed_and_counted() {
+        let mut sources = sources(vec![item(AttentionKind::Question, "question:1")]);
         sources.reviews.attention = vec![item(AttentionKind::Decision, "decision:1")];
-        let cleared = ["result:1".into(), "decision:1".into()].into();
-        sources.without_cleared(&cleared);
+        sources.results.attention = vec![
+            item(AttentionKind::Failed, "result:1"),
+            item(AttentionKind::Blocked, "blocked:1"),
+        ];
+        sources.attempts.attention = vec![item(AttentionKind::WorkerOffline, "worker:1")];
+        sources.operations.attention = vec![item(AttentionKind::UncertainOperation, "operation:1")];
+        sources.settlements.attention = vec![item(AttentionKind::InternalWork, "internal_work:1")];
+        let overview = sources.overview([], false);
+        assert_eq!(ids(&overview.attention), ["decision:1", "question:1"]);
+        assert_eq!(overview.counts.needs_you.value, Some(2));
+        assert!(overview.attention.iter().all(|item| !item.dismissible));
+        for kind in [
+            "internal_work",
+            "failed",
+            "blocked",
+            "worker_offline",
+            "uncertain_operation",
+        ] {
+            assert!(!AttentionKind::parse(kind).unwrap().listed(), "{kind}");
+        }
+        for kind in ["decision", "question", "sandbox_admission_deferred"] {
+            assert!(AttentionKind::parse(kind).unwrap().listed(), "{kind}");
+        }
+        assert!(!overview.sources.iter().any(|s| s.source == "questions"
+            && s.coverage.reason.as_deref() == Some("question_owner_not_mounted")));
+    }
+
+    #[test]
+    fn clearing_cannot_hide_an_unresolved_decision_or_question() {
+        let mut sources = sources(vec![item(AttentionKind::Question, "question:1")]);
+        sources.reviews.attention = vec![item(AttentionKind::Decision, "decision:1")];
+        let cleared = ["question:1".into(), "decision:1".into()].into();
         sources.without_cleared(&cleared);
         let overview = sources.overview([], false);
         assert_eq!(overview.counts.needs_you.value, Some(2));
         let (items, _, matching) = page(overview.attention, None, None, DEFAULT_LIMIT).unwrap();
         assert_eq!(matching, 2);
-        assert_eq!(ids(&items), ["decision:1", "result:2"]);
-        assert!(!items[0].dismissible);
-        assert!(items[1].dismissible);
+        assert_eq!(ids(&items), ["decision:1", "question:1"]);
         let (_, _, matching) =
-            page(items, Some(&AttentionKind::Failed), None, DEFAULT_LIMIT).unwrap();
+            page(items, Some(&AttentionKind::Question), None, DEFAULT_LIMIT).unwrap();
         assert_eq!(matching, 1);
     }
     #[test]

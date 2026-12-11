@@ -5,6 +5,7 @@ pub mod escalations;
 pub mod persistence;
 pub mod policy;
 pub mod runtime;
+pub mod settings_backend;
 pub mod sources;
 use axum::{
     Json,

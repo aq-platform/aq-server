@@ -78,7 +78,7 @@ enum Command {
         /// Registry credential revision.
         #[arg(long)]
         revision: u64,
-        /// Login file: Codex `auth.json` or a Claude long-lived token file.
+        /// Login file: Codex `auth.json`, Claude token, or Antigravity consumer JSON.
         #[arg(long)]
         source: PathBuf,
     },
