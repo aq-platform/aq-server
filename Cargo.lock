@@ -887,11 +887,18 @@ dependencies = [
 name = "aq-research"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "aq-delivery",
+ "aq-human-work",
+ "aq-role-settings",
+ "async-trait",
+ "chrono",
+ "futures-util",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror",
+ "tracing",
  "uuid",
 ]
 
