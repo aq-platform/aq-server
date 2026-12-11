@@ -191,6 +191,7 @@ pub(crate) async fn withdraw_request(
         }
     }
     tx.commit().await.map_err(db)?;
+    aq_machine_control::skip_memo::forget(task);
     store::view(s, project, task).await
 }
 

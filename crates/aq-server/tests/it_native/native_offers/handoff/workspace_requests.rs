@@ -391,6 +391,10 @@ async fn own_agent_withdraws_source_and_service_and_next_tick_offers_task() {
     sqlx::query("INSERT INTO task_workspace_services(home_project_id,task_id,service,requested_attempt_id) VALUES($1,$2,'postgres',$3)")
         .bind(f.c.env.lineage.project_id).bind(f.c.env.lineage.task_id)
         .bind(f.first.offered.offer.binding.attempt_id).execute(&f.c.env.env.pool).await.unwrap();
+    let node = f.c.request.identity.node_id;
+    let task = f.c.env.lineage.task_id;
+    let now = (f.c.env.env.state.clock)().timestamp_millis() as u64;
+    aq_machine_control::skip_memo::remember(node, task, "composition_refused", now);
     let (status, body) = call(
         &f.c,
         "/api/v1/commands/task.workspace.withdraw",
@@ -400,6 +404,7 @@ async fn own_agent_withdraws_source_and_service_and_next_tick_offers_task() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["services"], json!([]));
+    assert_eq!(aq_machine_control::skip_memo::recall(node, task, now), None);
     run_and_hand_off(&f.c, &f.grant, &"5".repeat(40), false).await;
     let (status, body) = native_offer::poll_offered(&f.c).await;
     assert_eq!(status, 200, "{body}");

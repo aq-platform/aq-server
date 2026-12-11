@@ -1250,37 +1250,6 @@ async fn offers(
             }),
             None => None,
         };
-<<<<<<< HEAD
-=======
-        if let Some(replacement) = &replacement {
-            // The failed predecessor's claim is released under its locks before
-            // the successor's generation; a later refusal retries idempotently.
-            match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
-                Err(AppError::Conflict(reason)) => {
-                    use crate::checkpoint_feedback::recovery::BLOCKED;
-                    let code = match reason.as_str() {
-                        replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
-                        BLOCKED => BLOCKED,
-                        _ => return Err(AppError::Conflict(reason)),
-                    };
-                    diagnostics.record(Some(task.task_id), code);
-                    skipped.insert(task.task_id);
-                    continue;
-                }
-                result => result?,
-            }
-            tracing::info!(
-                task_id = %task.task_id,
-                predecessor = %replacement.predecessor,
-                attempts_started = replacement.attempts_started,
-                lineage_elapsed_ms = replacement.elapsed_ms,
-                "replacement attempt admitted within the retry budget"
-            );
-        }
->>>>>>> refs/remotes/central/main
-        let generation =
-            on_heap(|| super::super::no_grant::next_generation(&state.store.pool, task.task_id))
-                .await?;
         let workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
@@ -1396,10 +1365,14 @@ async fn offers(
             // Composition and selection must succeed before admission releases
             // the predecessor. Unofferable tasks leave no replacement admission.
             match on_heap(|| replacement::release(state, task.task_id, replacement)).await {
-                Err(AppError::Conflict(reason))
-                    if reason == replacement::OWNER_QUESTION_PENDING =>
-                {
-                    diagnostics.record(Some(task.task_id), replacement::OWNER_QUESTION_PENDING);
+                Err(AppError::Conflict(reason)) => {
+                    use crate::checkpoint_feedback::recovery::BLOCKED;
+                    let code = match reason.as_str() {
+                        replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
+                        BLOCKED => BLOCKED,
+                        _ => return Err(AppError::Conflict(reason)),
+                    };
+                    diagnostics.record(Some(task.task_id), code);
                     skipped.insert(task.task_id);
                     continue;
                 }
@@ -1415,6 +1388,9 @@ async fn offers(
                 );
             }
         }
+        let generation =
+            on_heap(|| super::super::no_grant::next_generation(&state.store.pool, task.task_id))
+                .await?;
         let handoff = match &replacement {
             Some(r) => {
                 on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?
