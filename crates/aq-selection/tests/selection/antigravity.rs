@@ -14,6 +14,10 @@ fn qualified() -> InstalledHarness {
 
 #[test]
 fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
+    assert_eq!(
+        ANTIGRAVITY_ADAPTER,
+        "aq.antigravity-docker-result-local-adapter"
+    );
     let mut h = qualified();
     assert_eq!(validate_antigravity(&h), Ok(()));
     for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
@@ -22,6 +26,8 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     }
     h = qualified();
     h.adapter = artifact("unknown-adapter");
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
+    h.adapter = artifact("aq.antigravity-result-local-adapter");
     assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
     h = qualified();
     h.capabilities.push(aq_session_protocol::Capability {

@@ -36,6 +36,8 @@ use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod children;
+
 const DOCUMENT: &str = "When a task has a result, read the task and settle its result.\n";
 const PATH: &str = "/api/settings/delivery-document";
 /// A playbook that reads the task its trigger names and holds that result.

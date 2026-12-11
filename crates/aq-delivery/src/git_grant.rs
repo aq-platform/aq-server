@@ -289,10 +289,63 @@ pub async fn held_report<'e>(
         .fetch_optional(db).await
 }
 
+/// [`held_gate`]'s wait while the claiming attempt's undecided result has a first publication
+/// that `result.publication.redispatch` queued and an announcement can still carry.
+pub const PUBLICATION_REDISPATCH_PENDING: &str = "replacement_publication_redispatch_pending";
+/// [`held_gate`]'s wait while the latest publication of the claiming attempt's undecided result
+/// was refused before dispatch as `unreachable`.
+pub const PUBLICATION_UNREACHABLE: &str = "replacement_publication_unreachable";
+
+/// What keeps the claiming attempt of `task` whose current result has no delivery decision:
+/// its publication. Only an announcement of a result whose attempt holds the task carries a
+/// queued `result.publication.redispatch`. A replacement started without an owner or
+/// supervisor action also left its own result held as `actorless_lineage`, and each new
+/// redispatch released the next one: a relaunch loop (task
+/// 0890c907-cb15-4970-91bc-20261210e734). A new generation does not change where its
+/// publication goes, so a publication refused as `unreachable` waits too. Any override an owner
+/// recorded for the claiming attempt (`aq_machine_control::holds::budget_code`) ends the wait.
+async fn publication_wait(
+    db: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> sqlx::Result<Option<&'static str>> {
+    let row: Option<(Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT h.report_id,
+           EXISTS(SELECT 1 FROM task_limit_overrides v WHERE v.task_id=a.task_id
+             AND v.attempt_id=a.attempt_id),
+           COALESCE((SELECT o.status='refused' AND o.output->>'reason'='unreachable'
+               AND split_part(o.request->>'answer_note', ':', 1) IS NOT DISTINCT FROM 'publication_not_dispatched'
+             FROM playbook_host_operations o WHERE o.subject_id=a.task_id::text
+               AND o.command_name='branch.publish'
+               AND o.request#>>'{result_ready,result_id}'=h.report_id::text
+             ORDER BY o.created_at_ms DESC,o.operation_id DESC LIMIT 1),FALSE)
+         FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
+         WHERE a.task_id=$1 AND a.holds_task
+           AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id)",
+    )
+    .bind(task)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((report, overridden, unreachable)) = row else {
+        return Ok(None);
+    };
+    if overridden {
+        return Ok(None);
+    }
+    let queued = crate::retained_publication::queued_first(db, report).await?;
+    Ok(if queued.is_some_and(|q| q.refusal.is_none()) {
+        Some(PUBLICATION_REDISPATCH_PENDING)
+    } else if unreachable {
+        Some(PUBLICATION_UNREACHABLE)
+    } else {
+        None
+    })
+}
+
 /// Why the delivery hold of `task`'s current result still keeps it from being replaced: a
 /// delivery operation for the result is running, or no override was recorded for the claiming
 /// attempt since the hold. Reconciling a held result never releases it by itself. An override
 /// (`aq_machine_control::holds::budget_code`) applies to a result [`held_report`] reconciles.
+/// A result with no delivery decision can still wait on its publication ([`publication_wait`]).
 pub async fn held_gate(
     db: &mut sqlx::PgConnection,
     task: Uuid,
@@ -312,7 +365,7 @@ pub async fn held_gate(
     .fetch_optional(&mut *db)
     .await?;
     let Some((report, running, overridden, reason)) = row else {
-        return Ok(None);
+        return publication_wait(db, task).await;
     };
     if running {
         return Ok(Some("replacement_delivery_effects_pending"));

@@ -102,16 +102,24 @@ pub async fn compile(
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
         let routed = route.and_then(|r| r.e.as_deref());
-        let services: Vec<_> = workspace.service_needs().map(str::to_owned).collect();
+        let services = workspace.service_needs();
+        let mut metadata = if metadata.is_object() {
+            metadata.clone()
+        } else {
+            serde_json::json!({})
+        };
+        let mut needs = aq_project_policy::environments::needs(&metadata);
+        needs.extend(services.iter().cloned());
+        metadata[aq_project_policy::environments::NEEDS_KEY] = serde_json::json!(needs);
         let placed = aq_environments::place(
             pool,
             &catalog,
             binding,
             pinned,
             routed,
-            metadata,
+            &metadata,
             predecessor,
-            &services,
+            services,
             (state.clock)().timestamp_millis(),
         );
         match placed.await {

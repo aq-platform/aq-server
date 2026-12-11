@@ -508,11 +508,12 @@ mod tests {
         assert!(on(2, std::slice::from_ref(&negative), 1_000).is_empty());
         assert_eq!(on(2, std::slice::from_ref(&negative), 2_000).len(), 1);
     }
-    /// The `vault.production.example/config.toml` shape, extended with OpenCode:
+    /// The `vault.production.example/config.toml` shape, extended with OpenCode
+    /// and the Antigravity adapter id emitted by the worker's ms1-definitions:
     /// docker-local qualification side by side, each found by its own exact
     /// qualification reference.
     #[test]
-    fn claude_codex_and_opencode_qualified_harnesses_register_side_by_side() {
+    fn claude_codex_opencode_and_antigravity_qualified_harnesses_register_side_by_side() {
         let artifact = |id: &str| {
             format!(
                 "{{ id = \"{id}\", version = \"1\", digest = \"{}\" }}",
@@ -532,7 +533,7 @@ mod tests {
             )
         };
         let text = format!(
-            "revision = 2\n{}{}{}",
+            "revision = 2\n{}{}{}{}",
             harness(
                 "claude",
                 "2.1.318",
@@ -548,12 +549,19 @@ mod tests {
             harness(
                 "opencode",
                 aq_selection::harness_catalog::OPENCODE_VERSION,
-                aq_selection::harness_catalog::OPENCODE_ADAPTER,
+                "aq.opencode-result-local-adapter",
                 "opencode-q"
+            ),
+            harness(
+                "antigravity",
+                "1.5.25",
+                "aq.antigravity-docker-result-local-adapter",
+                "antigravity-q"
             ),
         );
         let mut config: IntelligenceConfig = toml::from_str(&text).unwrap();
         config.validate().unwrap();
+        config.load().unwrap();
         let found = |qualification: &str| {
             config
                 .qualified_harnesses
@@ -564,13 +572,20 @@ mod tests {
         assert_eq!(found("claude-q").as_deref(), Some("claude"));
         assert_eq!(found("codex-q").as_deref(), Some("codex"));
         assert_eq!(found("opencode-q").as_deref(), Some("opencode"));
-        let mut antigravity = config.qualified_harnesses[2].clone();
-        antigravity.harness = "antigravity".into();
-        antigravity.cli_version = aq_selection::harness_catalog::ANTIGRAVITY_VERSION.into();
-        antigravity.adapter.id =
-            aq_selection::Text::new(aq_selection::harness_catalog::ANTIGRAVITY_ADAPTER).unwrap();
-        config.qualified_harnesses.push(antigravity);
-        config.validate().unwrap();
+        assert_eq!(found("antigravity-q").as_deref(), Some("antigravity"));
+        let qualification = config.qualified_harnesses[3].qualification.clone();
+        assert_eq!(
+            config.installed_harnesses(&[qualification]).unwrap()[0].harness,
+            "antigravity"
+        );
+        config.qualified_harnesses[3].adapter.id =
+            aq_selection::Text::new("aq.antigravity-result-local-adapter").unwrap();
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "antigravity_adapter_unqualified"
+        );
+        config.qualified_harnesses[3].adapter.id =
+            aq_selection::Text::new("aq.antigravity-docker-result-local-adapter").unwrap();
         config.qualified_harnesses[3].cli_version = "unknown".into();
         assert_eq!(
             config.validate().unwrap_err(),

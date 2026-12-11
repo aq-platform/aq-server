@@ -1198,3 +1198,6 @@ async fn recover_no_grant_result() {
             .any(|a| a.command == "result.delivery.ancestry" && a.outcome == Outcome::Done)
     );
 }
+
+#[path = "followthrough/merge_queue.rs"]
+mod merge_queue;

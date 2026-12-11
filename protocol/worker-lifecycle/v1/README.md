@@ -27,10 +27,10 @@ Worker routes use `Authorization: Bearer <node credential or delegated permit>`
 over the authenticated worker listener. Credentials are never request-body
 fields. A delegated permit is restricted to its current node/boot, attempt and
 session; node authentication still requires the requested attempt to belong to
-that node. Native attachment and profiled permit issuance also recheck the
-current execution boot and live grant. Retention and reconciliation admit late
-predecessor requests without granting execution authority. These are worker runner operations, not agent
-graph grants. Worker calls require the ordinary `X-AQ-Request: 1` header.
+that node. Native continuation lookup, attachment and profiled permit issuance
+also recheck the current execution boot and live grant. Retention and
+reconciliation admit late predecessor requests without granting execution
+authority. Worker calls require the ordinary `X-AQ-Request: 1` header.
 
 | Method/path | RunnerOperation / owner grant | Request | Successful response |
 | --- | --- | --- | --- |
@@ -38,6 +38,7 @@ graph grants. Worker calls require the ordinary `X-AQ-Request: 1` header.
 | GET `/v1/worker/lifecycle/directives?attempt_id=…` | Observe | attempt UUID | `{suspend: Packet or null, disk_release: ArtifactRef or null, continuation: Packet or null}` |
 | POST `/v1/worker/lifecycle/packets` | Observe | `packet` | `receipt` |
 | POST `/v1/worker/lifecycle/effects` | Observe | `effects_request` | `effects_response` |
+| POST `/v1/worker/lifecycle/continuation/lookup` | FetchExecutionMaterial | `continuation_lookup` | `continuation_identity` |
 | POST `/v1/worker/lifecycle/continuation` | FetchExecutionMaterial | `continuation_request` | sealed Continuation `packet` |
 | POST `/v1/execution/permits` | FetchExecutionMaterial | `permit_request` | `permit_issued` |
 | POST `/api/v1/commands/wait.suspend` | owner / attempt.control | `{params:{wait_id}}` | sealed Suspend `packet` |
@@ -142,6 +143,22 @@ the predecessor, successor, exact outcome, retained references, pending
 operation UUIDs and remaining budgets. Same continuation/successor/offer replays
 the stored packet without refreshing budgets; another tuple is 409.
 
+### Discover an admitted successor before attachment
+
+After receiving the native grant, POST the exact `successor` Binding and
+`fresh_offer_digest` to `/v1/worker/lifecycle/continuation/lookup`. The lookup
+uses the same runner credentials and live admission checks as attachment. It
+returns HTTP 200 with `{"continuation_id":"<uuid>"}` for the attempt that
+received the handoff, or `{"continuation_id":null}` for an ordinary admitted
+launch. An unknown or unowned attempt is refused (403). A known attempt with a
+mismatched Binding or offer digest, or without live admission, is refused (409).
+
+Use the returned UUID with the same Binding and digest in POST
+`/v1/worker/lifecycle/continuation`. The lookup is safe to repeat because it
+only reads the handoff record. Attachment still verifies retention and the
+ready wait outcome. `GET /v1/worker/lifecycle/directives` returns the successor
+packet once attachment exists.
+
 ### Compute release, drain, claim release and successor creation
 
 This is a server-owned contract (migration 0230,
@@ -220,7 +237,8 @@ query/JSON extraction may use its ordinary 4xx rejection body. Retry uncertain
 mutations with identical identifiers and bytes; never interpret an error or
 transport timeout as a successful receipt. Packets are bounded by the existing
 65536-byte lifecycle limit, effects/permits by 16384 bytes. Successful lifecycle
-packet/directive/continuation and retained fetch responses are no-store.
+packet, directive, continuation lookup, attachment and retained fetch responses
+use `Cache-Control: no-store`.
 
 Focused runtime fixtures:
 
@@ -236,27 +254,27 @@ Focused runtime fixtures:
   native published/accepted/granted predecessor parks with real retention
   receipts and its actual stop. Registered `wait.suspend` and `question.answer`
   run, and the native poll/accept/prepare routes hand the claim to exactly one
-  successor that alone receives the continuation. There are negative cases for
-  retained parking without a stop and for a stop without retained parking.
+  successor that looks up the continuation UUID before attaching. The fixture
+  also covers lookup on an ordinary admitted launch and refusals for ungranted,
+  unknown and mismatched bindings. Separate cases cover retained parking
+  without a stop and a stop without retained parking.
 * `crates/aq-server/tests/it_profiled/profiled_results/waits.rs`: sealed
   checkpoint/parking/continuation/BootstrapAck replay and stale-generation
   rejection. These older fixtures use synthetic retention and successor
   admission and do not establish a live Docker suspension.
 
 No original Review Marketplace decision is part of this workflow. Running a
-live worker suspension, local input gating, dispatch/parking/recovery and
-continuation launch remain the aq-worker task's responsibility.
+live worker suspension, producing the production harness checkpoint and input
+fence, and launching the continuation are aq-worker responsibilities. The
+server issues the suspension intent, records the checkpoint and validates the
+fence when reconciling effects.
 
-### Discover an admitted successor before attachment
+## Contract changelog
 
-A worker with a fresh native grant can POST its exact lifecycle `successor`
-binding and `fresh_offer_digest` to `/v1/worker/lifecycle/continuation/lookup`.
-The read uses the same runner credentials and validates the same live admission
-as attachment. It returns HTTP 200 with `{"continuation_id":"<uuid>"}` when AQ
-has handed the predecessor's claim to this attempt, or
-`{"continuation_id":null}` for an ordinary admitted launch. The worker supplies
-the returned ID to the existing continuation POST. A refused lookup cannot be
-interpreted as an ordinary launch. Repeating this read creates no attachment.
-
-This additive route lets earlier clients keep their current offer and directives
-formats. The worker owns harness checkpoint production and the input fence.
+- **Native successor discovery (option a).** Added a read-only lookup by
+  admitted successor binding and offer digest. It uses the durable handoff
+  recorded at offer publication, so the worker can obtain the UUID before
+  attachment while existing offer, directives and attachment payloads keep
+  their v1 formats. The existing attachment route remains the owner of
+  attachment creation. This change unblocks aq-worker task
+  `3f537b16-95e8-5fd3-93b9-fc70fff3a266`.

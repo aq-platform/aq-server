@@ -94,6 +94,15 @@ pub trait DomainHost: Host {
 }
 pub use aq_playbooks_runner::MemoryStorage;
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingSet {
+    pub artifacts: Vec<Artifact>,
+    pub removed: Vec<String>,
+    pub authority: Authority,
+    pub now_ms: i64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid embedding request or limits")]
@@ -181,6 +190,10 @@ impl Limits {
 pub enum Request {
     Install {
         artifact: Box<Artifact>,
+    },
+    /// Install and switch a whole authored set at one engine revision.
+    PublishBindings {
+        set: Box<BindingSet>,
     },
     Activate {
         binding: String,
@@ -544,7 +557,18 @@ impl Owner {
         {
             return Err(Error::Invalid);
         }
-        if !bounded_json(&request, self.shared.limits.request_bytes) {
+        let request_bytes = self.shared.limits.request_bytes;
+        let bounded = match &request {
+            Request::PublishBindings { set } => {
+                bounded_json(&(&set.removed, &set.authority, set.now_ms), request_bytes)
+                    && set.artifacts.iter().all(|artifact| {
+                        accepts(&self.shared.registry, &artifact.content.registry)
+                            && bounded_json(artifact, request_bytes)
+                    })
+            }
+            _ => bounded_json(&request, request_bytes),
+        };
+        if !bounded {
             return Err(Error::Invalid);
         }
         let (reply, receiver) = oneshot::channel();

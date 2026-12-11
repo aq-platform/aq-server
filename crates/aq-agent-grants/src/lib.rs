@@ -458,6 +458,14 @@ pub fn check(grants: &GrantSet, holder: Holder, request: GrantRequest<'_>) -> De
 /// routes keep checking their agent-access-1 profile capability.
 pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
     17 + 2 * cfg!(feature = "project_environments") as usize] = [
+<<<<<<< HEAD
+=======
+    (
+        "/v1/agent/workspace/withdraw",
+        "task.workspace.withdraw",
+        op::WORKSPACE_REQUEST,
+    ),
+>>>>>>> refs/remotes/central/main
     (
         "/v1/agent/workspace/request",
         "task.workspace.request",
