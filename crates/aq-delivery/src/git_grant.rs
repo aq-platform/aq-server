@@ -266,8 +266,8 @@ pub async fn held_report<'e>(
          JOIN profiled_result_reports r ON r.report_id=h.report_id
          WHERE a.task_id=$1 AND a.holds_task AND d.task_id=$1 AND d.decision='held'
          AND CASE convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'
-           WHEN 'failed' THEN d.reason IN ('policy','returns_exhausted')
-           WHEN 'success' THEN (d.reason='policy' OR (d.reason='not_mergeable' AND EXISTS(
+           WHEN 'failed' THEN d.reason IN ('policy','returns_exhausted',$2,$3)
+           WHEN 'success' THEN (d.reason IN ('policy','supervisor_dequeued','task_dependencies_unmet',$2,$3) OR (d.reason='not_mergeable' AND EXISTS(
              SELECT 1 FROM delivery_pull_requests pr WHERE pr.task_id=a.task_id
                AND pr.state='open' AND pr.updated_at_ms>d.decided_at_ms))
              OR (d.reason='returns_exhausted' AND (EXISTS(
@@ -283,7 +283,10 @@ pub async fn held_report<'e>(
                AND o.request#>>'{result_ready,result_id}'=r.report_id::text
                AND o.command_name='pull_request.merge' AND o.status NOT IN ('conflict','refused','not_mergeable'))
            ELSE false END",
-    ).bind(task).fetch_optional(db).await
+    ).bind(task)
+        .bind(crate::result_guard::OWNER_DRAFT)
+        .bind(crate::result_guard::ACTORLESS_LINEAGE)
+        .fetch_optional(db).await
 }
 
 /// Why the delivery hold of `task`'s current result still keeps it from being replaced: a

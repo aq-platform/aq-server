@@ -88,6 +88,9 @@ async fn show(
     let (items, totals) = pressure::pending(&mut conn, project, LISTED)
         .await
         .map_err(db)?;
+    let settled = pressure::recent_releases(&mut conn, project, LISTED)
+        .await
+        .map_err(db)?;
     let age = aq_role_settings::selection_defaults(&mut conn)
         .await
         .map_err(|_| AppError::Internal)?
@@ -135,6 +138,7 @@ async fn show(
         "staging": staging,
         "orphan_age_ms": age,
         "operations": operations,
+        "settled_operations": settled,
         "truncated": totals.rows > items.len() as i64,
     })))
 }

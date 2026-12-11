@@ -1159,7 +1159,7 @@ async fn missing_merge_refreshes_fresh_cache_and_an_independent_sibling_can_offe
 }
 
 #[tokio::test]
-async fn cached_export_cannot_bypass_a_new_blocker_and_replay_keeps_the_verified_offer() {
+async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_published_offer() {
     let mut f = Fixture::new(true, false).await;
     f.insert_merges(true).await;
     f.late_blockers.store(true, Ordering::SeqCst);
@@ -1178,19 +1178,25 @@ async fn cached_export_cannot_bypass_a_new_blocker_and_replay_keeps_the_verified
         assert_eq!(refusal["wait"]["reason"], expected_wait);
         assert_eq!(refusal["wait"]["base"], OLD);
     }
-    // Revisit the exact verified pre-export on the same head. The final Graph
-    // read still introduces the blocker, and no new export is necessary.
+    // Retry on the same head after release. The final Graph read introduces the
+    // blocker again, and the new reservation is also released.
     f.context_reads.store(0, Ordering::SeqCst);
     let (status, body) = poll(&f.case).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["body"]["offers"], json!([]));
     assembled(&f.case).await;
-    assert_eq!(f.operations("artifact.export").len(), 1);
+    assert_eq!(f.operations("artifact.export").len(), 2);
     let retained = || async {
         sqlx::query_as::<_, (String, String)>("SELECT state, convert_from(request_bytes,'UTF8')::jsonb #>> '{base,hex}' FROM profiled_source_exports ORDER BY 2")
             .fetch_all(&f.case.env.env.pool).await.unwrap()
     };
-    assert_eq!(retained().await, [("verified".into(), OLD.into())]);
+    assert_eq!(
+        retained().await,
+        [
+            ("released".into(), OLD.into()),
+            ("released".into(), OLD.into())
+        ]
+    );
 
     // aq-git may not know the prerequisite object until it syncs from origin.
     f.unavailable_on_old_base.store(true, Ordering::SeqCst);
@@ -1205,12 +1211,13 @@ async fn cached_export_cannot_bypass_a_new_blocker_and_replay_keeps_the_verified
             .iter()
             .map(|params| &params["base"]["hex"])
             .collect::<Vec<_>>(),
-        vec![&json!(OLD), &json!(NEW)]
+        vec![&json!(OLD), &json!(OLD), &json!(NEW)]
     );
     assert_eq!(
         retained().await,
         [
-            ("verified".into(), OLD.into()),
+            ("released".into(), OLD.into()),
+            ("released".into(), OLD.into()),
             ("verified".into(), NEW.into())
         ]
     );

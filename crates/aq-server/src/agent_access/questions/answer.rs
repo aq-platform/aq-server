@@ -19,17 +19,74 @@ pub async fn answer(
 }
 
 /// A newly recorded answer. After commit, [`Recorded::notify`] resolves the
-/// question's notification episode.
+/// question's notification episode: for a supervisor question, the owner
+/// escalation episode it opened.
 pub struct Recorded {
     origin: aq_notifications::policy::Origin,
     decision: Uuid,
     pub(crate) checkpoint_wake: bool,
+    escalation: Option<aq_notifications::policy::Event>,
+    /// The answer went to the asking supervisor's inbox.
+    pub(crate) supervisor: bool,
 }
 
 impl Recorded {
     pub async fn notify(self, state: &AppState) {
-        notify(state, self.origin, self.decision, false).await;
+        match self.escalation {
+            Some(event) => {
+                let _ = crate::notifications::policy::Policy::new(
+                    crate::notifications::api::service(state),
+                )
+                .observe(event)
+                .await;
+            }
+            None => notify(state, self.origin, self.decision, false).await,
+        }
     }
+}
+
+/// The supervisor that asked this question, if a supervisor did. Read by name
+/// so a store before migration 256 reads every question as an agent's.
+pub(crate) fn asked_by(row: &PgRow) -> Option<String> {
+    row.try_get::<Option<String>, _>("asked_by").ok().flatten()
+}
+
+/// The resolution of the owner escalation episode a supervisor question
+/// opened at `revision`: the same event `supervisor.owner_escalate` with
+/// `resolved` records, so either one closes it once.
+fn escalation_resolved(row: &PgRow, revision: u64) -> Option<aq_notifications::policy::Event> {
+    use aq_notifications::escalation::{Context, OwnerEscalation};
+    let options = shape(row).options?;
+    let recommended = row
+        .try_get::<Option<String>, _>("recommended_option_id")
+        .ok()
+        .flatten()?;
+    let recommended_choice = options
+        .iter()
+        .find(|option| option.option_id == recommended)?
+        .label
+        .clone();
+    let request = OwnerEscalation {
+        project_id: row.get("project_id"),
+        task_id: row.get("task_id"),
+        task_title: None,
+        decision_id: row.get("decision_id"),
+        revision,
+        decision: row.get("question"),
+        choices: options.into_iter().map(|option| option.label).collect(),
+        recommended_choice,
+        rationale: row
+            .try_get::<Option<String>, _>("recommendation_reason")
+            .ok()
+            .flatten(),
+        resolved: true,
+    };
+    let context = Context {
+        workspace_id: row.get("workspace_id"),
+        project_name: "",
+        link: "",
+    };
+    request.event(&context).ok()
 }
 
 /// [`answer`] inside the caller's transaction, so another receipt can commit
@@ -63,25 +120,40 @@ pub async fn answer_choice(
     operation_id: Uuid,
     option_id: &str,
 ) -> Result<Value> {
-    if operation_id.is_nil() {
-        return Err(QuestionError("invalid_request"));
-    }
     let mut tx = state.store.pool.begin().await?;
-    let (receipt, recorded) = record_in(
-        state,
-        &mut tx,
-        owner,
-        decision,
-        operation_id,
-        Reply::Choice(option_id),
-    )
-    .await?;
+    let (receipt, recorded) =
+        answer_choice_in(state, &mut tx, owner, decision, operation_id, option_id).await?;
     tx.commit().await?;
     if let Some(recorded) = recorded {
         recorded.notify(state).await;
     }
     Ok(receipt)
 }
+
+/// Record a typed choice with other transactional owner writes. The caller
+/// may notify after commit using the returned record.
+pub async fn answer_choice_in(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    decision: DecisionRevision,
+    operation_id: Uuid,
+    option_id: &str,
+) -> Result<(Value, Option<Recorded>)> {
+    if operation_id.is_nil() {
+        return Err(QuestionError("invalid_request"));
+    }
+    record_in(
+        state,
+        tx,
+        owner,
+        decision,
+        operation_id,
+        Reply::Choice(option_id),
+    )
+    .await
+}
+
 /// A reply that does not fit the question (text for a choice question, an
 /// option for a free-text question, an unknown option) is `invalid_request`.
 /// An answered question refuses another operation's answer as
@@ -141,7 +213,13 @@ async fn record_with_delivery(
         // A stored choice list that cannot be read is never answered as free text.
         return Err(QuestionError("internal"));
     }
-    let (text, chosen) = reply.resolve(options.as_deref()).map_err(QuestionError)?;
+    let supervisor = asked_by(&row).is_some();
+    // The owner may answer a supervisor's question in free text ("Other").
+    let fits = match reply {
+        Reply::Text(_) if supervisor => None,
+        _ => options.as_deref(),
+    };
+    let (text, chosen) = reply.resolve(fits).map_err(QuestionError)?;
     let answer = Answer {
         owner,
         decision,
@@ -164,6 +242,11 @@ async fn record_with_delivery(
         workspace_id: row.get("workspace_id"),
     };
     let recorded_at = AnswerTime { next, at };
+    let escalation = if supervisor {
+        escalation_resolved(&row, decision.revision)
+    } else {
+        None
+    };
     let delivery = match delivery {
         Some(delivery) => delivery,
         None => answer.delivery(tx, &row, recorded_at).await?,
@@ -187,6 +270,8 @@ async fn record_with_delivery(
             origin: aq_notifications::policy::Origin::new(operation_id, scope),
             decision: decision.id,
             checkpoint_wake,
+            escalation,
+            supervisor,
         }),
     ))
 }
@@ -237,6 +322,9 @@ impl Answer<'_> {
         row: &PgRow,
         AnswerTime { next, at }: AnswerTime,
     ) -> Result<Value> {
+        if let Some(asker) = asked_by(row) {
+            return self.to_supervisor(tx, row, &asker, next, at).await;
+        }
         if !ended(tx, row.get("attempt_id")).await? {
             return Ok(json!({"kind":"wait"}));
         }
@@ -268,6 +356,40 @@ impl Answer<'_> {
             .await
             .map_err(mail_error)?;
         Ok(json!({"kind":"task_mail","message_id":message_id}))
+    }
+    /// The answer to a supervisor's question goes to the asking supervisor's
+    /// inbox once, in the answer's transaction: the project's supervisor for
+    /// a project supervisor's question, else the global supervisor.
+    async fn to_supervisor(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        row: &PgRow,
+        asker: &str,
+        next: i64,
+        at: u64,
+    ) -> Result<Value> {
+        let decision_id = self.decision.id;
+        let project: Uuid = row.get("project_id");
+        let task = row
+            .get::<Option<Uuid>, _>("task_id")
+            .map(|task| format!(", task {task}"))
+            .unwrap_or_default();
+        let choice = match self.option_id {
+            Some(id) => format!("chosen option {id}"),
+            None => "free-text answer".into(),
+        };
+        let body = format!(
+            "Owner answer to your question (decision {decision_id}, revision {next}, project {project}{task}; {choice}):\n\n{}",
+            self.submission.text
+        );
+        let operation = Uuid::new_v5(&decision_id, b"aq.supervisor-question-answer");
+        let scope = (asker == "project_supervisor").then_some(project);
+        let message = crate::agent_access::supervisor_conversation::system_message_with_operation(
+            tx, scope, &body, at, operation,
+        )
+        .await
+        .map_err(|_| QuestionError("internal"))?;
+        Ok(json!({"kind":"supervisor_inbox","message_id":message}))
     }
     async fn write(
         &self,

@@ -230,6 +230,10 @@ fn unread<T>() -> GitHubResult<T> {
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
+        Ok(false)
+    }
+
     /// Finds the open pull request of `head`, or creates it once the branch is published.
     async fn open_or_find(
         &self,
@@ -276,7 +280,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         unread()
     }

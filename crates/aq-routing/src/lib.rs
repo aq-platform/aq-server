@@ -204,8 +204,10 @@ pub struct CompactRoute {
 pub struct RouteLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancing: Option<BalancingPolicy>,
-    // Retained decision format. These historical lists no longer order selection;
-    // explicit requirements live in the balancing policy.
+    /// Current owner routes order eligible compositions by this harness list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_harnesses: Vec<String>,
+    // Retained decision format. Explicit requirements live in the balancing policy.
     pub harnesses: Vec<String>,
     pub providers: Vec<String>,
     pub prefer: Vec<String>,
@@ -261,8 +263,23 @@ pub fn preferred_harnesses(prefer: &[String], harnesses: &[String]) -> Vec<Strin
 }
 
 impl CompactRoute {
+    /// A router route written before the task's latest attempt ended. A
+    /// route that requires harnesses is not outdated by an ended attempt:
+    /// routing it again could only swap the requirement for harnesses that
+    /// cannot satisfy the task (task e3a91f5c), so it stays and placement
+    /// parks the task while no node advertises the harness.
     fn predates_attempt(&self, ended_attempts: u64) -> bool {
-        self.s == Source::Router && self.a < ended_attempts
+        self.s == Source::Router && self.a < ended_attempts && self.required_harnesses().is_empty()
+    }
+
+    /// The harnesses placement requires for this route (its valid balancing
+    /// policy's, which for an owner route includes its harness limits);
+    /// empty when it requires none.
+    pub fn required_harnesses(&self) -> Vec<String> {
+        self.policy()
+            .filter(BalancingPolicy::valid)
+            .map(|policy| policy.required_harnesses)
+            .unwrap_or_default()
     }
 
     /// Reads `aq:route` from task metadata. A missing key is `None`.
@@ -286,6 +303,11 @@ impl CompactRoute {
     pub fn limits(&self) -> RouteLimits {
         RouteLimits {
             balancing: self.policy(),
+            preferred_harnesses: if self.s == Source::Owner && self.i == ProviderIntent::Any {
+                self.preferred_harnesses()
+            } else {
+                Vec::new()
+            },
             harnesses: self.h.clone(),
             providers: self.p.clone(),
             prefer: self.pf.clone(),
@@ -383,6 +405,25 @@ pub struct StoredRoute {
 /// overwrites an owner route.
 pub fn may_replace(stored: Option<&CompactRoute>, by: Source) -> bool {
     !(by == Source::Router && stored.is_some_and(|r| r.s == Source::Owner))
+}
+
+/// Whether a write by `by` keeps the harness requirement of the stored
+/// route: the router never clears a route that requires harnesses, nor
+/// replaces it with one whose requirement is empty or names a harness
+/// outside it (a route that cannot satisfy the task). The owner may.
+pub fn keeps_required_harnesses(
+    stored: Option<&CompactRoute>,
+    by: Source,
+    next: Option<&CompactRoute>,
+) -> bool {
+    let required = stored.map(CompactRoute::required_harnesses);
+    let required = required.unwrap_or_default();
+    if by == Source::Owner || required.is_empty() {
+        return true;
+    }
+    let next = next.map(CompactRoute::required_harnesses);
+    let next = next.unwrap_or_default();
+    !next.is_empty() && next.iter().all(|h| required.contains(h))
 }
 
 /// Task metadata with `aq:route` set to `route`, or removed for `None`. A
@@ -610,6 +651,83 @@ mod tests {
         // A route stored before `a` existed reads as 0.
         let old = json!({"aq:route": {"c": "standard-high", "l": null, "i": "any", "d": null, "s": "router", "n": 1}});
         assert_eq!(CompactRoute::from_metadata(&old).unwrap().unwrap().a, 0);
+    }
+
+    fn requiring(harnesses: &[&str]) -> Route {
+        let mut r = route();
+        r.provider_intent = ProviderIntent::Any;
+        r.harnesses = vec!["claude".into(), "codex".into()];
+        r.balancing = Some(BalancingPolicy {
+            required_harnesses: harnesses.iter().map(|h| h.to_string()).collect(),
+            ..Default::default()
+        });
+        r
+    }
+
+    // Task e3a91f5c: a held task whose route required opencode was retried
+    // after a delivery hold expired; its router route predated the ended
+    // attempt, so it was cleared and routed again to claude/codex.
+    #[test]
+    fn a_router_route_that_requires_a_harness_stays_after_an_ended_attempt() {
+        let mut r = requiring(&["opencode"]);
+        r.ended_attempts = 1;
+        let compact = r.compact(4).unwrap();
+        assert_eq!(compact.required_harnesses(), ["opencode"]);
+        let md = json!({"aq:route": serde_json::to_value(&compact).unwrap()});
+        for ended in [1, 2, 9] {
+            assert_eq!(
+                Placement::of(true, true, &md, ended),
+                Placement::Routed(compact.clone())
+            );
+        }
+        // An invalid policy requires nothing, so the route is routed again.
+        let mut invalid = compact.clone();
+        invalid.balancing.as_mut().unwrap().usage_weight = 101;
+        assert!(invalid.required_harnesses().is_empty());
+        let md = json!({"aq:route": serde_json::to_value(&invalid).unwrap()});
+        assert_eq!(Placement::of(true, true, &md, 2), Placement::Reroute);
+    }
+
+    #[test]
+    fn the_router_never_replaces_a_required_harness_with_one_that_cannot_satisfy_it() {
+        let opencode = requiring(&["opencode"]).compact(1).unwrap();
+        let either = requiring(&["opencode", "antigravity"]).compact(1).unwrap();
+        let claude = requiring(&["claude"]).compact(2).unwrap();
+        let free = route().compact(2).unwrap();
+        assert!(free.required_harnesses().is_empty());
+        for (stored, by, next, kept) in [
+            // A route that requires nothing may be replaced or cleared.
+            (None, Source::Router, Some(&claude), true),
+            (Some(&free), Source::Router, Some(&claude), true),
+            (Some(&free), Source::Router, None, true),
+            // The router keeps the requirement, or narrows it.
+            (Some(&opencode), Source::Router, Some(&opencode), true),
+            (Some(&either), Source::Router, Some(&opencode), true),
+            (Some(&opencode), Source::Router, Some(&either), false),
+            (Some(&opencode), Source::Router, Some(&claude), false),
+            (Some(&opencode), Source::Router, Some(&free), false),
+            (Some(&opencode), Source::Router, None, false),
+            // The owner decides.
+            (Some(&opencode), Source::Owner, Some(&claude), true),
+            (Some(&opencode), Source::Owner, None, true),
+        ] {
+            assert_eq!(
+                keeps_required_harnesses(stored, by, next),
+                kept,
+                "{by:?}: {stored:?} -> {next:?}"
+            );
+        }
+        // An owner route's harness limits are its requirement.
+        let mut owner = route();
+        owner.source = Source::Owner;
+        owner.harnesses = vec!["antigravity".into()];
+        let owner = owner.compact(3).unwrap();
+        assert_eq!(owner.required_harnesses(), ["antigravity"]);
+        assert!(!keeps_required_harnesses(
+            Some(&owner),
+            Source::Router,
+            Some(&claude)
+        ));
     }
 
     #[test]

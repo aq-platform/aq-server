@@ -28,6 +28,7 @@ pub mod node_storage;
 pub mod notifications;
 pub mod observations;
 mod owner_gates;
+pub mod panic_guard;
 
 mod credential_reload;
 pub mod platform_diagnostics;
@@ -135,6 +136,12 @@ impl AppState {
     pub(crate) fn terminal_read_view(&self) -> Self {
         Self {
             store: self.store.terminal_read_view(),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn terminal_upload_view(&self) -> Self {
+        Self {
+            store: self.store.terminal_upload_view(),
             ..self.clone()
         }
     }
@@ -356,11 +363,11 @@ pub fn build_admin_router_with_optional_owners(
     } else {
         app
     };
-    commands::mount(
+    panic_guard::catch_panics(commands::mount(
         app.with_state(state.clone()),
         state,
         commands::Listener::Admin,
-    )
+    ))
 }
 
 fn mounted_owners(
@@ -502,7 +509,7 @@ fn build_worker_router_inner(
         ))
         .layer(from_fn(harden))
         .with_state(state.clone());
-    commands::mount(router, state, commands::Listener::Machine)
+    panic_guard::catch_panics(commands::mount(router, state, commands::Listener::Machine))
 }
 
 /// Serves both routers until `shutdown` resolves, then drains gracefully.

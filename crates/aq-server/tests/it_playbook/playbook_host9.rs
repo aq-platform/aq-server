@@ -2021,6 +2021,8 @@ mod delivery {
         pub calls: Mutex<Vec<(String, Uuid)>>,
         /// Whether the task's pull request was merged outside delivery.
         pub merged: Mutex<bool>,
+        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
+        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
@@ -2028,6 +2030,7 @@ mod delivery {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
                 merged: Mutex::default(),
+                released: Mutex::default(),
             }
         }
     }
@@ -2043,6 +2046,10 @@ mod delivery {
         }
         async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
             Ok(*self.merged.lock().unwrap())
+        }
+        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
+            self.released.lock().unwrap().push(cutoff_ms);
+            Ok(Vec::new())
         }
     }
 
@@ -3156,7 +3163,9 @@ mod delivery {
             github::GitHubResult,
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
+        mod enqueue_guard;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
+        mod queue_recovery;
         mod read_recovery;
         mod retired_pr;
 
@@ -3169,6 +3178,7 @@ mod delivery {
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
+            owner_draft: Mutex<bool>,
             previous_pr: Mutex<Option<PullRequest>>,
             comparisons: Mutex<usize>,
             mergeability: Mutex<Mergeability>,
@@ -3189,6 +3199,8 @@ mod delivery {
             publication_transport_lost: Mutex<bool>,
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
+            dependencies_unmet: Mutex<bool>,
+            queue: Mutex<Option<queue_recovery::Queue>>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3291,6 +3303,10 @@ mod delivery {
         }
         #[async_trait::async_trait]
         impl GitHubAdapter for Fake {
+            async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
+                Ok(*self.owner_draft.lock().unwrap())
+            }
+
             async fn open_or_find(
                 &self,
                 _: &GitHubRepository,
@@ -3357,7 +3373,8 @@ mod delivery {
                     failed,
                     required: vec![],
                     pull_request: self.pull_request(repo, pr).await?,
-                    merge_queue: false,
+                    merge_queue: self.queue.lock().unwrap().is_some(),
+                    required_progress: None,
                 })
             }
             async fn merge(
@@ -3367,8 +3384,17 @@ mod delivery {
                 method: MergeMethod,
                 expected_head_sha: &str,
                 _: &str,
-                _: aq_delivery::QueueWait,
+                wait: aq_delivery::QueueWait<'_>,
             ) -> GitHubResult<MergeOutcome> {
+                if let Some(queue) = self.queue.lock().unwrap().as_mut() {
+                    return Ok(queue.merge(
+                        wait.action,
+                        expected_head_sha,
+                        &self.pr_head.lock().unwrap(),
+                        *self.pr_state.lock().unwrap(),
+                        &self.merge_sha.lock().unwrap(),
+                    ));
+                }
                 if expected_head_sha != self.pr_head.lock().unwrap().as_str() {
                     return Ok(MergeOutcome::Refused {
                         reason: aq_delivery::MergeRefusal::HeadMoved,
@@ -3469,6 +3495,28 @@ mod delivery {
                     false => Ok(()),
                 }
             }
+            async fn refresh_queue_branch(
+                &self,
+                _: &GitHubRepository,
+                pr: &PullRequest,
+                branch: &str,
+                removal: &aq_delivery::InvalidQueueRemoval,
+            ) -> GitHubResult<()> {
+                let mut queue = self.queue.lock().unwrap();
+                queue.as_mut().unwrap().refresh(pr, branch, removal)
+            }
+            async fn default_branch_checks(
+                &self,
+                _: &GitHubRepository,
+                _: &str,
+            ) -> GitHubResult<aq_delivery::commands::default_branch_checks::HeadChecks>
+            {
+                let queue = self.queue.lock().unwrap();
+                queue
+                    .as_ref()
+                    .and_then(|queue| queue.default_checks.clone())
+                    .ok_or(aq_delivery::github::GitHubApiError::Unconfigured)
+            }
             async fn commit_parents(
                 &self,
                 _: &GitHubRepository,
@@ -3495,6 +3543,18 @@ mod delivery {
             }
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
+            }
+            async fn merge_readiness(
+                &self,
+                _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                _: &aq_playbook_domain::host10::ResultReady,
+            ) -> Result<aq_playbook_domain::delivery_runs::MergeReadiness> {
+                use aq_playbook_domain::delivery_runs::MergeReadiness;
+                Ok(if *self.0.dependencies_unmet.lock().unwrap() {
+                    MergeReadiness::Held("task_dependencies_unmet")
+                } else {
+                    MergeReadiness::Proceed
+                })
             }
             async fn replay_publication(
                 &self,
@@ -3533,6 +3593,7 @@ mod delivery {
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
+                owner_draft: Mutex::default(),
                 previous_pr: Mutex::default(),
                 comparisons: Mutex::default(),
                 mergeability: Mutex::new(Mergeability::Clean),
@@ -3550,6 +3611,8 @@ mod delivery {
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
+                dependencies_unmet: Mutex::default(),
+                queue: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h
@@ -4433,7 +4496,10 @@ mod delivery {
             assert_eq!(facts["pull_request"]["state"], "open");
             assert_eq!(
                 *fake.log.lock().unwrap(),
-                [format!("update-branch 7 {}", oid('a'))]
+                [
+                    format!("update-branch 7 {}", oid('a')),
+                    format!("observe {}", aq_delivery::commands::task_branch(task)),
+                ]
             );
         }
 

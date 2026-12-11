@@ -100,13 +100,20 @@ pub(super) fn rank(
         };
         t.score = weighted / (f64::from(t.measurement.provider_running) + 1.0);
     }
+    let preferred = route.map_or(&[][..], |r| r.preferred_harnesses.as_slice());
+    let harness_order = |row: &EvaluatedRow| {
+        preferred
+            .iter()
+            .position(|harness| harness == &row.trace.harness)
+            .unwrap_or(preferred.len())
+    };
     rows.sort_by(|a, b| {
         let at = a.trace.balancing.as_ref().unwrap();
         let bt = b.trace.balancing.as_ref().unwrap();
-        // An active credit preference ranks its account first among eligible
-        // rows; capacity, requirements and cooldowns already removed the rest.
+        // Capacity, requirements and cooldowns already removed the refused choices.
         at.over_hard_ceiling
             .cmp(&bt.over_hard_ceiling)
+            .then_with(|| harness_order(a).cmp(&harness_order(b)))
             .then_with(|| bt.credit_preferred().cmp(&at.credit_preferred()))
             .then_with(|| bt.score.total_cmp(&at.score))
         // Stable profile/harness order breaks exact ties deterministically.

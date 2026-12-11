@@ -507,14 +507,21 @@ pub(super) async fn read(
 
     for (workspace, task) in causes {
         let held = execution.get(&task).is_some_and(|(held, _)| *held);
-        let open = match node(graph, workspace, task).await? {
-            Some(raw) => {
-                raw["task_state"] == "active" && raw["retired"] == false && raw["deleted"] == false
-            }
-            None => false,
+        let (open, terminal) = match node(graph, workspace, task).await? {
+            Some(raw) => (
+                raw["task_state"] == "active" && raw["retired"] == false && raw["deleted"] == false,
+                raw["task_state"] == "completed"
+                    || raw["task_state"] == "canceled"
+                    || raw["retired"] == true
+                    || raw["deleted"] == true,
+            ),
+            None => (false, false),
         };
         if held || open {
             obs.unsettled.insert(task);
+        }
+        if terminal {
+            obs.terminal.insert(task);
         }
     }
 

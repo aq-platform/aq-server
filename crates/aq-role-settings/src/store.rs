@@ -185,12 +185,12 @@ pub async fn snapshot(pool: &PgPool, digest: &str) -> Result<Option<Snapshot>> {
     read_snapshot(&mut *pool.acquire().await?, digest).await
 }
 /// The snapshot new work launches with. `None` until a valid set was stored.
-pub async fn active_snapshot(pool: &PgPool) -> Result<Option<Active>> {
+pub async fn active_snapshot<'e>(executor: impl sqlx::PgExecutor<'e>) -> Result<Option<Active>> {
     // One statement, so the revision and the snapshot belong together.
     let row = sqlx::query(
         "SELECT r.revision,s.digest,s.snapshot FROM role_settings r JOIN role_snapshots s ON s.digest=r.active_digest WHERE r.singleton",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -271,6 +271,7 @@ async fn activate(
 
 mod mutation;
 pub mod settings_backend;
+mod values;
 pub use mutation::{apply, apply_referenced};
 
 /// Create or replace one document. `expected_revision` is the document's

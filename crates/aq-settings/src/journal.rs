@@ -14,6 +14,20 @@ pub const fn default_kept() -> u32 {
     5000
 }
 
+/// The kept count, `global.store_limits.settings_journal_kept`, for backends
+/// outside the role store. A store that never saved its limits keeps the default.
+pub async fn kept(conn: &mut PgConnection) -> Result<u32, sqlx::Error> {
+    let kept: Option<i64> = sqlx::query_scalar(
+        "SELECT (limits->>'settings_journal_kept')::bigint FROM role_settings WHERE singleton",
+    )
+    .fetch_optional(conn)
+    .await?
+    .flatten();
+    Ok(kept
+        .and_then(|kept| u32::try_from(kept).ok())
+        .unwrap_or(default_kept()))
+}
+
 fn digest(value: &Value) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(value.to_string())))
 }
@@ -25,6 +39,34 @@ pub fn request_digest(request: &WriteRequest<'_>) -> String {
         "expected_revision": request.set.expected_revision, "value": request.set.value,
         "reason": request.set.reason,
     }))
+}
+
+/// Serialize a settings operation across all its possible backends.
+pub async fn lock_operation(conn: &mut PgConnection, operation_id: Uuid) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 140762))")
+        .bind(operation_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub async fn record_project(
+    conn: &mut PgConnection,
+    request: &WriteRequest<'_>,
+    request_digest: &str,
+    receipt: &Receipt,
+    changed: &[String],
+) -> Result<(), Error> {
+    let kept: Option<i64> = sqlx::query_scalar(
+        "SELECT (limits->>'settings_journal_kept')::bigint FROM role_settings WHERE singleton",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let kept = kept
+        .and_then(|kept| u32::try_from(kept).ok())
+        .unwrap_or_else(default_kept);
+    record(conn, request, request_digest, receipt, changed, kept).await?;
+    Ok(())
 }
 
 pub async fn replay(

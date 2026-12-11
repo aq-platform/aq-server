@@ -2,6 +2,7 @@
   "continuation_identity": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "additionalProperties": false,
+    "description": "An admitted launch has either the handoff UUID or an explicit null.",
     "properties": {
       "continuation_id": {
         "format": "uuid",
@@ -11,6 +12,9 @@
         ]
       }
     },
+    "required": [
+      "continuation_id"
+    ],
     "title": "ContinuationIdentity",
     "type": "object"
   },

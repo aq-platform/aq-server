@@ -33,7 +33,6 @@ pub(super) struct Host {
     engine: Arc<Mutex<Engine>>,
     /// A registered source's document is the stored one, as on the server.
     stored: bool,
-    #[cfg(feature = "playbook_calls")]
     pub(super) runner:
         Option<Arc<aq_playbook_host::runner::Engine<aq_playbook_host::runner::MemoryStorage>>>,
 }
@@ -57,7 +56,6 @@ struct Engine {
 }
 
 impl authoring::Deployer for Host {
-    #[cfg(feature = "playbook_calls")]
     async fn active_artifacts(
         &self,
         bindings: &[String],
@@ -77,7 +75,6 @@ impl authoring::Deployer for Host {
     async fn install(&self, artifact: &authoring::model::Artifact) -> authoring::Result<()> {
         let mut engine = self.engine.lock().unwrap();
         engine.installed.insert(artifact.digest.clone());
-        #[cfg(feature = "playbook_calls")]
         if let Some(runner) = &self.runner {
             runner.install(artifact.clone()).unwrap();
         }
@@ -126,7 +123,6 @@ impl authoring::Deployer for Host {
             engine.installed.contains(digest),
             "activated before install"
         );
-        #[cfg(feature = "playbook_calls")]
         if let Some(runner) = &self.runner {
             let (actor, capabilities) = &engine.grants[_source];
             runner
@@ -244,7 +240,6 @@ async fn setup() -> (TestDb, Host) {
         reads_pool: false,
         engine: Arc::default(),
         stored: false,
-        #[cfg(feature = "playbook_calls")]
         runner: None,
     };
     (db, host)
@@ -266,7 +261,6 @@ fn routing() -> SourceRecord {
         events: names(&["aq.work.route_needed", "aq.judgment.assessed"]),
         capabilities: names(&["work.read", "work.route", "judgment.assess"]),
         facts: vec!["routing_options".into(), "structure".into()],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     }
@@ -284,7 +278,6 @@ fn triage(binding: &str) -> SourceRecord {
         events: names(&["aq.judgment.assessed"]),
         capabilities: names(&["work.read", "judgment.assess"]),
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     }
@@ -385,7 +378,6 @@ fn notify() -> SourceRecord {
         events: names(&["aq.work.changed"]),
         capabilities: names(&["message.send", "work.read"]),
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     }
@@ -573,4 +565,5 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod settings_sources;
 mod supersession;

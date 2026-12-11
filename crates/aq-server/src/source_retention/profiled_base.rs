@@ -233,8 +233,8 @@ async fn inspect(rt: &Runtime, request: &Request) -> Result<Value> {
     verify_retention(request, &value)?;
     Ok(value)
 }
-/// The caller must persist a token reservation before I/O and preserve it after
-/// every error/timeout. This returns facts, not a launch/attempt/transfer wrapper.
+/// The caller must persist a token reservation before I/O and hold its owner
+/// through verification and settlement. This returns facts, not launch authority.
 pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<VerifiedExport> {
     let request = token.request();
     request.validate().map_err(|_| refused())?;

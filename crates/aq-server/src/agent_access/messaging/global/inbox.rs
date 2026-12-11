@@ -317,6 +317,17 @@ impl From<Stated> for PostRequest {
     }
 }
 
+/// A reused operation or message identity with other request bytes is a
+/// conflict (409): the original send is durable and a retry must not change
+/// it. Every other failure keeps the caller's own mapping.
+fn send_error(e: crate::agent_access::Error, other: fn() -> AppError) -> AppError {
+    if e.0 == "id_conflict" {
+        conflict()
+    } else {
+        other()
+    }
+}
+
 /// `supervisor.post`: the caller appends a message to its own conversation,
 /// where the owner reads it. Nothing else a supervisor does reaches the owner
 /// chat: there is no automatic final answer.
@@ -346,13 +357,7 @@ pub(super) async fn post(
         .map_err(|_| unavailable())?;
     if let Some(old) = replay(&mut tx, &sender_key, request.operation_id, &payload)
         .await
-        .map_err(|e| {
-            if e.0 == "id_conflict" {
-                conflict()
-            } else {
-                unavailable()
-            }
-        })?
+        .map_err(|e| send_error(e, unavailable))?
     {
         if old["contract"] != POST_CONTRACT {
             return Err(conflict());
@@ -384,13 +389,7 @@ pub(super) async fn post(
         at,
     )
     .await
-    .map_err(|e| {
-        if e.0 == "id_conflict" {
-            conflict()
-        } else {
-            unavailable()
-        }
-    })?;
+    .map_err(|e| send_error(e, unavailable))?;
     sqlx::query("INSERT INTO supervisor_posts(message_id,conversation_id,anchor) VALUES($1,$2,$3)")
         .bind(request.message_id)
         .bind(conversation)
@@ -517,9 +516,10 @@ pub(super) async fn send(
         {
             return Err(missing());
         }
+        // A reused message_id is an identity conflict, not a bad request.
         let response = super::super::send(&mut tx, request, sender, at)
             .await
-            .map_err(|_| invalid())?;
+            .map_err(|e| send_error(e, invalid))?;
         tx.commit().await.map_err(db)?;
         return Ok(Json(response));
     };
@@ -542,7 +542,7 @@ pub(super) async fn send(
     let actor = sender_key(&sender).map_err(|_| unavailable())?;
     if let Some(old) = replay(&mut tx, &actor, request.operation_id, &payload)
         .await
-        .map_err(|_| conflict())?
+        .map_err(|e| send_error(e, unavailable))?
     {
         tx.commit().await.map_err(db)?;
         return Ok(Json(old));
@@ -562,7 +562,7 @@ pub(super) async fn send(
         at,
     )
     .await
-    .map_err(|_| unavailable())?;
+    .map_err(|e| send_error(e, unavailable))?;
     let response = json!({"api_version":1,"operation_id":request.operation_id,"message_id":request.message_id,"thread_id":thread,"recipient":request.recipient,"cursor":cursor.to_string(),"disposition":"queued"});
     receipt(&mut tx, &actor, request.operation_id, &payload, &response)
         .await

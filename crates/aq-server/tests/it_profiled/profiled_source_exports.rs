@@ -760,7 +760,13 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
     let owner = source_exports::orphans::own_operation(&f.state, request.operation_id)
         .await
         .unwrap();
-    source_exports::reserve(&f.state, request.clone())
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    source_exports::finalize(&f.state, &token, &synthetic_fact(&token))
         .await
         .unwrap();
     f.time
@@ -783,7 +789,7 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
         .fetch_one(&f.db.pool().await)
         .await
         .unwrap(),
-        "pending"
+        "verified"
     );
     owner.rollback().await.unwrap();
     assert_eq!(
@@ -802,7 +808,14 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
         .await
         .unwrap();
     common::set_source_limits(&pool, limits.max_staging_bytes * 2, limits.max_bundle_bytes).await;
-    source_exports::reserve(&f.state, request.clone())
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    // A crashed assembler can have verified its bundle before linking it.
+    source_exports::finalize(&f.state, &token, &synthetic_fact(&token))
         .await
         .unwrap();
     let mut live = request.clone();

@@ -266,3 +266,5 @@ async fn receipt_failure_rolls_back_journal_hot_and_allows_same_original_retry()
 }
 #[path = "phase_terminal_started/clock.rs"]
 mod clock_tests;
+#[path = "phase_terminal_started/observation_source.rs"]
+mod observation_source;

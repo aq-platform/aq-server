@@ -173,17 +173,36 @@ impl Service {
         }
         pass
     }
-    /// A delivery hold ends after `hold_followup_interval_ms`: its merged pull request is
-    /// recorded, or its task returns to an agent.
+    /// A delivery hold ends after `hold_followup_interval_ms` held while this service
+    /// watched it: its merged pull request is recorded, or its task returns to an agent.
+    /// The watch is persisted, so a restart within `hold_watch_restart_gap_ms` of the
+    /// last pass continues it; after a longer absence a new watch begins.
     async fn expire_hold(&self) {
-        use aq_playbook_domain::delivery_decisions::expire_hold;
+        use aq_playbook_domain::delivery_decisions::{
+            expire_hold, hold_expiry_cutoff, hold_watch_start, record_hold_watch,
+        };
         let Ok((limits, _)) = aq_role_settings::delivery_limits(&self.pool).await else {
             return;
         };
         let Ok(now) = self.now() else { return };
+        let (namespace, gap) = (
+            self.namespace.namespace_id,
+            limits.hold_watch_restart_gap_ms as i64,
+        );
+        let start = || hold_watch_start(&self.pool, namespace, now, gap);
+        let since = match self.holds_watched_since.get_or_try_init(start).await {
+            Ok(since) => *since,
+            Err(error) => {
+                tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not read; no hold expires this pass");
+                return;
+            }
+        };
+        if let Err(error) = record_hold_watch(&self.pool, namespace, since, now).await {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not recorded");
+        }
         let after = limits.hold_followup_interval_ms as i64;
         let owner = self.namespace.owner_user_id;
-        match expire_hold(&*self.settlement, &self.pool, owner, now, after).await {
+        match expire_hold(&*self.settlement, &self.pool, owner, now, (after, since)).await {
             Ok(Some(task)) => {
                 tracing::info!(target: DISPATCH_TARGET, %task, "delivery hold expired; its merged pull request was recorded or the task returned to an agent")
             }
@@ -191,6 +210,25 @@ impl Service {
             Err(error) => {
                 tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not ended")
             }
+        }
+        self.settle_recorded_merges(now).await;
+        let Some(cutoff) = hold_expiry_cutoff(now, after, since) else {
+            return;
+        };
+        for task in (self.settlement.release_stopped(owner, cutoff).await).unwrap_or_default() {
+            tracing::info!(target: DISPATCH_TARGET, %task, "stopped attempt's hold expired; its task was released to run again")
+        }
+    }
+    /// Task a013e310: a result whose merge a still running playbook merge
+    /// recorded is settled from that merge, and the operation then closes.
+    async fn settle_recorded_merges(&self, now: i64) {
+        use aq_playbook_domain::delivery_decisions::{
+            RECORDED_MERGE_GRACE_MS, settle_recorded_merges,
+        };
+        let before = now.saturating_sub(RECORDED_MERGE_GRACE_MS);
+        match settle_recorded_merges(&*self.settlement, &self.pool, now, before).await {
+            Ok(tasks) => tasks.iter().for_each(|task| tracing::info!(target: DISPATCH_TARGET, %task, "a recorded merge settled its stuck result")),
+            Err(error) => tracing::warn!(target: DISPATCH_TARGET, %error, "recorded merges not settled"),
         }
     }
     async fn announce_results(

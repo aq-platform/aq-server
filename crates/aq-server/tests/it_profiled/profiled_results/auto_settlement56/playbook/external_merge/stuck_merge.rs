@@ -1,0 +1,113 @@
+//! Task a013e310 (aq-worker task f13f3ebb, result f2980964): the playbook's
+//! own `pull_request.merge` (operation 746293d7) recorded the merge of PR 233
+//! at the retained head, but stayed running, so the playbook never reached
+//! `work.complete`. The result kept no delivery decision, the attempt held the
+//! task, and `result.delivery.merged` refused because the merge was already
+//! recorded. The recorded merge now settles the result once, and the merge
+//! operation then answers `merged`.
+use super::*;
+use aq_server::playbooks::{
+    domain::delivery_decisions::{self as decisions, RECORDED_MERGE_GRACE_MS},
+    host_adapters::ServerSettlement,
+};
+
+const MERGED_AT: i64 = NOW as i64 - RECORDED_MERGE_GRACE_MS - 1;
+
+impl Case {
+    /// The stuck state: a running playbook merge that recorded its merge.
+    async fn running_playbook_merge(&self) -> Uuid {
+        let (namespace, operation) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'delivery',$2,$3,$4,repeat('a',64),repeat('b',64))")
+            .bind(namespace).bind(Uuid::new_v4()).bind(self.id.project_id).bind(self.env.f.actor)
+            .execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,created_at_ms) VALUES($1,$2,1,'merge-233','pull_request.merge',$3,0,'{}','running',$4)")
+            .bind(operation).bind(namespace).bind(self.id.task_id.to_string()).bind(MERGED_AT - 1)
+            .execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms) VALUES($1,$2,$3,$4,$5,233,$6,'refs/heads/main',$7,$8,$9)")
+            .bind(operation).bind(self.id.project_id).bind(self.id.task_id).bind(self.id.attempt_id)
+            .bind(self.id.report_id).bind(serde_json::to_value(&self.target).unwrap())
+            .bind(&self.id.head).bind("2ca3bbfa".repeat(5)).bind(MERGED_AT)
+            .execute(&self.pool).await.unwrap();
+        operation
+    }
+    async fn decision(&self) -> Option<String> {
+        sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+            .bind(self.id.report_id)
+            .fetch_optional(&self.pool)
+            .await
+            .unwrap()
+    }
+    async fn merge_settled(&self, operation: Uuid) -> bool {
+        let mut conn = self.pool.acquire().await.unwrap();
+        decisions::merge_settled(&mut conn, operation, self.id.report_id)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a013e310_a_recorded_playbook_merge_settles_its_held_result_once() {
+    let c = Box::pin(Case::new()).await;
+    let operation = c.running_playbook_merge().await;
+    let port = ServerSettlement(c.env.f.state.clone());
+    // Reproduced: merge recorded, no decision, merge running, task held.
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.decision().await, None);
+    assert!(!c.merge_settled(operation).await);
+    let Verdict::Merged(merged) = c.verify(&c.id.head.clone(), &NoLineage).await else {
+        panic!("the exact retained head merged")
+    };
+    assert!(matches!(
+        c.record(Uuid::new_v4(), &merged).await,
+        Err(aq_delivery::DeliveryError::InvalidInput(
+            "delivery already recorded a merge of this result"
+        ))
+    ));
+
+    // Within the grace the running merge may still finish on its own.
+    let early = decisions::settle_recorded_merges(&port, &c.pool, NOW as i64, MERGED_AT - 1);
+    assert!(early.await.unwrap().is_empty());
+    assert!(c.env.holds_task().await);
+
+    // After it, the recorded merge settles the result and the attempt.
+    let settled = decisions::settle_recorded_merges(&port, &c.pool, NOW as i64, MERGED_AT);
+    assert_eq!(settled.await.unwrap(), vec![c.id.task_id]);
+    assert!(!c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(c.decision().await.as_deref(), Some("completed"));
+    // The merge operation then answers `merged` and the run reaches work.complete.
+    assert!(c.merge_settled(operation).await);
+
+    // Idempotent: nothing is found or settled again, and the result.delivery.merged
+    // repair answers the recorded settlement instead of refusing.
+    let again = decisions::settle_recorded_merges(&port, &c.pool, NOW as i64, MERGED_AT);
+    assert!(again.await.unwrap().is_empty());
+    let ids = (c.id.task_id, c.id.report_id);
+    for _ in 0..2 {
+        let repaired = decisions::settle_recorded_merge(&port, &c.pool, NOW as i64, ids);
+        assert_eq!(repaired.await.unwrap().as_deref(), Some("completed"));
+    }
+    assert_eq!(complete(&c.env).await, Settled::Completed);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// The repair the owner's `result.delivery.merged` runs settles a stuck
+/// result directly, with no grace, and a result with no recorded merge is
+/// not settled.
+#[tokio::test]
+async fn a013e310_the_owner_repair_settles_a_recorded_merge_and_nothing_else() {
+    let c = Box::pin(Case::new()).await;
+    let port = ServerSettlement(c.env.f.state.clone());
+    let ids = (c.id.task_id, c.id.report_id);
+    let unmerged = decisions::settle_recorded_merge(&port, &c.pool, NOW as i64, ids);
+    assert_eq!(unmerged.await.unwrap(), None);
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+
+    let operation = c.running_playbook_merge().await;
+    let repaired = decisions::settle_recorded_merge(&port, &c.pool, NOW as i64, ids);
+    assert_eq!(repaired.await.unwrap().as_deref(), Some("completed"));
+    assert!(!c.env.holds_task().await);
+    assert!(c.merge_settled(operation).await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+}

@@ -3,6 +3,7 @@
 //! owners. Both use the same Git ancestry and change preservation checks.
 use super::*;
 use crate::{error::AppError, profiled_execution::settlement::actor::ActorPin};
+use aq_admission::outcome::ReviewRequirement;
 use aq_delivery::{
     commands::GitTarget,
     delivered_ancestry::{KIND, Survival, survival},
@@ -13,8 +14,10 @@ use aq_delivery::{
 };
 use serde::{Deserialize, Serialize};
 
+mod external;
 mod granted;
 mod retained;
+pub(crate) use external::settle_external;
 pub use granted::PUBLICATION_IN_FLIGHT;
 pub(crate) use granted::fence_recovery_settlement;
 #[cfg(feature = "supervisor_full_access")]
@@ -107,6 +110,23 @@ fn bound(r: &results::RecordedResult, s: &Subject<'_>, o: &Observation) -> Resul
     }
 }
 
+async fn requires_human_review(
+    tx: &mut sqlx::PgConnection,
+    r: &results::RecordedResult,
+) -> Result<bool> {
+    if r.outcome.review == ReviewRequirement::HumanOwner {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
+                       WHERE s.report_id=$1 AND d.state='pending')",
+    )
+    .bind(r.report.report_id)
+    .fetch_one(tx)
+    .await
+    .map_err(db)
+}
+
 /// Why a delivery receipt does not name the exact current result: the first
 /// precondition that differs, with the expected and the supplied value. An
 /// attempt's assignment generation is readable with `attempt.show` and in
@@ -185,14 +205,23 @@ async fn verify_change(
     git: &GitTarget,
     o: &Observation,
 ) -> Result<Verdict> {
+    verify_history(state, patch_base, git, &o.original_head, &o.published_head).await
+}
+
+async fn verify_history(
+    state: &AppState,
+    patch_base: Option<&str>,
+    git: &GitTarget,
+    original_head: &str,
+    published_head: &str,
+) -> Result<Verdict> {
     let socket = &state
         .source_retention
         .as_ref()
         .ok_or_else(|| AppError::UpdatesUnavailable("central Git is not configured".into()))?
         .config
         .git_socket;
-    let contained =
-        main_sync::commit_contains(socket, git, &o.original_head, &o.published_head).await;
+    let contained = main_sync::commit_contains(socket, git, original_head, published_head).await;
     match contained {
         Ok(true) => {}
         Ok(false) => return Ok(Verdict::Held(NOT_IN_MAIN, Value::Null)),
@@ -203,7 +232,17 @@ async fn verify_change(
         }
     }
     match patch_base {
-        Some(base) => verify_survival(socket, git, base, o, &o.original_head).await,
+        Some(base) => {
+            verify_survival(
+                socket,
+                git,
+                base,
+                original_head,
+                original_head,
+                published_head,
+            )
+            .await
+        }
         None => Ok(Verdict::Delivered {
             patches: Value::Null,
         }),
@@ -215,8 +254,9 @@ async fn verify_survival(
     socket: &std::path::Path,
     git: &GitTarget,
     base: &str,
-    o: &Observation,
+    original_head: &str,
     integrated_head: &str,
+    published_head: &str,
 ) -> Result<Verdict> {
     let repository = diff_patch::Repository {
         repository_id: git.repository_id,
@@ -232,22 +272,17 @@ async fn verify_survival(
             diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
         }
     };
-    let original = read(base, &o.original_head).await;
-    let later = if integrated_head == o.published_head {
+    let original = read(base, original_head).await;
+    let later = if integrated_head == published_head {
         Ok(None)
     } else {
-        read(integrated_head, &o.published_head).await.map(Some)
+        read(integrated_head, published_head).await.map(Some)
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),
         (Ok(original), Err(PatchError::LimitExceeded { .. })) => {
-            return match diff_patch::unchanged_paths(
-                socket,
-                repository,
-                &original,
-                &o.published_head,
-            )
-            .await
+            return match diff_patch::unchanged_paths(socket, repository, &original, published_head)
+                .await
             {
                 Ok(Some(proof)) => Ok(Verdict::Delivered {
                     patches: json!({"original_sha256":original.sha256,"later_path_proof":proof}),
@@ -318,19 +353,11 @@ pub(crate) async fn verify_delivered_change(
             ));
         }
     }
-    let o = Observation {
-        operation_id: Uuid::nil(),
-        attempt_id: Uuid::nil(),
-        assignment_generation: 0,
-        original_head: head.into(),
-        published_head: published.into(),
-        commands: Vec::new(),
-    };
     // Main fast-forwarded to the delivered head itself: nothing came later.
     let verdict = if head == published {
-        verify_survival(socket, git, base, &o, head).await?
+        verify_survival(socket, git, base, head, head, published).await?
     } else {
-        verify_change(state, Some(base), git, &o).await?
+        verify_history(state, Some(base), git, head, published).await?
     };
     Ok(match verdict {
         Verdict::Delivered { patches } => Ok(patches),

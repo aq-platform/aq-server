@@ -5,7 +5,6 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-playbook_calls = []
 # Spec 0017: the delivery source on catalog 2.5.0.
 project_environments = []
 # Epic research-loops: a source naming the research commands or events is authored on catalog 2.11.0.
@@ -14,6 +13,8 @@ research_loops = []
 [dependencies]
 aq-internal-work = { path = "../aq-internal-work" }
 aq-role-settings = { path = "../aq-role-settings" }
+aq-settings = { path = "../aq-settings" }
+async-trait.workspace = true
 aq-playbooks-compiler = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler", version = "=0.2.0" }
 aq-playbooks-model = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-model", version = "=0.2.0" }
 aq-playbooks-simulation = { path = "../../vendor/aq-playbooks-5788331/crates/aq-playbooks-simulation", version = "=0.2.0" }
