@@ -322,6 +322,7 @@ pub struct Store {
     pub(crate) offer_export_owners: std::sync::Arc<tokio::sync::Semaphore>,
     renewal_pool: PgPool,
     presence_pool: PgPool,
+    pub(crate) report_pool: PgPool,
     pub(crate) notification_pool: PgPool,
     pub(crate) observation_pool: PgPool,
     observation_read_pool: PgPool,
@@ -425,6 +426,22 @@ impl Store {
             ..self.clone()
         }
     }
+    pub(crate) fn report_view(&self) -> Self {
+        Self {
+            pool: self.report_pool.clone(),
+            ..self.clone()
+        }
+    }
+    #[cfg(feature = "test-support")]
+    pub async fn hold_report_connections_for_testing(
+        &self,
+    ) -> Vec<sqlx::pool::PoolConnection<Postgres>> {
+        let mut held = Vec::new();
+        for _ in 0..self.report_pool.options().get_max_connections() {
+            held.push(self.report_pool.acquire().await.unwrap());
+        }
+        held
+    }
     pub(crate) fn observation_read_view(&self) -> Self {
         Self {
             pool: self.observation_read_pool.clone(),
@@ -497,6 +514,7 @@ impl Store {
         self.control_pool.close().await;
         self.renewal_pool.close().await;
         self.presence_pool.close().await;
+        self.report_pool.close().await;
         self.notification_pool.close().await;
         self.observation_pool.close().await;
         self.observation_read_pool.close().await;
@@ -569,6 +587,12 @@ impl Store {
         let renewal_pool = timed(&pool, renewals as u32, reserved(), name);
         let name = Some("aq-material-presence");
         let presence_pool = timed(&pool, presences as u32, reserved(), name);
+        let report_pool = timed(
+            &pool,
+            aq_machine_control::connections::REPORT_POOL,
+            Waits::of(ms(1000), "2s", "250ms", "2s"),
+            Some("aq-background-reports"),
+        );
         let notification_pool = timed(&pool, 4, Waits::of(ms(2000), "3s", "2s", "0"), None);
         let observation = || Waits::of(ms(2000), "3s", "2s", "0");
         let observation_pool = timed(&pool, 4, observation(), Some("aq-observation"));
@@ -597,6 +621,7 @@ impl Store {
             observation_pool,
             observation_read_pool,
             notification_pool,
+            report_pool,
             pool,
             control_pool,
             // Each export owner holds one control connection while its assembler

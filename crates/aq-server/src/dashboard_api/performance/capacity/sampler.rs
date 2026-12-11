@@ -6,11 +6,14 @@ use tokio::sync::watch;
 const RETENTION: i64 = 7 * DAY;
 const MAX_NODES: usize = 256;
 const MAX_PROJECTS: usize = 16;
+// Keep Graph ready-page collection off the minute boundary used by other reporters.
+const SAMPLE_OFFSET_MS: i64 = 10_000;
 
-pub(crate) fn spawn(state: AppState, mut shutdown: watch::Receiver<bool>) {
+pub(crate) fn spawn(mut state: AppState, mut shutdown: watch::Receiver<bool>) {
     if std::env::var("AQ_PERFORMANCE_SAMPLING").as_deref() == Ok("off") {
         return;
     }
+    state.store = state.store.report_view();
     tokio::spawn(async move {
         tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => (),
@@ -21,17 +24,23 @@ pub(crate) fn spawn(state: AppState, mut shutdown: watch::Receiver<bool>) {
 
 async fn run(state: &AppState) {
     loop {
+        let delay =
+            MINUTE - ((state.clock)().timestamp_millis() - SAMPLE_OFFSET_MS).rem_euclid(MINUTE);
+        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
         let now = (state.clock)();
+        let started = std::time::Instant::now();
         match tokio::time::timeout(Duration::from_secs(45), tick(state, now)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::warn!(%error, "performance minute could not be sampled");
+                tracing::warn!(job = "fleet_performance_minute", elapsed_ms = started.elapsed().as_millis(),
+                    %error, "performance minute could not be sampled");
             }
-            Err(_) => tracing::warn!("performance minute sampling timed out"),
+            Err(_) => tracing::warn!(
+                job = "fleet_performance_minute",
+                elapsed_ms = started.elapsed().as_millis(),
+                "performance minute sampling timed out"
+            ),
         }
-        let at = (state.clock)().timestamp_millis();
-        let delay = MINUTE - at.rem_euclid(MINUTE);
-        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
     }
 }
 
