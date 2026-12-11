@@ -9783,68 +9783,6 @@
     {
       "cli": [
         "supervisor",
-        "activity"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "supervisor.activity",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "conversation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "conversation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/supervisors/{id}/activity"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "conversation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "conversation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/supervisors/{id}/activity"
-          }
-        }
-      },
-      "summary": "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "supervisor",
         "actions"
       ],
       "grant": "supervisor.control",
@@ -9922,6 +9860,68 @@
         }
       },
       "summary": "Page the commands a supervisor issued, newest first: command, target, time and outcome (ok, refused, failed or running) (global supervisor and owner)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
+        "activity"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "supervisor.activity",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/supervisors/{id}/activity"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/supervisors/{id}/activity"
+          }
+        }
+      },
+      "summary": "What a supervisor is doing now (reading, thinking, running_tool, working, idle, disconnected or unknown), its freshness, and the names of its newest commands; never terminal content, arguments or message text (owner, global supervisor, and a project supervisor for its own conversation)",
       "target": {
         "rule": "own"
       }
@@ -10169,6 +10169,44 @@
     {
       "cli": [
         "supervisor",
+        "message",
+        "send"
+      ],
+      "grant": "message.send",
+      "kind": "mutation",
+      "name": "supervisor.message.send",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:3d048fe4d581d7f286ff6d4516c3bd262b77ec679a80f4e6ccb0db7930c95f84",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=supervisor.message.send"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "conversation_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_conversation_revision",
+            "type": "conversation",
+            "version_key": "conversation"
+          }
+        }
+      },
+      "summary": "Send a message to the supervisor conversation",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "supervisor",
         "notes"
       ],
       "grant": "supervisor.control",
@@ -10224,44 +10262,6 @@
         }
       },
       "summary": "A supervisor's notes: the latest copy of its notes.md, as one item, or none before it wrote any (global supervisor and owner)",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "supervisor",
-        "message",
-        "send"
-      ],
-      "grant": "message.send",
-      "kind": "mutation",
-      "name": "supervisor.message.send",
-      "owner_only": false,
-      "principals": {
-        "owner": {
-          "body": "action_request",
-          "params_digest": "sha256:3d048fe4d581d7f286ff6d4516c3bd262b77ec679a80f4e6ccb0db7930c95f84",
-          "params_schema": {
-            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=supervisor.message.send"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/v1/actions"
-          },
-          "subject": {
-            "id_param": "conversation_id",
-            "id_param_schema": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "revision_param": "expected_conversation_revision",
-            "type": "conversation",
-            "version_key": "conversation"
-          }
-        }
-      },
-      "summary": "Send a message to the supervisor conversation",
       "target": {
         "rule": "own"
       }
@@ -12981,6 +12981,176 @@
     },
     {
       "cli": [
+        "task",
+        "workspace",
+        "withdraw"
+      ],
+      "grant": "task.workspace.request",
+      "kind": "mutation",
+      "name": "task.workspace.withdraw",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "params",
+          "params_digest": "sha256:863f76d9895904133db29c96013ead92815aef32101e603f78c210b12271a3a5",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "not": {
+                  "required": [
+                    "service"
+                  ]
+                },
+                "required": [
+                  "target_project_id"
+                ]
+              },
+              {
+                "not": {
+                  "required": [
+                    "target_project_id"
+                  ]
+                },
+                "required": [
+                  "service"
+                ]
+              }
+            ],
+            "properties": {
+              "service": {
+                "const": "postgres"
+              },
+              "target_project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/agent/workspace/withdraw"
+          }
+        },
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:a0f6482d18730ce9e11cbe59fa4d36a57c46585f1b1b589367fdf26cc19b1802",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "not": {
+                  "required": [
+                    "service"
+                  ]
+                },
+                "required": [
+                  "target_project_id"
+                ]
+              },
+              {
+                "not": {
+                  "required": [
+                    "target_project_id"
+                  ]
+                },
+                "required": [
+                  "service"
+                ]
+              }
+            ],
+            "properties": {
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "service": {
+                "const": "postgres"
+              },
+              "target_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{home}/tasks/{task}/workspace/withdraw"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:a0f6482d18730ce9e11cbe59fa4d36a57c46585f1b1b589367fdf26cc19b1802",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "not": {
+                  "required": [
+                    "service"
+                  ]
+                },
+                "required": [
+                  "target_project_id"
+                ]
+              },
+              {
+                "not": {
+                  "required": [
+                    "target_project_id"
+                  ]
+                },
+                "required": [
+                  "service"
+                ]
+              }
+            ],
+            "properties": {
+              "home_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "service": {
+                "const": "postgres"
+              },
+              "target_project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "home_project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{home}/tasks/{task}/workspace/withdraw"
+          }
+        }
+      },
+      "summary": "Remove a service or source request from this task's workspace",
+      "target": {
+        "rule": "attempt_task"
+      }
+    },
+    {
+      "cli": [
         "terminal",
         "output"
       ],
@@ -13511,101 +13681,6 @@
     {
       "cli": [
         "worker",
-        "slot",
-        "release"
-      ],
-      "grant": "worker.admin",
-      "kind": "mutation",
-      "name": "worker.slot.release",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "slot_release_v1"
-              },
-              "node_id": {
-                "description": "The worker node, as worker.list shows it",
-                "format": "uuid",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "slot": {
-                "description": "The held slot's number on that node",
-                "maximum": 1024,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "node_id",
-              "operation_id",
-              "kind",
-              "slot"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/worker-diagnostics/{node}"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "slot_release_v1"
-              },
-              "node_id": {
-                "description": "The worker node, as worker.list shows it",
-                "format": "uuid",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "slot": {
-                "description": "The held slot's number on that node",
-                "maximum": 1024,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "node_id",
-              "operation_id",
-              "kind",
-              "slot"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
-          }
-        }
-      },
-      "summary": "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "worker",
         "enroll"
       ],
       "grant": "worker.admin",
@@ -13935,6 +14010,101 @@
       "summary": "Revoke every node of a machine (idempotent)",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "worker",
+        "slot",
+        "release"
+      ],
+      "grant": "worker.admin",
+      "kind": "mutation",
+      "name": "worker.slot.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/worker-diagnostics/{node}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:4b36a08834d022b1bab0094731531790b3ad221160db6007d3586ec8d6bed9f0",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "slot_release_v1"
+              },
+              "node_id": {
+                "description": "The worker node, as worker.list shows it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "slot": {
+                "description": "The held slot's number on that node",
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "node_id",
+              "operation_id",
+              "kind",
+              "slot"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/worker-diagnostics/{node}"
+          }
+        }
+      },
+      "summary": "Order a worker to free one slot it reports held: the slot's state is archived, not recovered, and the slot takes work again (owner or global supervisor)",
+      "target": {
+        "rule": "own"
       }
     },
     {
