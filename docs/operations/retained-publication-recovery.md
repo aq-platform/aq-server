@@ -290,6 +290,28 @@ run ends without requesting the publication and its end is never on record
 (an engine restart), the result is announced again after Settings
 `delivery-limits.longest_check_wait_ms` plus `decision_repeat_ms`.
 
+Only an announcement of a result whose attempt holds the task, with no
+delivery decision, carries a queued request. While the request is queued, the
+attempt keeps its claim: the task waits as
+`replacement_publication_redispatch_pending` and is not replaced. When no
+announcement can carry the request any more, `result.publication.show` lists it
+as `state: "refused"`, with `refusal_reason` and `refusal_detail`:
+
+- `refused_before_dispatch`: the latest publication of the result since the
+  request was refused before it reached aq-git. The detail names that
+  operation and its reason. A later publication can still carry the request.
+- `delivery_decision`: delivery recorded a decision on the result since the
+  request. The detail is the decision.
+- `attempt_released`: the result's attempt no longer holds the task.
+
+A result with no delivery decision whose latest publication was refused before
+dispatch as `unreachable` also keeps its attempt's claim
+(`replacement_publication_unreachable`). A new attempt publishes to the same
+place, so AQ does not start one by itself. Fix the target, then run
+`result.publication.redispatch`, or retry the task as owner; a retry records an
+override for the attempt and replaces it (task
+0890c907-cb15-4970-91bc-20261210e734).
+
 The dispatcher (the `aq.work.result_ready` emitter of each driver quantum and
 the delivery operation runner) logs under the target `aq_delivery_dispatch`:
 one tick per pass (`aq_delivery_dispatch::tick`, DEBUG, counts of due, waiting,

@@ -1061,7 +1061,11 @@ fn workspace_commands_accept_attempt_grants_for_the_callers_task() {
     let registry = Registry::new(&actions()).unwrap();
     let project = Uuid::from_u128(1);
     let own_task = Uuid::from_u128(2);
-    for name in ["task.workspace.targets", "task.workspace.request"] {
+    for name in [
+        "task.workspace.targets",
+        "task.workspace.request",
+        "task.workspace.withdraw",
+    ] {
         let spec = registry.get(name).unwrap();
         for (scope, allowed) in [
             (Scope::TaskSelf, true),
@@ -1954,3 +1958,70 @@ fn playbook_source_register_and_edit_publish_optional_callees_and_forward_them()
         assert_eq!(forwarded.body.unwrap()["callees"], params["callees"]);
     }
 }
+<<<<<<< HEAD
+=======
+
+#[test]
+fn workspace_withdraw_routes_identify_one_request_and_preserve_task_scope() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("task.workspace.withdraw").unwrap();
+    assert_eq!(command.target, TargetRule::AttemptTask);
+    assert_eq!(command.grant, Some(aq_agent_grants::op::WORKSPACE_REQUEST));
+    for (principal, params, path) in [
+        (
+            Principal::Owner,
+            json!({"home_project_id":"home","task_id":"task","service":"postgres"}),
+            "/api/projects/home/tasks/task/workspace/withdraw",
+        ),
+        (
+            Principal::Agent,
+            json!({"service":"postgres"}),
+            "/v1/agent/workspace/withdraw",
+        ),
+    ] {
+        let forwarded = command
+            .forward(command.route(principal).unwrap(), &request(params), None)
+            .unwrap();
+        assert_eq!(forwarded.method, "POST");
+        assert_eq!(forwarded.uri, path);
+        assert_eq!(forwarded.body, Some(json!({"service":"postgres"})));
+    }
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        let route = command.supervisor.unwrap();
+        let forwarded = command
+            .forward(
+                &route,
+                &request(
+                    json!({"home_project_id":"home","task_id":"task","target_project_id":"source"}),
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            forwarded.uri,
+            format!("{OWNER_PREFIX}/api/projects/home/tasks/task/workspace/withdraw")
+        );
+        assert_eq!(forwarded.body, Some(json!({"target_project_id":"source"})));
+    }
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[test]
+fn published_workspace_withdraw_matches_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let entry = |doc: &Value| {
+        doc["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "task.workspace.withdraw")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(entry(&generated), entry(&published));
+}
+>>>>>>> refs/remotes/central/main

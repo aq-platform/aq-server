@@ -4,6 +4,8 @@
 mod cancellation;
 #[path = "profiled_results/checkpoint_comments.rs"]
 mod checkpoint_comments;
+#[path = "profiled_results/checkpoint_sweep.rs"]
+mod checkpoint_sweep;
 use crate::common;
 #[path = "profiled_results/notification_sources.rs"]
 mod notification_sources;

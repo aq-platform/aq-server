@@ -777,7 +777,11 @@ pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
 /// Until then the slot is taken, so a further poll starts no assembly of its own.
 /// A test that reads such a record after a poll, or counts polls, waits here first.
 pub async fn assembled(c: &Case) {
-    while aq_machine_control::offer_assembly::enter(c.env.env.node, 1).is_none() {
+    assembled_in_slot(c, 1).await;
+}
+
+pub async fn assembled_in_slot(c: &Case, slot: u32) {
+    while aq_machine_control::offer_assembly::enter(c.env.env.node, slot).is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }

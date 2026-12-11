@@ -179,6 +179,37 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
     }
 }
 
+/// Capabilities provided by environments that an unexpired worker inventory
+/// lists and this project permits. Match exact versions before reading provides.
+pub async fn live_services(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    binding: &ProjectBinding,
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let environments: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')
+         FROM intelligence_node_snapshots s,
+              jsonb_array_elements(s.snapshot->'harnesses') h
+         WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
+    )
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await?;
+    Ok(environments
+        .iter()
+        .filter(|environment| {
+            binding.allowed_environments.iter().any(|allowed| {
+                allowed == *environment
+                    || environment
+                        .split_once('@')
+                        .is_some_and(|(id, _)| id == allowed)
+            })
+        })
+        .flat_map(|environment| catalog.provides(environment))
+        .collect())
+}
+
 /// Spec 0017 §5.4: the default rule of [`env::place`], fed the profile's pin,
 /// the environment the `predecessor` attempt ran in or else the one the
 /// router chose (`routed`), and what the catalog's definitions provide. `Err`
@@ -206,7 +237,23 @@ pub async fn place(
         },
         None => None,
     };
-    let provides = |e: &str| catalog.provides(e);
+    // An offline provider must not win over a live alternative just because
+    // both definitions provide the requested service.
+    let mut live = std::collections::BTreeSet::new();
+    if !services.is_empty() {
+        for environment in &binding.allowed_environments {
+            if listed(pool, environment, now_ms).await {
+                live.insert(environment.as_str());
+            }
+        }
+    }
+    let provides = |e: &str| {
+        let mut labels = catalog.provides(e);
+        if !services.is_empty() && !live.contains(e) {
+            labels.retain(|label| !services.contains(label));
+        }
+        labels
+    };
     let needs = env::needs(metadata);
     let fixed = env::FixedEnvironments {
         pinned,
