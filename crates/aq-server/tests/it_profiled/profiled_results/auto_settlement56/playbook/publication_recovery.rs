@@ -543,6 +543,16 @@ async fn owner_publication_command_reads_retained_outcome_only_for_its_repositor
 
     let c = Box::pin(Case::new()).await;
     let original = c.original().await;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms)
+         VALUES($1,$2,'held',$3,'identity_conflict',1)",
+    )
+    .bind(c.id.report_id)
+    .bind(c.id.task_id)
+    .bind(publication::HOST_REFUSAL_HOLD)
+    .execute(&c.pool)
+    .await
+    .unwrap();
     let git = tempfile::tempdir().unwrap();
     let socket = git.path().join("git.sock");
     let calls = super::super::git_peer::silent_git(&socket);
@@ -591,10 +601,18 @@ async fn owner_publication_command_reads_retained_outcome_only_for_its_repositor
             assert_eq!(operations[0]["status"], "refused");
             assert_eq!(operations[0]["diagnostic"], "remote_rejected");
             assert_eq!(operations[0]["reason"], "unreachable");
+            assert_eq!(body["host_refusal"]["class"], "permanent");
+            assert_eq!(body["host_refusal"]["code"], "identity_conflict");
+            assert_eq!(
+                body["delivery_decision"]["reason"],
+                publication::HOST_REFUSAL_HOLD
+            );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert!(
-                body.get("identity").is_none() && body.get("operations").is_none(),
+                body.get("identity").is_none()
+                    && body.get("operations").is_none()
+                    && body.get("host_refusal").is_none(),
                 "{body}"
             );
         }

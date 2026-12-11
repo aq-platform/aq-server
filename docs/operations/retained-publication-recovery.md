@@ -311,6 +311,37 @@ project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
 
+## Recover from a permanent playbook host refusal
+
+Use `result.publication.show` for the exact report and revision. The
+`host_refusal` field gives the host's class and code, for example
+`permanent` and `identity_conflict`. When delivery can retry the result,
+a permanent refusal records `delivery_decision.reason = publication_host_refused`
+and stops result-ready announcements. The
+`waiting_events` field lists any current result-ready outbox event that is
+queued or that the engine has accepted but still needs to fan out. Use its
+`event_id` with the existing playbook event controls where authorized.
+
+For `identity_conflict`, check the active delivery artifact's
+`branch.publish` contract against the namespace catalog. Catalog 2.3.0
+(`8ec04dff…`) and the builtin delivery source's 2.10.0 pin have the same
+contract. The playbook runner derives the intent key from the run and step
+execution. The server's request digest also binds the command contract,
+input digest, authority and absolute deadline. The server checks this digest
+before it freezes the retained head and Git lease (`expected_old`). A catalog
+match can still leave a conflicting retained request or a stale result-ready
+event.
+
+If the active artifact has a different contract, the global supervisor can run
+`aq run playbook.source.author --param source_id=delivery --json` and verify
+the new active artifact's contract against the host catalog. Check the
+original publisher journal when a publication operation exists. Once the
+cause is resolved, use `result.publication.redispatch` with the same report,
+revision, and repository and a fresh operation UUID. An operator redispatch
+lifts the host-refusal hold and uses the normal publication fence. For a
+result with no previous dispatch, it queues a new result-ready event and
+therefore a new playbook intent.
+
 ## Resume a dispatch that stopped at its pre-dispatch intent
 
 Task 118ca164 (live 2026-12, worker task cd1a4561, result 666b3b3d): the

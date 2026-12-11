@@ -15,6 +15,7 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
+use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -261,7 +262,7 @@ pub async fn record_hold_watch(
     Ok(())
 }
 
-/// No hold is kept for good. The oldest hold that has lasted `after_ms` while this server
+/// The oldest expiring hold that has lasted `after_ms` while this server
 /// watched it ([`hold_expiry_cutoff`]) ends. If the task's
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
@@ -281,7 +282,7 @@ pub async fn expire_hold(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
          WHERE d.decision='held' AND d.decided_at_ms<=$1 AND d.reason IS DISTINCT FROM $2
-           AND d.reason IS DISTINCT FROM $3 AND NOT EXISTS(\
+           AND d.reason IS DISTINCT FROM $3 AND d.reason IS DISTINCT FROM $4 AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
@@ -289,6 +290,7 @@ pub async fn expire_hold(
     .bind(cutoff)
     .bind(OWNER_DRAFT)
     .bind(ACTORLESS_LINEAGE)
+    .bind(HOST_REFUSAL_HOLD)
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -316,12 +318,13 @@ pub async fn expire_hold(
     }
     sqlx::query(
         "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4",
+         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4 AND reason IS DISTINCT FROM $5",
     )
     .bind(result)
     .bind(now_ms)
     .bind(OWNER_DRAFT)
     .bind(ACTORLESS_LINEAGE)
+    .bind(HOST_REFUSAL_HOLD)
     .execute(pool)
     .await?;
     ended.map(|_| None)
@@ -448,8 +451,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` and `update_from_main` are given only
-/// for `returned`.
+/// A decision on one result. `detail` can explain a return or a hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,

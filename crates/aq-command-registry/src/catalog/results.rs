@@ -96,7 +96,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "result.publication.show",
         op::RESULT_READ,
         TargetRule::Own,
-        "Bounded publication requests and outcomes for an exact retained result; never pushes",
+        "Publication operations, host refusals and waiting delivery events for an exact retained result",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/publication",

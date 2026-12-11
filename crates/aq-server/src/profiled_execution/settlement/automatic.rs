@@ -1452,9 +1452,11 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .await
         .map_err(db)?
         .flatten();
-        // The playbook does not return a result whose PR head moved. An expired hold does:
-        // no hold is kept for good.
-        if !expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD) {
+        // A permanent publication refusal requires operator redispatch.
+        // A moved PR head can still be returned when its hold expires.
+        if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
+            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
+        {
             return Ok(Settled::Stale);
         }
         let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact});

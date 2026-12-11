@@ -108,6 +108,13 @@ pub fn classify(reason: Option<&str>) -> Rejection {
         HOST_OUTCOME_UNKNOWN => (Unavailable, "outcome_unknown"),
         "playbook_invalid_request" => (Permanent, "invalid_request"),
         "playbook_identity_conflict" => (Permanent, "identity_conflict"),
+        "playbook_publication_held" => {
+            return Rejection {
+                class: Permanent,
+                code: "publication_held",
+                required_action: "inspect result.publication.show and authorize redispatch after resolving the original refusal",
+            };
+        }
         "command returned invalid outcome/output; external effect requires reconciliation" => {
             (Permanent, "invalid_output")
         }
@@ -354,6 +361,7 @@ mod tests {
             Error::DeadlineExpired,
             Error::DeadlineElapsed,
             Error::Conflict,
+            Error::PublicationHeld,
             Error::Overloaded,
             Error::Fenced,
             Error::Unknown,
