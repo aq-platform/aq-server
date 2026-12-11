@@ -94,6 +94,8 @@
     {"path": "/api/v1/performance/machines", "class": "owner_admin", "note": "Owner-only fleet dashboard read of machine capacity and task-linked scheduling observations."},
     {"path": "/api/v1/performance/summary", "class": "owner_admin", "note": "Owner-only dashboard read of delivery and usage metrics within the authorized project scope."},
     {"path": "/api/v1/performance/tasks/{id}", "class": "owner_admin", "note": "Owner-only dashboard read of task metrics subject to project and task visibility."},
+    {"path": "/api/v1/results/highlights", "class": "owner_admin", "note": "Owner-only Results feed highlight cards (stored milestone and spec_completed rows), keyset-paged newest first; rechecks current owner authorization."},
+    {"path": "/api/v1/results/progress", "class": "owner_admin", "note": "Owner-only spec progress per project + label, one aggregate over the local Graph task projection; rechecks current owner authorization."},
     {"path": "/api/v1/results/{id}/evidence-waivers", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/v1/results/{id}/follow", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/v1/swarm/allocations", "class": "owner_admin", "note": "Owner-only dashboard snapshot of worker allocations and slot availability, with authorization rechecked before the response."},

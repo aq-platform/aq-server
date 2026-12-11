@@ -16,10 +16,28 @@ kinds `result.follow`, `result.comment`, `comment.revise`, `thread.resolve`,
 - Results: GET `/api/v1/results?mode=latest|needs_review|following`, optionally
   `scope=all_authorized|project`, `project_id`, `task_id`, `media=any|image|video|none`,
   inclusive `since_ms`/`until_ms`, `limit` (default 20, maximum 100), `cursor`.
-  Membership is frozen for five minutes; every page rechecks current authority
-  and retained report provenance. Cursors bind all filters, identity and size.
-  Queries spanning over 1000 eligible results must narrow their filters. At most
-  128 live snapshots and eight concurrent feed/comment readers per router.
+  Pages are keyset positions (submitted time, report ID) read with SQL `LIMIT`;
+  there is no result-count ceiling. Every page rechecks current authority and
+  retained report provenance, and a page's items are rebuilt concurrently.
+  Cursors bind all filters, identity and size and expire after 15 minutes.
+  `needs_review` inspects at most 1000 results per request and may return a
+  short page with a cursor. At most eight concurrent feed/comment readers per
+  router.
+- GET `/api/v1/results/highlights`, optionally `scope=all_authorized|project`,
+  `project_id`, `limit` (default 20, maximum 100), `cursor`: stored highlight
+  cards (`HighlightsPage`), newest `delivered_at_ms` first, one indexed query
+  per page. `kind=milestone` cards are written once when a milestone task with a
+  complete hand-in (`milestone_handin_complete`) completes; `kind=spec_completed`
+  cards when the last open (non-canceled) task of a label completes, listing
+  the delivered tasks. Media items name retained artifacts; fetch them through
+  the owner media routes. Cards are written from a local projection of Graph
+  tasks that the server refreshes on the `global.results.feed` Settings
+  interval; a project's first complete scan is a baseline that writes no cards.
+- GET `/api/v1/results/progress`, optionally `scope`, `project_id`: one
+  `ProgressEntry` per project + label with a task not yet completed, or with a
+  completion inside `global.results.feed.progress_window_ms` (default 7 days).
+  Canceled tasks are left out; a task counts under each of its labels; story
+  points count only estimated tasks. Read with one aggregate query.
 - GET `/api/v1/results/{id}/revisions/{revision}`: exact retained SHA-256 report
   revision. `id` is the supersession-root Result ID (a report ID is also accepted
   for compatibility). The immutable revision contains only native submitted

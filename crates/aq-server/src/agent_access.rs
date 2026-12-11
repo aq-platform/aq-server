@@ -92,6 +92,36 @@ pub(crate) async fn settlement_node(
     }
 }
 
+/// One page of a workspace's live (not retired) tasks, for the Results task
+/// projection. Only the fixed nodes route and a Graph-issued cursor are sent.
+pub(crate) async fn task_page(
+    rt: &Runtime,
+    workspace: Uuid,
+    limit: u16,
+    cursor: Option<&str>,
+) -> std::result::Result<Value, crate::error::AppError> {
+    let mut query = vec![
+        ("kind".to_string(), "task".to_string()),
+        ("limit".to_string(), limit.to_string()),
+    ];
+    if let Some(cursor) = cursor {
+        query.push(("cursor".into(), cursor.into()));
+    }
+    let raw = rt
+        .human_get(
+            &format!("/v1/workspaces/{workspace}/nodes"),
+            &query,
+            16 * 1024 * 1024,
+        )
+        .await?;
+    if !contract::upstream_valid("NodePage", &raw) {
+        return Err(crate::error::AppError::UpdatesUnavailable(
+            "Invalid Graph task page".into(),
+        ));
+    }
+    Ok(raw)
+}
+
 /// Read a versioned snapshot of the same structural tree shown in Work.
 pub(crate) async fn activation_tree(
     rt: &Runtime,

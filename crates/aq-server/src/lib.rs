@@ -578,6 +578,8 @@ async fn run_with_listeners_and_dashboard(
         rx.clone(),
     ));
     let retention_task = tokio::spawn(row_retention::run(state.clone(), rx.clone()));
+    // Keeps the Results feed's Graph task projection and highlight cards current.
+    tokio::spawn(results_feedback::highlights::run(state.clone(), rx.clone()));
     tokio::spawn(aq_machine_control::warn_widened_bindings(
         state.store.pool.clone(),
     ));
