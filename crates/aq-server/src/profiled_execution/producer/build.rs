@@ -286,8 +286,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         harness.qualification.clone(),
         selected.choice.adapter.clone(),
         selected.choice.environment.clone(),
-        selected.choice.credential_profile.clone(),
     ];
+    if !selected.choice.is_local_ollama() {
+        needed.push(selected.choice.credential_profile.clone());
+    }
     let project = &compiled.frozen.project.binding;
     let validation = ArtifactRef {
         id: Text::new(&project.policy.identity).map_err(|_| refused("project policy id"))?,
@@ -713,11 +715,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             environment: selected.choice.environment.clone(),
             required_capabilities: required_caps[2..].to_vec(),
         },
-        credentials: vec![wire::SecretRef {
-            credential_profile: selected.choice.credential_profile.clone(),
-            purpose: Text::new("model-authentication")
-                .map_err(|_| refused("credential purpose text"))?,
-        }],
+        credentials: selected.choice.manifest_credentials(),
         permissions: wire::PermissionPlan {
             requested,
             effective: effective.clone(),

@@ -151,3 +151,48 @@ pub const ANTIGRAVITY_MODELS: [&str; 25] = [
     "gemini-3.1-pro-high",
     "gemini-3.1-pro-low",
 ];
+
+/// Public route qualification bytes. This qualifies transport only; the
+/// owner's harness entry still pins the unchanged adapter and environment.
+pub const OPENCODE_OLLAMA: &str = "opencode-ollama";
+pub const OPENCODE_OLLAMA_BODY: &str =
+    r#"{"harness":"opencode","provider":"ollama","cli_version":"1.18.35","credentials":[]}"#;
+pub fn opencode_ollama_qualification() -> crate::ArtifactRef {
+    crate::ArtifactRef {
+        id: crate::Text::new(OPENCODE_OLLAMA).expect("static id"),
+        version: crate::Text::new("1").expect("static version"),
+        digest: crate::Digest::of(OPENCODE_OLLAMA_BODY.as_bytes()),
+    }
+}
+
+/// Unknown keys and non-exact references fail closed, including digest drift.
+pub fn resolve_template_qualifications(
+    entries: &std::collections::BTreeMap<String, crate::ArtifactRef>,
+) -> Result<(), HarnessCatalogError> {
+    if entries.iter().all(|(key, reference)| {
+        key == OPENCODE_OLLAMA && *reference == opencode_ollama_qualification()
+    }) {
+        Ok(())
+    } else {
+        Err(HarnessCatalogError::RouteUnqualified)
+    }
+}
+
+pub fn check_opencode_provider(
+    harness: &InstalledHarness,
+    provider: &str,
+    model: &str,
+) -> Result<(), &'static str> {
+    let ollama = harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
+        == Some(&opencode_ollama_qualification());
+    match provider {
+        "ollama" if !ollama => Err("node_does_not_advertise_opencode_on_ollama"),
+        "ollama" if !harness.ollama_models.iter().any(|m| m == model) => {
+            Err("node_does_not_advertise_ollama_model")
+        }
+        "ollama" => Ok(()),
+        "openai" if ollama => Err("node_does_not_advertise_opencode_on_openai"),
+        "openai" => Ok(()),
+        _ => Err("opencode_route_unqualified"),
+    }
+}

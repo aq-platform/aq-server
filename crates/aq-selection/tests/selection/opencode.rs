@@ -136,3 +136,112 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
     input.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &input).unwrap().resolved.is_none());
 }
+
+fn ollama_fixture() -> (Fx, SelectionInputs) {
+    let (mut fx, mut input) = fixture();
+    fx.intelligence.candidates.truncate(1);
+    fx.intelligence.candidates[0].harnesses = vec!["opencode".into()];
+    fx.intelligence.candidates[0].provider = "ollama".into();
+    fx.intelligence.candidates[0].model = "qwen3.8:27b-96k".into();
+    fx.execution.harnesses = vec!["opencode".into()];
+    let fx = change_confinement(&fx, Confinement::ContainerPermitted, &mut input);
+    let mut h = qualified();
+    h.template_harness_qualifications
+        .insert(OPENCODE_OLLAMA.into(), opencode_ollama_qualification());
+    h.ollama_models = vec!["qwen3.8:27b-96k".into(), "qwen3.5:9b".into()];
+    input.node.harnesses = vec![h];
+    input.launches = vec![prepared("opencode")];
+    let mut placement = super::placement::sandbox_placement(&input, OPENCODE_VERSION);
+    placement.templates[0].harnesses = vec![AdvertisedHarness {
+        harness: "opencode".into(),
+        version: OPENCODE_VERSION.into(),
+    }];
+    placement.backend = Some(BackendKind::DockerLocal);
+    input.placement = Some(placement);
+    (fx, input)
+}
+
+#[test]
+fn ollama_uses_only_exact_node_route_and_models_without_credentials() {
+    let (mut fx, mut input) = ollama_fixture();
+    input.credentials.clear();
+    input.node.credential_bindings.clear();
+    input.observations.clear();
+    for model in ["qwen3.8:27b-96k", "qwen3.5:9b"] {
+        fx.intelligence.candidates[0].model = model.into();
+        let resolved = select(&fx, &input).unwrap().resolved.unwrap();
+        assert_eq!(resolved.choice.model, model);
+        assert!(resolved.choice.credential_delivery.is_none());
+        assert!(resolved.choice.manifest_credentials().is_empty());
+        assert_eq!(resolved.credential_revision, 0);
+        assert!(resolved.traces[0].credential_profile.is_none());
+    }
+    for (provider, model, reason) in [
+        (
+            "openai",
+            "qwen3.5:9b",
+            "node_does_not_advertise_opencode_on_openai",
+        ),
+        (
+            "ollama",
+            "gpt-static",
+            "node_does_not_advertise_ollama_model",
+        ),
+    ] {
+        fx.intelligence.candidates[0].provider = provider.into();
+        fx.intelligence.candidates[0].model = model.into();
+        let outcome = select(&fx, &input).unwrap();
+        assert!(outcome.resolved.is_none());
+        assert_eq!(outcome.traces[0].reason_codes, vec![reason]);
+    }
+    fx.intelligence.candidates[0].provider = "ollama".into();
+    fx.intelligence.candidates[0].model = "qwen3.5:9b".into();
+    input.node.harnesses[0]
+        .template_harness_qualifications
+        .clear();
+    let outcome = select(&fx, &input).unwrap();
+    assert!(outcome.resolved.is_none());
+    assert_eq!(
+        outcome.traces[0].reason_codes,
+        vec!["node_does_not_advertise_opencode_on_ollama"]
+    );
+    // Making the execution credential optional must not authorize OpenAI.
+    fx.intelligence.candidates[0].provider = "openai".into();
+    let outcome = select(&fx, &input).unwrap();
+    assert!(outcome.resolved.is_none());
+    assert_eq!(outcome.traces[0].state, CandidateState::MissingCredentials);
+}
+
+#[test]
+fn template_catalog_requires_exact_key_id_version_and_digest() {
+    let reference = opencode_ollama_qualification();
+    let known = [(OPENCODE_OLLAMA.into(), reference.clone())].into();
+    assert!(resolve_template_qualifications(&known).is_ok());
+    for field in ["key", "id", "version", "digest"] {
+        let mut changed = reference.clone();
+        let key = if field == "key" {
+            "unknown"
+        } else {
+            OPENCODE_OLLAMA
+        };
+        match field {
+            "id" => changed.id = Text::new("unknown").unwrap(),
+            "version" => changed.version = Text::new("2").unwrap(),
+            "digest" => changed.digest = Digest::of(b"unknown"),
+            _ => {}
+        }
+        assert!(resolve_template_qualifications(&[(key.into(), changed)].into()).is_err());
+    }
+}
+
+#[test]
+fn ollama_missing_opencode_harness_has_specific_node_refusal() {
+    let (fx, mut input) = ollama_fixture();
+    input.node.harnesses.clear();
+    let outcome = select(&fx, &input).unwrap();
+    assert!(outcome.resolved.is_none());
+    assert_eq!(
+        outcome.traces[0].reason_codes,
+        vec!["node_does_not_advertise_opencode_on_ollama"]
+    );
+}

@@ -46,7 +46,12 @@ async fn epoch(c: &Case) -> (i64, String, i64) {
 #[tokio::test]
 async fn actual_qualified_private_owner_records_provisionability_and_exact_replay_never_retimes() {
     let c = setup().await;
-    let first = record(&c, &c.request).await;
+    let old_shape = serde_json::to_vec(&c.request).unwrap();
+    let old_value: Value = serde_json::from_slice(&old_shape).unwrap();
+    assert!(old_value.get("template_harness_qualifications").is_none());
+    assert!(old_value.get("ollama_models").is_none());
+    let old_request = decode_inventory(&old_shape).unwrap();
+    let first = record(&c, &old_request).await;
     first.validate_for(&c.request).unwrap();
     assert_eq!(epoch(&c).await, (1, "scoped_v1".into(), 1));
     let snapshot: Value =
@@ -754,4 +759,25 @@ async fn revoke_fences_an_open_credential_check() {
     aq_machine_control::drain_revoked(pool, &[node], now)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn inventory_rejects_unknown_template_qualification_reference() {
+    let c = setup().await;
+    let mut request = c.request.clone();
+    let mut reference = aq_selection::harness_catalog::opencode_ollama_qualification();
+    reference.digest = Digest::of(b"unknown route qualification");
+    request
+        .template_harness_qualifications
+        .insert("opencode-ollama".into(), reference);
+    request.ollama_models = vec!["qwen3.8:27b-96k".into(), "qwen3.5:9b".into()];
+    let node = auth(&c).await;
+    let result = common::retry::while_retryable(common::retry::busy, || {
+        inventory::record(&c.c.env.env.state, &node, &request)
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(aq_server::error::AppError::Conflict(_))
+    ));
 }

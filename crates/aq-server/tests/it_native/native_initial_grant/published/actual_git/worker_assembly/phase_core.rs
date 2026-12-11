@@ -330,7 +330,8 @@ pub(super) async fn record_current_inventory(
         .unwrap();
     let runtime = &config.qualified_runtimes[0];
     let q = aq_admission::scoped_presence::InventoryV2 {
-        schema_version: 1,
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),        schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: identity.clone(),
         runtime: runtime.runtime.clone(),
