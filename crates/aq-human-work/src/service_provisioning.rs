@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Per attempt, its reports in order (`started` before `launch_closure`):
-/// `[{report, recorded_at_ms, services}]`. Attempts without evidence are absent.
+/// `[{report, recorded_at_ms, workspace_required, backend, services}]`. Attempts without evidence are absent.
 pub async fn by_attempt(
     pool: &PgPool,
     attempts: &[Uuid],
@@ -28,6 +28,8 @@ pub async fn by_attempt(
         let report = json!({
             "report": row.try_get::<String, _>("report")?,
             "recorded_at_ms": row.try_get::<i64, _>("recorded_at_ms")?,
+            "workspace_required": evidence["workspace_required"],
+            "backend": evidence["backend"],
             "services": evidence["services"],
         });
         let entry = shown

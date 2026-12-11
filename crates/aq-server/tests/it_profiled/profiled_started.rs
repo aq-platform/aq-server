@@ -326,31 +326,28 @@ async fn started_service_provisioning_is_recorded_and_shown_for_the_attempt() {
         }
     };
     let mut document = json!(r);
-    // An unknown shape inside the member is refused with a message naming it,
-    // and nothing is recorded or started.
-    document["service_provisioning"] = json!({"services":[{"service":"postgres","status":"unavailable","reason":"required_service_unavailable","why":"x"}]});
+    // Malformed known fields are still refused before the attempt starts.
+    document["service_provisioning"] = json!({"workspace_required":true,"backend":"native",
+        "services":[{"service":"postgres","status":"lost"}]});
     let (status, message) = post(document.clone()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(message.contains("unknown field `why`"), "{message}");
-    document["service_provisioning"] =
-        json!({"services":[{"service":"postgres","status":"unavailable"}]});
-    let (status, message) = post(document.clone()).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(message.contains("needs a reason"), "{message}");
+    assert!(message.contains("unknown variant `lost`"), "{message}");
     assert_eq!(state(&f, &r).await["stop"]["kind"], "unknown");
-    let evidence = json!({"services":[
-        {"service":"postgres","status":"unavailable","reason":"required_service_unavailable",
+    let evidence = json!({"workspace_required":true,"backend":"native","services":[
+        {"service":"postgres","status":"unavailable","reason":"postgres_capability_missing",
          "detail":"the sandbox runtime has no PostgreSQL service"},
         {"service":"redis","status":"provided","version":"7.2.4"}]});
     document["service_provisioning"] = evidence.clone();
+    // Unknown envelope and service keys are ignored for forward compatibility.
+    document["service_provisioning"]["future"] = json!({"arbitrary":true});
+    document["service_provisioning"]["services"][0]["future"] = json!([1, 2]);
     let (status, body) = post(document.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // The receipt is the frozen request's: the evidence is not in its digest.
     aq_admission::started::decode_receipt(body.as_bytes(), &r).unwrap();
     assert_eq!(state(&f, &r).await["stop"]["kind"], "running");
     // A replay with other evidence keeps the receipt and the first evidence.
-    document["service_provisioning"] =
-        json!({"services":[{"service":"postgres","status":"provided"}]});
+    document["service_provisioning"] = json!({"workspace_required":false,"backend":"host","services":[{"service":"postgres","status":"provided"}]});
     let (status, replay) = post(document).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay, body);
@@ -371,6 +368,11 @@ async fn started_service_provisioning_is_recorded_and_shown_for_the_attempt() {
         assert_eq!(reports[0]["report"], "started");
         assert!(reports[0]["recorded_at_ms"].as_i64().unwrap() > 0);
         assert_eq!(reports[0]["services"], evidence["services"]);
+        assert_eq!(
+            reports[0]["workspace_required"],
+            evidence["workspace_required"]
+        );
+        assert_eq!(reports[0]["backend"], evidence["backend"]);
     };
     let executions = aq_human_work::holding_executions(&pool, project, &[task])
         .await

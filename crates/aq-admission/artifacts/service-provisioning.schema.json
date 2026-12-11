@@ -2,7 +2,6 @@
   "$comment": "Optional top-level `service_provisioning` member of a document posted to a Started or launch-closure route (for phase-terminal routes, a sibling of `original`). Removed before the frozen request decoder; never covered by the request digest. Absent on requests from workers that predate it. A worker claim, not server verification.",
   "$defs": {
     "ServiceEvidence": {
-      "additionalProperties": false,
       "properties": {
         "detail": {
           "description": "Human-readable detail; no control characters.",
@@ -14,10 +13,9 @@
           ]
         },
         "reason": {
-          "description": "Required when `status` is `unavailable` and absent when `provided`;\nfor example `required_service_unavailable`.",
+          "description": "Optional open reason code, for example `required_service_unavailable`.",
           "maxLength": 64,
           "minLength": 1,
-          "pattern": "^[a-z][a-z0-9_]*$",
           "type": [
             "string",
             "null"
@@ -55,11 +53,20 @@
         "unavailable"
       ],
       "type": "string"
+    },
+    "ServiceBackend": {
+      "description": "The worker backend that attempted to provision workspace services.",
+      "enum": [
+        "docker_local",
+        "native",
+        "host",
+        "synthetic"
+      ],
+      "type": "string"
     }
   },
   "$id": "urn:aq:service-provisioning:1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "additionalProperties": false,
   "description": "Per requested service, whether the worker provided it.",
   "properties": {
     "services": {
@@ -67,11 +74,18 @@
         "$ref": "#/$defs/ServiceEvidence"
       },
       "maxItems": 16,
-      "minItems": 1,
       "type": "array"
+    },
+    "workspace_required": {
+      "type": "boolean"
+    },
+    "backend": {
+      "$ref": "#/$defs/ServiceBackend"
     }
   },
   "required": [
+    "workspace_required",
+    "backend",
     "services"
   ],
   "title": "ServiceProvisioning",

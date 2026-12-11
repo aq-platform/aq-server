@@ -4,7 +4,7 @@ Consumer: aq-worker task `fc84cd07` (server half: AQ task `bd9a1c5e`). A worker
 that was asked for workspace services (for example `postgres`) reports, per
 requested service, whether it provided it. A service it could not provide is
 `unavailable` with reason code `required_service_unavailable` (or another
-`snake_case` code), so supervisors can see why an attempt ran without its
+open string code), so supervisors can see why an attempt ran without its
 database tests.
 
 ## Wire
@@ -20,7 +20,7 @@ document the worker posts to:
 | POST `/v1/worker/profiled-v2/launch-closure` | phase-terminal `ClosureRequest` envelope | top level, a sibling of `original` |
 
 ```json
-{"service_provisioning":{"services":[
+{"service_provisioning":{"workspace_required":true,"backend":"native","services":[
   {"service":"postgres","status":"unavailable","reason":"required_service_unavailable",
    "detail":"the sandbox runtime has no PostgreSQL service"},
   {"service":"redis","status":"provided","version":"7.2.4"}]}}
@@ -29,13 +29,16 @@ document the worker posts to:
 - Schema: `crates/aq-admission/artifacts/service-provisioning.schema.json`
   (`aq_admission::service_provisioning::schema()`). Valid and invalid vectors:
   `crates/aq-admission/artifacts/service-provisioning.fixture.json`.
-- 1 to 16 services, names unique, `^[a-z0-9][a-z0-9._-]*$`, at most 64 bytes.
-  `status` is `provided` or `unavailable`. `reason` (`^[a-z][a-z0-9_]*$`, at
-  most 64 bytes) is required when `unavailable` and refused when `provided`.
+- Required envelope fields: `workspace_required` (boolean), `backend`
+  (`docker_local`, `native`, `host`, or `synthetic`), and `services`.
+- 0 to 16 services, names unique, `^[a-z0-9][a-z0-9._-]*$`, at most 64 bytes.
+  `status` is `provided` or `unavailable`. `reason` is an optional open string
+  (at most 64 bytes), including `postgres_capability_missing` and `service_start_failed`.
   `detail` (at most 512 bytes) and `version` (at most 64 bytes) are optional,
   without control characters. The encoded member is at most 16384 bytes.
   `null` is the same as an absent member.
-- An unknown field, an unknown status, a missing reason or a bad name is a 400
+- Unknown keys in the envelope and service entries are ignored. Open reason
+  codes are preserved. An unknown status, a missing envelope field or a bad name is a 400
   whose message starts with `invalid service_provisioning` and names the
   problem.
 

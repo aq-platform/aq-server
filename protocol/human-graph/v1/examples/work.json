@@ -48,7 +48,9 @@
               "reason": "required_service_unavailable",
               "detail": "the sandbox runtime has no PostgreSQL service"
             }
-          ]
+          ],
+          "workspace_required": true,
+          "backend": "native"
         }
       ]
     },

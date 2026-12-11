@@ -103,12 +103,17 @@ macro_rules! endpoint {
                     }
                     _ => worker_api::authenticate_context(&state, request.headers()).await?,
                 };
-                let bytes = to_bytes(request.into_body(), wire::MAX_BYTES)
+                let report: Option<Report> = $report;
+                let bound = wire::MAX_BYTES + if report.is_some() {
+                    aq_admission::service_provisioning::MAX_MEMBER_BYTES
+                } else {
+                    0
+                };
+                let bytes = to_bytes(request.into_body(), bound)
                     .await
                     .map_err(|_| AppError::PayloadTooLarge("phase terminal body".into()))?;
                 // The optional evidence (task bd9a1c5e) is a sibling of `original`,
                 // outside the frozen envelope; only Started and closure take it.
-                let report: Option<Report> = $report;
                 let (bytes, evidence) = match report {
                     Some(_) => provisioning::split(&bytes)?,
                     None => (std::borrow::Cow::Borrowed(&bytes[..]), None),

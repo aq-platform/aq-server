@@ -31,10 +31,21 @@ pub const REQUIRED_SERVICE_UNAVAILABLE: &str = "required_service_unavailable";
 
 /// Per requested service, whether the worker provided it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ServiceProvisioning {
-    #[schemars(length(min = 1, max = 16))]
+    pub workspace_required: bool,
+    pub backend: ServiceBackend,
+    #[schemars(length(max = 16))]
     pub services: Vec<ServiceEvidence>,
+}
+
+/// The worker backend that attempted to provision workspace services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceBackend {
+    DockerLocal,
+    Native,
+    Host,
+    Synthetic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -45,16 +56,14 @@ pub enum ServiceStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ServiceEvidence {
     /// The requested service, for example `postgres`.
     #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z0-9][a-z0-9._-]*$"))]
     pub service: String,
     pub status: ServiceStatus,
-    /// Required when `status` is `unavailable` and absent when `provided`;
-    /// for example `required_service_unavailable`.
+    /// Optional open reason code, for example `required_service_unavailable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z][a-z0-9_]*$"))]
+    #[schemars(length(min = 1, max = 64))]
     pub reason: Option<String>,
     /// Human-readable detail; no control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,26 +96,9 @@ impl ServiceEvidence {
             ),
             "service_provisioning service name",
         )?;
-        match (self.status, &self.reason) {
-            (ServiceStatus::Unavailable, None) => {
-                return Err(Invalid(
-                    "service_provisioning unavailable service needs a reason",
-                ));
-            }
-            (ServiceStatus::Provided, Some(_)) => {
-                return Err(Invalid(
-                    "service_provisioning provided service has no reason",
-                ));
-            }
-            _ => {}
-        }
         if let Some(reason) = &self.reason {
             require(
-                name(
-                    reason,
-                    |b| b.is_ascii_lowercase(),
-                    |b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_',
-                ),
+                text(reason, MAX_NAME_BYTES),
                 "service_provisioning reason code",
             )?;
         }
@@ -129,7 +121,7 @@ impl ServiceEvidence {
 impl ServiceProvisioning {
     pub fn validate(&self) -> Result<()> {
         require(
-            !self.services.is_empty() && self.services.len() <= MAX_SERVICES,
+            self.services.len() <= MAX_SERVICES,
             "service_provisioning service count",
         )?;
         for (i, service) in self.services.iter().enumerate() {
@@ -146,7 +138,7 @@ impl ServiceProvisioning {
 }
 
 /// Decode and validate a `service_provisioning` JSON value, with a message that
-/// names what is wrong (an unknown field, a missing reason, a bad name).
+/// names what is wrong (an unknown status, a missing backend, a bad name).
 pub fn diagnose(value: &serde_json::Value) -> std::result::Result<ServiceProvisioning, String> {
     let decoded: ServiceProvisioning = serde_json::from_value(value.clone())
         .map_err(|error| format!("invalid service_provisioning: {error}"))?;
@@ -288,6 +280,10 @@ mod tests {
             let decoded = diagnose(valid).unwrap();
             assert_eq!(serde_json::to_value(&decoded).unwrap(), *valid);
         }
+        for case in f["forward_compatible"].as_array().unwrap() {
+            let decoded = diagnose(&case["value"]).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), case["expected"]);
+        }
         for case in f["invalid"].as_array().unwrap() {
             let error = diagnose(&case["value"]).unwrap_err();
             let expected = case["error_contains"].as_str().unwrap();
@@ -323,14 +319,49 @@ mod tests {
         let (rest, evidence) = split(br#"{"a":1,"service_provisioning":null}"#).unwrap();
         assert_eq!(&*rest, br#"{"a":1}"#);
         assert!(evidence.is_none());
-        let error =
-            split(br#"{"a":1,"service_provisioning":{"services":[],"extra":1}}"#).unwrap_err();
-        assert!(error.contains("unknown field `extra`"), "{error}");
-        let error = split(
-            br#"{"service_provisioning":{"services":[{"service":"postgres","status":"lost"}]}}"#,
-        )
-        .unwrap_err();
+        let mut extended = valid.clone();
+        extended["future_envelope_key"] = json!({"any": "shape"});
+        extended["services"][0]["future_service_key"] = json!([1, true]);
+        extended["services"][0]["reason"] = json!("Future-Reason.v2");
+        let body = serde_json::to_vec(&json!({"service_provisioning":extended})).unwrap();
+        let (_, evidence) = split(&body).unwrap();
+        let shown = serde_json::to_value(evidence.unwrap()).unwrap();
+        assert_eq!(shown["services"][0]["reason"], "Future-Reason.v2");
+        assert!(shown.get("future_envelope_key").is_none());
+        assert!(shown["services"][0].get("future_service_key").is_none());
+        extended["services"][0]["status"] = json!("lost");
+        let error = diagnose(&extended).unwrap_err();
         assert!(error.contains("unknown variant `lost`"), "{error}");
+    }
+
+    #[test]
+    fn started_and_closure_decode_with_and_without_evidence() {
+        let started: serde_json::Value =
+            serde_json::from_str(include_str!("../artifacts/started.fixture.json")).unwrap();
+        let closures: serde_json::Value =
+            serde_json::from_str(include_str!("../artifacts/granted-closure.fixture.json"))
+                .unwrap();
+        for (is_started, original) in [
+            (true, started),
+            (false, closures["valid_requests"][0].clone()),
+        ] {
+            for evidence in [None, Some(fixture()["valid"][0].clone())] {
+                let mut document = original.clone();
+                if let Some(value) = &evidence {
+                    document[MEMBER] = value.clone();
+                }
+                let bytes = serde_json::to_vec(&document).unwrap();
+                let (rest, decoded) = split(&bytes).unwrap();
+                assert_eq!(decoded.map(|v| serde_json::to_value(v).unwrap()), evidence);
+                let decoded = if is_started {
+                    serde_json::to_value(crate::started::decode_request(&rest).unwrap()).unwrap()
+                } else {
+                    serde_json::to_value(crate::granted_closure::decode_request(&rest).unwrap())
+                        .unwrap()
+                };
+                assert_eq!(decoded, original);
+            }
+        }
     }
 
     #[test]
@@ -350,7 +381,7 @@ mod tests {
             if let Some(reason) = reason {
                 entry["reason"] = json!(reason);
             }
-            diagnose(&json!({ "services": [entry] }))
+            diagnose(&json!({"workspace_required":true,"backend":"native","services":[entry]}))
         };
         one("postgres", "provided", None).unwrap();
         one(
@@ -359,18 +390,21 @@ mod tests {
             Some(REQUIRED_SERVICE_UNAVAILABLE),
         )
         .unwrap();
-        assert!(one("postgres", "unavailable", None).is_err());
-        assert!(one("postgres", "provided", Some("x")).is_err());
+        one("postgres", "unavailable", None).unwrap();
+        one("postgres", "provided", Some("x")).unwrap();
         assert!(one("Postgres", "provided", None).is_err());
         assert!(one("", "provided", None).is_err());
         assert!(one(&"a".repeat(65), "provided", None).is_err());
-        assert!(one("postgres", "unavailable", Some("Bad-Code")).is_err());
+        one("postgres", "unavailable", Some("Future-Reason.v2")).unwrap();
+        diagnose(&json!({"workspace_required":false,"backend":"synthetic","services":[]})).unwrap();
         let many: Vec<_> = (0..=MAX_SERVICES)
             .map(|i| json!({"service":format!("s{i}"),"status":"provided"}))
             .collect();
-        assert!(diagnose(&json!({ "services": many })).is_err());
-        let detail =
-            json!({"services":[{"service":"redis","status":"provided","detail":"a\u{0007}b"}]});
+        assert!(
+            diagnose(&json!({"workspace_required":true,"backend":"native","services":many}))
+                .is_err()
+        );
+        let detail = json!({"workspace_required":true,"backend":"native","services":[{"service":"redis","status":"provided","detail":"a\u{0007}b"}]});
         assert!(diagnose(&detail).is_err());
     }
 }

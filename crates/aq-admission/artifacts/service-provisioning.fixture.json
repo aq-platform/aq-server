@@ -13,7 +13,9 @@
           "status": "provided",
           "version": "7.2.4"
         }
-      ]
+      ],
+      "workspace_required": true,
+      "backend": "native"
     },
     {
       "services": [
@@ -22,45 +24,155 @@
           "status": "provided",
           "version": "16.4"
         }
+      ],
+      "workspace_required": true,
+      "backend": "native"
+    },
+    {
+      "workspace_required": false,
+      "backend": "synthetic",
+      "services": []
+    },
+    {
+      "workspace_required": true,
+      "backend": "docker_local",
+      "services": [
+        {
+          "service": "postgres",
+          "status": "unavailable"
+        }
+      ]
+    },
+    {
+      "workspace_required": true,
+      "backend": "host",
+      "services": [
+        {
+          "service": "postgres",
+          "status": "unavailable",
+          "reason": "Future-Reason.v2"
+        }
+      ]
+    },
+    {
+      "workspace_required": true,
+      "backend": "host",
+      "services": [
+        {
+          "service": "postgres",
+          "status": "unavailable",
+          "reason": "service_start_failed"
+        }
       ]
     }
   ],
   "invalid": [
     {
-      "value": {"services": [{"service": "postgres", "status": "provided"}], "note": "x"},
-      "error_contains": "unknown field `note`"
-    },
-    {
-      "value": {"services": [{"service": "postgres", "status": "unavailable", "why": "x"}]},
-      "error_contains": "unknown field `why`"
-    },
-    {
-      "value": {"services": [{"service": "postgres", "status": "degraded"}]},
+      "value": {
+        "services": [
+          {
+            "service": "postgres",
+            "status": "degraded"
+          }
+        ],
+        "workspace_required": true,
+        "backend": "native"
+      },
       "error_contains": "unknown variant `degraded`"
     },
     {
-      "value": {"services": [{"service": "postgres", "status": "unavailable"}]},
-      "error_contains": "unavailable service needs a reason"
-    },
-    {
-      "value": {"services": [{"service": "postgres", "status": "provided", "reason": "required_service_unavailable"}]},
-      "error_contains": "provided service has no reason"
-    },
-    {
-      "value": {"services": []},
-      "error_contains": "service count"
-    },
-    {
-      "value": {"services": [{"service": "postgres", "status": "provided"}, {"service": "postgres", "status": "provided"}]},
+      "value": {
+        "services": [
+          {
+            "service": "postgres",
+            "status": "provided"
+          },
+          {
+            "service": "postgres",
+            "status": "provided"
+          }
+        ],
+        "workspace_required": true,
+        "backend": "native"
+      },
       "error_contains": "duplicate service"
     },
     {
-      "value": {"services": [{"service": "Postgres DB", "status": "provided"}]},
+      "value": {
+        "services": [
+          {
+            "service": "Postgres DB",
+            "status": "provided"
+          }
+        ],
+        "workspace_required": true,
+        "backend": "native"
+      },
       "error_contains": "service name"
     },
     {
-      "value": [{"service": "postgres", "status": "provided"}],
+      "value": [
+        {
+          "service": "postgres",
+          "status": "provided"
+        }
+      ],
       "error_contains": "invalid service_provisioning"
+    },
+    {
+      "value": {
+        "workspace_required": true,
+        "backend": "other",
+        "services": []
+      },
+      "error_contains": "unknown variant `other`"
+    },
+    {
+      "value": {
+        "backend": "native",
+        "services": []
+      },
+      "error_contains": "missing field `workspace_required`"
+    },
+    {
+      "value": {
+        "workspace_required": false,
+        "services": []
+      },
+      "error_contains": "missing field `backend`"
+    }
+  ],
+  "forward_compatible": [
+    {
+      "value": {
+        "workspace_required": true,
+        "backend": "native",
+        "services": [
+          {
+            "service": "postgres",
+            "status": "unavailable",
+            "reason": "postgres_capability_missing",
+            "future_service_key": [
+              1,
+              true
+            ]
+          }
+        ],
+        "future_envelope_key": {
+          "any": "shape"
+        }
+      },
+      "expected": {
+        "workspace_required": true,
+        "backend": "native",
+        "services": [
+          {
+            "service": "postgres",
+            "status": "unavailable",
+            "reason": "postgres_capability_missing"
+          }
+        ]
+      }
     }
   ]
 }
