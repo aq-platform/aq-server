@@ -55,9 +55,9 @@ Applied the milestone changes while preserving the current checkout's already
 integrated Settings, observation and terminal changes. Kept main's
 `0259_delivery_reporting_settings_digest.sql` and
 `0260_release_unlinked_verified_source_exports.sql`. The new migration was
-renumbered as main moved; after main gained `0265_checkpoint_recovery.sql`
-it is `0266_milestone_presentations.sql`, and its format stamp, media guard
-boundaries and upgrade regression use 266. The check records below name the
+renumbered as main moved; after main gained `0266_playbook_source_children.sql`
+it is `0267_milestone_presentations.sql`, and its format stamp, media guard
+boundaries and upgrade regression use 267. The check records below name the
 numbers current when each ran.
 
 This sandbox has no Git metadata or `/aq/main`, so this is source integration,

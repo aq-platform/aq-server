@@ -14,18 +14,13 @@ use uuid::Uuid;
 mod workspace_targets;
 
 const WORKSPACE_ROUTE: &str = "/v1/agent/workspace/request";
-<<<<<<< HEAD
-const ROUTES: [(&str, &str, &str); 17] = [
-    ("/v1/agent/results/present", "result.present", "task.read"),
-=======
 const WORKSPACE_WITHDRAW_ROUTE: &str = "/v1/agent/workspace/withdraw";
-const ROUTES: [(&str, &str, &str); 17] = [
+const ROUTES: [(&str, &str, &str); 18] = [
     (
         WORKSPACE_WITHDRAW_ROUTE,
         "task.workspace.withdraw",
         "task.workspace.request",
     ),
->>>>>>> refs/remotes/central/main
     (
         WORKSPACE_ROUTE,
         "task.workspace.request",
@@ -55,6 +50,7 @@ const ROUTES: [(&str, &str, &str); 17] = [
     ("/v1/agent/waits/ack", "wait.ack", "wait.ack"),
     ("/v1/agent/waits/list", "wait.list", "wait.read"),
     ("/v1/agent/waits/show", "wait.show", "wait.read"),
+    ("/v1/agent/results/present", "result.present", "task.read"),
     (
         "/v1/agent/results/list",
         "result.review.list",
@@ -252,6 +248,7 @@ fn route_contracts_publish_the_grant_each_route_checks() {
         "task.workspace.request",
         "task.workspace.targets",
         "task.workspace.withdraw",
+        "result.present",
     ] {
         let command = commands["commands"]
             .as_array()
